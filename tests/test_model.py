@@ -216,9 +216,9 @@ def test_train_propagates_evolved_model_ensemble(monkeypatch):
     monkeypatch.setattr(train_module, "compute_testset_loss", fake_testset_loss)
     monkeypatch.setattr(train_module, "evolve_model_ensemble", fake_evolve)
 
-    # 1 step with minibatch_size=1, batch_size=1, audio length 100 -> 20 frames
-    audio = jnp.zeros((1, 2, 100), dtype=jnp.float32)
-    events = jnp.zeros((1, 20, 90), dtype=jnp.float32)
+    # 1 step with minibatch_size=1, batch_size=2 (2 minibatches), audio length 100 -> 20 frames
+    audio = jnp.zeros((2, 2, 100), dtype=jnp.float32)
+    events = jnp.zeros((2, 20, 90), dtype=jnp.float32)
 
     returned_model, _, _ = train_module.train(
         summary_writer=DummyWriter(),
@@ -235,7 +235,7 @@ def test_train_propagates_evolved_model_ensemble(monkeypatch):
         testset_dirs={"val": "dummy"},
         minibatch_size=1,
         num_steps=1,
-        print_every=10,
+        print_every=1,
         testset_loss_every=1,
         key=key,
     )

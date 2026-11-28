@@ -245,7 +245,7 @@ def train(
 
     @eqx.filter_vmap
     def make_loss_sum(models):
-        return jnp.array([0.0], dtype=jnp.float32)
+        return jnp.array(0.0, dtype=jnp.float32)
     loss_sum = make_loss_sum(model_ensemble)
 
     testset_hitrates = {}
@@ -405,12 +405,12 @@ def train(
         if step % print_every == 0 and step != 0:
             learning_rate = learning_rate_schedule(step)
 
-            averaged_loss = (loss_sum / print_every)[0]
+            averaged_loss = loss_sum / print_every
 
             print(f"Step {step}/{num_steps}, Loss: {averaged_loss}, LR = {learning_rate}")
 
             # Pick the average loss of the best model in the ensemble
-            summary_writer.add_scalar("train/loss", jnp.min(averaged_loss), step)
+            summary_writer.add_scalar("train/loss", float(jnp.min(averaged_loss)), step)
             summary_writer.add_scalar("train/learning_rate", learning_rate, step)
             summary_writer.flush()
 
@@ -612,8 +612,8 @@ def init_model(model, key: jax.random.PRNGKey):
     ])
     head_biases = get_head_biases(model)
     new_head_biases = [
-        jnp.zeros_like(weight)
-        for weight, subkey in zip(head_weights, jax.random.split(head_bias_key, len(head_biases)))
+        jnp.zeros_like(bias)
+        for bias in head_biases
     ]
     model = eqx.tree_at(get_head_biases, model, new_head_biases)
 
@@ -779,7 +779,7 @@ def main():
     print(f"Running on {num_devices} devices with an effective batch size of {batch_size} with mini-batches {minibatch_size}")
 
     summary_writer = configure_tensorboard()
-    h_params = model_config
+    h_params = dict(model_config)
     h_params["train/batch_size"] = batch_size
     h_params["train/total_steps"] = num_steps
     h_params["train/warmup_steps"] = warmup_steps
