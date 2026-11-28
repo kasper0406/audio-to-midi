@@ -58,6 +58,34 @@ A pre-trained model has been released in three formats:
 
 The training has been tested on a TPU, where data sharding has been used, to parallelize training across all available devices.
 
+### MAESTRO v3.0.0 Dataset (Co-training & Evaluation)
+
+To train or evaluate on real acoustic piano performances from [MAESTRO v3.0.0](https://magenta.tensorflow.org/datasets/maestro), unpack the archive anywhere on disk (for example `./datasets/maestro-v3.0.0/`) preserving its standard directory layout:
+
+```text
+maestro-v3.0.0/
+├── maestro-v3.0.0.csv   # or maestro-v3.0.0.json
+├── 2004/
+│   ├── MIDI-Unprocessed_....wav   # .flac is also supported
+│   └── MIDI-Unprocessed_....midi
+├── 2006/
+...
+└── 2018/
+```
+
+Audio files may be kept as `.wav` or transcoded losslessly to `.flac` (the loader checks `.flac` automatically if `.wav` is absent).
+
+- **Co-train on MAESTRO + SwiftMidiBouncer:** pass `--maestro-dir` (or set `MAESTRO_DATASET_DIR`) and `--maestro-ratio` (fraction of each batch drawn from MAESTRO, default `0.5`):
+  ```bash
+  python train.py --dataset-dir /path/to/bouncer_dataset --maestro-dir /path/to/maestro-v3.0.0 --maestro-ratio 0.5
+  ```
+  Use `--maestro-ratio 1.0` to train purely on MAESTRO.
+- **Evaluate on the MAESTRO test split (with `mir_eval`):**
+  ```bash
+  python evaluate.py /path/to/maestro-v3.0.0 --split test --checkpoint /path/to/audio_to_midi_checkpoints
+  ```
+  Pass `--apply-sustain` to extend reference note offsets using MAESTRO sustain pedal (CC64) events, and `--json-out results.json` to save per-piece and aggregate metrics.
+
 ## Exporting
 
 Audio-to-Midi is written in Jax, which by itself, is not very useful, if you want to run inferrence in non-Python environments, such as Phones or web-apps.
