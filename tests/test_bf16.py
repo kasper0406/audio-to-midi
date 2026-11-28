@@ -13,6 +13,7 @@ import jax.numpy as jnp
 import optax
 
 from infer import change_fp_precision
+from labels import PACKED_TARGET_DIM
 from model import OutputSequenceGenerator, model_config
 from rope import precompute_frequencies
 import train as train_module
@@ -86,9 +87,11 @@ def test_bf16_forward_preserves_dynamic_range_and_fp32_softmax():
 
     x = jax.random.normal(jax.random.PRNGKey(1), (2, 100), dtype=jnp.bfloat16)
     (logits, probs), _ = bf16_model(x, state, rope, key=jax.random.PRNGKey(2), enable_dropout=True)
-    assert logits.dtype == jnp.bfloat16
-    assert probs.dtype == jnp.bfloat16
-    assert jnp.all(jnp.isfinite(logits))
+    for leaf in jax.tree_util.tree_leaves(logits):
+        assert leaf.dtype == jnp.bfloat16
+        assert jnp.all(jnp.isfinite(leaf))
+    for leaf in jax.tree_util.tree_leaves(probs):
+        assert leaf.dtype == jnp.bfloat16
 
 
 def test_compute_loss_uses_bf16_compute_and_fp32_loss():
@@ -99,7 +102,7 @@ def test_compute_loss_uses_bf16_compute_and_fp32_loss():
     rope = precompute_frequencies(cfg["attention_size"], 300)
 
     audio = jax.random.normal(jax.random.PRNGKey(11), (2, 2, 100), dtype=jnp.float16)
-    events = jnp.zeros((2, 20, 90), dtype=jnp.float16)
+    events = jnp.zeros((2, 20, PACKED_TARGET_DIM), dtype=jnp.float16)
 
     (loss, _new_state), grads = train_module.compute_loss(
         bf16_model, state, audio, rope, events, jax.random.PRNGKey(12)
@@ -127,7 +130,7 @@ def test_bf16_train_keeps_fp32_master_weights_and_opt_state():
 
     batches = [
         (
-            jnp.zeros((2, 20, 90), dtype=jnp.float16),
+            jnp.zeros((2, 20, PACKED_TARGET_DIM), dtype=jnp.float16),
             jax.random.normal(jax.random.PRNGKey(100 + i), (2, 2, 100), dtype=jnp.float16),
         )
         for i in range(3)
@@ -177,15 +180,15 @@ def test_bf16_train_skips_only_single_nan_step_without_poisoning():
     tx = optax.adamw(learning_rate=1e-2)
 
     good_batch_1 = (
-        jnp.zeros((2, 20, 90), dtype=jnp.float32),
+        jnp.zeros((2, 20, PACKED_TARGET_DIM), dtype=jnp.float32),
         jax.random.normal(jax.random.PRNGKey(31), (2, 2, 100), dtype=jnp.float32),
     )
     nan_batch = (
-        jnp.zeros((2, 20, 90), dtype=jnp.float32),
+        jnp.zeros((2, 20, PACKED_TARGET_DIM), dtype=jnp.float32),
         jnp.full((2, 2, 100), jnp.nan, dtype=jnp.float32),
     )
     good_batch_3 = (
-        jnp.zeros((2, 20, 90), dtype=jnp.float32),
+        jnp.zeros((2, 20, PACKED_TARGET_DIM), dtype=jnp.float32),
         jax.random.normal(jax.random.PRNGKey(32), (2, 2, 100), dtype=jnp.float32),
     )
 

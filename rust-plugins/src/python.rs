@@ -1,4 +1,9 @@
-use crate::common::MidiEvents;
+use crate::common::{
+    build_factored_frame_targets, decode_packed_events, key_to_piano_index, normalize_velocity,
+    parse_events_csv_str, DecodeConfig, NoteEvent, ParsedTrackEvents, FRAME_OFFSET,
+    NUM_PIANO_KEYS, ONSET_OFFSET, PACKED_HEAD_DIM, PACKED_TARGET_DIM, PEDAL_MASK_INDEX,
+    PEDAL_OFFSET, VELOCITY_OFFSET,
+};
 
 use std::path::Path;
 use std::fmt;
@@ -37,56 +42,33 @@ static TOKIO_RUNTIME: Lazy<Runtime> = Lazy::new(|| {
     Runtime::new().expect("Failed to create Tokio runtime")
 });
 
-#[derive(Debug, Deserialize)]
-struct EventRecord {
-    time: f32,
-    duration: f32,
-    key: u32,
-    velocity: f32,
-}
+#[cfg(test)]
+const NUM_EVENT_TYPES: usize = PACKED_TARGET_DIM;
 
-const NUM_EVENT_TYPES: usize = 90;
-
+#[cfg(test)]
 fn key_to_event(key: u32) -> Option<u32> {
-    key.checked_sub(21).filter(|&k| (k as usize) < NUM_EVENT_TYPES)
+    key_to_piano_index(key as i32).map(|k| k as u32)
 }
 
-fn frame_position(time: f32, duration_per_frame: f32) -> u32 {
-    (time / duration_per_frame).round() as u32
-}
-
-const VELOCITY_CATEGORIES: f32 = 10.0;
-
-async fn get_events_from_file(path: &str, duration_per_frame: f32) -> Result<MidiEvents, std::io::Error> {
+async fn get_events_from_file(path: &str) -> Result<ParsedTrackEvents, std::io::Error> {
     let mut file = File::open(path).await?;
     let mut contents = String::new();
     file.read_to_string(&mut contents).await?;
 
-    let mut reader = csv::ReaderBuilder::new()
-        .has_headers(false)
-        .comment(Some(b'%'))
-        .trim(csv::Trim::All)
-        .from_reader(contents.as_bytes());
-    reader.set_headers(csv::StringRecord::from(vec!["time", "duration", "key", "velocity"]));
-
-    let mut events = vec![];
-    for result in reader.deserialize::<EventRecord>().skip(1) {
-        match result {
-            Ok(record) => {
-                let Some(key) = key_to_event(record.key) else {
-                    continue;
-                };
-                let attack_time = frame_position(record.time, duration_per_frame);
-                let duration = frame_position(record.duration, duration_per_frame).max(1);
-                let velocity = (record.velocity * (VELOCITY_CATEGORIES as f32)).round() as u32;
-
-                events.push( (attack_time, key, duration, velocity) );
-            },
-            Err(e) => eprintln!("Failed to deserialize record: {:?}", e),
+    // Also load companion `<stem>.pedal.csv` if present alongside `<stem>.csv`
+    let pedal_path = Path::new(path).with_extension("pedal.csv");
+    let pedal_contents = if let Ok(mut pfile) = File::open(&pedal_path).await {
+        let mut buf = String::new();
+        if pfile.read_to_string(&mut buf).await.is_ok() {
+            Some(buf)
+        } else {
+            None
         }
-    }
-    events.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Greater));
-    Ok(events)
+    } else {
+        None
+    };
+
+    Ok(parse_events_csv_str(&contents, pedal_contents.as_deref()))
 }
 
 fn get_sample_files(_py: Python, dataset_dir: String, sample_names: &Bound<'_, PyList>) -> Result<Vec<String>, PyErr> {
@@ -442,36 +424,22 @@ async fn resolve_audio_samples(sample_file: &str) -> String {
     panic!["Audio not found for sample: {}", sample_file];
 }
 
-/// Frame label value `t` frames after a note attack (do not drop below 0.6 while the note is playing).
-fn note_envelope(t: f32) -> f32 {
-    (-0.05 * t).exp().max(0.6)
-}
-
-fn convert_to_frame_events(events: &MidiEvents, model_output_size: i32, start_frame: i32, num_frames_with_backing_samples: i32) -> Vec<Vec<f32>> {
-    let mut frames = vec![vec![0.0; NUM_EVENT_TYPES]; model_output_size as usize];
-
-    for (attack_frame, key, frame_duration, _velocity) in events {
-        if (*key as usize) >= NUM_EVENT_TYPES {
-            continue;
-        }
-        let decay_function = note_envelope;
-
-        let frame_start = (*attack_frame as i32) - start_frame;
-        let frame_end = frame_start + *frame_duration as i32;
-
-        // Ensure that the frame before the start is blank
-        // To ensure we handle potentially fast re-activations
-        if frame_start > 0 && frame_start < model_output_size {
-            frames[(frame_start - 1) as usize][*key as usize] = 0.0;
-        }
-
-        for frame in frame_start.max(0)..frame_end.min(model_output_size).min(num_frames_with_backing_samples) {
-            let t = frame as f32 - frame_start as f32;
-            frames[frame as usize][*key as usize] = decay_function(t);
-        }
-    }
-
-    frames
+fn convert_to_frame_events(
+    parsed: &ParsedTrackEvents,
+    model_output_size: i32,
+    start_frame: i32,
+    num_frames_with_backing_samples: i32,
+    duration_per_frame: f32,
+) -> Vec<Vec<f32>> {
+    build_factored_frame_targets(
+        &parsed.notes,
+        &parsed.pedals,
+        parsed.has_pedal,
+        model_output_size.max(0) as usize,
+        (start_frame as f32) * duration_per_frame,
+        duration_per_frame,
+        num_frames_with_backing_samples.max(0) as usize,
+    )
 }
 
 struct EventsAndAudio {
@@ -496,7 +464,7 @@ async fn load_events_and_audio_rust(sample_files: &[String], sample_rate: u32, m
         audio_futures.push(audio_future);
 
         let event_filename = format!["{}.csv", sample_file.clone()];
-        let event_future = TOKIO_RUNTIME.spawn(async move { get_events_from_file(&event_filename, duration_per_frame as f32).await });
+        let event_future = TOKIO_RUNTIME.spawn(async move { get_events_from_file(&event_filename).await });
         event_futures.push(event_future);
     }
 
@@ -505,7 +473,7 @@ async fn load_events_and_audio_rust(sample_files: &[String], sample_rate: u32, m
         .map(|result| result.unwrap())
         .map(|result| result.unwrap())
         .collect();
-    let events: Vec<MidiEvents> = join_all(event_futures).await
+    let events: Vec<ParsedTrackEvents> = join_all(event_futures).await
         .into_iter()
         .map(|result| result.unwrap())
         .map(|result| result.unwrap())
@@ -533,7 +501,13 @@ async fn load_events_and_audio_rust(sample_files: &[String], sample_rate: u32, m
                 let num_frames_with_backing_samples = ((samples_to_copy as f32 / samples_per_model_call as f32) * (num_model_outputs as f32)).ceil() as i32;
                 debug!["Copying {} samples starting at {} for split {}", samples_to_copy, start_sample, split];
 
-                let frame_events = convert_to_frame_events(&events, num_model_outputs, start_frame, num_frames_with_backing_samples);
+                let frame_events = convert_to_frame_events(
+                    events,
+                    num_model_outputs,
+                    start_frame,
+                    num_frames_with_backing_samples,
+                    duration_per_frame as f32,
+                );
                 let mut split_samples_left = vec![0.0; samples_per_model_call as usize];
                 let mut split_samples_right = vec![0.0; samples_per_model_call as usize];
 
@@ -630,10 +604,27 @@ fn mixup_transformation(events_and_audio: &mut EventsAndAudio, mixup_probability
 
         let num_frames = orig_events[a].len().min(orig_events[b].len());
         for i in 0..num_frames {
-            for event_idx in 0..events_and_audio.events[a][i].len() {
+            let num_channels = orig_events[a][i].len().min(orig_events[b][i].len());
+            let is_factored = num_channels >= PACKED_HEAD_DIM;
+            for event_idx in 0..num_channels {
                 let event_val_a = orig_events[a][i][event_idx];
                 let event_val_b = orig_events[b][i][event_idx];
-                events_and_audio.events[a][i][event_idx] = event_val_a.max(event_val_b);
+                if is_factored && event_idx >= VELOCITY_OFFSET && event_idx < PEDAL_OFFSET {
+                    let key = event_idx - VELOCITY_OFFSET;
+                    let active_a = orig_events[a][i][FRAME_OFFSET + key] > 0.5;
+                    let active_b = orig_events[b][i][FRAME_OFFSET + key] > 0.5;
+                    events_and_audio.events[a][i][event_idx] = match (active_a, active_b) {
+                        (true, true) => lambda * event_val_a + (1.0 - lambda) * event_val_b,
+                        (true, false) => event_val_a,
+                        (false, true) => event_val_b,
+                        (false, false) => 0.0,
+                    };
+                } else if is_factored && event_idx == PEDAL_MASK_INDEX {
+                    // Only supervise pedal when BOTH mixed clips carried pedal labels
+                    events_and_audio.events[a][i][event_idx] = event_val_a.min(event_val_b);
+                } else {
+                    events_and_audio.events[a][i][event_idx] = event_val_a.max(event_val_b);
+                }
             }
         }
     }
@@ -736,15 +727,18 @@ fn random_erasing_transformation(events_and_audio: &mut EventsAndAudio, erase_pr
         }
 
         // Notes still sounding when the audio resumes at `frame_end` re-enter abruptly, so label
-        // them as a re-attack there: the erased frame `frame_end - 1` is already the blank marker
-        // `convert_to_frame_events` uses before re-attacks, and the envelope restarts from 1.0.
+        // them as a re-attack onset at `frame_end` in the factored layout.
         let events = &mut events_and_audio.events[idx];
         if frame_start < frame_end && frame_end < num_frames {
-            for key in 0..events[frame_end].len() {
-                let mut frame = frame_end;
-                while frame < num_frames && events[frame][key] > 0.0 {
-                    events[frame][key] = note_envelope((frame - frame_end) as f32);
-                    frame += 1;
+            let num_channels = events[frame_end].len();
+            if num_channels >= PACKED_HEAD_DIM {
+                for key in 0..NUM_PIANO_KEYS {
+                    if events[frame_end][FRAME_OFFSET + key] > 0.5 {
+                        events[frame_end][ONSET_OFFSET + key] = 1.0;
+                    }
+                }
+                if events[frame_end][PEDAL_OFFSET + 2] > 0.5 {
+                    events[frame_end][PEDAL_OFFSET] = 1.0;
                 }
             }
         }
@@ -1404,7 +1398,16 @@ fn label_smoothing_transformation(events_and_audio: &mut EventsAndAudio, alpha: 
     for idx in 0..size {
         let num_frames = events_and_audio.events[idx].len();
         for i in 0..num_frames {
-            for event_idx in 0..events_and_audio.events[idx][i].len() {
+            let num_channels = events_and_audio.events[idx][i].len();
+            let is_factored = num_channels >= PACKED_HEAD_DIM;
+            for event_idx in 0..num_channels {
+                // Never apply binary label smoothing to continuous velocity or pedal validity mask
+                if is_factored
+                    && ((event_idx >= VELOCITY_OFFSET && event_idx < PEDAL_OFFSET)
+                        || event_idx == PEDAL_MASK_INDEX)
+                {
+                    continue;
+                }
                 let current_value = events_and_audio.events[idx][i][event_idx];
                 let updated_value = current_value.min(1.0 - alpha).max(alpha);
                 events_and_audio.events[idx][i][event_idx] = updated_value;
@@ -1661,31 +1664,70 @@ fn extract_events(py: Python, py_probs: Py<PyArray2<f32>>) -> PyResult<Py<PyList
     let bound = py_probs.bind(py);
     let array = bound.readonly();
     let probs = array.as_array();
-    
+
     let events = crate::common::extract_events(&probs);
     Ok(PyList::new(py, &events)?.unbind())
 }
 
 #[pyfunction]
+fn extract_factored_events(py: Python, py_probs: Py<PyArray2<f32>>) -> PyResult<(Py<PyList>, Py<PyList>)> {
+    let bound = py_probs.bind(py);
+    let array = bound.readonly();
+    let probs = array.as_array();
+
+    let decoded = decode_packed_events(&probs, &DecodeConfig::default()).unwrap_or(
+        crate::common::DecodedEvents {
+            notes: Vec::new(),
+            pedals: Vec::new(),
+        },
+    );
+    let notes: Vec<(u32, u32, u32, u32)> = decoded
+        .notes
+        .into_iter()
+        .map(|n| {
+            let dur = n.offset_frame.saturating_sub(n.onset_frame).max(1);
+            (n.onset_frame, n.key as u32, dur, n.velocity as u32)
+        })
+        .collect();
+    let pedals: Vec<(u32, u32)> = decoded
+        .pedals
+        .into_iter()
+        .map(|p| (p.onset_frame, p.offset_frame))
+        .collect();
+    Ok((PyList::new(py, &notes)?.unbind(), PyList::new(py, &pedals)?.unbind()))
+}
+
+#[pyfunction]
 fn to_frame_events(py: Python, py_events: Py<PyList>, frame_count: usize) -> PyResult<Py<PyList>> {
-    let all_events: Vec<_> = py_events.bind(py).iter()
+    let all_events: Vec<ParsedTrackEvents> = py_events.bind(py).iter()
         .map(|element| {
-            let mut events = vec![];
+            let mut notes = vec![];
             for event in element.try_iter().unwrap() {
                 let event = event.unwrap();
-                if let Ok((attack_time, key, duration, velocity)) = event.extract() {
-                    events.push((attack_time, key, duration, velocity))
+                if let Ok((attack_frame, key, duration_frame, velocity)) = event.extract::<(u32, u32, u32, u32)>() {
+                    if (key as usize) < NUM_PIANO_KEYS {
+                        notes.push(NoteEvent {
+                            onset_sec: attack_frame as f32,
+                            offset_sec: (attack_frame + duration_frame.max(1)) as f32,
+                            key: key as u8,
+                            velocity: normalize_velocity(velocity as f32),
+                        });
+                    }
                 } else {
                     eprintln!("Unknown event: {:?}", event);
                 }
             }
-            events
+            ParsedTrackEvents {
+                notes,
+                pedals: Vec::new(),
+                has_pedal: false,
+            }
         })
         .collect();
 
     let converted: Vec<_> = all_events.iter()
-        .map(|events| {
-            let rust_converted = convert_to_frame_events(&events, frame_count as i32, 0, frame_count as i32);
+        .map(|parsed| {
+            let rust_converted = convert_to_frame_events(parsed, frame_count as i32, 0, frame_count as i32, 1.0);
             PyArray2::from_vec2(py, &rust_converted).unwrap().unbind()
         })
         .collect();
@@ -1705,6 +1747,7 @@ fn modelutil(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(apply_augmentations, m)?)?;
     m.add_function(wrap_pyfunction!(stitch_probs, m)?)?;
     m.add_function(wrap_pyfunction!(extract_events, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_factored_events, m)?)?;
     m.add_function(wrap_pyfunction!(to_frame_events, m)?)?;
     Ok(())
 }
@@ -1783,7 +1826,11 @@ mod tests {
             let mut ev = vec![vec![0.0f32; NUM_EVENT_TYPES]; num_frames];
             let active_key = (39 + item) % 88;
             for f in 0..num_frames {
-                ev[f][active_key] = 0.8;
+                ev[f][FRAME_OFFSET + active_key] = 1.0;
+                ev[f][VELOCITY_OFFSET + active_key] = 0.8;
+            }
+            if num_frames > 0 {
+                ev[0][ONSET_OFFSET + active_key] = 1.0;
             }
             samples.push((left, right));
             events.push(ev);
@@ -1861,7 +1908,7 @@ mod tests {
                 let s1 = (f + 1) * (num_samples / num_frames);
                 let audio_is_zero = batch.samples[idx].0[s0..s1].iter().all(|&v| v == 0.0)
                     && batch.samples[idx].1[s0..s1].iter().all(|&v| v == 0.0);
-                let label_is_zero = batch.events[idx][f][active_key] == 0.0;
+                let label_is_zero = batch.events[idx][f][FRAME_OFFSET + active_key] == 0.0;
                 assert_eq!(audio_is_zero, label_is_zero, "sample {} frame {}: audio/label erase mismatch", idx, f);
                 if audio_is_zero {
                     erased_frames += 1;
@@ -1878,19 +1925,55 @@ mod tests {
 
         let (num_samples, num_frames, key) = (4000, 100, 39);
         let mut batch = make_sine_batch(1, num_samples, num_frames, 16000, 440.0);
-        let original: Vec<f32> = (0..num_frames).map(|f| note_envelope(f as f32)).collect();
-        for f in 0..num_frames {
-            batch.events[0][f][key] = original[f];
-        }
+        let original_frames: Vec<Vec<f32>> = batch.events[0].clone();
 
         transform_for_training(&mut batch, 16000, &settings);
 
-        let labels: Vec<f32> = (0..num_frames).map(|f| batch.events[0][f][key]).collect();
-        let start = labels.iter().position(|&v| v == 0.0).expect("expected an erased window");
-        let end = start + labels[start..].iter().position(|&v| v > 0.0).expect("window must end before the clip");
-        assert_eq!(&labels[..start], &original[..start], "frames before the window are untouched");
-        for f in end..num_frames {
-            assert_eq!(labels[f], note_envelope((f - end) as f32), "frame {} must restart the attack envelope", f);
+        let frame_vals: Vec<f32> = (0..num_frames).map(|f| batch.events[0][f][FRAME_OFFSET + key]).collect();
+        let start = frame_vals.iter().position(|&v| v == 0.0).expect("expected an erased window");
+        let end = start + frame_vals[start..].iter().position(|&v| v > 0.5).expect("window must end before the clip");
+        assert_eq!(&batch.events[0][..start], &original_frames[..start], "frames before the window are untouched");
+        assert_eq!(batch.events[0][end][ONSET_OFFSET + key], 1.0, "frame {} must mark a re-attack onset", end);
+        assert_eq!(batch.events[0][end][FRAME_OFFSET + key], 1.0);
+        if end + 1 < num_frames {
+            assert_eq!(batch.events[0][end + 1][ONSET_OFFSET + key], 0.0);
+        }
+    }
+
+    #[test]
+    fn mixup_preserves_factored_velocity_and_pedal_mask() {
+        let mut settings = zero_settings(Some(42));
+        settings.mixup_probability = 1.0;
+
+        let mut batch = make_sine_batch(2, 800, 20, 16000, 440.0);
+        // Sample 0: key 39 active (vel=0.9), key 40 inactive, has_pedal=true (mask=1.0)
+        // Sample 1: key 39 active (vel=0.3), key 40 active (vel=0.7), has_pedal=false (mask=0.0)
+        for f in 0..20 {
+            batch.events[0][f].fill(0.0);
+            batch.events[0][f][FRAME_OFFSET + 39] = 1.0;
+            batch.events[0][f][VELOCITY_OFFSET + 39] = 0.9;
+            batch.events[0][f][PEDAL_MASK_INDEX] = 1.0;
+
+            batch.events[1][f].fill(0.0);
+            batch.events[1][f][FRAME_OFFSET + 39] = 1.0;
+            batch.events[1][f][VELOCITY_OFFSET + 39] = 0.3;
+            batch.events[1][f][FRAME_OFFSET + 40] = 1.0;
+            batch.events[1][f][VELOCITY_OFFSET + 40] = 0.7;
+            batch.events[1][f][PEDAL_MASK_INDEX] = 0.0;
+        }
+
+        transform_for_training(&mut batch, 16000, &settings);
+        // Both samples mixed with the other:
+        for idx in 0..2 {
+            assert_eq!(batch.events[idx][5][FRAME_OFFSET + 39], 1.0);
+            assert_eq!(batch.events[idx][5][FRAME_OFFSET + 40], 1.0);
+            // Key 39 active in both -> lambda in [0.25, 0.75] gives vel in [0.45, 0.75]
+            let v39 = batch.events[idx][5][VELOCITY_OFFSET + 39];
+            assert!((0.44..=0.76).contains(&v39), "expected weighted velocity in [0.45, 0.75], got {}", v39);
+            // Key 40 active in only sample 1 -> exact velocity 0.7 (never diluted toward 0)
+            assert!((batch.events[idx][5][VELOCITY_OFFSET + 40] - 0.7).abs() < 1e-6);
+            // Pedal mask is min(1.0, 0.0) == 0.0
+            assert_eq!(batch.events[idx][5][PEDAL_MASK_INDEX], 0.0);
         }
     }
 
@@ -1933,11 +2016,11 @@ mod tests {
             assert_ne!(b1.samples[idx].0, orig_b1[idx].0);
             // Key index unchanged (only active_key is non-zero; no semitone shift within ±30 cents)
             let active_key = (39 + idx) % 88;
-            for f in 0..95 {
-                assert!(b1.events[idx][f][active_key] > 0.5);
-                for k in 0..NUM_EVENT_TYPES {
+            for f in 1..95 {
+                assert!(b1.events[idx][f][FRAME_OFFSET + active_key] > 0.5);
+                for k in 0..NUM_PIANO_KEYS {
                     if k != active_key {
-                        assert_eq!(b1.events[idx][f][k], 0.0);
+                        assert_eq!(b1.events[idx][f][FRAME_OFFSET + k], 0.0);
                     }
                 }
             }
@@ -2039,11 +2122,23 @@ mod tests {
         assert_eq!(key_to_event(20), None);
         assert_eq!(key_to_event(21), Some(0));
         assert_eq!(key_to_event(108), Some(87));
-        assert_eq!(key_to_event(21 + NUM_EVENT_TYPES as u32), None);
+        assert_eq!(key_to_event(109), None);
 
         // Out-of-range key in convert_to_frame_events must be ignored rather than panicking
-        let events = vec![(0, 0, 2, 5), (0, NUM_EVENT_TYPES as u32 + 10, 2, 5)];
-        let frames = convert_to_frame_events(&events, 5, 0, 5);
-        assert!(frames[0][0] > 0.9);
+        let parsed = ParsedTrackEvents {
+            notes: vec![
+                NoteEvent { onset_sec: 0.0, offset_sec: 0.04, key: 0, velocity: 0.75 },
+                NoteEvent { onset_sec: 0.0, offset_sec: 0.04, key: 100, velocity: 0.5 },
+            ],
+            pedals: vec![],
+            has_pedal: false,
+        };
+        let frames = convert_to_frame_events(&parsed, 5, 0, 5, 0.02);
+        assert_eq!(frames.len(), 5);
+        assert_eq!(frames[0].len(), PACKED_TARGET_DIM);
+        assert!(frames[0][0] > 0.9); // onset peak
+        assert_eq!(frames[0][FRAME_OFFSET], 1.0);
+        assert!((frames[0][VELOCITY_OFFSET] - 0.75).abs() < 1e-6);
+        assert_eq!(frames[0][PEDAL_MASK_INDEX], 0.0);
     }
 }

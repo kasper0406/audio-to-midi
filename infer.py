@@ -22,6 +22,17 @@ import optax
 from losses import compute_transcription_loss
 from model import OutputSequenceGenerator, model_config, get_model_metadata
 from audio_to_midi_dataset import NUM_VELOCITY_CATEGORIES, MIDI_EVENT_VOCCAB_SIZE, plot_output_probs, AudioToMidiDatasetLoader, MODEL_AUDIO_LENGTH
+from labels import (
+    FRAME_SLICE,
+    MIDI_KEY_MIN,
+    NUM_PIANO_KEYS,
+    PACKED_HEAD_DIM,
+    SUSTAIN_PEDAL_CC,
+    NoteEvent,
+    PedalEvent,
+    build_factored_targets,
+    decode_packed_probs,
+)
 import modelutil
 from rope import precompute_frequencies, RopeFreqs
 
@@ -47,15 +58,16 @@ def stitch_output_probs(all_probs, duration_per_frame: float, overlap: float):
     return modelutil.stitch_probs(np.stack(all_probs), overlap, duration_per_frame)
 
 def predict_and_stitch(model, state, samples, window_duration: float, overlap=0.0):
-    rope_freqs = precompute_frequencies(model_config["attention_size"], 300)
+    rope_freqs = precompute_frequencies(model_config["attention_size"], 512)
     # samples = samples.astype(np.float16)
     _logits, probs = jax.vmap(model.predict, in_axes=(None, 0, None))(state, samples, rope_freqs)
-    probs = probs.astype(np.float32)  # Convert probs to f32 to make them compatible with the rust plugin
-    duration_per_frame = window_duration / probs.shape[1]
+    packed_probs = probs.to_packed() if hasattr(probs, "to_packed") else probs
+    packed_probs = np.asarray(packed_probs, dtype=np.float32)  # Convert probs to f32 for stitching/decoding
+    duration_per_frame = window_duration / packed_probs.shape[1]
     print(f"Duration per frame: {duration_per_frame}")
-    return probs, stitch_output_probs(probs, duration_per_frame, overlap), duration_per_frame
+    return packed_probs, stitch_output_probs(packed_probs, duration_per_frame, overlap), duration_per_frame
 
-def write_midi_file(events: [(int, int, int, int)], duration_per_frame: float, output_file: str):
+def write_midi_file(events, duration_per_frame: float, output_file: str, pedal_events=None):
     midi = MidiFile()
     track = MidiTrack()
     midi.tracks.append(track)
@@ -68,29 +80,56 @@ def write_midi_file(events: [(int, int, int, int)], duration_per_frame: float, o
     track.append(MetaMessage('set_tempo', tempo=mido.bpm2tempo(tempo)))
     track.append(MetaMessage('time_signature', numerator=time_signature[0], denominator=time_signature[1], clocks_per_click=24, notated_32nd_notes_per_beat=8))
 
-    def frame_to_midi_time(frame: int):
-        seconds = frame * duration_per_frame
+    def seconds_to_midi_time(seconds: float) -> int:
         ticks_per_beat = midi.ticks_per_beat
         microseconds_per_quarter_note = mido.bpm2tempo(tempo, time_signature)
-        return mido.second2tick(seconds, ticks_per_beat, microseconds_per_quarter_note)
+        return int(round(mido.second2tick(max(0.0, seconds), ticks_per_beat, microseconds_per_quarter_note)))
 
     # The actual midi events need to be specified with delta times, so first build the midi events
-    # out of order, then we will sort and emit delta times
+    # out of order, then we will sort and emit delta times.
+    # Sort priority: note_off (0) < control_change (1) < note_on (2) so re-attacks close cleanly first.
     out_of_order_midi_events = []
-    for attack_frame, key, duration_frame, velocity in events:
-        midi_time_attack = frame_to_midi_time(attack_frame)
-        midi_time_release = frame_to_midi_time(attack_frame + duration_frame)
-        midi_key = key + 21
-        midi_velocity = int(round((velocity / NUM_VELOCITY_CATEGORIES) * 127))
+    for event in events:
+        if isinstance(event, NoteEvent):
+            midi_time_attack = seconds_to_midi_time(event.onset_sec)
+            midi_time_release = max(midi_time_attack + 1, seconds_to_midi_time(event.offset_sec))
+            midi_key = event.midi_key
+            midi_velocity = event.midi_velocity
+        else:
+            attack_frame, key, duration_frame, velocity = event
+            midi_time_attack = seconds_to_midi_time(attack_frame * duration_per_frame)
+            midi_time_release = max(
+                midi_time_attack + 1,
+                seconds_to_midi_time((attack_frame + duration_frame) * duration_per_frame),
+            )
+            midi_key = int(key) + MIDI_KEY_MIN
+            midi_velocity = int(min(max(round(float(velocity)), 1), 127))
 
-        out_of_order_midi_events.append((midi_time_attack, 'note_on', midi_key, midi_velocity))
-        out_of_order_midi_events.append((midi_time_release, 'note_off', midi_key, midi_velocity))
+        out_of_order_midi_events.append((midi_time_attack, 2, 'note_on', midi_key, midi_velocity))
+        out_of_order_midi_events.append((midi_time_release, 0, 'note_off', midi_key, 0))
+
+    if pedal_events:
+        for pedal in pedal_events:
+            if isinstance(pedal, PedalEvent):
+                t_on = seconds_to_midi_time(pedal.onset_sec)
+                t_off = max(t_on + 1, seconds_to_midi_time(pedal.offset_sec))
+                cc_val = int(min(max(round(pedal.value * 127.0), 64), 127))
+            else:
+                onset_frame, offset_frame = pedal
+                t_on = seconds_to_midi_time(onset_frame * duration_per_frame)
+                t_off = max(t_on + 1, seconds_to_midi_time(offset_frame * duration_per_frame))
+                cc_val = 127
+            out_of_order_midi_events.append((t_on, 1, 'control_change', SUSTAIN_PEDAL_CC, cc_val))
+            out_of_order_midi_events.append((t_off, 1, 'control_change', SUSTAIN_PEDAL_CC, 0))
 
     current_time = 0
-    for time, event_type, key, velocity in sorted(out_of_order_midi_events):
-        delta_time = time - current_time
-        track.append(Message(event_type, note=key, velocity=velocity, time=delta_time))
-        current_time = time
+    for tick, _priority, event_type, note_or_cc, value in sorted(out_of_order_midi_events):
+        delta_time = max(0, tick - current_time)
+        if event_type == 'control_change':
+            track.append(Message('control_change', control=note_or_cc, value=value, time=delta_time))
+        else:
+            track.append(Message(event_type, note=note_or_cc, velocity=value, time=delta_time))
+        current_time = tick
 
     midi.save(output_file)
 
@@ -106,39 +145,40 @@ class DetailedEventLoss:
 def detailed_event_loss(
     output_probs: Float[Array, "seq_len midi_voccab_size"],
     expected: Float[Array, "seq_len midi_voccab_size"],
-    generate_visualization: bool = False
+    generate_visualization: bool = False,
+    duration_per_frame: float = 0.02,
 ) -> DetailedEventLoss:
     """
-    Given predicted and expected fram events, compute a more detailed loss,
-    to help evaluate how good a prediction is in a more detailed and "closer
-    to the music way" than the ordinary loss function.
+    Given predicted and expected factored frame arrays, decode note events from
+    the factored heads and compute frame-level hit/miss summary statistics.
     """
-    predicted = modelutil.extract_events(np.array(output_probs, dtype=np.float32))
-    predicted = modelutil.to_frame_events([predicted], output_probs.shape[0])[0]
-    expected = expected[:predicted.shape[0]]
+    output_probs_np = np.asarray(output_probs, dtype=np.float32)
+    expected_np = np.asarray(expected, dtype=np.float32)
 
-    full_diff = np.sum(np.abs(predicted - expected))
+    decoded = decode_packed_probs(output_probs_np, duration_per_frame=duration_per_frame)
+    predicted_packed = build_factored_targets(
+        decoded.notes,
+        num_frames=output_probs_np.shape[0],
+        duration_per_frame=duration_per_frame,
+        pedals=decoded.pedals,
+        has_pedal=True,
+    )
+    predicted_frame = predicted_packed[:, FRAME_SLICE]
+    expected_frame = expected_np[:predicted_frame.shape[0], FRAME_SLICE]
+    inferred_frame_probs = output_probs_np[:predicted_frame.shape[0], FRAME_SLICE]
 
-    played_predicted = predicted > 0
-    played_expected = expected > 0
+    full_diff = float(np.sum(np.abs(predicted_frame - expected_frame)))
 
-    phantom_notes_diff = np.sum(played_predicted & ~played_expected)
-    # Note we discount the missed notes weighed by its severity (if the node is basically decayed it doesn't make much of a difference)
-    missed_notes_diff = np.sum(expected[played_expected & ~played_predicted])
-    notes_hit = np.sum(played_predicted & played_expected)
+    played_predicted = predicted_frame > 0.5
+    played_expected = expected_frame > 0.5
 
-    visual_missed = np.zeros_like(expected)
-    mask = played_expected & ~played_predicted
-    visual_missed[mask] = expected[mask]
-
-    #plot_output_probs("Missed diff", 0.03225806451612903, visual_missed)
-    #plot_output_probs("Predicted", 0.03225806451612903, predicted)
-    #plot_output_probs("Expected", 0.03225806451612903, expected)
-    #plt.show(block = True)
+    phantom_notes_diff = float(np.sum(played_predicted & ~played_expected))
+    missed_notes_diff = float(np.sum(expected_frame[played_expected & ~played_predicted]))
+    notes_hit = int(np.sum(played_predicted & played_expected))
 
     hit_rate = 1.0
     if notes_hit + phantom_notes_diff + missed_notes_diff > 0:
-        hit_rate = (notes_hit / (notes_hit + phantom_notes_diff + missed_notes_diff))
+        hit_rate = float(notes_hit / (notes_hit + phantom_notes_diff + missed_notes_diff))
 
     visualization = None
     if generate_visualization:
@@ -146,17 +186,17 @@ def detailed_event_loss(
         norm = plt.Normalize(vmin=0.0, vmax=1.0)
         fig, (ax1, ax2) = plt.subplots(nrows=2, ncols=1)
 
-        X = jnp.linspace(0.0, predicted.shape[0], predicted.shape[0])
-        Y = jnp.arange(MIDI_EVENT_VOCCAB_SIZE)
-        c = ax1.pcolor(X, Y, jnp.transpose(output_probs), cmap=cmap, norm=norm)
+        X = jnp.linspace(0.0, predicted_frame.shape[0], predicted_frame.shape[0])
+        Y = jnp.arange(NUM_PIANO_KEYS)
+        ax1.pcolor(X, Y, jnp.transpose(inferred_frame_probs), cmap=cmap, norm=norm)
         ax1.set(
-            ylabel="Inferred events",
+            ylabel="Inferred frame probs",
         )
 
-        ax2.pcolor(X, Y, jnp.transpose(expected), cmap=cmap, norm=norm)
+        ax2.pcolor(X, Y, jnp.transpose(expected_frame), cmap=cmap, norm=norm)
         ax2.set(
             xlabel="Time [frame]",
-            ylabel="Expected events",
+            ylabel="Expected frame roll",
         )
         visualization = fig
 
@@ -291,7 +331,9 @@ def compute_testset_loss(
 
         (logits, probs), _new_state = jax.vmap(inference_model, in_axes=(0, None, None), out_axes=(0, None), axis_name="batch")(pretend_batch_audio, state, rope_freqs)
         test_losses = jax.vmap(testset_loss_function)(logits, pretend_batch_midi_events)
-        return logits, probs, test_losses
+        packed_logits = logits.to_packed() if hasattr(logits, "to_packed") else logits
+        packed_probs = probs.to_packed() if hasattr(probs, "to_packed") else probs
+        return packed_logits, packed_probs, test_losses
 
     generate_visualizations = len(batches) < 30
 
@@ -345,9 +387,10 @@ def main():
     if args.validation:
         # Calculate and report the validation loss for the directory
         print(f"Calculating validation loss for {input_file}")
-        rope_freqs = precompute_frequencies(model_config["attention_size"], 300)
+        rope_freqs = precompute_frequencies(model_config["attention_size"], 512)
         window_size = int(MODEL_AUDIO_LENGTH * AudioToMidiDatasetLoader.SAMPLE_RATE)
-        num_model_output_frames = model.predict(state, jnp.zeros((2, window_size), jnp.float32), rope_freqs)[1].shape[0]
+        pred_probs = model.predict(state, jnp.zeros((2, window_size), jnp.float32), rope_freqs)[1]
+        num_model_output_frames = pred_probs.frame.shape[0] if hasattr(pred_probs, "frame") else pred_probs.shape[0]
         # print(f"Model output frames: {num_model_output_frames}")
         loss_map = compute_testset_loss(
             model,
@@ -366,13 +409,11 @@ def main():
     _probs, stitched_probs, duration_per_frame = predict_and_stitch(model, state, windowed_samples, window_duration, overlap=overlap) # Assuming this function exists
 
     print(f"Frame count: {stitched_probs.shape[0]}")
-    events = modelutil.extract_events(np.array(stitched_probs))
-    frame_events = modelutil.to_frame_events([events], stitched_probs.shape[0])[0]
-    print(f"Events: {events}")
-    print(f"Frame events: {frame_events}")
+    decoded = decode_packed_probs(np.array(stitched_probs), duration_per_frame=duration_per_frame)
+    print(f"Decoded {len(decoded.notes)} notes, {len(decoded.pedals)} pedal events")
 
     if args.midi:
-        write_midi_file(events, duration_per_frame, args.midi)
+        write_midi_file(decoded.notes, duration_per_frame, args.midi, pedal_events=decoded.pedals)
 
     plot_output_probs("Inferred probs", duration_per_frame, stitched_probs)
     plt.show(block = True)

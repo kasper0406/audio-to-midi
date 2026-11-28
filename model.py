@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from functools import partial
 from typing import Dict, List, Tuple, Optional
 import types
@@ -11,8 +12,25 @@ from jaxtyping import Array, Float, Integer, PRNGKeyArray
 import einops
 from rope import calculate_rope, RopeFreqs
 
-from audio_to_midi_dataset import MIDI_EVENT_VOCCAB_SIZE, get_data_prep_config
-from losses import DEFAULT_FRAME_PRIOR, prior_to_bias
+from audio_to_midi_dataset import get_data_prep_config
+from labels import (
+    FRAME_SLICE,
+    NUM_PEDAL_CHANNELS,
+    NUM_PIANO_KEYS,
+    OFFSET_SLICE,
+    ONSET_SLICE,
+    PEDAL_SLICE,
+    VELOCITY_SLICE,
+)
+from losses import (
+    DEFAULT_FRAME_PRIOR,
+    DEFAULT_OFFSET_PRIOR,
+    DEFAULT_ONSET_PRIOR,
+    DEFAULT_PEDAL_FRAME_PRIOR,
+    DEFAULT_PEDAL_OFFSET_PRIOR,
+    DEFAULT_PEDAL_ONSET_PRIOR,
+    prior_to_bias,
+)
 
 @jax.jit
 def identity(arg):
@@ -30,7 +48,14 @@ model_config = {
     "transformer_hidden_expansion": 2.0,
 
     "sdd_rate": 0.1,
+    "num_piano_keys": NUM_PIANO_KEYS,
+    "num_pedal_channels": NUM_PEDAL_CHANNELS,
+    "output_onset_prior": DEFAULT_ONSET_PRIOR,
+    "output_offset_prior": DEFAULT_OFFSET_PRIOR,
     "output_frame_prior": DEFAULT_FRAME_PRIOR,
+    "output_pedal_onset_prior": DEFAULT_PEDAL_ONSET_PRIOR,
+    "output_pedal_offset_prior": DEFAULT_PEDAL_OFFSET_PRIOR,
+    "output_pedal_frame_prior": DEFAULT_PEDAL_FRAME_PRIOR,
 }
 
 def get_model_metadata():
@@ -169,43 +194,119 @@ class Block(eqx.Module):
         inference = self.stochastic_depth_dropout.inference or (not enable_dropout)
         return self.stochastic_depth_dropout(out, inference=inference, key=key) + x
 
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True)
+class TranscriptionHeads:
+    """Factored per-key (88) + sustain-pedal (3) outputs following Kong et al. / Onsets & Frames."""
+
+    onset: Float[Array, "... 88"]
+    offset: Float[Array, "... 88"]
+    frame: Float[Array, "... 88"]
+    velocity: Float[Array, "... 88"]
+    pedal: Float[Array, "... 3"]  # [pedal_onset, pedal_offset, pedal_frame]
+
+    def to_packed(self) -> Array:
+        """Pack the 5 heads along the last axis into shape `(..., 355)` for stitching/decoding."""
+        return jnp.concatenate(
+            [self.onset, self.offset, self.frame, self.velocity, self.pedal],
+            axis=-1,
+        )
+
+    @classmethod
+    def from_packed(cls, arr: Array) -> "TranscriptionHeads":
+        """Unpack a `(..., 355)` or `(..., 356)` array into a TranscriptionHeads instance."""
+        return cls(
+            onset=arr[..., ONSET_SLICE],
+            offset=arr[..., OFFSET_SLICE],
+            frame=arr[..., FRAME_SLICE],
+            velocity=arr[..., VELOCITY_SLICE],
+            pedal=arr[..., PEDAL_SLICE],
+        )
+
+
+def _linear_with_bias(
+    in_features: int,
+    out_features: int,
+    bias_values: Array,
+    key: Optional[jax.random.PRNGKey],
+) -> eqx.nn.Linear:
+    linear = eqx.nn.Linear(in_features=in_features, out_features=out_features, key=key)
+    return eqx.tree_at(lambda layer: layer.bias, linear, bias_values.astype(linear.bias.dtype))
+
+
 class Decoder(eqx.Module):
-    decoder_pooling: eqx.nn.Linear
+    onset_head: eqx.nn.Linear
+    offset_head: eqx.nn.Linear
+    frame_head: eqx.nn.Linear
+    velocity_head: eqx.nn.Linear
+    pedal_head: eqx.nn.Linear
     norm: eqx.nn.LayerNorm
 
     def __init__(
         self,
         dim: int,
-        output_prior: float = DEFAULT_FRAME_PRIOR,
+        onset_prior: float = DEFAULT_ONSET_PRIOR,
+        offset_prior: float = DEFAULT_OFFSET_PRIOR,
+        frame_prior: float = DEFAULT_FRAME_PRIOR,
+        pedal_onset_prior: float = DEFAULT_PEDAL_ONSET_PRIOR,
+        pedal_offset_prior: float = DEFAULT_PEDAL_OFFSET_PRIOR,
+        pedal_frame_prior: float = DEFAULT_PEDAL_FRAME_PRIOR,
         key: Optional[jax.random.PRNGKey] = None,
     ):
-        linear = eqx.nn.Linear(
-            in_features=dim,
-            out_features=MIDI_EVENT_VOCCAB_SIZE,
-            key=key,
+        onset_key, offset_key, frame_key, velocity_key, pedal_key = _split_key(key, 5)
+
+        self.onset_head = _linear_with_bias(
+            dim,
+            NUM_PIANO_KEYS,
+            jnp.full((NUM_PIANO_KEYS,), prior_to_bias(onset_prior), dtype=jnp.float32),
+            onset_key,
         )
-        bias_init = jnp.full(
-            linear.bias.shape,
-            prior_to_bias(output_prior),
-            dtype=linear.bias.dtype,
+        self.offset_head = _linear_with_bias(
+            dim,
+            NUM_PIANO_KEYS,
+            jnp.full((NUM_PIANO_KEYS,), prior_to_bias(offset_prior), dtype=jnp.float32),
+            offset_key,
         )
-        self.decoder_pooling = eqx.tree_at(lambda layer: layer.bias, linear, bias_init)
+        self.frame_head = _linear_with_bias(
+            dim,
+            NUM_PIANO_KEYS,
+            jnp.full((NUM_PIANO_KEYS,), prior_to_bias(frame_prior), dtype=jnp.float32),
+            frame_key,
+        )
+        self.velocity_head = _linear_with_bias(
+            dim,
+            NUM_PIANO_KEYS,
+            jnp.zeros((NUM_PIANO_KEYS,), dtype=jnp.float32),
+            velocity_key,
+        )
+        pedal_biases = jnp.array(
+            [
+                prior_to_bias(pedal_onset_prior),
+                prior_to_bias(pedal_offset_prior),
+                prior_to_bias(pedal_frame_prior),
+            ],
+            dtype=jnp.float32,
+        )
+        self.pedal_head = _linear_with_bias(dim, NUM_PEDAL_CHANNELS, pedal_biases, pedal_key)
         self.norm = eqx.nn.LayerNorm(dim)
 
     def __call__(
         self,
         x,
         key: Optional[jax.random.PRNGKey] = None,
-    ):  # Probability distribution over the midi events
+    ) -> Tuple[TranscriptionHeads, TranscriptionHeads]:
         output = jax.vmap(self.norm)(x.astype(jnp.float32)).astype(x.dtype)
 
-        logits = jax.vmap(self.decoder_pooling)(output)
-        probs = jax.nn.sigmoid(logits)
-
-        return (
-            logits,
-            probs,
+        logits = TranscriptionHeads(
+            onset=jax.vmap(self.onset_head)(output),
+            offset=jax.vmap(self.offset_head)(output),
+            frame=jax.vmap(self.frame_head)(output),
+            velocity=jax.vmap(self.velocity_head)(output),
+            pedal=jax.vmap(self.pedal_head)(output),
         )
+        probs = jax.tree_util.tree_map(jax.nn.sigmoid, logits)
+
+        return logits, probs
 
 class FeedForwardBlock(eqx.Module):
     attention_to_intermediate_proj: eqx.nn.Linear
@@ -535,7 +636,12 @@ class OutputSequenceGenerator(eqx.Module):
 
         self.decoder = Decoder(
             transformer_hidden_dim,
-            output_prior=conf.get("output_frame_prior", DEFAULT_FRAME_PRIOR),
+            onset_prior=conf.get("output_onset_prior", DEFAULT_ONSET_PRIOR),
+            offset_prior=conf.get("output_offset_prior", DEFAULT_OFFSET_PRIOR),
+            frame_prior=conf.get("output_frame_prior", DEFAULT_FRAME_PRIOR),
+            pedal_onset_prior=conf.get("output_pedal_onset_prior", DEFAULT_PEDAL_ONSET_PRIOR),
+            pedal_offset_prior=conf.get("output_pedal_offset_prior", DEFAULT_PEDAL_OFFSET_PRIOR),
+            pedal_frame_prior=conf.get("output_pedal_frame_prior", DEFAULT_PEDAL_FRAME_PRIOR),
             key=decoder_key,
         )
 

@@ -21,16 +21,24 @@ from typing import Optional, List
 from threading import Lock
 import math
 import modelutil
+from labels import (
+    DEFAULT_ONSET_RADIUS_SECS,
+    FRAME_SLICE,
+    NUM_PEDAL_CHANNELS,
+    NUM_PIANO_KEYS,
+    PACKED_HEAD_DIM,
+    PACKED_TARGET_DIM,
+)
 
-# TODO: Clean this up
-MIDI_EVENT_VOCCAB_SIZE = 90
+# Packed target channel count: 88*4 (onset/offset/frame/velocity) + 3 (pedal) + 1 (pedal_mask)
+MIDI_EVENT_VOCCAB_SIZE = PACKED_TARGET_DIM
 
 MODEL_AUDIO_LENGTH = 5.0
 ACTIVE_EVENT_SEPARATOR = 2
 BLANK_MIDI_EVENT = -1
 BLANK_VELOCITY = 0
 BLANK_DURATION = 0
-NUM_VELOCITY_CATEGORIES = 10
+NUM_VELOCITY_CATEGORIES = 127
 
 SAMPLES_PER_FFT = 2 ** 12
 WINDOW_OVERLAP = 0.97
@@ -40,6 +48,10 @@ LINEAR_SCALING = 180
 
 def get_data_prep_config():
     return {
+        "num_piano_keys": NUM_PIANO_KEYS,
+        "num_pedal_channels": NUM_PEDAL_CHANNELS,
+        "packed_target_dim": PACKED_TARGET_DIM,
+        "onset_radius_secs": DEFAULT_ONSET_RADIUS_SECS,
         "midi_voccab_size": MIDI_EVENT_VOCCAB_SIZE,
         "max_event_timestamp": MODEL_AUDIO_LENGTH,
         "num_velocity_categories": NUM_VELOCITY_CATEGORIES,
@@ -412,12 +424,13 @@ def plot_frequency_domain_audio(
     ax1_twin.set_xlabel("Sample count")
 
     if events is not None:
-        X_events = jnp.arange(events.shape[0])
-        Y_events = jnp.arange(MIDI_EVENT_VOCCAB_SIZE)
-        c_events = ax3.pcolor(X_events, Y_events, jnp.transpose(events))
+        frame_roll = events[:, FRAME_SLICE] if events.shape[1] >= PACKED_HEAD_DIM else events
+        X_events = jnp.arange(frame_roll.shape[0])
+        Y_events = jnp.arange(frame_roll.shape[1])
+        c_events = ax3.pcolor(X_events, Y_events, jnp.transpose(frame_roll))
         ax3.set(
             xlabel="Frame count",
-            ylabel="MIDI Event",
+            ylabel="Piano Key (0..87)",
         )
         fig.colorbar(c_events, orientation='horizontal')
 
@@ -427,18 +440,19 @@ def plot_frequency_domain_audio(
 def plot_output_probs(sample_name: str, duration_per_frame: float, events: Float[Array, "frame_count midi_voccab_size"]):
     fig, ax1 = plt.subplots()
 
-    X = jnp.linspace(0.0, duration_per_frame * events.shape[0], events.shape[0])
-    Y = jnp.arange(MIDI_EVENT_VOCCAB_SIZE)
-    c = ax1.pcolor(X, Y, jnp.transpose(events))
+    frame_roll = events[:, FRAME_SLICE] if events.shape[1] >= PACKED_HEAD_DIM else events
+    X = jnp.linspace(0.0, duration_per_frame * frame_roll.shape[0], frame_roll.shape[0])
+    Y = jnp.arange(frame_roll.shape[1])
+    c = ax1.pcolor(X, Y, jnp.transpose(frame_roll))
     ax1.set(
         title=f"Probs {sample_name}",
         xlabel="Time [s]",
-        ylabel="MIDI Event",
+        ylabel="Piano Key (0..87)",
     )
     fig.colorbar(c)
 
     ax1_twin = ax1.twiny()
-    ax1_twin.set_xlim(0, events.shape[0])
+    ax1_twin.set_xlim(0, frame_roll.shape[0])
     ax1_twin.set_xlabel("Frame count")
 
     return fig

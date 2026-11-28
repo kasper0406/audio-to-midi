@@ -3,6 +3,7 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 from infer import load_newest_checkpoint, predict_and_stitch, write_midi_file
+from labels import decode_packed_probs
 from model import model_config
 from rope import precompute_frequencies
 from train import compute_testset_loss, compute_testset_loss_individual, compute_model_output_frames
@@ -52,10 +53,10 @@ if not args.validation:
     plot_output_probs(args.path, duration_per_frame, stitched_probs)
     plt.show(block=False)
 
-    events = modelutil.extract_events(stitched_probs)
+    decoded = decode_packed_probs(stitched_probs, duration_per_frame=duration_per_frame)
     if args.output:
         print(f"Writing MIDI file to {args.output}")
-        write_midi_file(events, duration_per_frame, args.output)
+        write_midi_file(decoded.notes, duration_per_frame, args.output, pedal_events=decoded.pedals)
 
 
 if args.validation:
