@@ -85,8 +85,12 @@ class TrainingMetricsLogger:
     def __init__(self, summary_writer: SummaryWriter):
         self.summary_writer = summary_writer
 
-    def log_domain_metrics(self, step: int, domain_name: str, metrics: DomainMetrics):
-        self.summary_writer.add_scalar(f"train/test-loss-{domain_name}", metrics.loss, step)
+    def log_domain_metrics(
+        self, step: int, domain_name: str, metrics: DomainMetrics, legacy_test_loss: float | None = None
+    ):
+        # Keep the pre-existing tag's semantics (ensemble member 0) so old and new runs stay comparable.
+        legacy = metrics.loss if legacy_test_loss is None else legacy_test_loss
+        self.summary_writer.add_scalar(f"train/test-loss-{domain_name}", legacy, step)
         self.summary_writer.add_scalar(f"eval/{domain_name}/loss", metrics.loss, step)
         self.summary_writer.add_scalar(f"eval/{domain_name}/hit_rate", metrics.hit_rate, step)
         self.summary_writer.add_scalar(f"eval/{domain_name}/eventized_diff", metrics.eventized_diff, step)

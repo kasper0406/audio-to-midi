@@ -30,17 +30,13 @@ from grain_loader import TransformSettings, AudioToMidiSource, create_dataset_lo
 from rope import precompute_frequencies, RopeFreqs
 
 from metrics import (
-    AlertFlags,
-    DiagMetrics,
     DomainMetrics,
-    EvalSnapshot,
     MonitoringConfig,
     MonitoringState,
     TrainingMetricsLogger,
     compute_alert_flags,
     compute_and_record_diag,
     compute_drift_metrics,
-    compute_pos_neg_diagnostic,
     configure_tensorboard,
     update_eval_history_and_compute_slopes,
 )
@@ -485,7 +481,7 @@ def train(
                     missed_note_diff=float(np.mean(missed_note_diff)),
                 )
                 per_domain_metrics[name] = domain_metrics
-                logger.log_domain_metrics(step, name, domain_metrics)
+                logger.log_domain_metrics(step, name, domain_metrics, legacy_test_loss=float(testset_loss[0]))
                 logger.log_eval_visualizations(step, name, visualizations)
 
             if per_domain_metrics:
