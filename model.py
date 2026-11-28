@@ -416,20 +416,23 @@ class LocalSelfAttention(eqx.Module, strict = True):
     ):
         seq_len, hidden_dim = inputs.shape
         window_size = self.context_length
-        stride = window_size // 2
+        stride = max(1, window_size // 2)
 
-        # Pad the inputs to ensure everything is attended over
-        required_padding = stride - (seq_len - window_size) % stride
-        if required_padding != stride:
-            # TODO: Nicer way of doing this?
-            if required_padding % 2 == 0:
-                inputs = jnp.pad(inputs, ((required_padding // 2, required_padding // 2), (0, 0)), mode="constant")
-            else:
-                inputs = jnp.pad(inputs, ((required_padding // 2, required_padding // 2 + 1), (0, 0)), mode="constant")
+        # Pad the inputs so overlapping windows cover the entire sequence
+        if seq_len < window_size:
+            required_padding = window_size - seq_len
+        else:
+            required_padding = (stride - (seq_len - window_size) % stride) % stride
 
+        pad_left = required_padding // 2
+        pad_right = required_padding - pad_left
+        if required_padding > 0:
+            inputs = jnp.pad(inputs, ((pad_left, pad_right), (0, 0)), mode="constant")
+
+        padded_len = inputs.shape[0]
 
         # Compute number of windows
-        num_windows = (inputs.shape[0] - window_size) // stride + 1
+        num_windows = (padded_len - window_size) // stride + 1
         start_indices = jnp.arange(num_windows) * stride
 
         # Extract overlapping windows
@@ -446,34 +449,32 @@ class LocalSelfAttention(eqx.Module, strict = True):
             keys = None
         else:
             keys = jnp.stack(_split_key(key, num_windows))
-        output_windows = jax.vmap(attend_fn)(input_windows, keys)  # (num_windows, window_size, hidden_dim)
+        output_windows = jax.vmap(attend_fn)(input_windows, keys)  # (num_windows, window_size, output_dim)
 
-        # Prepare buffer for averaging overlapping results
+        # Prepare buffer for averaging overlapping results in padded coordinates
         token_offsets = jnp.arange(window_size)  # shape (window_size,)
         all_token_indices = start_indices[:, None] + token_offsets[None, :]  # shape (num_windows, window_size)
 
         # Flatten for scatter
+        output_dim = output_windows.shape[-1]
         flat_indices = all_token_indices.reshape(-1)  # shape (num_windows * window_size,)
-        flat_outputs = output_windows.reshape(-1, hidden_dim)  # shape (num_windows * window_size, hidden_dim)
+        flat_outputs = output_windows.reshape(-1, output_dim)  # shape (num_windows * window_size, output_dim)
 
-        # Step 4: Accumulate using scatter_add
-        output = jnp.zeros((seq_len, hidden_dim), dtype=inputs.dtype)
-        count = jnp.zeros((seq_len,), dtype=inputs.dtype)
+        # Accumulate using scatter_add into padded length, then strip padding
+        output = jnp.zeros((padded_len, output_dim), dtype=output_windows.dtype)
+        count = jnp.zeros((padded_len,), dtype=output_windows.dtype)
 
         output = output.at[flat_indices].add(flat_outputs)
         count = count.at[flat_indices].add(1)
 
-        # jax.debug.print("output: {o}", o=output)
-        # jax.debug.print("count: {c}", c=count)
-
         output = output / count[:, None]
 
-        return output
+        return output[pad_left : pad_left + seq_len]
 
 
 class TransformerLayer(eqx.Module):
     attention_norm: eqx.nn.LayerNorm
-    attention_block: SelfAttention
+    attention_block: SelfAttention | LocalSelfAttention
     feed_forward_norm: eqx.nn.LayerNorm
     feed_forward_block: FeedForwardBlock
 
