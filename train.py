@@ -596,7 +596,7 @@ def init_model(model, key: jax.random.PRNGKey):
     def is_self_attention(node):
         return isinstance(node, SelfAttention)
     get_head_weights = lambda m: flatten([
-        extract_field([x.query_down_proj, x.query_up_proj, x.kv_down_proj, x.key_up_proj, x.value_up_proj], "weight")
+        extract_field([x.query_proj, x.key_proj, x.value_proj, x.output_proj], "weight")
         for x in jax.tree_util.tree_leaves(m, is_leaf=is_self_attention) if is_self_attention(x)
     ])
     head_weights = get_head_weights(model)
@@ -608,7 +608,7 @@ def init_model(model, key: jax.random.PRNGKey):
 
     # Initialize head biases
     get_head_biases = lambda m: flatten([
-        extract_field([x.query_down_proj, x.query_up_proj, x.kv_down_proj, x.key_up_proj, x.value_up_proj], "bias")
+        extract_field([x.query_proj, x.key_proj, x.value_proj, x.output_proj], "bias")
         for x in jax.tree_util.tree_leaves(m, is_leaf=is_self_attention) if is_self_attention(x)
     ])
     head_biases = get_head_biases(model)

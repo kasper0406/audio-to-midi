@@ -37,6 +37,10 @@ def calculate_rope(x, rope_freqs: RopeFreqs):
     # if `num_heads` dimension is present in the inputs.
     # We need to add another dimension to our positional embeddings
     seq_len = x.shape[0]
+    if rope_freqs.sin_freq.shape[0] < seq_len:
+        raise ValueError(
+            f"rope_freqs max_pos ({rope_freqs.sin_freq.shape[0]}) is smaller than sequence length ({seq_len})"
+        )
     sin = jax.lax.expand_dims(rope_freqs.sin_freq, (1,))[:seq_len]
     cos = jax.lax.expand_dims(rope_freqs.cos_freq, (1,))[:seq_len]
 

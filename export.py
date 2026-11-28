@@ -15,28 +15,47 @@ from rope import precompute_frequencies
 import jax.numpy as jnp
 import numpy as np
 
-import coremltools as ct
-from stablehlo_coreml.converter import convert
-from stablehlo_coreml import DEFAULT_HLO_PIPELINE
-
 # TODO: Figure out a way to not hardcode this
 SAMPLE_RATE = 16_000
 DURATION = 5.0
 
 
-def export_model_to_coreml(model, state):
+def export_model_to_stablehlo(
+    model,
+    state,
+    sample_rate: int = SAMPLE_RATE,
+    duration: float = DURATION,
+    attention_size: int | None = None,
+    max_pos: int = 512,
+    dtype=jnp.float16,
+):
+    """Export model.predict to a parsed StableHLO MLIR module (portable CPU/XLA ops)."""
     context = jax_mlir.make_ir_context()
-    input_sample_count = int(DURATION * SAMPLE_RATE)
-    example_samples = jnp.zeros((2, input_sample_count), dtype=jnp.float16)
+    input_sample_count = int(duration * sample_rate)
+    example_samples = jnp.zeros((2, input_sample_count), dtype=dtype)
 
-    rope_freqs = precompute_frequencies(model_config["attention_size"], 300)
+    if attention_size is None:
+        attention_size = model_config["attention_size"]
+    rope_freqs = precompute_frequencies(attention_size, max_pos)
 
     @jax.jit
     def infer_fn(samples):
         return eqxi.finalise_fn(model.predict)(state, samples, rope_freqs)
 
-    jax_exported = export(infer_fn)(example_samples)
-    hlo_module = ir.Module.parse(jax_exported.mlir_module(), context=context)
+    # Target portable CPU/XLA StableHLO so dot_product_attention lowers to standard
+    # StableHLO ops rather than GPU-only cuDNN custom_calls.
+    jax_exported = export(infer_fn, platforms=("cpu",))(example_samples)
+    mlir_text = jax_exported.mlir_module()
+    hlo_module = ir.Module.parse(mlir_text, context=context)
+    return jax_exported, hlo_module
+
+
+def export_model_to_coreml(model, state):
+    import coremltools as ct
+    from stablehlo_coreml.converter import convert
+    from stablehlo_coreml import DEFAULT_HLO_PIPELINE
+
+    _jax_exported, hlo_module = export_model_to_stablehlo(model, state)
 
     pass_pipeline = DEFAULT_HLO_PIPELINE
     pass_pipeline.remove_passes(["common::add_fp16_cast"])  # There are precision issues when fp16 casting intermediate calculations

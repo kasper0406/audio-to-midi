@@ -13,88 +13,144 @@ import jax.numpy as jnp
 import optax
 import pytest
 
-from model import LocalSelfAttention, OutputSequenceGenerator, StochasticDepthDropout, model_config
-from rope import precompute_frequencies
+import model as model_module
+from export import export_model_to_stablehlo
+from model import (
+    OutputSequenceGenerator,
+    SelfAttention,
+    StochasticDepthDropout,
+    TransformerLayer,
+    model_config,
+)
+from rope import calculate_rope, precompute_frequencies
 import train as train_module
-from train import evolve_model_ensemble, setup_optimizers
+from train import evolve_model_ensemble, init_model, setup_optimizers
 
 
-@pytest.mark.parametrize("seq_len,impulse_pos", [
-    (250, 100),  # symmetric padding (3, 3)
-    (250, 0),    # boundary start
-    (250, 249),  # boundary end (previously dropped!)
-    (251, 100),  # asymmetric padding (2, 3)
-    (256, 100),  # no padding
-    (4, 2),      # shorter than window_size=16
-])
-def test_local_self_attention_preserves_token_alignment(seq_len, impulse_pos):
-    """Impulse at position t must peak at position t, not shifted by +pad_left."""
-    key = jax.random.PRNGKey(0)
-    lsa = LocalSelfAttention(
-        context_length=16,
-        input_size=8,
-        output_size=8,
-        num_heads=2,
-        head_dim=4,
-        compressed_q_size=8,
-        compressed_kv_size=8,
-        key=key,
-    )
-    rope = precompute_frequencies(4, 300)
+def _manual_bidirectional_mha(sa: SelfAttention, x: jnp.ndarray, rope):
+    """Manual full-rank bidirectional MHA with RoPE reference."""
+    seq_len = x.shape[0]
+    q = calculate_rope(jax.vmap(sa.query_proj)(x).reshape(seq_len, sa.num_heads, sa.head_dim), rope)
+    k = calculate_rope(jax.vmap(sa.key_proj)(x).reshape(seq_len, sa.num_heads, sa.head_dim), rope)
+    v = jax.vmap(sa.value_proj)(x).reshape(seq_len, sa.num_heads, sa.head_dim)
 
-    zeros = jnp.zeros((seq_len, 8))
-    impulse = zeros.at[impulse_pos].set(10.0)
-
-    out_zero = lsa(zeros, rope)
-    out_impulse = lsa(impulse, rope)
-
-    assert out_impulse.shape == (seq_len, 8)
-    assert jnp.all(jnp.isfinite(out_impulse))
-
-    diff = jnp.linalg.norm(out_impulse - out_zero, axis=-1)
-    assert int(jnp.argmax(diff)) == impulse_pos
+    scale = 1.0 / jnp.sqrt(jnp.array(sa.head_dim, dtype=jnp.float32))
+    logits = jnp.einsum("tnh,snh->nts", q.astype(jnp.float32), k.astype(jnp.float32)) * scale
+    weights = jax.nn.softmax(logits, axis=-1).astype(x.dtype)
+    attn = jnp.einsum("nts,snh->tnh", weights, v).reshape(seq_len, sa.num_heads * sa.head_dim)
+    return jax.vmap(sa.output_proj)(attn)
 
 
-def _naive_local_attention(lsa, inputs, rope):
-    """Per-position reference: pad, attend every overlapping window, average per token."""
-    seq_len = inputs.shape[0]
-    window = lsa.context_length
-    stride = max(1, window // 2)
-    total_pad = 0
-    while (seq_len + total_pad) < window or (seq_len + total_pad - window) % stride != 0:
-        total_pad += 1
-    pad_left = total_pad // 2
-    padded = jnp.pad(inputs, ((pad_left, total_pad - pad_left), (0, 0)))
-    starts = list(range(0, padded.shape[0] - window + 1, stride))
-    window_outs = {s: lsa.self_attention(padded[s:s + window], rope) for s in starts}
-    rows = []
-    for t in range(seq_len):
-        u = t + pad_left
-        covering = [window_outs[s][u - s] for s in starts if s <= u < s + window]
-        assert covering, f"token {t} not covered by any window"
-        rows.append(sum(covering) / len(covering))
-    return jnp.stack(rows)
-
-
-@pytest.mark.parametrize("seq_len", [4, 16, 23, 24, 250, 251, 256])
-def test_local_self_attention_matches_naive_reference(seq_len):
+@pytest.mark.parametrize("seq_len", [1, 16, 250, 500])
+def test_self_attention_matches_manual_reference(seq_len):
     key = jax.random.PRNGKey(7)
-    lsa = LocalSelfAttention(
-        context_length=16,
-        input_size=8,
-        output_size=6,
-        num_heads=2,
+    sa = SelfAttention(
+        input_size=16,
+        output_size=16,
+        num_heads=4,
         head_dim=4,
-        compressed_q_size=8,
-        compressed_kv_size=8,
+        dropout_rate=0.0,
         key=key,
     )
-    rope = precompute_frequencies(4, 300)
-    x = jax.random.normal(jax.random.PRNGKey(8), (seq_len, 8))
-    out = lsa(x, rope)
-    ref = _naive_local_attention(lsa, x, rope)
-    assert out.shape == (seq_len, 6)
+    rope = precompute_frequencies(4, 512)
+    x = jax.random.normal(jax.random.PRNGKey(8), (seq_len, 16))
+
+    out = sa(x, rope, enable_dropout=False)
+    ref = _manual_bidirectional_mha(sa, x, rope)
+
+    assert out.shape == (seq_len, 16)
+    assert jnp.all(jnp.isfinite(out))
     assert jnp.allclose(out, ref, atol=1e-5), float(jnp.max(jnp.abs(out - ref)))
+
+
+def test_self_attention_is_global_and_bidirectional():
+    """Perturbing the last token affects the first token and vice versa across 300 frames."""
+    seq_len = 300
+    sa = SelfAttention(
+        input_size=16,
+        output_size=16,
+        num_heads=4,
+        head_dim=4,
+        dropout_rate=0.0,
+        key=jax.random.PRNGKey(11),
+    )
+    rope = precompute_frequencies(4, 512)
+    x = jax.random.normal(jax.random.PRNGKey(12), (seq_len, 16))
+    base_out = sa(x, rope)
+
+    # Perturb last token -> must affect token 0 (non-causal, global)
+    x_end = x.at[-1].add(10.0)
+    out_end = sa(x_end, rope)
+    assert float(jnp.linalg.norm(out_end[0] - base_out[0])) > 1e-4
+
+    # Perturb first token -> must affect last token (global)
+    x_start = x.at[0].add(10.0)
+    out_start = sa(x_start, rope)
+    assert float(jnp.linalg.norm(out_start[-1] - base_out[-1])) > 1e-4
+
+
+def test_removed_local_mla_and_causal_mixers():
+    """LocalSelfAttention, AlternatingLocalAndGlobalAttention, and MLA KV bottleneck must be removed."""
+    assert not hasattr(model_module, "LocalSelfAttention")
+    assert not hasattr(model_module, "AlternatingLocalAndGlobalAttention")
+    assert not hasattr(model_module, "GeometricMixer")
+    assert "compressed_attention_q_size" not in model_config
+    assert "compressed_attention_kv_size" not in model_config
+
+    sa = SelfAttention(input_size=32, output_size=32, num_heads=4, head_dim=8, key=jax.random.PRNGKey(0))
+    assert not hasattr(sa, "kv_down_proj")
+    assert not hasattr(sa, "query_down_proj")
+    assert sa.query_proj.weight.shape == (32, 32)
+    assert sa.key_proj.weight.shape == (32, 32)
+    assert sa.value_proj.weight.shape == (32, 32)
+    assert sa.output_proj.weight.shape == (32, 32)
+
+
+def test_self_attention_dropout_and_inference_mode():
+    sa = SelfAttention(
+        input_size=16,
+        output_size=16,
+        num_heads=2,
+        head_dim=8,
+        dropout_rate=0.5,
+        key=jax.random.PRNGKey(20),
+    )
+    rope = precompute_frequencies(8, 64)
+    x = jax.random.normal(jax.random.PRNGKey(21), (16, 16))
+
+    det_1 = sa(x, rope, enable_dropout=False, key=jax.random.PRNGKey(1))
+    det_2 = sa(x, rope, enable_dropout=False, key=jax.random.PRNGKey(2))
+    assert jnp.allclose(det_1, det_2)
+
+    stoch = sa(x, rope, enable_dropout=True, key=jax.random.PRNGKey(1))
+    assert not jnp.allclose(stoch, det_1)
+
+    inf_sa = eqx.nn.inference_mode(sa)
+    inf_out = inf_sa(x, rope, enable_dropout=True, key=jax.random.PRNGKey(1))
+    assert jnp.allclose(inf_out, det_1)
+
+
+def test_transformer_layer_keeps_pre_ln_rope_geglu():
+    layer = TransformerLayer(
+        input_size=16,
+        attention_size=8,
+        intermediate_size=32,
+        num_heads=2,
+        dropout_rate=0.0,
+        key=jax.random.PRNGKey(30),
+    )
+    assert isinstance(layer.attention_norm, eqx.nn.LayerNorm)
+    assert isinstance(layer.feed_forward_norm, eqx.nn.LayerNorm)
+    # GEGLU doubles the first projection to 2 * intermediate_size
+    assert layer.feed_forward_block.attention_to_intermediate_proj.weight.shape == (64, 16)
+    assert layer.feed_forward_block.intermediate_to_attention_proj.weight.shape == (16, 32)
+
+    # RoPE makes identical content at different positions distinguishable
+    rope = precompute_frequencies(8, 64)
+    x = jax.random.normal(jax.random.PRNGKey(31), (12, 16))
+    out_orig = layer(x, rope)
+    out_rev = layer(x[::-1], rope)[::-1]
+    assert not jnp.allclose(out_orig, out_rev)
 
 
 def _small_model_config(**overrides):
@@ -105,13 +161,90 @@ def _small_model_config(**overrides):
         num_transformer_layers=1,
         num_transformer_heads=2,
         attention_size=8,
-        compressed_attention_q_size=8,
-        compressed_attention_kv_size=8,
         transformer_dropout_rate=0.0,
         sdd_rate=0.5,
     )
     cfg.update(overrides)
     return cfg
+
+
+def test_jax_export_produces_coreml_friendly_stablehlo():
+    """Exporting SelfAttention and OutputSequenceGenerator via jax.export must emit CoreML-friendly StableHLO."""
+    # SelfAttention itself must use only elementary StableHLO ops (no custom_call, scatter, dynamic_slice)
+    sa = SelfAttention(input_size=16, output_size=16, num_heads=4, head_dim=4, key=jax.random.PRNGKey(39))
+    rope = precompute_frequencies(4, 64)
+    sa_exported = jax.export.export(jax.jit(lambda x: sa(x, rope)), platforms=("cpu",))(
+        jnp.zeros((32, 16), dtype=jnp.float32)
+    )
+    sa_mlir = sa_exported.mlir_module()
+    assert "stablehlo.custom_call" not in sa_mlir
+    assert "stablehlo.dynamic_slice" not in sa_mlir
+    assert "stablehlo.scatter" not in sa_mlir
+
+    # Full model export must succeed in both float32 and float16 with no custom_call or scatter
+    cfg = _small_model_config(dims=[4, 8], depths=[1, 1], num_transformer_layers=2)
+    model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(40))
+    model = eqx.nn.inference_mode(model)
+
+    for dtype in (jnp.float32, jnp.float16):
+        cast_model = jax.tree_util.tree_map(
+            lambda leaf: leaf.astype(dtype) if eqx.is_inexact_array(leaf) else leaf,
+            model,
+        )
+        jax_exported, hlo_module = export_model_to_stablehlo(
+            cast_model,
+            state,
+            sample_rate=100,
+            duration=1.0,
+            attention_size=cfg["attention_size"],
+            max_pos=64,
+            dtype=dtype,
+        )
+        mlir_text = jax_exported.mlir_module()
+        assert hlo_module is not None
+        assert "stablehlo.custom_call" not in mlir_text
+        assert "stablehlo.scatter" not in mlir_text
+
+
+def test_init_model_works_with_standard_mha():
+    cfg = _small_model_config()
+    model, _ = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(41))
+    reinit = init_model(model, jax.random.PRNGKey(42))
+    assert reinit.transformer.layers.attention_block.query_proj.weight.shape == (
+        model.transformer.layers.attention_block.query_proj.weight.shape
+    )
+
+
+def test_cpu_smoke_train_loss_decreases():
+    """A few gradient steps on CPU with synthetic data must reduce the training loss."""
+    cfg = _small_model_config(dims=[4, 8], depths=[1, 1], num_transformer_layers=2, sdd_rate=0.0)
+    model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(50))
+    rope = precompute_frequencies(cfg["attention_size"], 64)
+
+    # Synthetic batch: (B=2, C=2, S=100) -> 10 frames (stem stride 5 * downsample stride 2)
+    x = jax.random.normal(jax.random.PRNGKey(51), (2, 2, 100), dtype=jnp.float32)
+    y = jnp.zeros((2, 10, 90), dtype=jnp.float32).at[:, 2:6, 40].set(1.0)
+
+    tx = optax.chain(optax.clip_by_global_norm(1.0), optax.adamw(learning_rate=2e-2))
+    opt_state = tx.init(eqx.filter(model, eqx.is_inexact_array))
+
+    def loss_fn(m):
+        (logits, _), _ = jax.vmap(m, in_axes=(0, None, None), out_axes=(0, None))(x, state, rope)
+        return jnp.mean(optax.losses.sigmoid_binary_cross_entropy(logits.astype(jnp.float32), y))
+
+    @eqx.filter_jit
+    def step_fn(m, opt_s):
+        loss, grads = eqx.filter_value_and_grad(loss_fn)(m)
+        updates, new_opt_s = tx.update(grads, opt_s, eqx.filter(m, eqx.is_inexact_array))
+        return eqx.apply_updates(m, updates), new_opt_s, loss
+
+    losses = []
+    for _ in range(10):
+        model, opt_state, loss = step_fn(model, opt_state)
+        losses.append(float(loss))
+
+    assert all(jnp.isfinite(l) for l in losses)
+    assert losses[-1] < losses[0] * 0.5, f"expected loss to decrease substantially, got {losses}"
 
 
 def test_stochastic_depth_p_is_static_and_not_weight_decayed():
