@@ -29,8 +29,6 @@ def _tiny_config():
         num_transformer_layers=1,
         num_transformer_heads=2,
         attention_size=8,
-        compressed_attention_q_size=8,
-        compressed_attention_kv_size=8,
         transformer_dropout_rate=0.0,
         sdd_rate=0.0,
     )
@@ -123,7 +121,7 @@ from model import OutputSequenceGenerator, model_config
 
 assert len(jax.devices()) == 2
 cfg = dict(model_config, dims=[4], depths=[1], num_transformer_layers=1, num_transformer_heads=2,
-           attention_size=8, compressed_attention_q_size=8, compressed_attention_kv_size=8,
+           attention_size=8,
            transformer_dropout_rate=0.0, sdd_rate=0.0)
 @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
 def make_ens(k):
@@ -153,7 +151,7 @@ from model import model_config
 expected_devices = {expected_devices}
 assert len(jax.devices()) == expected_devices, len(jax.devices())
 cfg = dict(model_config, dims=[4], depths=[1], num_transformer_layers=1, num_transformer_heads=2,
-           attention_size=8, compressed_attention_q_size=8, compressed_attention_kv_size=8,
+           attention_size=8,
            transformer_dropout_rate=0.0, sdd_rate=0.0)
 infer.model_config = cfg
 infer.get_model_metadata = lambda: {{"model": cfg}}
