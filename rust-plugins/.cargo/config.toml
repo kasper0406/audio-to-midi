@@ -1,0 +1,8 @@
+# Per-target compiler/linker flags (replaces the ineffective x86-hardcoded build.rs).
+# On macOS, PyO3 extension-module cdylib/test targets resolve Python C API symbols
+# dynamically at import time. iOS targets (target_os = "ios") are intentionally excluded.
+[target.'cfg(target_os = "macos")']
+rustflags = [
+    "-C", "link-arg=-undefined",
+    "-C", "link-arg=dynamic_lookup",
+]
