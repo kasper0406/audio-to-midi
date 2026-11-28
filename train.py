@@ -440,10 +440,12 @@ def train(
             # TODO(knielsen): Refactor this! 
             # TODO: Consider sum of testset losses
             # TODO: Reset optimizer state?
-            recombination_key, key = jax.random.split(key, num=2)
-            ensemble_testset_losses = np.mean(np.stack(testset_losses), axis=0)
-            print(f"Ensemble scores: {ensemble_testset_losses}")
-            model_ensemble = evolve_model_ensemble(model_ensemble, ensemble_testset_losses, recombination_key)
+            if testset_losses:
+                recombination_key, key = jax.random.split(key, num=2)
+                ensemble_testset_losses = np.mean(np.stack(testset_losses), axis=0)
+                print(f"Ensemble scores: {ensemble_testset_losses}")
+                model_ensemble = evolve_model_ensemble(model_ensemble, ensemble_testset_losses, recombination_key)
+                flat_model, treedef_model = jax.tree_util.tree_flatten(model_ensemble)
 
     model_ensemble = jax.tree.unflatten(treedef_model, flat_model)
     state_ensemble = jax.tree.unflatten(treedef_state, flat_state)
@@ -540,29 +542,22 @@ def evolve_model_ensemble(model_ensemble, ensemble_scores, key: jax.random.PRNGK
 
         return jax.tree.map(recombine_leaf, model_ensemble)
 
-    if ensemble_scores.shape[0] <= 2:
-        print("Not recombining due to low population")
-        return model_ensemble
-
-    recombined_ensemble = model_ensemble
-
-    # print(f"Ensemble scores: {ensemble_scores}")
-    # print(f"Sorted: {np.argsort(ensemble_scores)}")
     sorted_indices = list(np.argsort(ensemble_scores))
     # Keep the half best scoring models, and kill off the bottom half by recombination
     winner_indices = sorted_indices[0:(len(sorted_indices) // 2)]
     result_indices = sorted_indices[(len(sorted_indices) // 2):]
+    if len(winner_indices) < 2:
+        print("Not recombining due to low population")
+        return model_ensemble
+
+    recombined_ensemble = model_ensemble
+    winner_array = jnp.array(winner_indices)
     for result_idx in result_indices:
         key, winner_key, recombine_key = jax.random.split(key, 3)
 
-        random_integers = jax.random.randint(winner_key, shape=(100,), minval=0, maxval=len(winner_indices))
-        parent_a_idx = winner_indices[int(random_integers[0])]
-        # TODO(knielsen): Make this nicer...
-        #                 Pick the first random winner that is not the same as parent_a
-        i = 1
-        while int(random_integers[0]) == int(random_integers[i]):
-            i += 1
-        parent_b_idx = int(winner_indices[random_integers[i]])
+        parents = jax.random.choice(winner_key, winner_array, shape=(2,), replace=False)
+        parent_a_idx = int(parents[0])
+        parent_b_idx = int(parents[1])
         print(f"Recombining {parent_a_idx} + {parent_b_idx} -> {result_idx}")
 
         recombined_ensemble = recombine(recombined_ensemble, parent_a_idx=parent_a_idx, parent_b_idx=parent_b_idx, result_idx=result_idx, key=recombine_key)

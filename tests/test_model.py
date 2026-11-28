@@ -15,7 +15,8 @@ import pytest
 
 from model import LocalSelfAttention, OutputSequenceGenerator, StochasticDepthDropout, model_config
 from rope import precompute_frequencies
-from train import setup_optimizers
+import train as train_module
+from train import evolve_model_ensemble, setup_optimizers
 
 
 @pytest.mark.parametrize("seq_len,impulse_pos", [
@@ -146,4 +147,100 @@ def test_setup_optimizers_still_works_with_conv_stages():
     tx, _ = setup_optimizers(model, 1e-4, 0.7, 0.005, 10, 100)
     opt_state = tx.init(eqx.filter(model, eqx.is_inexact_array))
     assert opt_state is not None
+
+
+def test_evolve_model_ensemble_size_3_does_not_hang():
+    """Ensemble size 3 has only 1 winner and must return unchanged instead of hanging."""
+    key = jax.random.PRNGKey(4)
+    ensemble = {"w": jnp.arange(3 * 4, dtype=jnp.float32).reshape(3, 4)}
+    evolved = evolve_model_ensemble(ensemble, jnp.array([1.0, 2.0, 3.0]), key)
+    assert jnp.array_equal(evolved["w"], ensemble["w"])
+
+
+def test_evolve_model_ensemble_replaces_bottom_half():
+    """For ensemble size >= 4, top half winners are preserved and bottom half recombined."""
+    key = jax.random.PRNGKey(5)
+    ensemble = {"w": jnp.stack([
+        jnp.full((16,), 1.0, dtype=jnp.float32),
+        jnp.full((16,), 2.0, dtype=jnp.float32),
+        jnp.full((16,), 100.0, dtype=jnp.float32),
+        jnp.full((16,), 200.0, dtype=jnp.float32),
+    ])}
+    scores = jnp.array([0.1, 0.2, 5.0, 6.0])
+    evolved = evolve_model_ensemble(ensemble, scores, key)
+
+    # Winners (0, 1) untouched
+    assert jnp.array_equal(evolved["w"][0], ensemble["w"][0])
+    assert jnp.array_equal(evolved["w"][1], ensemble["w"][1])
+    # Losers (2, 3) replaced by recombination of winners
+    assert not jnp.allclose(evolved["w"][2], ensemble["w"][2])
+    assert not jnp.allclose(evolved["w"][3], ensemble["w"][3])
+
+
+def test_train_propagates_evolved_model_ensemble(monkeypatch):
+    """train() must re-flatten the evolved model_ensemble into flat_model instead of discarding it."""
+    key = jax.random.PRNGKey(6)
+    cfg = _small_model_config(dims=[4], depths=[1], num_transformer_layers=1)
+    rope = precompute_frequencies(cfg["attention_size"], 300)
+
+    ens_keys = jax.random.split(key, 4)
+
+    @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
+    def make_ens(k):
+        return eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, k)
+
+    model_ens, state_ens = make_ens(ens_keys)
+    tx = optax.sgd(0.0)  # zero LR so only evolution changes weights
+    opt_state_ens = eqx.filter_vmap(lambda m: tx.init(eqx.filter(m, eqx.is_inexact_array)))(model_ens)
+
+    class DummyWriter:
+        def add_scalar(self, *args, **kwargs): pass
+        def add_figure(self, *args, **kwargs): pass
+        def flush(self): pass
+
+    class DummyCheckpointManager:
+        def latest_step(self): return None
+        def should_save(self, step): return False
+
+    sentinel_value = 1234.5
+
+    def fake_testset_loss(*args, **kwargs):
+        return jnp.array([0.1, 0.2, 5.0, 6.0]), jnp.array([0.9] * 4), jnp.array([0.1] * 4), []
+
+    def fake_evolve(m, scores, k):
+        return jax.tree_util.tree_map(
+            lambda x: jnp.full_like(x, sentinel_value) if eqx.is_inexact_array(x) else x,
+            m,
+        )
+
+    monkeypatch.setattr(train_module, "compute_testset_loss", fake_testset_loss)
+    monkeypatch.setattr(train_module, "evolve_model_ensemble", fake_evolve)
+
+    # 1 step with minibatch_size=1, batch_size=1, audio length 100 -> 20 frames
+    audio = jnp.zeros((1, 2, 100), dtype=jnp.float32)
+    events = jnp.zeros((1, 20, 90), dtype=jnp.float32)
+
+    returned_model, _, _ = train_module.train(
+        summary_writer=DummyWriter(),
+        model_ensemble=model_ens,
+        state_ensemble=state_ens,
+        tx=tx,
+        data_loader=[(events, audio)],
+        opt_state_ensemble=opt_state_ens,
+        checkpoint_manager=DummyCheckpointManager(),
+        learning_rate_schedule=lambda s: 0.0,
+        device_mesh=jax.experimental.mesh_utils.create_device_mesh((len(jax.devices()),)),
+        num_model_output_frames=20,
+        rope_freqs=rope,
+        testset_dirs={"val": "dummy"},
+        minibatch_size=1,
+        num_steps=1,
+        print_every=10,
+        testset_loss_every=1,
+        key=key,
+    )
+
+    leaves = jax.tree_util.tree_leaves(eqx.filter(returned_model, eqx.is_inexact_array))
+    assert all(jnp.allclose(leaf, sentinel_value) for leaf in leaves)
+
 
