@@ -213,14 +213,20 @@ def test_train_validation_and_infer_losses_use_identical_definition(monkeypatch)
     targets = targets.at[:, 2:5, 264 + 12].set(0.75)    # velocity
     targets = targets.at[:, :, PEDAL_MASK_INDEX].set(1.0)
 
-    # 1. Training loss helper (both fp32 matching infer.py and bf16 matching train.py forward dtype)
+    # 1. Training loss helper (fp32 matching infer.py, and actual train.compute_loss bf16 path)
     (logits_fp32, _), _ = inf_single(audio[0], single_state, rope)
     train_loss_fp32 = float(train_module.compute_loss_from_output(logits_fp32, targets[0]))
 
     inf_bf16 = infer.change_fp_precision(inf_single, dtype=train_module.FORWARD_DTYPE)
-    (logits_bf16, _), _ = inf_bf16(audio[0].astype(train_module.FORWARD_DTYPE), single_state, rope)
-    logits_bf16_f32 = jax.tree_util.tree_map(lambda x: x.astype(jnp.float32), logits_bf16)
-    train_loss_bf16 = float(train_module.compute_loss_from_output(logits_bf16_f32, targets[0]))
+    (train_loss_bf16_arr, _), _ = train_module.compute_loss(
+        inf_bf16,
+        jax.tree_util.tree_map(jnp.array, single_state),
+        jnp.array(audio),
+        jax.tree_util.tree_map(jnp.array, rope),
+        jnp.array(targets),
+        jax.random.PRNGKey(0),
+    )
+    train_loss_bf16 = float(train_loss_bf16_arr)
 
     # Stub detailed_event_loss and test set loaders so both val & infer run on the same data
     dummy_detail = infer.DetailedEventLoss(0, 0.0, 0.0, 0, 1.0, None)
