@@ -31,6 +31,17 @@ def change_fp_precision(model, dtype):
         return leaf
     return jax.tree_util.tree_map(to_dtype, model)
 
+
+def make_sharded_restore_target(tree, sharding: NamedSharding):
+    """Build an abstract ShapeDtypeStruct PyTree with explicit target sharding for Orbax restore."""
+    def to_sharded_struct(leaf):
+        abstract = ocp.utils.to_shape_dtype_struct(leaf)
+        if isinstance(abstract, jax.ShapeDtypeStruct):
+            return abstract.update(sharding=sharding)
+        return abstract
+
+    return jax.tree_util.tree_map(to_sharded_struct, tree)
+
 def stitch_output_probs(all_probs, duration_per_frame: float, overlap: float):
     return modelutil.stitch_probs(np.stack(all_probs), overlap, duration_per_frame)
 
@@ -194,12 +205,21 @@ def load_newest_checkpoint(checkpoint_path: Path, ensemble_size: int = 1, ensemb
             print(f"Current configuration is {current_metadata}")
 
     print(f"Restoring saved model at step {step_to_restore}")
-    model_params, static_model = eqx.partition(audio_to_midi, eqx.is_array)
+    model_params, static_model = eqx.partition(audio_to_midi, eqx.is_inexact_array)
+
+    if model_replication:
+        restore_mesh = Mesh(mesh_utils.create_device_mesh((num_devices,)), axis_names=("_",))
+    else:
+        restore_mesh = Mesh(mesh_utils.create_device_mesh((1,), devices=[jax.devices()[0]]), axis_names=("_",))
+    restore_sharding = NamedSharding(restore_mesh, PartitionSpec())
+    model_params_restore = make_sharded_restore_target(model_params, restore_sharding)
+    state_restore = make_sharded_restore_target(state, restore_sharding)
+
     restored_map = checkpoint_manager.restore(
         step_to_restore,
         args=ocp.args.Composite(
-            params=ocp.args.StandardRestore(model_params),
-            state=ocp.args.StandardRestore(state),
+            params=ocp.args.StandardRestore(model_params_restore),
+            state=ocp.args.StandardRestore(state_restore),
         ),
     )
     print(f"Read model parameters...")
@@ -219,15 +239,15 @@ def load_newest_checkpoint(checkpoint_path: Path, ensemble_size: int = 1, ensemb
         model_params = jax.tree.map_with_path(ensemble_selector, model_params)
         state = jax.tree.map_with_path(ensemble_selector, state)
 
-    audio_to_midi = eqx.combine(model_params, eqx.filter(OutputSequenceGenerator(model_config, key), lambda x: not eqx.is_array(x)))
+    audio_to_midi = eqx.combine(model_params, static_model)
 
     if model_replication:
         # Replicate the model on all JAX devices
         device_mesh = mesh_utils.create_device_mesh((num_devices,))
-        mesh_replicate_everywhere = Mesh(device_mesh, axis_names=("_"))
+        mesh_replicate_everywhere = Mesh(device_mesh, axis_names=("_",))
         replicate_everywhere = NamedSharding(mesh_replicate_everywhere, PartitionSpec())
 
-        model_params, static_model = eqx.partition(audio_to_midi, eqx.is_array)
+        model_params, static_model = eqx.partition(audio_to_midi, eqx.is_inexact_array)
         model_params = jax.device_put(model_params, replicate_everywhere)
         audio_to_midi = eqx.combine(model_params, static_model)
 

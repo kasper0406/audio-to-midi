@@ -25,7 +25,7 @@ import einops
 
 from audio_to_midi_dataset import AudioToMidiDatasetLoader, visualize_sample, MODEL_AUDIO_LENGTH
 from model import OutputSequenceGenerator, model_config, get_model_metadata, SelfAttention
-from infer import detailed_event_loss, change_fp_precision
+from infer import detailed_event_loss, change_fp_precision, make_sharded_restore_target
 from grain_loader import TransformSettings, AudioToMidiSource, create_dataset_loader
 from rope import precompute_frequencies, RopeFreqs
 
@@ -817,6 +817,11 @@ def main():
         metadata=get_model_metadata(),
     )
 
+    # Replicate the model on all JAX devices
+    device_mesh = mesh_utils.create_device_mesh((num_devices,))
+    mesh_replicate_everywhere = Mesh(device_mesh, axis_names=("_",))
+    replicate_everywhere = NamedSharding(mesh_replicate_everywhere, PartitionSpec())
+
     # Load latest model
     step_to_restore = checkpoint_manager.latest_step()
     if step_to_restore is not None:
@@ -826,24 +831,21 @@ def main():
             print(f"Current configuration is {current_metadata}")
 
         print(f"Restoring saved model at step {step_to_restore}")
-        filtered_model, static_model = eqx.partition(audio_to_midi_ensemble, eqx.is_array)
+        filtered_model, static_model = eqx.partition(audio_to_midi_ensemble, eqx.is_inexact_array)
+        filtered_model_restore = make_sharded_restore_target(filtered_model, replicate_everywhere)
+        model_states_restore = make_sharded_restore_target(model_states, replicate_everywhere)
         restored_map = checkpoint_manager.restore(
             step_to_restore,
             args=ocp.args.Composite(
-                params=ocp.args.StandardRestore(filtered_model),
-                state=ocp.args.StandardRestore(model_states),
+                params=ocp.args.StandardRestore(filtered_model_restore),
+                state=ocp.args.StandardRestore(model_states_restore),
             ),
         )
         audio_to_midi_ensemble = eqx.combine(restored_map["params"], static_model)
         model_states = restored_map["state"]
 
-    # Replicate the model on all JAX devices
-    device_mesh = mesh_utils.create_device_mesh((num_devices,))
-    mesh_replicate_everywhere = Mesh(device_mesh, axis_names=("_"))
-    replicate_everywhere = NamedSharding(mesh_replicate_everywhere, PartitionSpec())
-
     # TODO(knielsen): Refactor to a function?
-    model_params, static_model = eqx.partition(audio_to_midi_ensemble, eqx.is_array)
+    model_params, static_model = eqx.partition(audio_to_midi_ensemble, eqx.is_inexact_array)
     model_params = jax.device_put(model_params, replicate_everywhere)
     audio_to_midi_ensemble = eqx.combine(model_params, static_model)
     model_states = jax.device_put(model_states, replicate_everywhere)
