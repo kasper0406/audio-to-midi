@@ -18,7 +18,8 @@ from __future__ import annotations
 
 from collections import OrderedDict, defaultdict
 import csv
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -958,6 +959,19 @@ def apply_maestro_augmentations(
         ]
     else:
         mono_flags = [bool(flag) for flag in is_mono]
+
+    if rng is None and transform_settings.seed is not None:
+        # The Rust pipeline derives its seeded stream from ``seed ^ hash(sample_names)``, and
+        # MAESTRO batches always carry the same placeholder names, so a fixed seed would replay
+        # identical augmentation draws on every batch. Fold a digest of the batch contents into
+        # the seed: still reproducible for a given batch, but distinct across batches.
+        digest = hashlib.blake2b(digest_size=8)
+        digest.update(audio_f32)
+        digest.update(events_f32)
+        batch_seed = (int(transform_settings.seed) ^ int.from_bytes(digest.digest(), "little")) & (
+            (1 << 64) - 1
+        )
+        transform_settings = replace(transform_settings, seed=batch_seed)
 
     if rng is None and hasattr(modelutil, "transform_events_and_audio"):
         aug_audio, aug_events = modelutil.transform_events_and_audio(

@@ -1066,3 +1066,21 @@ def test_maestro_cpu_training_smoke(tmp_path):
     leaves = jax.tree_util.tree_leaves(eqx.filter(updated_model, eqx.is_inexact_array))
     assert all(bool(np.all(np.isfinite(np.asarray(l)))) for l in leaves)
 
+
+
+def test_maestro_seeded_augmentation_differs_across_batches():
+    """A fixed TransformSettings.seed must not replay identical draws on every MAESTRO batch."""
+    settings = TransformSettings(gain_probability=1.0, seed=7)
+    rng = np.random.default_rng(0)
+    events = np.zeros((4, 10, PACKED_TARGET_DIM), dtype=np.float32)
+    batches = [(rng.standard_normal((4, 2, 256)) * 0.3 + 1.0).astype(np.float32) for _ in range(2)]
+
+    gains = []
+    for audio in batches:
+        _ev, out = apply_maestro_augmentations(events, audio, settings, is_mono=[False] * 4)
+        gains.append(out[:, 0, 0] / audio[:, 0, 0])
+    assert not np.allclose(gains[0], gains[1])
+
+    # Same batch + same seed stays reproducible
+    _ev, again = apply_maestro_augmentations(events, batches[0], settings, is_mono=[False] * 4)
+    np.testing.assert_allclose(again[:, 0, 0] / batches[0][:, 0, 0], gains[0])
