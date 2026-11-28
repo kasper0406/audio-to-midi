@@ -42,6 +42,30 @@ def test_fft_audio_raises_value_error_not_type_error():
         fft_audio(jnp.zeros((100,), dtype=jnp.float32), window_size=30)
 
 
+def test_resolve_checkpoint_model_config_reads_orbax_metadata(tmp_path):
+    import orbax.checkpoint as ocp
+    from model import model_config
+
+    saved = {k: v for k, v in model_config.items() if k != "stem"}
+    saved["sdd_rate"] = 0.123
+    manager = ocp.CheckpointManager(
+        tmp_path / "ckpt", item_names=("params", "state"), metadata={"model": saved, "data_prep": {}}
+    )
+    manager.save(1, args=ocp.args.Composite(
+        params=ocp.args.StandardSave({"w": jnp.ones(2)}),
+        state=ocp.args.StandardSave({"s": jnp.ones(1)}),
+    ))
+    manager.wait_until_finished()
+
+    metadata = ocp.CheckpointManager(tmp_path / "ckpt", item_names=("params", "state")).metadata()
+    resolved = infer.resolve_checkpoint_model_config(metadata)
+    assert resolved["sdd_rate"] == 0.123
+    # Pre-stem checkpoints are raw ConvNeXt models, not the new `dft` default
+    assert resolved["stem"] == "raw"
+    assert infer.resolve_checkpoint_model_config({"model": {**saved, "stem": "dft-multires"}})["stem"] == "dft-multires"
+    assert infer.resolve_checkpoint_model_config(None)["stem"] == model_config["stem"]
+
+
 def test_load_newest_checkpoint_missing_raises_file_not_found(tmp_path):
     with pytest.raises(FileNotFoundError, match="no checkpoint"):
         infer.load_newest_checkpoint(tmp_path, model_replication=False)

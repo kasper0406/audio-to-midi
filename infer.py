@@ -221,6 +221,20 @@ def plot_prob_dist(quantity: str, dist: Float[Array, "len"]):
         title=f"Probability distribution for {quantity}",
     )
 
+def resolve_checkpoint_model_config(ckpt_metadata) -> dict:
+    """Return the model config a checkpoint was saved with (its `"model"` metadata entry).
+
+    Checkpoints written before the `stem` option existed were all raw-ConvNeXt
+    models, so a saved config without a `"stem"` key resolves to `stem="raw"`
+    rather than the current `"dft"` default.
+    """
+    ckpt_metadata = getattr(ckpt_metadata, "custom_metadata", ckpt_metadata)
+    saved = ckpt_metadata.get("model") if isinstance(ckpt_metadata, dict) else None
+    if not isinstance(saved, dict):
+        return dict(model_config)
+    return {**model_config, "stem": "raw", **saved}
+
+
 def load_newest_checkpoint(
     checkpoint_path: Path,
     ensemble_size: int = 1,
@@ -236,12 +250,9 @@ def load_newest_checkpoint(
         raise FileNotFoundError("There is no checkpoint to load! Inference will be useless")
 
     ckpt_metadata = checkpoint_manager.metadata()
-    if config is not None:
-        active_config = config
-    elif isinstance(ckpt_metadata, dict) and isinstance(ckpt_metadata.get("model"), dict):
-        active_config = {**model_config, **ckpt_metadata["model"]}
-    else:
-        active_config = model_config
+    # orbax >= 0.11 returns a RootMetadata wrapping the dict passed at save time
+    ckpt_metadata = getattr(ckpt_metadata, "custom_metadata", ckpt_metadata)
+    active_config = config if config is not None else resolve_checkpoint_model_config(ckpt_metadata)
 
     current_metadata = get_model_metadata(active_config)
     if current_metadata != ckpt_metadata:
