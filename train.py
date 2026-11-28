@@ -709,6 +709,23 @@ def setup_optimizers(model, base_learning_rate: float, layer_lr_decay: float, we
     return tx, base_lr_schedule
 
 
+def configure_jax_compilation_cache(cache_dir: Optional[Path | str]) -> Optional[Path]:
+    """Configure JAX's persistent compilation cache when a non-empty directory is provided."""
+    if cache_dir is None or str(cache_dir).strip() == "":
+        return None
+
+    resolved = Path(cache_dir).expanduser().resolve()
+    resolved.mkdir(parents=True, exist_ok=True)
+    jax.config.update("jax_compilation_cache_dir", str(resolved))
+    jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
+    jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
+    jax.config.update(
+        "jax_persistent_cache_enable_xla_caches",
+        "xla_gpu_per_fusion_autotune_cache_dir",
+    )
+    return resolved
+
+
 def main():
     current_directory = Path(__file__).resolve().parent
     parser = argparse.ArgumentParser(description="Train the audio-to-midi model.")
@@ -731,7 +748,25 @@ def main():
         default=current_directory / "audio_to_midi_checkpoints",
         help="Path to store model checkpoints.",
     )
+    default_jax_cache_env = os.environ.get("JAX_COMPILATION_CACHE_DIR")
+    default_jax_cache = (
+        ""
+        if default_jax_cache_env == ""
+        else default_jax_cache_env
+        if default_jax_cache_env is not None
+        else str(current_directory / "jax_cache")
+    )
+    parser.add_argument(
+        "--jax-cache-dir",
+        type=str,
+        default=default_jax_cache,
+        help="Directory for JAX persistent compilation cache (or set JAX_COMPILATION_CACHE_DIR; empty string disables).",
+    )
     args = parser.parse_args()
+
+    cache_dir = configure_jax_compilation_cache(args.jax_cache_dir)
+    if cache_dir is not None:
+        print(f"Using JAX persistent compilation cache at {cache_dir}")
 
     dataset_dir = args.dataset_dir
     testset_dirs = {}
