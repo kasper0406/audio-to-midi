@@ -1,10 +1,10 @@
+import math
 from pathlib import Path
-from typing import Optional, List
+from typing import Iterator, Optional, Tuple
 
 import grain.python as grain
 import numpy as np
 import pprint
-import jax
 
 from audio_to_midi_dataset import AudioToMidiDatasetLoader
 import modelutil
@@ -88,21 +88,57 @@ class AudioToMidiSource(grain.RandomAccessDataSource):
         return midi_events.astype(np.float16), audio.astype(np.float16) # , sample_names
 
     def __len__(self):
-        return int(len(self.all_sample_names) / self.mini_batch_size)
+        return math.ceil(len(self.all_sample_names) / self.mini_batch_size)
 
 
-def collect_and_crop_batch(desired_batch_size: int):
-    def crop_or_pad(*xs):
-        batched = np.concatenate(xs, axis=0)
-        if batched.shape[0] < desired_batch_size:
-            padded = np.zeros(tuple([desired_batch_size] + list(batched.shape[1:])))
-            padded[0:batched.shape[0], ...] = batched
-            batched = padded
-        return batched[:desired_batch_size]
+def rebatch_chunks(
+    chunk_iter: Iterator[Tuple[np.ndarray, np.ndarray]],
+    batch_size: int,
+    drop_remainder: bool = True,
+) -> Iterator[Tuple[np.ndarray, np.ndarray]]:
+    """Stream variable-sized (events, audio) window chunks into fixed-size batches without dropping windows."""
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be positive, got {batch_size}")
 
-    def extend_batch_fn(mini_batches):
-        return jax.tree_util.tree_map(crop_or_pad, *mini_batches)
-    return extend_batch_fn
+    events_buf = []
+    audio_buf = []
+    buffered = 0
+
+    for events_chunk, audio_chunk in chunk_iter:
+        if events_chunk.shape[0] != audio_chunk.shape[0]:
+            raise ValueError(
+                f"Mismatched window counts: events={events_chunk.shape[0]}, audio={audio_chunk.shape[0]}"
+            )
+        if events_chunk.shape[0] == 0:
+            continue
+
+        events_buf.append(events_chunk)
+        audio_buf.append(audio_chunk)
+        buffered += events_chunk.shape[0]
+
+        if buffered >= batch_size:
+            events_cat = events_buf[0] if len(events_buf) == 1 else np.concatenate(events_buf, axis=0)
+            audio_cat = audio_buf[0] if len(audio_buf) == 1 else np.concatenate(audio_buf, axis=0)
+
+            offset = 0
+            total = events_cat.shape[0]
+            while offset + batch_size <= total:
+                yield events_cat[offset : offset + batch_size], audio_cat[offset : offset + batch_size]
+                offset += batch_size
+
+            if offset < total:
+                events_buf = [events_cat[offset:]]
+                audio_buf = [audio_cat[offset:]]
+                buffered = total - offset
+            else:
+                events_buf = []
+                audio_buf = []
+                buffered = 0
+
+    if not drop_remainder and buffered > 0:
+        events_cat = events_buf[0] if len(events_buf) == 1 else np.concatenate(events_buf, axis=0)
+        audio_cat = audio_buf[0] if len(audio_buf) == 1 else np.concatenate(audio_buf, axis=0)
+        yield events_cat, audio_cat
 
 
 def create_dataset_loader(
@@ -115,8 +151,9 @@ def create_dataset_loader(
     output_divisions: int = 50,
     transform_settings: Optional[TransformSettings] = None,
     seed: int = 42,
-) -> grain.IterDataset:
-    mini_batch_size = 16
+    mini_batch_size: int = 16,
+    drop_remainder: bool = True,
+) -> Iterator[Tuple[np.ndarray, np.ndarray]]:
     source = AudioToMidiSource(
         dataset_dir,
         output_divisions=output_divisions,
@@ -128,20 +165,21 @@ def create_dataset_loader(
     dataset = (
         grain.MapDataset.source(source)
             .seed(seed)
-            .repeat(num_epochs)
             .shuffle()
-            .batch(batch_size=max(1, int(batch_size / mini_batch_size)), batch_fn=collect_and_crop_batch(batch_size))
+            .repeat(num_epochs)
     )
 
     iter_dataset = dataset.to_iter_dataset(grain.ReadOptions(
         num_threads=1,
         prefetch_buffer_size=4,
-    )).prefetch(grain.MultiprocessingOptions(
-        num_workers=num_workers,
-        # enable_profiling=True,
     ))
+    if num_workers > 0:
+        iter_dataset = iter_dataset.prefetch(grain.MultiprocessingOptions(
+            num_workers=num_workers,
+            # enable_profiling=True,
+        ))
 
-    return iter(iter_dataset)
+    return rebatch_chunks(iter(iter_dataset), batch_size=batch_size, drop_remainder=drop_remainder)
 
 
 if __name__ == "__main__":
