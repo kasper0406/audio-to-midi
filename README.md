@@ -33,7 +33,7 @@ In addition to output the midi file, the raw probability distributions outputted
 ### Computing the validation loss
 For a dataset directory containing audio samples along with csv files annotated with Midi events, different loss metrics can be calculated. Fx:
 ```
-⇒  python audio_to_midi.py --validation /Volumes/git/ml/datasets/midi-to-sound/validation_set_only_yamaha
+⇒  python audio_to_midi.py --validation /path/to/validation_set
 Restoring saved model at step 359000
 Loaded test set
 Finished evaluating test loss

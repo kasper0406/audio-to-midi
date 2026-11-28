@@ -145,13 +145,17 @@ def create_dataset_loader(
 
 
 if __name__ == "__main__":
-    batch_size = 32
-    batches_to_load = 100
-    dataset_dir = Path("/Volumes/git/ml/datasets/midi-to-sound/logic/logic_dataset_2")
+    import argparse
 
-    iter_dataset = create_dataset_loader(dataset_dir, batch_size, num_workers=4, num_epochs=1)
+    parser = argparse.ArgumentParser(description="Smoke-test the Grain dataset loader.")
+    parser.add_argument("dataset_dir", type=Path, help="Path to the dataset directory.")
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--batches", type=int, default=100)
+    args = parser.parse_args()
 
-    for element, batch_idx in zip(iter_dataset, range(batches_to_load)):
+    iter_dataset = create_dataset_loader(args.dataset_dir, args.batch_size, num_workers=4, num_epochs=1)
+
+    for element, batch_idx in zip(iter_dataset, range(args.batches)):
         events, audio = element
         print("Events:")
         pprint.pprint(events)

@@ -305,8 +305,10 @@ def main():
     parser = argparse.ArgumentParser(description="Process audio file to generate MIDI data.")
 
     # Add an argument for the input file
+    default_checkpoint = Path(__file__).resolve().parent / "audio_to_midi_checkpoints"
     parser.add_argument("input_file", help="Path to the input audio file.")
     parser.add_argument("--midi", help="Path to the output MIDI file.", default=None)
+    parser.add_argument("--checkpoint", help="Path to the model checkpoints directory.", type=Path, default=default_checkpoint)
     parser.add_argument("--validation", action="store_true", help="Instruct the CLI to expect a directory and calculate the validation loss", default=None)
 
     # Parse the command-line arguments
@@ -315,7 +317,7 @@ def main():
     # Access the input file path from the parsed arguments
     input_file = args.input_file
 
-    model, state = load_newest_checkpoint("/Volumes/git/ml/audio-to-midi/audio_to_midi_checkpoints")  # Assuming this function exists
+    model, state = load_newest_checkpoint(args.checkpoint)
 
     if args.validation:
         # Calculate and report the validation loss for the directory
