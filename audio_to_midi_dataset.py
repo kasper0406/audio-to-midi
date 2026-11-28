@@ -177,8 +177,12 @@ class AudioToMidiDatasetLoader:
             audio_duration,
             num_model_output_frames,
             skip_cache)
-        audio_samples = np.stack(audio_samples)
-        midi_events = np.stack(midi_events)
+        if len(audio_samples) == 0:
+            audio_samples = np.zeros((0, 2, int(sample_rate * audio_duration)), dtype=np.float32)
+            midi_events = np.zeros((0, num_model_output_frames, MIDI_EVENT_VOCCAB_SIZE), dtype=np.float32)
+        else:
+            audio_samples = np.stack(audio_samples)
+            midi_events = np.stack(midi_events)
 
         return midi_events, audio_samples, sample_names
     
@@ -192,8 +196,12 @@ class AudioToMidiDatasetLoader:
             num_model_output_frames,
             transform_settings,
             skip_cache)
-        audio_samples = np.stack(audio_samples)
-        midi_events = np.stack(midi_events)
+        if len(audio_samples) == 0:
+            audio_samples = np.zeros((0, 2, int(sample_rate * audio_duration)), dtype=np.float32)
+            midi_events = np.zeros((0, num_model_output_frames, MIDI_EVENT_VOCCAB_SIZE), dtype=np.float32)
+        else:
+            audio_samples = np.stack(audio_samples)
+            midi_events = np.stack(midi_events)
 
         return midi_events, audio_samples, sample_names
 
@@ -256,7 +264,7 @@ class AudioToMidiDatasetLoader:
             # sample_keys = jax.random.split(batch_key, num=batch_size)
             # selected_audio_frames = jax.vmap(perturb_audio_frames)(frames, sample_keys)
 
-            while audio_batch.shape[0] > batch_size:
+            while audio_batch.shape[0] >= batch_size:
                 next_audio = audio_batch[0:batch_size, ...]
                 next_events = event_batch[0:batch_size, ...]
                 next_sample_names = sample_names_batch[0:batch_size]
@@ -282,7 +290,7 @@ class AudioToMidiDatasetLoader:
         overlap = round(overlap * AudioToMidiDatasetLoader.SAMPLE_RATE)
 
         step = window_size - overlap
-        n_windows = math.ceil((audio_samples.shape[1] - overlap) / step)
+        n_windows = max(1, math.ceil((audio_samples.shape[1] - overlap) / step))
         windows = []
         for i in range(n_windows):
             window_samples = audio_samples[:, i * step:i * step + window_size]
