@@ -442,6 +442,11 @@ async fn resolve_audio_samples(sample_file: &str) -> String {
     panic!["Audio not found for sample: {}", sample_file];
 }
 
+/// Frame label value `t` frames after a note attack (do not drop below 0.6 while the note is playing).
+fn note_envelope(t: f32) -> f32 {
+    (-0.05 * t).exp().max(0.6)
+}
+
 fn convert_to_frame_events(events: &MidiEvents, model_output_size: i32, start_frame: i32, num_frames_with_backing_samples: i32) -> Vec<Vec<f32>> {
     let mut frames = vec![vec![0.0; NUM_EVENT_TYPES]; model_output_size as usize];
 
@@ -449,9 +454,7 @@ fn convert_to_frame_events(events: &MidiEvents, model_output_size: i32, start_fr
         if (*key as usize) >= NUM_EVENT_TYPES {
             continue;
         }
-        let decay_function = |t: f32| -> f32 {
-            (-0.05 * t).exp().max(0.6) // Do not drop below 0.6 while the note is actually playing
-        };
+        let decay_function = note_envelope;
 
         let frame_start = (*attack_frame as i32) - start_frame;
         let frame_end = frame_start + *frame_duration as i32;
@@ -729,6 +732,20 @@ fn random_erasing_transformation(events_and_audio: &mut EventsAndAudio, erase_pr
         for frame in frame_start..frame_end {
             for val in &mut events_and_audio.events[idx][frame] {
                 *val = 0.0;
+            }
+        }
+
+        // Notes still sounding when the audio resumes at `frame_end` re-enter abruptly, so label
+        // them as a re-attack there: the erased frame `frame_end - 1` is already the blank marker
+        // `convert_to_frame_events` uses before re-attacks, and the envelope restarts from 1.0.
+        let events = &mut events_and_audio.events[idx];
+        if frame_start < frame_end && frame_end < num_frames {
+            for key in 0..events[frame_end].len() {
+                let mut frame = frame_end;
+                while frame < num_frames && events[frame][key] > 0.0 {
+                    events[frame][key] = note_envelope((frame - frame_end) as f32);
+                    frame += 1;
+                }
             }
         }
     }
@@ -1542,7 +1559,16 @@ fn transform_for_training(
     settings: &DatasetTransfromSettings,
 ) {
     if let Some(seed) = settings.seed {
-        let mut rng = StdRng::seed_from_u64(seed);
+        // Derive the stream from the batch's sample names too, so a fixed seed stays reproducible
+        // without giving every batch the identical sequence of augmentation parameters.
+        let mut hasher = Sha256::new();
+        for name in &events_and_audio.sample_names {
+            hasher.update(name.as_bytes());
+            hasher.update([0u8]);
+        }
+        let digest = hasher.finalize();
+        let names_hash = u64::from_le_bytes(digest[..8].try_into().unwrap());
+        let mut rng = StdRng::seed_from_u64(seed ^ names_hash);
         transform_for_training_with_rng(events_and_audio, sample_rate, settings, &mut rng);
     } else {
         let mut rng = rand::thread_rng();
@@ -1843,6 +1869,43 @@ mod tests {
             }
             assert!(erased_frames >= 1 && erased_frames <= 4, "unexpected erased frame count: {}", erased_frames);
         }
+    }
+
+    #[test]
+    fn random_erasing_relabels_held_notes_as_reattack_after_window() {
+        let mut settings = zero_settings(Some(5));
+        settings.random_erasing_probability = 1.0;
+
+        let (num_samples, num_frames, key) = (4000, 100, 39);
+        let mut batch = make_sine_batch(1, num_samples, num_frames, 16000, 440.0);
+        let original: Vec<f32> = (0..num_frames).map(|f| note_envelope(f as f32)).collect();
+        for f in 0..num_frames {
+            batch.events[0][f][key] = original[f];
+        }
+
+        transform_for_training(&mut batch, 16000, &settings);
+
+        let labels: Vec<f32> = (0..num_frames).map(|f| batch.events[0][f][key]).collect();
+        let start = labels.iter().position(|&v| v == 0.0).expect("expected an erased window");
+        let end = start + labels[start..].iter().position(|&v| v > 0.0).expect("window must end before the clip");
+        assert_eq!(&labels[..start], &original[..start], "frames before the window are untouched");
+        for f in end..num_frames {
+            assert_eq!(labels[f], note_envelope((f - end) as f32), "frame {} must restart the attack envelope", f);
+        }
+    }
+
+    #[test]
+    fn seeded_augmentation_differs_across_batches_but_is_reproducible() {
+        let mut settings = zero_settings(Some(11));
+        settings.gain_probability = 1.0;
+        let run = |names: [&str; 2]| {
+            let mut batch = make_sine_batch(2, 400, 10, 16000, 440.0);
+            batch.sample_names = names.iter().map(|n| n.to_string()).collect();
+            transform_for_training(&mut batch, 16000, &settings);
+            batch.samples
+        };
+        assert_eq!(run(["a+0", "a+1"]), run(["a+0", "a+1"]));
+        assert_ne!(run(["a+0", "a+1"]), run(["b+0", "b+1"]));
     }
 
     #[test]
