@@ -75,16 +75,16 @@ maestro-v3.0.0/
 
 Audio files may be kept as `.wav` or transcoded losslessly to `.flac` (the loader checks `.flac` automatically if `.wav` is absent).
 
-- **Co-train on MAESTRO + SwiftMidiBouncer:** pass `--maestro-dir` (or set `MAESTRO_DATASET_DIR`) and `--maestro-ratio` (fraction of each batch drawn from MAESTRO, default `0.5`):
+- **Co-train on MAESTRO + SwiftMidiBouncer:** pass `--maestro-dir` (or set `MAESTRO_DATASET_DIR`) and `--maestro-ratio` (long-run per-sample fraction of training windows drawn from MAESTRO, default `0.5`):
   ```bash
   python train.py --dataset-dir /path/to/bouncer_dataset --maestro-dir /path/to/maestro-v3.0.0 --maestro-ratio 0.5
   ```
-  Use `--maestro-ratio 1.0` to train purely on MAESTRO.
+  Use `--maestro-ratio 1.0` to train purely on MAESTRO. MAESTRO performances are indexed and shuffled at the individual window level (decoding only the needed segment + resampler margin per window) and routed through the same `TransformSettings` augmentation pipeline as SwiftMidiBouncer (`--no-maestro-augment` disables MAESTRO augmentation; stereo-specific pan/channel-switch augmentations are skipped for mono-duplicated audio unless `--allow-stereo-augment-on-mono` is passed).
 - **Evaluate on the MAESTRO test split (with `mir_eval`):**
   ```bash
   python evaluate.py /path/to/maestro-v3.0.0 --split test --checkpoint /path/to/audio_to_midi_checkpoints
   ```
-  Pass `--apply-sustain` to extend reference note offsets using MAESTRO sustain pedal (CC64) events, and `--json-out results.json` to save per-piece and aggregate metrics.
+  By default, MAESTRO evaluation extends reference note offsets using the sustain pedal (`CC64 >= 64`, `--apply-sustain`), matching standard published MAESTRO numbers (Onsets & Frames / Kong et al.). Pass `--no-apply-sustain` to evaluate against raw MIDI note-off offsets, and `--json-out results.json` to save per-piece and aggregate metrics (both stdout and JSON output record which reference offset mode was used).
 
 ## Exporting
 

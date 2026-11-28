@@ -868,7 +868,18 @@ def main():
         "--maestro-ratio",
         type=float,
         default=0.5,
-        help="Fraction of each training batch drawn from MAESTRO when --maestro-dir is set (default: 0.5).",
+        help="Long-run fraction of training windows drawn from MAESTRO when --maestro-dir is set (default: 0.5).",
+    )
+    parser.add_argument(
+        "--maestro-augment",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Apply the training augmentation pipeline to MAESTRO windows (default: enabled; pass --no-maestro-augment to disable).",
+    )
+    parser.add_argument(
+        "--allow-stereo-augment-on-mono",
+        action="store_true",
+        help="Allow pan and channel-switch augmentations on mono-duplicated MAESTRO audio (default: disabled).",
     )
     parser.add_argument(
         "--validation-dir",
@@ -1065,6 +1076,8 @@ def main():
             duration=audio_duration,
             output_divisions=num_model_output_frames,
             transform_settings=transform_settings,
+            augment_maestro=args.maestro_augment,
+            allow_stereo_augment_on_mono=args.allow_stereo_augment_on_mono,
         )
     else:
         dataset_loader = create_dataset_loader(

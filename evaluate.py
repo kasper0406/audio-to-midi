@@ -343,7 +343,7 @@ def evaluate_maestro_split(
     split: str = "test",
     overlap: float = 0.5,
     include_velocity: bool = False,
-    apply_sustain: bool = False,
+    apply_sustain: bool = True,
     max_samples: Optional[int] = None,
     onset_tolerance: float = DEFAULT_ONSET_TOLERANCE,
     offset_ratio: float = DEFAULT_OFFSET_RATIO,
@@ -352,7 +352,12 @@ def evaluate_maestro_split(
     predict_fn: Optional[Callable] = None,
     extract_events_fn: Optional[Callable] = None,
 ) -> Tuple[TranscriptionMetrics, Dict[str, TranscriptionMetrics]]:
-    """Evaluate a checkpoint over a MAESTRO v3.0.0 split (default: ``test``)."""
+    """Evaluate a checkpoint over a MAESTRO v3.0.0 split (default: ``test``).
+
+    By default ``apply_sustain=True``, extending reference note offsets while the sustain pedal
+    (CC64 >= 64) is held, matching standard published MAESTRO evaluation (Onsets & Frames /
+    Kong et al.). Pass ``apply_sustain=False`` to evaluate against raw MIDI note-off offsets.
+    """
     entries = load_maestro_metadata(maestro_dir, split=split, metadata_file=metadata_file)
     if max_samples is not None:
         entries = entries[:max_samples]
@@ -404,8 +409,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--apply-sustain",
-        action="store_true",
-        help="Extend reference note offsets using MAESTRO sustain pedal (CC64 >= 64).",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Extend MAESTRO reference note offsets using the sustain pedal (CC64 >= 64), "
+            "matching standard Onsets & Frames / Kong et al. evaluation "
+            "(default: enabled; pass --no-apply-sustain for raw MIDI note-off offsets)."
+        ),
     )
     parser.add_argument(
         "--checkpoint",
@@ -503,7 +513,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         for name, metrics in per_sample.items():
             print(metrics.format_summary(prefix=f"[{name}]"))
 
-    label = f"{args.dataset_dir} (MAESTRO split={args.split})" if use_maestro else str(args.dataset_dir)
+    if use_maestro:
+        offset_mode_desc = (
+            "sustain-extended (CC64 >= 64)" if args.apply_sustain else "raw note-off (sustain off)"
+        )
+        label = f"{args.dataset_dir} (MAESTRO split={args.split}, reference_offsets={offset_mode_desc})"
+    else:
+        label = str(args.dataset_dir)
     print(f"Evaluated {len(per_sample)} sample(s) from {label}")
     print(summary.format_summary(prefix="Summary:"))
 
@@ -512,6 +528,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             "dataset_dir": str(args.dataset_dir),
             "dataset_format": "maestro" if use_maestro else "bouncer",
             "split": args.split if use_maestro else None,
+            "apply_sustain": bool(args.apply_sustain) if use_maestro else None,
+            "reference_offset_mode": (
+                ("sustain_extended" if args.apply_sustain else "raw_note_off")
+                if use_maestro
+                else "raw_csv"
+            ),
             "num_samples": len(per_sample),
             "summary": summary.to_dict(),
             "per_sample": {name: m.to_dict() for name, m in per_sample.items()},

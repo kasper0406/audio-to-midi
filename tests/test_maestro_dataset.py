@@ -18,13 +18,18 @@ import soundfile as sf
 import audio_to_midi_dataset
 import evaluate as evaluate_module
 from audio_to_midi_dataset import AudioToMidiDatasetLoader, MIDI_EVENT_VOCCAB_SIZE
+from grain_loader import TransformSettings
 from maestro_dataset import (
     MaestroSource,
+    apply_maestro_augmentations,
     create_maestro_dataset_loader,
     create_mixed_dataset_loader,
     is_maestro_dir,
+    load_maestro_audio,
+    load_maestro_audio_window,
     load_maestro_entry_windows,
     load_maestro_metadata,
+    load_maestro_window,
     mix_batch_iterators,
     parse_midi_file,
 )
@@ -343,7 +348,7 @@ def test_maestro_grain_loader_and_cotraining_mixer(tmp_path, monkeypatch):
     assert bouncer_count == 2
 
 
-def test_evaluate_maestro_test_split_smoke(tmp_path, monkeypatch):
+def test_evaluate_maestro_test_split_smoke(tmp_path, monkeypatch, capsys):
     maestro_dir = _create_synthetic_maestro_fixture(tmp_path / "maestro-v3.0.0")
     dpf = 0.02  # 50 fps
 
@@ -364,8 +369,22 @@ def test_evaluate_maestro_test_split_smoke(tmp_path, monkeypatch):
             (25, 64 - 21, 25, 7),
         ]
 
+    # Default for MAESTRO evaluation: sustain extension is ON (Onsets & Frames / Kong et al. convention)
+    # E4 & second C4 extend to 2.5s -> onset F1 stays 1.0, onset+offset drops to 1/3
+    summary_default, per_sample = evaluate_module.evaluate_maestro_split(
+        model=None,
+        state=None,
+        maestro_dir=maestro_dir,
+        split="test",
+        predict_fn=fake_predict_and_stitch,
+        extract_events_fn=fake_extract_events,
+    )
+    assert list(per_sample.keys()) == ["2018/test_piece"]
+    assert summary_default.note_onset_f1 == pytest.approx(1.0)
+    assert summary_default.note_onset_offset_f1 == pytest.approx(1.0 / 3.0)
+
     # Without sustain extension: exact 1.0 onset & onset+offset F1
-    summary, per_sample = evaluate_module.evaluate_maestro_split(
+    summary_raw, _ = evaluate_module.evaluate_maestro_split(
         model=None,
         state=None,
         maestro_dir=maestro_dir,
@@ -374,36 +393,443 @@ def test_evaluate_maestro_test_split_smoke(tmp_path, monkeypatch):
         predict_fn=fake_predict_and_stitch,
         extract_events_fn=fake_extract_events,
     )
-    assert list(per_sample.keys()) == ["2018/test_piece"]
-    assert summary.note_onset_f1 == pytest.approx(1.0)
-    assert summary.note_onset_offset_f1 == pytest.approx(1.0)
-    assert summary.frame_f1 == pytest.approx(1.0)
+    assert summary_raw.note_onset_f1 == pytest.approx(1.0)
+    assert summary_raw.note_onset_offset_f1 == pytest.approx(1.0)
+    assert summary_raw.frame_f1 == pytest.approx(1.0)
 
-    # With sustain extension: E4 & second C4 extend to 2.5s -> onset F1 stays 1.0, onset+offset drops to 1/3
-    summary_sus, _ = evaluate_module.evaluate_maestro_split(
-        model=None,
-        state=None,
-        maestro_dir=maestro_dir,
-        split="test",
-        apply_sustain=True,
-        predict_fn=fake_predict_and_stitch,
-        extract_events_fn=fake_extract_events,
-    )
-    assert summary_sus.note_onset_f1 == pytest.approx(1.0)
-    assert summary_sus.note_onset_offset_f1 == pytest.approx(1.0 / 3.0)
-
-    # Exercise evaluate.py CLI auto-detection on MAESTRO test split
+    # Exercise evaluate.py CLI auto-detection on MAESTRO test split (default sustain ON)
     json_out = tmp_path / "maestro_eval.json"
     monkeypatch.setattr(evaluate_module, "load_newest_checkpoint", lambda p: (None, None))
     monkeypatch.setattr(evaluate_module, "predict_and_stitch", fake_predict_and_stitch)
     monkeypatch.setattr(evaluate_module.modelutil, "extract_events", fake_extract_events, raising=False)
 
     evaluate_module.main([str(maestro_dir), "--split", "test", "--checkpoint", str(tmp_path), "--json-out", str(json_out)])
+    stdout_default = capsys.readouterr().out
+    assert "sustain-extended (CC64 >= 64)" in stdout_default
     report = json.loads(json_out.read_text(encoding="utf-8"))
     assert report["dataset_format"] == "maestro"
     assert report["split"] == "test"
+    assert report["apply_sustain"] is True
+    assert report["reference_offset_mode"] == "sustain_extended"
     assert report["num_samples"] == 1
     assert report["summary"]["note_onset_f1"] == pytest.approx(1.0)
+    assert report["summary"]["note_onset_offset_f1"] == pytest.approx(1.0 / 3.0)
+
+    # Exercise --no-apply-sustain CLI mode and verify stdout + JSON state raw note-off mode
+    json_out_raw = tmp_path / "maestro_eval_raw.json"
+    evaluate_module.main([
+        str(maestro_dir),
+        "--split",
+        "test",
+        "--no-apply-sustain",
+        "--checkpoint",
+        str(tmp_path),
+        "--json-out",
+        str(json_out_raw),
+    ])
+    stdout_raw = capsys.readouterr().out
+    assert "raw note-off (sustain off)" in stdout_raw
+    report_raw = json.loads(json_out_raw.read_text(encoding="utf-8"))
+    assert report_raw["apply_sustain"] is False
+    assert report_raw["reference_offset_mode"] == "raw_note_off"
+    assert report_raw["summary"]["note_onset_offset_f1"] == pytest.approx(1.0)
+
+
+def _write_modulated_audio(
+    path: Path,
+    duration_sec: float,
+    sample_rate: int,
+    channels: int = 2,
+    base_freq: float = 220.0,
+) -> None:
+    """Write non-stationary audio whose amplitude and frequency vary across windows."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    n = int(round(duration_sec * sample_rate))
+    t = np.arange(n, dtype=np.float64) / float(sample_rate)
+    env = 0.15 + 0.25 * (0.5 + 0.5 * np.sin(2.0 * np.pi * 0.35 * t))
+    left = (env * np.sin(2.0 * np.pi * (base_freq + 30.0 * t) * t)).astype(np.float32)
+    if channels == 1:
+        sf.write(str(path), left, sample_rate)
+    else:
+        right = (env * 0.75 * np.cos(2.0 * np.pi * (base_freq * 1.25 + 20.0 * t) * t)).astype(np.float32)
+        sf.write(str(path), np.stack([left, right], axis=1), sample_rate)
+
+
+def _write_single_pitch_midi(path: Path, pitch: int, duration_sec: float, step_sec: float = 0.5) -> None:
+    """Write a MIDI file with repeated notes of a single distinct pitch covering ``duration_sec``."""
+    mid = MidiFile(type=1, ticks_per_beat=480)
+    track = MidiTrack()
+    track.append(MetaMessage("set_tempo", tempo=500_000, time=0))  # 120 BPM -> 960 ticks/sec
+    num_notes = int(duration_sec / step_sec)
+    ticks_on = int(round(step_sec * 0.8 * 960))
+    ticks_gap = int(round(step_sec * 0.2 * 960))
+    for i in range(num_notes):
+        track.append(Message("note_on", note=pitch, velocity=90, time=0 if i == 0 else ticks_gap))
+        track.append(Message("note_off", note=pitch, velocity=0, time=ticks_on))
+    mid.tracks.append(track)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mid.save(str(path))
+
+
+def test_maestro_window_item_matches_full_piece_decode(tmp_path, monkeypatch):
+    """Per-window seek+resample items must equal the exact corresponding slices of full-piece decode."""
+    root = tmp_path / "maestro-window-exact"
+    root.mkdir(parents=True, exist_ok=True)
+    rows = [
+        {
+            "canonical_composer": "C1",
+            "canonical_title": "Stereo 44.1k Partial Tail Kept",
+            "split": "train",
+            "year": "2018",
+            "midi_filename": "2018/p1.midi",
+            "audio_filename": "2018/p1.wav",
+            "duration": "5.4",  # 2.0s windows -> 2 full + 1.4s (>1.0s) kept = 3 windows
+        },
+        {
+            "canonical_composer": "C2",
+            "canonical_title": "Mono 48k FLAC Short Tail Dropped",
+            "split": "train",
+            "year": "2018",
+            "midi_filename": "2018/p2.midi",
+            "audio_filename": "2018/p2.wav",  # stored as .flac
+            "duration": "4.6",  # 2.0s windows -> 2 full + 0.6s (<=1.0s) skipped = 2 windows
+        },
+        {
+            "canonical_composer": "C3",
+            "canonical_title": "Stereo 16k Native SR",
+            "split": "train",
+            "year": "2018",
+            "midi_filename": "2018/p3.midi",
+            "audio_filename": "2018/p3.wav",
+            "duration": "4.0",  # 2.0s windows -> 2 windows
+        },
+    ]
+    with open(root / "maestro-v3.0.0.csv", "w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+
+    _write_modulated_audio(root / "2018/p1.wav", duration_sec=5.4, sample_rate=44100, channels=2, base_freq=220.0)
+    _write_single_pitch_midi(root / "2018/p1.midi", pitch=60, duration_sec=5.4)
+
+    _write_modulated_audio(root / "2018/p2.flac", duration_sec=4.6, sample_rate=48000, channels=1, base_freq=330.0)
+    _write_single_pitch_midi(root / "2018/p2.midi", pitch=64, duration_sec=4.6)
+
+    _write_modulated_audio(root / "2018/p3.wav", duration_sec=4.0, sample_rate=16000, channels=2, base_freq=440.0)
+    _write_single_pitch_midi(root / "2018/p3.midi", pitch=67, duration_sec=4.0)
+
+    sample_rate = 16000
+    duration = 2.0
+    output_divisions = 100
+
+    source = MaestroSource(
+        maestro_dir=root,
+        output_divisions=output_divisions,
+        sample_rate=sample_rate,
+        audio_duration=duration,
+        split="train",
+        include_pedal=True,
+    )
+    # 3 + 2 + 2 = 7 individual windows indexed across the 3 pieces
+    assert len(source) == 7
+
+    # Precompute full-piece decodes for reference
+    full_by_entry = {}
+    raw_full_audio_by_entry = {}
+    for entry_idx, entry in enumerate(source.entries):
+        full_by_entry[entry_idx] = load_maestro_entry_windows(
+            entry,
+            output_divisions=output_divisions,
+            sample_rate=sample_rate,
+            audio_duration=duration,
+            include_pedal=True,
+        )
+        raw_full_audio_by_entry[entry_idx] = load_maestro_audio(
+            entry.audio_path, sample_rate, normalize=False
+        )
+
+    # Track SoundFile.read frame counts to prove we never decode an entire multi-window piece
+    read_frame_counts = []
+    orig_read = sf.SoundFile.read
+
+    def spy_read(self, frames=-1, *args, **kwargs):
+        read_frame_counts.append((self.frames, frames))
+        return orig_read(self, frames, *args, **kwargs)
+
+    monkeypatch.setattr(sf.SoundFile, "read", spy_read)
+
+    for idx in range(len(source)):
+        spec = source.window_spec(idx)
+        entry = source.entries[spec.entry_idx]
+
+        # 1) Unnormalized seek+resample must match raw full-piece decode slice in float32
+        raw_win = load_maestro_audio_window(
+            entry.audio_path,
+            sample_rate,
+            spec.start_sample,
+            spec.samples_to_copy,
+            file_sr=spec.file_sr,
+            file_frames=spec.file_frames,
+            normalize=False,
+        )
+        raw_ref = raw_full_audio_by_entry[spec.entry_idx][
+            :, spec.start_sample : spec.start_sample + spec.samples_to_copy
+        ]
+        np.testing.assert_allclose(raw_win, raw_ref, rtol=1e-5, atol=1e-5)
+
+        # 2) load_maestro_window (float32) must match full-piece load_maestro_entry_windows slice
+        ev_f32, au_f32, ped_f32 = load_maestro_window(
+            entry,
+            split_idx=spec.split_idx,
+            output_divisions=output_divisions,
+            sample_rate=sample_rate,
+            audio_duration=duration,
+            window_spec=spec,
+            include_pedal=True,
+        )
+        full_ev, full_au, full_ped = full_by_entry[spec.entry_idx]
+        np.testing.assert_array_equal(ev_f32, full_ev[spec.split_idx])
+        np.testing.assert_allclose(au_f32, full_au[spec.split_idx], rtol=1e-5, atol=1e-5)
+        np.testing.assert_array_equal(ped_f32, full_ped[spec.split_idx])
+
+        # 3) MaestroSource[idx] returns a single window in float16 matching the same slice
+        ev_item, au_item, ped_item = source[idx]
+        assert ev_item.shape == (output_divisions, MIDI_EVENT_VOCCAB_SIZE)
+        assert au_item.shape == (2, int(round(sample_rate * duration)))
+        assert ped_item.shape == (output_divisions,)
+        np.testing.assert_array_equal(ev_item, full_ev[spec.split_idx].astype(np.float16))
+        np.testing.assert_allclose(au_item, full_au[spec.split_idx].astype(np.float16), rtol=1e-3, atol=1e-3)
+        np.testing.assert_array_equal(ped_item, full_ped[spec.split_idx].astype(np.float16))
+
+    # Every read requested strictly fewer frames than the full piece
+    assert len(read_frame_counts) > 0
+    assert all(0 < requested < total for total, requested in read_frame_counts)
+
+
+def test_maestro_batches_mix_multiple_pieces(tmp_path):
+    """Window-level shuffling must produce batches containing windows from multiple pieces."""
+    root = tmp_path / "maestro-multipiece"
+    root.mkdir(parents=True, exist_ok=True)
+    pitches = [60, 64, 67, 72]
+    rows = []
+    for i, pitch in enumerate(pitches):
+        rows.append(
+            {
+                "canonical_composer": f"Composer {i}",
+                "canonical_title": f"Piece {i}",
+                "split": "train",
+                "year": "2018",
+                "midi_filename": f"2018/piece_{i}.midi",
+                "audio_filename": f"2018/piece_{i}.wav",
+                "duration": "8.0",  # 4 windows of 2.0s each -> 16 windows total
+            }
+        )
+        _write_modulated_audio(
+            root / f"2018/piece_{i}.wav",
+            duration_sec=8.0,
+            sample_rate=8000,
+            channels=2,
+            base_freq=200.0 + 50.0 * i,
+        )
+        _write_single_pitch_midi(root / f"2018/piece_{i}.midi", pitch=pitch, duration_sec=8.0)
+
+    with open(root / "maestro-v3.0.0.csv", "w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+
+    loader = create_maestro_dataset_loader(
+        maestro_dir=root,
+        batch_size=4,
+        num_workers=0,
+        num_epochs=1,
+        split="train",
+        sample_rate=8000,
+        duration=2.0,
+        output_divisions=50,
+        seed=123,
+    )
+    batches = list(loader)
+    assert len(batches) == 4  # 16 windows / batch_size 4
+
+    pitch_keys = [p - 21 for p in pitches]
+    multi_piece_batches = 0
+    total_seen_per_piece = {k: 0 for k in pitch_keys}
+
+    for events_batch, _audio_batch in batches:
+        batch_pieces = set()
+        for row_idx in range(events_batch.shape[0]):
+            active_keys = [k for k in pitch_keys if np.any(events_batch[row_idx, :, k] > 0.5)]
+            assert len(active_keys) == 1
+            batch_pieces.add(active_keys[0])
+            total_seen_per_piece[active_keys[0]] += 1
+        if len(batch_pieces) > 1:
+            multi_piece_batches += 1
+
+    # Every piece contributed all 4 of its windows, and batches mix windows across pieces
+    assert all(count == 4 for count in total_seen_per_piece.values())
+    assert multi_piece_batches >= 3
+
+
+def test_mix_batch_iterators_empirical_ratio_without_clamping():
+    """Per-sample mixing must hit small ratios like 0.05 at batch_size=8 without clamping to 1/8."""
+    def _infinite_tagged(tag: float):
+        ev = np.full((4, 4, MIDI_EVENT_VOCCAB_SIZE), tag, dtype=np.float16)
+        au = np.full((4, 2, 16), tag, dtype=np.float16)
+        while True:
+            yield ev, au
+
+    for batch_size, ratio, n_batches in [
+        (8, 0.0, 50),
+        (8, 0.05, 250),  # old clamp turned this into 1/8 = 0.125
+        (8, 0.12, 250),
+        (8, 0.25, 100),
+        (8, 0.5, 100),
+        (8, 0.95, 250),
+        (8, 1.0, 50),
+        (1, 0.05, 400),
+    ]:
+        stream = mix_batch_iterators(
+            _infinite_tagged(0.0),
+            _infinite_tagged(1.0),
+            batch_size=batch_size,
+            maestro_ratio=ratio,
+            seed=17,
+        )
+        maestro_count = 0
+        total_count = 0
+        for _ in range(n_batches):
+            ev, au = next(stream)
+            assert ev.shape == (batch_size, 4, MIDI_EVENT_VOCCAB_SIZE)
+            assert au.shape == (batch_size, 2, 16)
+            maestro_count += int(np.sum(ev[:, 0, 0] == 1.0))
+            total_count += batch_size
+
+        empirical = maestro_count / float(total_count)
+        assert empirical == pytest.approx(ratio, abs=0.01)
+
+
+def test_maestro_augmentation_and_mono_stereo_gating(tmp_path):
+    """MAESTRO windows route through TransformSettings while gating pan/channel-switch on mono audio."""
+    # 1) Mono-duplicated audio: pan & channel_switch skipped by default, applied when flag is True
+    mono_audio = np.ones((16, 2, 64), dtype=np.float32) * 0.75
+    events = np.zeros((16, 10, MIDI_EVENT_VOCCAB_SIZE), dtype=np.float32)
+    events[:, 2:5, 39] = 1.0
+
+    stereo_only_cfg = TransformSettings(
+        pan_probability=1.0,
+        channel_switch_probability=1.0,
+        cut_probability=0.0,
+        rotate_probability=0.0,
+        random_erasing_probability=0.0,
+        mixup_probability=0.0,
+        gain_probability=0.0,
+        noise_probability=0.0,
+        label_smoothing_alpha=0.02,
+    )
+
+    # Default allow_stereo_augment_on_mono=False -> mono audio untouched by pan/channel-switch,
+    # while non-stereo transforms (label smoothing) still apply
+    ev_blocked, au_blocked = apply_maestro_augmentations(
+        events,
+        mono_audio,
+        stereo_only_cfg,
+        is_mono=[True] * 16,
+        allow_stereo_augment_on_mono=False,
+    )
+    np.testing.assert_allclose(au_blocked, mono_audio, atol=1e-6)
+    assert float(np.min(ev_blocked)) == pytest.approx(0.02, abs=1e-5)
+    assert float(np.max(ev_blocked)) == pytest.approx(0.98, abs=1e-5)
+
+    # Explicit opt-in allow_stereo_augment_on_mono=True -> pan modifies L/R balance on mono audio
+    _ev_allowed, au_allowed = apply_maestro_augmentations(
+        events,
+        mono_audio,
+        stereo_only_cfg,
+        is_mono=[True] * 16,
+        allow_stereo_augment_on_mono=True,
+    )
+    assert np.any(np.abs(au_allowed[:, 0, :] - au_allowed[:, 1, :]) > 1e-3)
+
+    # Stereo audio with allow_stereo_augment_on_mono=False -> pan/channel-switch DO run
+    stereo_audio = np.stack(
+        [np.full((16, 64), 0.9, dtype=np.float32), np.full((16, 64), 0.4, dtype=np.float32)],
+        axis=1,
+    )
+    _ev_st, au_st = apply_maestro_augmentations(
+        events,
+        stereo_audio,
+        stereo_only_cfg,
+        is_mono=[False] * 16,
+        allow_stereo_augment_on_mono=False,
+    )
+    assert not np.allclose(au_st, stereo_audio, atol=1e-4)
+
+    # Also verify pure-NumPy fallback path (activated when rng is provided) behaves identically
+    ev_np_blocked, au_np_blocked = apply_maestro_augmentations(
+        events,
+        mono_audio,
+        stereo_only_cfg,
+        is_mono=[True] * 16,
+        allow_stereo_augment_on_mono=False,
+        rng=np.random.default_rng(0),
+    )
+    np.testing.assert_allclose(au_np_blocked, mono_audio, atol=1e-6)
+    assert float(np.min(ev_np_blocked)) == pytest.approx(0.02, abs=1e-5)
+
+    # 2) End-to-end through create_maestro_dataset_loader on mono FLAC vs stereo WAV fixture
+    maestro_dir = _create_synthetic_maestro_fixture(tmp_path / "maestro-aug")
+    aug_cfg = TransformSettings(
+        pan_probability=1.0,
+        channel_switch_probability=1.0,
+        cut_probability=0.0,
+        rotate_probability=0.0,
+        random_erasing_probability=0.0,
+        mixup_probability=0.0,
+        gain_probability=1.0,
+        noise_probability=0.0,
+        label_smoothing_alpha=0.01,
+    )
+    loader_aug = create_maestro_dataset_loader(
+        maestro_dir=maestro_dir,
+        batch_size=4,
+        num_workers=0,
+        num_epochs=1,
+        split="train",
+        sample_rate=8000,
+        duration=2.0,
+        output_divisions=50,
+        transform_settings=aug_cfg,
+        allow_stereo_augment_on_mono=False,
+        seed=5,
+    )
+    ev_aug, au_aug = next(loader_aug)
+    assert float(np.min(ev_aug)) == pytest.approx(0.01, abs=1e-3)
+    assert float(np.max(ev_aug)) <= 0.99 + 1e-3
+
+    # Verify the mono FLAC window kept L == R (gain scales both channels equally, pan/switch skipped)
+    mono_window_matches = [
+        i for i in range(au_aug.shape[0]) if np.allclose(au_aug[i, 0], au_aug[i, 1], atol=1e-3)
+    ]
+    assert len(mono_window_matches) >= 1
+
+    # Verify create_mixed_dataset_loader respects augment_maestro=False vs True
+    loader_no_aug = create_mixed_dataset_loader(
+        bouncer_dir=None,
+        maestro_dir=maestro_dir,
+        batch_size=4,
+        num_workers=0,
+        num_epochs=1,
+        maestro_ratio=1.0,
+        sample_rate=8000,
+        duration=2.0,
+        output_divisions=50,
+        transform_settings=aug_cfg,
+        augment_maestro=False,
+        seed=5,
+    )
+    ev_no_aug, _au_no_aug = next(loader_no_aug)
+    assert float(np.min(ev_no_aug)) == 0.0
 
 
 def test_maestro_cpu_training_smoke(tmp_path):
