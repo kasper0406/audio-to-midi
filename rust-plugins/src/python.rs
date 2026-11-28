@@ -149,71 +149,126 @@ async fn get_aac_sample_rate(input_file: &str) -> Result<f64, AudioLoadingError>
     Ok(sample_rate as f64)
 }
 
-async fn read_samples_from_file(raw_file: &str, sample_rate: u32, maybe_max_duration: Option<f32>) -> Result<Vec<f32>, AudioLoadingError> {
-    let mut file = File::open(raw_file).await.map_err(|err| AudioLoadingError::IoError(err, String::from(raw_file)))?;
-    let mut bytes = vec![];
-    file.read_to_end(&mut bytes).await.map_err(|err| AudioLoadingError::IoError(err, String::from(raw_file)))?;
+fn deinterleave_stereo_f32le(bytes: &[u8], sample_rate: u32, maybe_max_duration: Option<f32>) -> (Vec<f32>, Vec<f32>) {
+    let pair_count = bytes.len() / 8;
+    let mut left_samples = Vec::with_capacity(pair_count);
+    let mut right_samples = Vec::with_capacity(pair_count);
 
-    let mut samples: Vec<_> = bytes.chunks_exact(4)
-        .map(|chunk| {
-            let buf: [u8; 4] = chunk.try_into().unwrap();
-            f32::from_le_bytes(buf)
-        })
-        .collect();
+    for chunk in bytes.chunks_exact(8) {
+        let left = f32::from_le_bytes(chunk[0..4].try_into().unwrap());
+        let right = f32::from_le_bytes(chunk[4..8].try_into().unwrap());
+        left_samples.push(left);
+        right_samples.push(right);
+    }
 
     if let Some(max_duration) = maybe_max_duration {
         // Ensure the number of samples is exactly max_duration * sample_rate!
         let desired_sample_count = ((sample_rate as f32) * max_duration) as usize;
-        samples.resize(desired_sample_count, 0.0);
+        left_samples.resize(desired_sample_count, 0.0);
+        right_samples.resize(desired_sample_count, 0.0);
     }
 
-    Ok(samples)
+    (left_samples, right_samples)
 }
 
-async fn generate_raw_audio_using_ffmpeg(input_file: &str, left_output_file: &str, right_output_file: &str, sample_rate: u32, maybe_max_duration: Option<f32>) -> Result<(Vec<f16>, Vec<f16>), AudioLoadingError> {
-    // TODO: Consider sending back all audio channels
-    let mut command = Command::new("ffmpeg");
+async fn read_interleaved_stereo_file(raw_file: &str, sample_rate: u32, maybe_max_duration: Option<f32>) -> Result<(Vec<f32>, Vec<f32>), AudioLoadingError> {
+    let mut file = File::open(raw_file).await.map_err(|err| AudioLoadingError::IoError(err, String::from(raw_file)))?;
+    let mut bytes = vec![];
+    file.read_to_end(&mut bytes).await.map_err(|err| AudioLoadingError::IoError(err, String::from(raw_file)))?;
+
+    Ok(deinterleave_stereo_f32le(&bytes, sample_rate, maybe_max_duration))
+}
+
+fn build_ffmpeg_args(
+    input_file: &str,
+    output_file: &str,
+    sample_rate: u32,
+    maybe_max_duration: Option<f32>,
+    aac_delay_secs: Option<f64>,
+) -> Vec<String> {
+    let mut args = vec![String::from("-y")];
     if let Some(max_duration) = maybe_max_duration {
-        command.arg("-t").arg(format!["{}", max_duration]);
+        args.push(String::from("-t"));
+        args.push(format!("{}", max_duration));
     }
-
-    let mut ffmpeg_audio_filter = String::from("[0:a]channelsplit=channel_layout=stereo[left][right]");
-    if is_aac_file(input_file) {
-        debug!["Processing aac file {}", input_file];
+    if aac_delay_secs.is_some() {
         // Unfortunately aac conversion using ffmpeg adds a delay to the beginning of the audio
-        // I have found no easy way of removing this, so this is a hack to do it...
-        command.arg("-c:a").arg("aac");
-
-        let sample_rate = get_aac_sample_rate(input_file).await?;
-        let delay = (2 * 1024) as f64 / sample_rate; // 2 AAC frames of 1024 samples over the sample rate
-        debug!["Detecting AAC file, correcting with delay {}", delay];
-        ffmpeg_audio_filter.push_str(&format!("; [left]atrim=start={}[left]; [right]atrim=start={}[right]", delay, delay));
-        debug!["Filter after: {}", ffmpeg_audio_filter];
+        args.push(String::from("-c:a"));
+        args.push(String::from("aac"));
     }
 
-    command.arg("-i")
-        .arg(input_file)
-        .arg("-filter_complex")
-        .arg(ffmpeg_audio_filter)
+    args.push(String::from("-i"));
+    args.push(String::from(input_file));
 
-         // Left channel mapping
-        .arg("-map")
-        .arg("[left]")
-        .arg("-ar")
-        .arg(format!["{}", sample_rate])
-        .arg("-f")
-        .arg("f32le")
-        .arg(left_output_file)
+    if let Some(delay) = aac_delay_secs {
+        args.push(String::from("-af"));
+        args.push(format!("atrim=start={}", delay));
+    }
 
-        // Right channel mapping
-        .arg("-map")
-        .arg("[right]")
-        .arg("-ar")
-        .arg(format!["{}", sample_rate])
-        .arg("-f")
-        .arg("f32le")
-        .arg(right_output_file)
+    // Force 2-channel stereo output so mono inputs are duplicated to both channels
+    // and multi-channel inputs are downmixed without channelsplit layout failures.
+    args.push(String::from("-ac"));
+    args.push(String::from("2"));
+    args.push(String::from("-ar"));
+    args.push(format!("{}", sample_rate));
+    args.push(String::from("-f"));
+    args.push(String::from("f32le"));
+    args.push(String::from(output_file));
+    args
+}
 
+fn normalize_stereo_samples(left_samples: &[f32], right_samples: &[f32]) -> (Vec<f16>, Vec<f16>) {
+    let max_value_left = left_samples.iter().map(|sample| sample.abs()).reduce(f32::max).unwrap_or(0.0);
+    let max_value_right = right_samples.iter().map(|sample| sample.abs()).reduce(f32::max).unwrap_or(0.0);
+    let total_max = max_value_left.max(max_value_right);
+    if total_max <= 0.05 || !total_max.is_finite() || left_samples.is_empty() || right_samples.is_empty() {
+        // If the audio is very quiet or empty, avoid normalizing due to division by 0 concerns
+        let left_samples: Vec<f16> = left_samples.iter()
+            .map(|sample| f16::from_f32(*sample))
+            .collect();
+        let right_samples: Vec<f16> = right_samples.iter()
+            .map(|sample| f16::from_f32(*sample))
+            .collect();
+
+        (left_samples, right_samples)
+    } else {
+        let len = left_samples.len().min(right_samples.len());
+        let total_elements = (len * 2) as f64;
+        let variance = left_samples.iter().zip(right_samples.iter())
+            .fold(0f64, |acc, (left, right)| acc + ((*left as f64).powi(2) + (*right as f64).powi(2)) / total_elements);
+        if variance <= 0.0 || !variance.is_finite() {
+            return (
+                left_samples.iter().map(|sample| f16::from_f32(*sample)).collect(),
+                right_samples.iter().map(|sample| f16::from_f32(*sample)).collect(),
+            );
+        }
+        let adjustment = (1.0 / variance).sqrt();
+
+        let normalized_left: Vec<f16> = left_samples.iter()
+            .map(|sample| f16::from_f64((*sample as f64) * adjustment))
+            .collect();
+        let normalized_right: Vec<f16> = right_samples.iter()
+            .map(|sample| f16::from_f64((*sample as f64) * adjustment))
+            .collect();
+
+        (normalized_left, normalized_right)
+    }
+}
+
+async fn generate_raw_audio_using_ffmpeg(input_file: &str, output_file: &str, sample_rate: u32, maybe_max_duration: Option<f32>) -> Result<(Vec<f16>, Vec<f16>), AudioLoadingError> {
+    let aac_delay_secs = if is_aac_file(input_file) {
+        debug!["Processing aac file {}", input_file];
+        let aac_sample_rate = get_aac_sample_rate(input_file).await?;
+        let delay = (2 * 1024) as f64 / aac_sample_rate; // 2 AAC frames of 1024 samples over the sample rate
+        debug!["Detecting AAC file, correcting with delay {}", delay];
+        Some(delay)
+    } else {
+        None
+    };
+
+    let args = build_ffmpeg_args(input_file, output_file, sample_rate, maybe_max_duration, aac_delay_secs);
+    let mut command = Command::new("ffmpeg");
+    command.args(&args)
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
@@ -226,57 +281,21 @@ async fn generate_raw_audio_using_ffmpeg(input_file: &str, left_output_file: &st
         Err(err) => return Err(AudioLoadingError::IoError(err, String::from(input_file))),
     }
 
-    let left_samples_future = read_samples_from_file(left_output_file, sample_rate, maybe_max_duration);
-    let right_samples_future = read_samples_from_file(right_output_file, sample_rate, maybe_max_duration);
-
-    let left_samples = left_samples_future.await?;
-    let right_samples = right_samples_future.await?;
+    let (left_samples, right_samples) = read_interleaved_stereo_file(output_file, sample_rate, maybe_max_duration).await?;
 
     // Normalize the audio samples and convert to fp16 precision
-    let max_value_left = left_samples.iter().map(|sample| sample.abs()).reduce(f32::max).unwrap();
-    let max_value_right = right_samples.iter().map(|sample| sample.abs()).reduce(f32::max).unwrap();
-    let mut total_max = max_value_left.max(max_value_right);
-    if total_max <= 0.05 {
-        // If the audio is very quite, there is a good chance it is silent everywhere, or it is simply noise
-        // We do not want to normalize this due to division by 0 concerns
-        let left_samples: Vec<f16> = left_samples.iter()
-            .map(|sample| f16::from_f32(*sample))
-            .collect();
-        let right_samples: Vec<f16> = right_samples.iter()
-            .map(|sample| f16::from_f32(*sample))
-            .collect();
-
-        Ok((left_samples, right_samples))
-    } else {
-        let total_elements = (left_samples.len() + right_samples.len()) as f64;
-        let variance = left_samples.iter().zip(right_samples.iter())
-            .fold(0f64, |acc, (left, right)| acc + ((*left as f64).powi(2) + (*right as f64).powi(2)) / total_elements);
-        let adjustment = (1.0 / variance).sqrt();
-
-        let normalized_left: Vec<f16> = left_samples.iter()
-            .map(|sample| f16::from_f64((*sample as f64) * adjustment))
-            .collect();
-        let normalized_right: Vec<f16> = right_samples.iter()
-            .map(|sample| f16::from_f64((*sample as f64) * adjustment))
-            .collect();
-
-        Ok((normalized_left, normalized_right))
-    }
-
+    Ok(normalize_stereo_samples(&left_samples, &right_samples))
 }
 
 async fn load_audio_sample_uncached(file_path: &str, sample_rate: u32) -> Result<(Vec<f16>, Vec<f16>), AudioLoadingError> {
     let uuid = Uuid::new_v4();
-    let left_output_file = format!["/tmp/audio-to-midi-{}_left.raw", uuid];
-    let right_output_file = format!["/tmp/audio-to-midi-{}_right.raw", uuid];
-    
-    let audio_sampels = generate_raw_audio_using_ffmpeg(file_path, &left_output_file, &right_output_file, sample_rate, None).await;
+    let output_file = format!["/tmp/audio-to-midi-{}.raw", uuid];
 
-    tokio::fs::remove_file(left_output_file.clone()).await
-        .map_err(|err| AudioLoadingError::IoError(err, String::from(left_output_file)))?;
-    tokio::fs::remove_file(right_output_file.clone()).await
-        .map_err(|err| AudioLoadingError::IoError(err, String::from(right_output_file)))?;
-    audio_sampels
+    let audio_samples = generate_raw_audio_using_ffmpeg(file_path, &output_file, sample_rate, None).await;
+
+    // Best-effort cleanup so ffmpeg errors are not masked by NotFound from remove_file
+    let _ = tokio::fs::remove_file(&output_file).await;
+    audio_samples
 }
 
 fn generate_cache_filename(path: &str, sample_rate: u32) -> String {
@@ -339,7 +358,7 @@ async fn load_audio_sample(file_path: &str, sample_rate: u32, skip_cache: bool) 
                 tokio::fs::remove_file(left_cache_file.clone()).await
                     .map_err(|err| AudioLoadingError::IoError(err, path_to_string_lossy(&left_cache_file)))?;
                 tokio::fs::remove_file(right_cache_file.clone()).await
-                    .map_err(|err| AudioLoadingError::IoError(err, path_to_string_lossy(&left_cache_file)))?;
+                    .map_err(|err| AudioLoadingError::IoError(err, path_to_string_lossy(&right_cache_file)))?;
                 return Box::pin(load_audio_sample(file_path, sample_rate, true)).await
             } else {
                 let (left_samples, right_samples) = load_audio_sample_uncached(file_path, sample_rate).await?;
@@ -352,7 +371,7 @@ async fn load_audio_sample(file_path: &str, sample_rate: u32, skip_cache: bool) 
                 File::create(&right_cache_file).await
                     .map_err(|err| AudioLoadingError::IoError(err, path_to_string_lossy(&right_cache_file)))?
                     .write_all(&bincode::serialize(&right_samples).unwrap()).await
-                    .map_err(|err| AudioLoadingError::IoError(err, path_to_string_lossy(&left_cache_file)))?;
+                    .map_err(|err| AudioLoadingError::IoError(err, path_to_string_lossy(&right_cache_file)))?;
 
                 Ok((
                     left_samples.iter().map(|sample| sample.to_f32()).collect(),
@@ -387,7 +406,7 @@ fn load_full_audio(py: Python, file: String, sample_rate: u32) -> PyResult<Py<Py
                 }
             }
         })
-    }).unwrap();
+    })?;
 
     let samples_vec = vec![left_samples, right_samples];
     Ok(PyArray2::from_vec2(py, &samples_vec)?.to_owned())
@@ -491,16 +510,17 @@ async fn load_events_and_audio_rust(sample_files: &[String], sample_rate: u32, m
         .map(|((events, samples), sample_file_name)| {
             // events and samples may be too big for the model to handle. We will split them out
             let (left_samples, right_samples) = samples;
+            let num_samples = left_samples.len().min(right_samples.len());
             let samples_per_model_call = (sample_rate as f32 * model_duration) as usize;
-            let num_splits = ((left_samples.len() as f32) / samples_per_model_call as f32).ceil() as i32;
+            let num_splits = ((num_samples as f32) / samples_per_model_call as f32).ceil() as usize;
 
             let mut sample_splits = vec![];
             let mut event_splits = vec![];
             let mut sample_name_split = vec![];
             for split in 0..num_splits {
-                let start_frame = split * num_model_outputs as i32;
-                let start_sample = (split * samples_per_model_call as i32) as usize;
-                let samples_to_copy = samples_per_model_call.min(left_samples.len() - start_sample);
+                let start_frame = (split as i32) * num_model_outputs;
+                let start_sample = split * samples_per_model_call;
+                let samples_to_copy = samples_per_model_call.min(num_samples - start_sample);
                 let num_frames_with_backing_samples = ((samples_to_copy as f32 / samples_per_model_call as f32) * (num_model_outputs as f32)).ceil() as i32;
                 debug!["Copying {} samples starting at {} for split {}", samples_to_copy, start_sample, split];
 
@@ -1017,4 +1037,63 @@ fn modelutil(_py: Python, m: &PyModule) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(extract_events, m)?)?;
     m.add_function(wrap_pyfunction!(to_frame_events, m)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_ffmpeg_args_forces_stereo_for_mono_and_non_aac() {
+        let args = build_ffmpeg_args("mono.wav", "/tmp/out.raw", 16000, None, None);
+        assert!(args.windows(2).any(|w| w == ["-ac", "2"]));
+        assert!(args.windows(2).any(|w| w == ["-ar", "16000"]));
+        assert!(args.windows(2).any(|w| w == ["-f", "f32le"]));
+        assert!(!args.iter().any(|a| a.contains("channelsplit")));
+        assert!(!args.iter().any(|a| a == "-af"));
+    }
+
+    #[test]
+    fn build_ffmpeg_args_applies_aac_delay_and_stereo_upmix() {
+        let args = build_ffmpeg_args("mono.aac", "/tmp/out.raw", 16000, Some(5.0), Some(0.0464));
+        assert!(args.windows(2).any(|w| w == ["-c:a", "aac"]));
+        assert!(args.windows(2).any(|w| w == ["-af", "atrim=start=0.0464"]));
+        assert!(args.windows(2).any(|w| w == ["-ac", "2"]));
+        assert!(args.windows(2).any(|w| w == ["-t", "5"]));
+    }
+
+    #[test]
+    fn deinterleave_stereo_f32le_splits_channels_and_resizes() {
+        let interleaved: Vec<f32> = vec![1.0, -1.0, 2.0, -2.0, 3.0, -3.0];
+        let mut bytes = Vec::new();
+        for s in &interleaved {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+
+        let (left, right) = deinterleave_stereo_f32le(&bytes, 16000, None);
+        assert_eq!(left, vec![1.0, 2.0, 3.0]);
+        assert_eq!(right, vec![-1.0, -2.0, -3.0]);
+
+        let (left_pad, right_pad) = deinterleave_stereo_f32le(&bytes, 10, Some(0.5));
+        assert_eq!(left_pad, vec![1.0, 2.0, 3.0, 0.0, 0.0]);
+        assert_eq!(right_pad, vec![-1.0, -2.0, -3.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn normalize_stereo_samples_handles_empty_quiet_and_mono_duplicated() {
+        // Empty audio must not panic
+        let (l_empty, r_empty) = normalize_stereo_samples(&[], &[]);
+        assert!(l_empty.is_empty() && r_empty.is_empty());
+
+        // Quiet audio passes through unnormalized
+        let (l_quiet, r_quiet) = normalize_stereo_samples(&[0.01, -0.02], &[0.01, -0.02]);
+        assert!((l_quiet[0].to_f32() - 0.01).abs() < 1e-3);
+        assert!((r_quiet[1].to_f32() + 0.02).abs() < 1e-3);
+
+        // Mono duplicated to both channels normalizes to unit RMS
+        let mono = vec![0.5, -0.5, 0.5, -0.5];
+        let (l_norm, r_norm) = normalize_stereo_samples(&mono, &mono);
+        assert_eq!(l_norm, r_norm);
+        assert!((l_norm[0].to_f32() - 1.0).abs() < 1e-2);
+    }
 }
