@@ -221,29 +221,42 @@ def plot_prob_dist(quantity: str, dist: Float[Array, "len"]):
         title=f"Probability distribution for {quantity}",
     )
 
-def load_newest_checkpoint(checkpoint_path: Path, ensemble_size: int = 1, ensemble_select: int | None = 0, model_replication=True):
+def load_newest_checkpoint(
+    checkpoint_path: Path,
+    ensemble_size: int = 1,
+    ensemble_select: int | None = 0,
+    model_replication=True,
+    config: dict | None = None,
+):
     num_devices = len(jax.devices())
-
-    # The randomness does not matter as we will load a checkpoint model anyways
-    key = jax.random.PRNGKey(1234)
-
-    # Setup model ensemble    
-    @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
-    def make_ensemble(key):
-        return eqx.nn.make_with_state(OutputSequenceGenerator)(model_config, key)
-    ensemble_keys = jax.random.split(key, ensemble_size)
-    audio_to_midi, state = make_ensemble(ensemble_keys) 
-    # print(audio_to_midi)
 
     checkpoint_manager = ocp.CheckpointManager(checkpoint_path, item_names=('params', 'state'))
     step_to_restore = checkpoint_manager.latest_step()
     if step_to_restore is None:
         raise FileNotFoundError("There is no checkpoint to load! Inference will be useless")
+
+    ckpt_metadata = checkpoint_manager.metadata()
+    if config is not None:
+        active_config = config
+    elif isinstance(ckpt_metadata, dict) and isinstance(ckpt_metadata.get("model"), dict):
+        active_config = {**model_config, **ckpt_metadata["model"]}
     else:
-        current_metadata = get_model_metadata()
-        if current_metadata != checkpoint_manager.metadata():
-            print(f"WARNING: The loaded model has metadata {checkpoint_manager.metadata()}")
-            print(f"Current configuration is {current_metadata}")
+        active_config = model_config
+
+    current_metadata = get_model_metadata(active_config)
+    if current_metadata != ckpt_metadata:
+        print(f"WARNING: The loaded model has metadata {ckpt_metadata}")
+        print(f"Current configuration is {current_metadata}")
+
+    # The randomness does not matter as we will load a checkpoint model anyways
+    key = jax.random.PRNGKey(1234)
+
+    # Setup model ensemble
+    @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
+    def make_ensemble(key):
+        return eqx.nn.make_with_state(OutputSequenceGenerator)(active_config, key)
+    ensemble_keys = jax.random.split(key, ensemble_size)
+    audio_to_midi, state = make_ensemble(ensemble_keys)
 
     print(f"Restoring saved model at step {step_to_restore}")
     model_params, static_model = eqx.partition(audio_to_midi, eqx.is_inexact_array)
@@ -271,10 +284,8 @@ def load_newest_checkpoint(checkpoint_path: Path, ensemble_size: int = 1, ensemb
     if ensemble_select is not None:
         def ensemble_selector(path, x):
             if not eqx.is_array(x):
-                # print(f"Skipping at {path} as it is not an array, value: {x}")
                 return x
 
-            # print(f"Selecting at {path} value {x}")
             return x[ensemble_select, ...]
 
         model_params = jax.tree.map_with_path(ensemble_selector, model_params)

@@ -62,7 +62,7 @@ def test_make_sharded_restore_target_sets_sharding_and_preserves_none():
 def test_load_newest_checkpoint_roundtrip_single_and_ensemble(tmp_path, monkeypatch):
     tiny_cfg = _tiny_config()
     monkeypatch.setattr(infer, "model_config", tiny_cfg)
-    monkeypatch.setattr(infer, "get_model_metadata", lambda: {"model": tiny_cfg})
+    monkeypatch.setattr(infer, "get_model_metadata", lambda conf=None: {"model": tiny_cfg if conf is None else conf})
 
     @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
     def make_ensemble(k):
@@ -154,7 +154,7 @@ cfg = dict(model_config, dims=[4], depths=[1], num_transformer_layers=1, num_tra
            attention_size=8,
            transformer_dropout_rate=0.0, sdd_rate=0.0)
 infer.model_config = cfg
-infer.get_model_metadata = lambda: {{"model": cfg}}
+infer.get_model_metadata = lambda conf=None: {{"model": cfg if conf is None else conf}}
 
 restored, _ = infer.load_newest_checkpoint(
     Path({ckpt_dir!r}), ensemble_size=2, ensemble_select=None, model_replication=True

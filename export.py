@@ -28,6 +28,7 @@ def export_model_to_stablehlo(
     attention_size: int | None = None,
     max_pos: int = 512,
     dtype=jnp.float16,
+    unroll_transformer: bool = True,
 ):
     """Export model.predict to a parsed StableHLO MLIR module (portable CPU/XLA ops)."""
     context = jax_mlir.make_ir_context()
@@ -40,7 +41,9 @@ def export_model_to_stablehlo(
 
     @jax.jit
     def infer_fn(samples):
-        _logits, probs = eqxi.finalise_fn(model.predict)(state, samples, rope_freqs)
+        _logits, probs = eqxi.finalise_fn(
+            lambda st, x, rf: model.predict(st, x, rf, unroll_transformer=unroll_transformer)
+        )(state, samples, rope_freqs)
         return probs
 
     # Target portable CPU/XLA StableHLO so dot_product_attention lowers to standard
@@ -54,45 +57,69 @@ def export_model_to_stablehlo(
 COREML_OUTPUT_NAMES = ["onset", "offset", "frame", "velocity", "pedal"]
 
 
-def export_model_to_coreml(model, state):
+def export_model_to_coreml(
+    model,
+    state,
+    *,
+    sample_rate: int = SAMPLE_RATE,
+    duration: float = DURATION,
+    attention_size: int | None = None,
+    max_pos: int = 512,
+    dtype=jnp.float16,
+    save_path: str | Path | None = "Audio2Midi.mlpackage",
+    compute_units=None,
+    remove_fp16_cast: bool = True,
+    unroll_transformer: bool = True,
+):
     import coremltools as ct
-    from stablehlo_coreml.converter import convert
-    from stablehlo_coreml import DEFAULT_HLO_PIPELINE
+    from stablehlo_coreml import build_pass_pipeline, convert
 
-    _jax_exported, hlo_module = export_model_to_stablehlo(model, state)
+    _jax_exported, hlo_module = export_model_to_stablehlo(
+        model,
+        state,
+        sample_rate=sample_rate,
+        duration=duration,
+        attention_size=attention_size,
+        max_pos=max_pos,
+        dtype=dtype,
+        unroll_transformer=unroll_transformer,
+    )
 
-    pass_pipeline = DEFAULT_HLO_PIPELINE
-    pass_pipeline.remove_passes(["common::add_fp16_cast"])  # There are precision issues when fp16 casting intermediate calculations
-    pass_pipeline.remove_passes(["common::const_elimination"])  # Sadly const_elimination currently makes the model fail to run!
-
-    # pass_pipeline = ct.PassPipeline.EMPTY
-    # pass_pipeline.append_pass("common::sanitize_input_output_names")
-    # pass_pipeline.append_pass("common::const_elimination")
+    pass_pipeline = build_pass_pipeline()
+    if remove_fp16_cast:
+        pass_pipeline.remove_passes(["common::add_fp16_cast"])
+    if not unroll_transformer:
+        # CoreMLTools' loop_invariant_elimination fails on while_loop constant inputs from lax.scan
+        pass_pipeline.remove_passes(["common::loop_invariant_elimination"])
 
     mil_program = convert(hlo_module, minimum_deployment_target=ct.target.iOS18)
-    coreml_model = ct.convert(
-        mil_program,
+    convert_kwargs = dict(
         source="milinternal",
         minimum_deployment_target=ct.target.iOS18,
         pass_pipeline=pass_pipeline,
     )
-    print(coreml_model._mil_program)
-
-    # print("Testing before rename")
-    # prediction = coreml_model.predict({
-    #     "_arg0": np.zeros((2, int(DURATION * SAMPLE_RATE))),
-    # })
-    # print("Done testing!")
+    if compute_units is not None:
+        convert_kwargs["compute_units"] = compute_units
+    coreml_model = ct.convert(mil_program, **convert_kwargs)
 
     # Rename the input and output fields
     spec = coreml_model.get_spec()
     for input_description, new_name in zip(coreml_model.input_description, ["samples"]):
         ct.utils.rename_feature(spec, input_description, new_name)
-    for ouput_description, new_name in zip(coreml_model.output_description, COREML_OUTPUT_NAMES):
-        ct.utils.rename_feature(spec, ouput_description, new_name)
-    coreml_model = ct.models.model.MLModel(spec, weights_dir=coreml_model.weights_dir)
+    for output_description, new_name in zip(coreml_model.output_description, COREML_OUTPUT_NAMES):
+        ct.utils.rename_feature(spec, output_description, new_name)
 
-    coreml_model.save("Audio2Midi.mlpackage")
+    weights_dir = coreml_model.weights_dir
+    if getattr(coreml_model, "__proxy__", None) is not None:
+        coreml_model.__proxy__ = None
+
+    mlmodel_kwargs = {"weights_dir": weights_dir}
+    if compute_units is not None:
+        mlmodel_kwargs["compute_units"] = compute_units
+    coreml_model = ct.models.model.MLModel(spec, **mlmodel_kwargs)
+
+    if save_path is not None:
+        coreml_model.save(str(save_path))
 
     return coreml_model
 

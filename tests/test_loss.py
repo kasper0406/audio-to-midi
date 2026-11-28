@@ -48,6 +48,7 @@ from rope import precompute_frequencies
 def _small_model_config(**overrides):
     cfg = dict(model_config)
     cfg.update(
+        stem="raw",
         dims=[4, 8],
         depths=[1, 1],
         num_transformer_layers=2,
