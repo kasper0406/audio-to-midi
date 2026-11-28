@@ -46,8 +46,8 @@ struct EventRecord {
 
 const NUM_EVENT_TYPES: usize = 90;
 
-fn key_to_event(key: u32) -> u32 {
-    (key - 21) as u32
+fn key_to_event(key: u32) -> Option<u32> {
+    key.checked_sub(21).filter(|&k| (k as usize) < NUM_EVENT_TYPES)
 }
 
 fn frame_position(time: f32, duration_per_frame: f32) -> u32 {
@@ -72,8 +72,10 @@ async fn get_events_from_file(path: &str, duration_per_frame: f32) -> Result<Mid
     for result in reader.deserialize::<EventRecord>().skip(1) {
         match result {
             Ok(record) => {
+                let Some(key) = key_to_event(record.key) else {
+                    continue;
+                };
                 let attack_time = frame_position(record.time, duration_per_frame);
-                let key = key_to_event(record.key);
                 let duration = frame_position(record.duration, duration_per_frame).max(1);
                 let velocity = (record.velocity * (VELOCITY_CATEGORIES as f32)).round() as u32;
 
@@ -442,7 +444,10 @@ async fn resolve_audio_samples(sample_file: &str) -> String {
 fn convert_to_frame_events(events: &MidiEvents, model_output_size: i32, start_frame: i32, num_frames_with_backing_samples: i32) -> Vec<Vec<f32>> {
     let mut frames = vec![vec![0.0; NUM_EVENT_TYPES]; model_output_size as usize];
 
-    for (attack_frame, key, frame_duration, velocity) in events {
+    for (attack_frame, key, frame_duration, _velocity) in events {
+        if (*key as usize) >= NUM_EVENT_TYPES {
+            continue;
+        }
         let decay_function = |t: f32| -> f32 {
             (-0.05 * t).exp().max(0.6) // Do not drop below 0.6 while the note is actually playing
         };
@@ -585,6 +590,9 @@ fn audio_and_samples_to_python(py: Python, events_and_audio: EventsAndAudio) -> 
 
 fn cut_mix_transformation(events_and_audio: &mut EventsAndAudio, cut_probability: f64) {
     let size = events_and_audio.samples.len();
+    if size == 0 {
+        return;
+    }
 
     let sample_range = Uniform::from(0..size);
     let mut rng = rand::thread_rng();
@@ -644,6 +652,9 @@ fn cut_mix_transformation(events_and_audio: &mut EventsAndAudio, cut_probability
 
 fn mixup_transformation(events_and_audio: &mut EventsAndAudio, mixup_probability: f64) {
     let size = events_and_audio.samples.len();
+    if size == 0 {
+        return;
+    }
 
     let sample_range = Uniform::from(0..size);
     let mut rng = rand::thread_rng();
@@ -702,6 +713,9 @@ fn mixup_transformation(events_and_audio: &mut EventsAndAudio, mixup_probability
 
 fn rotate_transformation(events_and_audio: &mut EventsAndAudio, rotate_probability: f64) {
     let size = events_and_audio.samples.len();
+    if size == 0 {
+        return;
+    }
 
     let sample_range = Uniform::from(0..size);
     let mut rng = rand::thread_rng();
@@ -726,6 +740,9 @@ fn rotate_transformation(events_and_audio: &mut EventsAndAudio, rotate_probabili
 
 fn channel_switch_transformation(events_and_audio: &mut EventsAndAudio, channel_switch_probability: f64) {
     let size = events_and_audio.samples.len();
+    if size == 0 {
+        return;
+    }
 
     let sample_range = Uniform::from(0..size);
     let mut rng = rand::thread_rng();
@@ -740,6 +757,9 @@ fn channel_switch_transformation(events_and_audio: &mut EventsAndAudio, channel_
 
 fn pan_transformation(events_and_audio: &mut EventsAndAudio, pan_probability: f64) {
     let size = events_and_audio.samples.len();
+    if size == 0 {
+        return;
+    }
 
     let sample_range = Uniform::from(0..size);
     let mut rng = rand::thread_rng();
@@ -771,6 +791,9 @@ fn pan_transformation(events_and_audio: &mut EventsAndAudio, pan_probability: f6
 
 fn random_erasing_transformation(events_and_audio: &mut EventsAndAudio, erase_probability: f64) {
     let size = events_and_audio.samples.len();
+    if size == 0 {
+        return;
+    }
 
     let sample_range = Uniform::from(0..size);
     let mut rng = rand::thread_rng();
@@ -798,6 +821,9 @@ fn random_erasing_transformation(events_and_audio: &mut EventsAndAudio, erase_pr
 
 fn gain_transformation(events_and_audio: &mut EventsAndAudio, gain_probability: f64) {
     let size = events_and_audio.samples.len();
+    if size == 0 {
+        return;
+    }
 
     let sample_range = Uniform::from(0..size);
     let mut rng = rand::thread_rng();
@@ -819,6 +845,9 @@ fn gain_transformation(events_and_audio: &mut EventsAndAudio, gain_probability: 
 
 fn noise_transformation(events_and_audio: &mut EventsAndAudio, noise_probability: f64) {
     let size = events_and_audio.samples.len();
+    if size == 0 {
+        return;
+    }
 
     let sample_range = Uniform::from(0..size);
     let mut rng = rand::thread_rng();
@@ -841,7 +870,6 @@ fn noise_transformation(events_and_audio: &mut EventsAndAudio, noise_probability
 
 fn label_smoothing_transformation(events_and_audio: &mut EventsAndAudio, alpha: f32) {
     let size = events_and_audio.samples.len();
-    let sample_range = Uniform::from(0..size);
 
     for idx in 0..size {
         let num_frames = events_and_audio.events[idx].len();
@@ -940,7 +968,10 @@ impl DatasetTransfromSettings {
 }
 
 fn transform_for_training(mut events_and_audio: &mut EventsAndAudio, settings: &DatasetTransfromSettings) {
-    pan_transformation(&mut events_and_audio, settings.channel_switch_probability);
+    if events_and_audio.samples.is_empty() {
+        return;
+    }
+    pan_transformation(&mut events_and_audio, settings.pan_probability);
     channel_switch_transformation(&mut events_and_audio, settings.channel_switch_probability);
     cut_mix_transformation(&mut events_and_audio, settings.cut_probability);
     rotate_transformation(&mut events_and_audio, settings.rotate_probability);
@@ -1095,5 +1126,41 @@ mod tests {
         let (l_norm, r_norm) = normalize_stereo_samples(&mono, &mono);
         assert_eq!(l_norm, r_norm);
         assert!((l_norm[0].to_f32() - 1.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn transform_for_training_handles_empty_batch_and_uses_pan_probability() {
+        let settings = DatasetTransfromSettings::new(1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+
+        let mut empty = EventsAndAudio {
+            samples: vec![],
+            events: vec![],
+            sample_names: vec![],
+        };
+        transform_for_training(&mut empty, &settings);
+
+        // With pan_probability = 1.0 and channel_switch_probability = 0.0, panning must run.
+        // Across 20 samples, at least one sample's L/R channels will be attenuated differently.
+        let mut batch = EventsAndAudio {
+            samples: (0..20).map(|_| (vec![1.0; 16], vec![1.0; 16])).collect(),
+            events: (0..20).map(|_| vec![vec![0.0; NUM_EVENT_TYPES]; 4]).collect(),
+            sample_names: (0..20).map(|i| format!("s{}", i)).collect(),
+        };
+        transform_for_training(&mut batch, &settings);
+        let any_panned = batch.samples.iter().any(|(l, r)| (l[0] - r[0]).abs() > 1e-4);
+        assert!(any_panned, "expected pan_probability=1.0 to pan samples even when channel_switch_probability=0.0");
+    }
+
+    #[test]
+    fn key_to_event_and_convert_to_frame_events_enforce_bounds() {
+        assert_eq!(key_to_event(20), None);
+        assert_eq!(key_to_event(21), Some(0));
+        assert_eq!(key_to_event(108), Some(87));
+        assert_eq!(key_to_event(21 + NUM_EVENT_TYPES as u32), None);
+
+        // Out-of-range key in convert_to_frame_events must be ignored rather than panicking
+        let events = vec![(0, 0, 2, 5), (0, NUM_EVENT_TYPES as u32 + 10, 2, 5)];
+        let frames = convert_to_frame_events(&events, 5, 0, 5);
+        assert!(frames[0][0] > 0.9);
     }
 }
