@@ -254,6 +254,28 @@ def test_load_notes_from_csv_and_aggregate(tmp_path):
     assert agg.hit_rate == pytest.approx(0.7)
 
 
+def test_batched_predict_and_stitch_matches_single_batch(monkeypatch):
+    def fake_stitch(all_probs, duration_per_frame, overlap):
+        return np.concatenate(list(np.asarray(all_probs)), axis=0)
+
+    monkeypatch.setattr(infer_module, "stitch_output_probs", fake_stitch)
+    monkeypatch.setattr(evaluate_module, "stitch_output_probs", fake_stitch)
+
+    class FakeModel:
+        def predict(self, state, samples, rope_freqs):
+            frames = samples[0, ::100].reshape(20, 4).mean(axis=1, keepdims=True)
+            probs = jax.nn.sigmoid(jnp.tile(frames, (1, MIDI_EVENT_VOCCAB_SIZE)))
+            return probs, probs
+
+    rng = np.random.default_rng(0)
+    windows = rng.standard_normal((7, 2, 8000)).astype(np.float32)
+    ref_probs, ref_stitched, ref_dpf = infer_module.predict_and_stitch(FakeModel(), None, windows, 0.5, overlap=0.1)
+    probs, stitched, dpf = evaluate_module.predict_and_stitch(FakeModel(), None, windows, 0.5, overlap=0.1, batch_size=3)
+    assert dpf == pytest.approx(ref_dpf)
+    np.testing.assert_allclose(probs, np.asarray(ref_probs), rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(stitched, ref_stitched, rtol=1e-6, atol=1e-6)
+
+
 def test_evaluate_dataset_smoke_and_json_output(tmp_path, monkeypatch):
     # Create a tiny synthetic WAV + CSV dataset (2 seconds, 16 kHz)
     sr = 16000

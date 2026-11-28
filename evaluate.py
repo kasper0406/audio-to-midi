@@ -18,7 +18,9 @@ import math
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
+import equinox as eqx
 import jax
+import jax.numpy as jnp
 import numpy as np
 
 from audio_to_midi_dataset import AudioToMidiDatasetLoader, MODEL_AUDIO_LENGTH
@@ -33,10 +35,50 @@ from eval_metrics import (
     load_notes_from_csv,
     notes_to_frame_roll,
 )
-from infer import load_newest_checkpoint, predict_and_stitch
+from infer import load_newest_checkpoint, stitch_output_probs
+from model import model_config
+from rope import precompute_frequencies
 import modelutil
 
 SUPPORTED_AUDIO_EXTENSIONS = (".aif", ".aac", ".wav", ".flac")
+DEFAULT_EVAL_BATCH_SIZE = 8
+
+
+@eqx.filter_jit
+def _predict_window_batch(model, state, windows, rope_freqs):
+    return jax.vmap(model.predict, in_axes=(None, 0, None))(state, windows, rope_freqs)
+
+
+def predict_and_stitch(
+    model,
+    state,
+    windows: np.ndarray,
+    window_duration: float,
+    overlap: float = 0.0,
+    batch_size: int = DEFAULT_EVAL_BATCH_SIZE,
+):
+    """Batched variant of ``infer.predict_and_stitch`` returning ``(probs, stitched_probs, dpf)``.
+
+    Runs the model over fixed-size chunks of windows (the last chunk zero-padded so every call
+    has the same shape) instead of one batch holding every window of the recording, so long
+    pieces such as 20+ minute MAESTRO performances fit in memory.
+    """
+    if windows.shape[0] == 0:
+        raise ValueError("Expected at least one audio window")
+    rope_freqs = precompute_frequencies(model_config["attention_size"], 300)
+    chunk_size = max(1, min(int(batch_size), windows.shape[0]))
+    chunks = []
+    for start in range(0, windows.shape[0], chunk_size):
+        chunk = windows[start : start + chunk_size]
+        num_valid = chunk.shape[0]
+        if num_valid < chunk_size:
+            padding = np.zeros((chunk_size - num_valid, *chunk.shape[1:]), dtype=chunk.dtype)
+            chunk = np.concatenate([chunk, padding], axis=0)
+        _logits, probs = _predict_window_batch(model, state, jnp.asarray(chunk), rope_freqs)
+        chunks.append(np.asarray(probs, dtype=np.float32)[:num_valid])
+    probs = np.concatenate(chunks, axis=0)
+    duration_per_frame = window_duration / probs.shape[1]
+    return probs, stitch_output_probs(probs, duration_per_frame, overlap), duration_per_frame
 
 
 def discover_dataset_samples(dataset_dir: Path) -> List[Tuple[str, Path, Path]]:
