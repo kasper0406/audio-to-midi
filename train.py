@@ -316,7 +316,8 @@ def train(
 
         # max_grad = jax.tree_util.tree_reduce(lambda acc, x: jnp.maximum(acc, jnp.max(jnp.abs(x))), scaled_grads, initializer=0.0)
         # jax.debug.print("L1 scaled grads: {l1}", l1=max_grad)
-        grads = jax.tree_util.tree_map(lambda g: g / (grad_scale * minibatch_steps), accumulated_grads)
+        grad_scale_f32 = grad_scale.astype(jnp.float32)
+        grads = jax.tree_util.tree_map(lambda g: g / (grad_scale_f32 * minibatch_steps), accumulated_grads)
         grads_valid = jnp.all(jnp.array(
             [jnp.all(jnp.isfinite(g)) for g in jax.tree_util.tree_leaves(grads)]
         ))
@@ -328,7 +329,7 @@ def train(
         update_flat_opt_state = jax.tree_util.tree_leaves(update_opt_state)
         update_update_state = jax.tree_util.tree_leaves(update_state)
 
-        loss = scaled_loss / grad_scale
+        loss = scaled_loss / grad_scale_f32
         return loss, update_flat_model, update_update_state, update_flat_opt_state, new_key, grads_valid, scaled_loss
 
     def copy_pytree(tree):
@@ -341,6 +342,8 @@ def train(
     recovery_model = copy_pytree(flat_model)
     recovery_state = copy_pytree(flat_state)
     recovery_opt_state = copy_pytree(flat_opt_state)
+    MAX_GRAD_SCALE = 32768.0  # Largest power of 2 representable in float16
+    MIN_GRAD_SCALE = 2.0 ** -14
     grad_scale = 1.0
     for step, batch in zip(range(start_step, num_steps + 1), data_loader):
         key, noise_key = jax.random.split(key, 2)
@@ -367,7 +370,7 @@ def train(
         # print(f"Finished executing step {step}")
 
         if not np.all(grads_valid) or not np.all(np.isfinite(loss)):
-            new_grad_scale = grad_scale / 2
+            new_grad_scale = max(grad_scale / 2, MIN_GRAD_SCALE)
             print(f"Encountered NAN/inf loss at step {step}, loss = {loss}. Trying to recover! Gradscale {grad_scale} -> {new_grad_scale}")
 
             grad_scale = new_grad_scale
@@ -376,8 +379,8 @@ def train(
             flat_opt_state = recovery_opt_state
             continue
 
-        if (scaled_loss < 10_000).all(): # TODO: Make this configurable
-            new_grad_scale = grad_scale * 2
+        if (scaled_loss < 10_000).all() and grad_scale < MAX_GRAD_SCALE: # TODO: Make this configurable
+            new_grad_scale = min(grad_scale * 2, MAX_GRAD_SCALE)
             print(f"Grad scale: {grad_scale} -> {new_grad_scale}")
             grad_scale = new_grad_scale
 
