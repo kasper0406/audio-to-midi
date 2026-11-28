@@ -726,7 +726,9 @@ def setup_optimizers(model, base_learning_rate: float, layer_lr_decay: float, we
         depth: optimizer
         for depth, optimizer in optimizers_by_depth.items()
     }, depth_extracting_label_fn)
-    tx = optax.chain(tx, optax.clip_by_global_norm(1.0))
+    # Clip the raw gradients *before* the optimizer. Clipping after AdamW would clip the
+    # (tiny, lr-scaled) updates, which never reach norm 1.0, so it was a no-op.
+    tx = optax.chain(optax.clip_by_global_norm(1.0), tx)
 
     base_lr_schedule = create_learning_rate_schedule(base_learning_rate, warmup_steps, num_steps)
     return tx, base_lr_schedule
@@ -773,7 +775,9 @@ def main():
     num_steps = 200_000
     warmup_steps = 1000
     base_learning_rate = 1 * 1e-4
-    layer_lr_decay = 0.7
+    # Applied per conv *block* (39 blocks): 0.7 would scale the stem's LR by 0.7**38 ~ 1e-6,
+    # effectively freezing the early CNN. kn/local-attention also uses 1.0.
+    layer_lr_decay = 1.0
     weight_decay = 0.005
     model_init_keys = jnp.stack([
         jax.random.key(1),
