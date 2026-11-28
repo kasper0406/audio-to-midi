@@ -151,8 +151,19 @@ def compute_pos_neg_diagnostic(model, state, audio, expected_outputs, rope_freqs
     (_logits, probs), _ = jax.vmap(
         model, in_axes=(0, None, None), out_axes=(0, None), axis_name="batch",
     )(audio, state, rope_freqs)
-    probs = probs.astype(jnp.float32)
-    targets = expected_outputs.astype(jnp.float32)
+    if hasattr(probs, "frame"):
+        # Factored TranscriptionHeads output: run pos/neg collapse diagnostics on the 88-key frame head
+        probs = probs.frame.astype(jnp.float32)
+        if hasattr(expected_outputs, "frame"):
+            targets = expected_outputs.frame.astype(jnp.float32)
+        elif expected_outputs.shape[-1] >= 352:
+            # Packed factored target layout: onset(0:88), offset(88:176), frame(176:264)
+            targets = expected_outputs[..., 176:264].astype(jnp.float32)
+        else:
+            targets = expected_outputs.astype(jnp.float32)
+    else:
+        probs = probs.astype(jnp.float32)
+        targets = expected_outputs.astype(jnp.float32)
 
     eps = 1e-7
     pos_mask = targets > 0.5

@@ -135,6 +135,27 @@ def test_compute_pos_neg_diagnostic_values_and_all_negative_safety():
     assert np.isfinite(float(neg_loss_z))
     assert float(mean_neg_z) == pytest.approx(0.8, abs=1e-5)
 
+    # Factored TranscriptionHeads-like output (probs.frame) + packed 356-dim targets
+    class DummyHeads(eqx.Module):
+        frame: jax.Array
+
+    class FactoredConstantModel(eqx.Module):
+        prob: float = eqx.field(static=True)
+
+        def __call__(self, audio, state, rope_freqs):
+            frame = jnp.full((4, 88), self.prob, dtype=audio.dtype)
+            heads = DummyHeads(frame=frame)
+            return (heads, heads), state
+
+    packed_targets = jnp.zeros((2, 4, 356), dtype=jnp.float32).at[0, 0, 176].set(1.0)
+    pl_f, nl_f, pf_f, mp_f, mn_f = compute_pos_neg_diagnostic(
+        FactoredConstantModel(prob=0.8), None, audio, packed_targets, None, forward_dtype=jnp.float32
+    )
+    assert float(pf_f) == pytest.approx(1.0 / (2 * 4 * 88), abs=1e-6)
+    assert float(mp_f) == pytest.approx(0.8, abs=1e-5)
+    assert float(mn_f) == pytest.approx(0.8, abs=1e-5)
+    assert np.isfinite(float(pl_f)) and np.isfinite(float(nl_f))
+
 
 def test_drift_trends_and_alert_flags():
     cfg = MonitoringConfig()
@@ -205,9 +226,11 @@ def test_train_logs_diagnostics_without_changing_training_behaviour(monkeypatch)
         o = eqx.filter_vmap(lambda x: tx.init(eqx.filter(x, eqx.is_inexact_array)))(m)
         return m, s, o
 
+    from audio_to_midi_dataset import MIDI_EVENT_VOCCAB_SIZE
+    pos_idx = 176 if MIDI_EVENT_VOCCAB_SIZE >= 352 else 0
     batches = [
         (
-            jnp.zeros((2, 20, 90), dtype=jnp.float32).at[:, 0, 0].set(1.0),
+            jnp.zeros((2, 20, MIDI_EVENT_VOCCAB_SIZE), dtype=jnp.float32).at[:, 0, pos_idx].set(1.0),
             jax.random.normal(jax.random.PRNGKey(200 + i), (2, 2, 100), dtype=jnp.float32),
         )
         for i in range(2)
