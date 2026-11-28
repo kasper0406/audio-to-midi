@@ -236,6 +236,16 @@ def _parabolic_shift(series: np.ndarray, idx: int) -> float:
     return min(max(shift, -0.5), 0.5)
 
 
+def _is_edge_peak_without_activity(t: int, num_frames: int, activity: np.ndarray, threshold: float) -> bool:
+    """True for a peak on the first/last frame whose frame head is inactive there.
+
+    `_find_local_peaks` pads with 0 beyond the edges, so the tail of an onset triangle from an
+    event just outside the window (or an onset ramp cut off at the end) looks like a peak and
+    would otherwise decode as a phantom 1-frame note/pedal.
+    """
+    return (t == 0 or t == num_frames - 1) and float(activity[t]) < threshold
+
+
 def _find_local_peaks(series: np.ndarray, threshold: float) -> np.ndarray:
     """Return boolean mask of local maxima >= threshold (plateau triggers once at right edge)."""
     n = series.shape[0]
@@ -286,7 +296,9 @@ def decode_factored_heads(
         active: Optional[Tuple[int, float, float]] = None  # (start_frame, onset_subframe, vel_norm)
 
         for t in range(num_frames):
-            if onset_peaks[t]:
+            if onset_peaks[t] and not _is_edge_peak_without_activity(
+                t, num_frames, frame_col, config.frame_threshold
+            ):
                 sub_t = t + _parabolic_shift(onset_col, t)
                 if active is not None:
                     start_f, start_sub, vel_norm = active
@@ -346,7 +358,9 @@ def decode_factored_heads(
 
             active_pedal: Optional[Tuple[int, float]] = None  # (start_frame, start_subframe)
             for t in range(num_frames):
-                if p_onset_peaks[t]:
+                if p_onset_peaks[t] and not _is_edge_peak_without_activity(
+                    t, num_frames, p_frame, config.pedal_frame_threshold
+                ):
                     sub_t = t + _parabolic_shift(p_onset, t)
                     if active_pedal is not None:
                         _, start_sub = active_pedal

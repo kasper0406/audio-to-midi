@@ -450,6 +450,15 @@ fn parabolic_shift(series: &[f32], idx: usize) -> f32 {
     ((next_v - prev_v) / denom).clamp(-0.5, 0.5)
 }
 
+/// True for a peak on the first/last frame whose frame head is inactive there.
+///
+/// `find_local_peaks` pads with 0 beyond the edges, so the tail of an onset triangle from an
+/// event just outside the window (or an onset ramp cut off at the end) looks like a peak and
+/// would otherwise decode as a phantom 1-frame note/pedal. Mirrors `labels.py`.
+fn is_edge_peak_without_activity(t: usize, num_frames: usize, activity: &[f32], threshold: f32) -> bool {
+    (t == 0 || t + 1 == num_frames) && activity[t] < threshold
+}
+
 fn find_local_peaks(series: &[f32], threshold: f32) -> Vec<bool> {
     let n = series.len();
     let mut peaks = vec![false; n];
@@ -500,7 +509,9 @@ where
         let mut active: Option<(usize, f32, f32)> = None; // (start_frame, onset_sub, vel_norm)
 
         for t in 0..num_frames {
-            if onset_peaks[t] {
+            if onset_peaks[t]
+                && !is_edge_peak_without_activity(t, num_frames, &frame_col, config.frame_threshold)
+            {
                 let sub_t = (t as f32) + parabolic_shift(&onset_col, t);
                 if let Some((start_f, start_sub, vel_norm)) = active {
                     let end_f = t.max(start_f + 1);
@@ -569,7 +580,9 @@ where
 
             let mut active_pedal: Option<(usize, f32)> = None;
             for t in 0..num_frames {
-                if p_onset_peaks[t] {
+                if p_onset_peaks[t]
+                    && !is_edge_peak_without_activity(t, num_frames, &p_frame, config.pedal_frame_threshold)
+                {
                     let sub_t = (t as f32) + parabolic_shift(&p_onset, t);
                     if let Some((start_f, start_sub)) = active_pedal {
                         pedals.push(DecodedPedal {
@@ -845,6 +858,26 @@ mod tests {
             assert!((dec_onset - orig.onset_sec).abs() < 0.015);
             assert!((dec_offset - orig.offset_sec).abs() < 0.015);
         }
+    }
+
+    #[test]
+    fn decode_ignores_triangle_tails_of_events_outside_window() {
+        let dpf = 0.02f32;
+        let num_frames = 250usize;
+        let notes = vec![
+            // Ended just before the window: only its onset tail (and the 1-frame minimum) reach frame 0.
+            NoteEvent { onset_sec: -0.0184, offset_sec: -0.0072, key: 87, velocity: 0.76 },
+            // Starts just after the window: only the rising onset tail reaches the last frame.
+            NoteEvent { onset_sec: 5.0044, offset_sec: 5.039, key: 35, velocity: 0.50 },
+            NoteEvent { onset_sec: 2.0, offset_sec: 2.5, key: 40, velocity: 0.60 },
+        ];
+        let pedals = vec![PedalEvent { onset_sec: 5.004, offset_sec: 6.0, value: 1.0 }];
+        let targets = build_factored_frame_targets(&notes, &pedals, true, num_frames, 0.0, dpf, num_frames);
+        let arr = vec2_to_array2(&targets);
+        let decoded = decode_packed_events(&arr.view(), &DecodeConfig::default()).unwrap();
+        assert!(decoded.notes.iter().all(|n| n.key != 35), "phantom note from onset tail at last frame");
+        assert_eq!(decoded.notes.iter().filter(|n| n.key == 40).count(), 1);
+        assert!(decoded.pedals.is_empty(), "phantom pedal from onset tail at last frame");
     }
 
     #[test]

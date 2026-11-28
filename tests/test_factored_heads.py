@@ -327,3 +327,19 @@ def test_pr3_cpu_smoke_train_factored_heads_loss_decreases():
 
     assert all(jnp.isfinite(l) for l in losses)
     assert losses[-1] < losses[0] * 0.5, f"expected factored loss to decrease substantially, got {losses}"
+
+
+def test_decode_ignores_triangle_tails_of_events_outside_window():
+    """Onset-triangle tails of events just outside the window must not decode as phantom notes."""
+    dpf = 0.02
+    notes = [
+        NoteEvent(onset_sec=5.0044, offset_sec=5.039, key=35, velocity=0.5),  # starts just after the window
+        NoteEvent(onset_sec=4.985, offset_sec=5.10, key=36, velocity=0.5),    # starts in the last frame
+        NoteEvent(onset_sec=2.0, offset_sec=2.5, key=40, velocity=0.6),
+    ]
+    pedals = [PedalEvent(onset_sec=5.004, offset_sec=6.0)]
+    targets = build_factored_targets(notes, num_frames=250, duration_per_frame=dpf, pedals=pedals, has_pedal=True)
+    decoded = decode_packed_probs(targets, duration_per_frame=dpf)
+    keys = sorted(n.key for n in decoded.notes)
+    assert keys == [36, 40]
+    assert decoded.pedals == []
