@@ -3,8 +3,10 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 from infer import load_newest_checkpoint, predict_and_stitch, write_midi_file
+from model import model_config
+from rope import precompute_frequencies
 from train import compute_testset_loss, compute_testset_loss_individual, compute_model_output_frames
-from audio_to_midi_dataset import AudioToMidiDatasetLoader, plot_frequency_domain_audio, plot_embedding, visualize_sample, plot_output_probs
+from audio_to_midi_dataset import AudioToMidiDatasetLoader, MODEL_AUDIO_LENGTH, plot_frequency_domain_audio, plot_embedding, visualize_sample, plot_output_probs
 import matplotlib.pyplot as plt
 import modelutil
 
@@ -28,9 +30,9 @@ key = jax.random.PRNGKey(1234)
 current_directory = Path(__file__).resolve().parent
 
 checkpoint_path = current_directory / "audio_to_midi_checkpoints"
-audio_to_midi, state = load_newest_checkpoint(checkpoint_path)
 
 if not args.validation:
+    audio_to_midi, state = load_newest_checkpoint(checkpoint_path)
     audio_file = Path(args.path)
     if not audio_file.exists():
         raise FileNotFoundError(f"The specified audio file {audio_file} does not exist!")
@@ -57,20 +59,45 @@ if not args.validation:
 
 
 if args.validation:
+    audio_to_midi, state = load_newest_checkpoint(checkpoint_path, ensemble_select=None)
     validation_dir = Path(args.path)
+    rope_freqs = precompute_frequencies(model_config["attention_size"], 300)
 
-    num_model_output_frames = compute_model_output_frames(audio_to_midi, state)
+    num_model_output_frames = compute_model_output_frames(
+        1,
+        AudioToMidiDatasetLoader.SAMPLE_RATE,
+        MODEL_AUDIO_LENGTH,
+        audio_to_midi,
+        state,
+        rope_freqs,
+    )
     if args.individual:
-        losses = compute_testset_loss_individual(audio_to_midi, state, validation_dir, num_model_output_frames, key, sharding=None)
-        for sample_name, losses in losses.items():
-            loss = losses["loss"]
-            hit_rate = losses["hit_rate"]
-            eventized_diff = losses["eventized_diff"]
-            phantom_note_diff = losses["phantom_note_diff"]
-            missed_note_diff = losses["missed_note_diff"]
+        losses = compute_testset_loss_individual(
+            audio_to_midi,
+            state,
+            rope_freqs,
+            validation_dir,
+            num_model_output_frames,
+            key,
+            sharding=None,
+        )
+        for sample_name, sample_losses in losses.items():
+            loss = sample_losses["loss"]
+            hit_rate = sample_losses["hit_rate"]
+            eventized_diff = sample_losses["eventized_diff"]
+            phantom_note_diff = sample_losses["phantom_note_diff"]
+            missed_note_diff = sample_losses["missed_note_diff"]
             print(f"{sample_name}\t{loss}\t{hit_rate}\t{eventized_diff}\t{phantom_note_diff}\t{missed_note_diff}")
     else:
-        loss, hit_rate, eventized_diff = compute_testset_loss(audio_to_midi, state, validation_dir, num_model_output_frames, key, sharding=None)
+        loss, hit_rate, eventized_diff, _visualizations = compute_testset_loss(
+            audio_to_midi,
+            state,
+            rope_freqs,
+            validation_dir,
+            num_model_output_frames,
+            key,
+            sharding=None,
+        )
         print(f"Validation loss: {loss}")
         print(f"Hit rate: {hit_rate}")
         print(f"Eventized diff: {eventized_diff}")
