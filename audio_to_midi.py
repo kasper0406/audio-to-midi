@@ -33,7 +33,7 @@ audio_to_midi, state = load_newest_checkpoint(checkpoint_path)
 if not args.validation:
     audio_file = Path(args.path)
     if not audio_file.exists():
-        raise f"The specified audio file {audio_file} does not exist!"
+        raise FileNotFoundError(f"The specified audio file {audio_file} does not exist!")
 
     overlap = 0.5
     sample_windows, window_duration = AudioToMidiDatasetLoader.load_and_slice_full_audio(audio_file, overlap=overlap)

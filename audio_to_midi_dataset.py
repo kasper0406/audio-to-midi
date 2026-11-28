@@ -62,7 +62,7 @@ def fft_audio(
     """Computes the spectrogram of an audio signal.
     """
     if window_size != next_power_of_2(window_size):
-        raise "samples_per_fft must be a power of 2"
+        raise ValueError("samples_per_fft must be a power of 2")
     hop_size = int(window_size * (1 - overlap))
 
     # Reshape the signal to match the expected input shape for conv_general_dilated_patches
@@ -335,14 +335,17 @@ class AudioToMidiDatasetLoader:
 
     @classmethod
     def load_sample_names(cls, dataset_dir: Path):
+        dataset_root = Path(dataset_dir)
         audio_extensions = [ ".aif", ".aac" ]
         audio_names = set()
         for extension in audio_extensions:
             audio_names = audio_names.union(set(
-                map(lambda path: path[(len(str(dataset_dir)) + 1):-4], glob.glob(f"{dataset_dir}/**/*{extension}", recursive=True))
+                str(Path(path).relative_to(dataset_root).with_suffix(""))
+                for path in glob.glob(f"{dataset_root}/**/*{extension}", recursive=True)
             ))
         label_names = set(
-            map(lambda path: path[(len(str(dataset_dir)) + 1):-4], glob.glob(f"{dataset_dir}/**/*.csv", recursive=True))
+            str(Path(path).relative_to(dataset_root).with_suffix(""))
+            for path in glob.glob(f"{dataset_root}/**/*.csv", recursive=True)
         )
 
         if audio_names != label_names:
