@@ -277,7 +277,10 @@ def train(
         @partial(jax.checkpoint, policy=jax.checkpoint_policies.dots_with_no_batch_dims_saveable)
         def minibatch_scan_body(carry, batch):
             accumulated_grads, state = carry
-            audio_minibatch, expected_outputs_minibatch = jax.device_put(batch, batch_sharding)
+            audio_minibatch, expected_outputs_minibatch, minibatch_key = batch
+            audio_minibatch, expected_outputs_minibatch = jax.device_put(
+                (audio_minibatch, expected_outputs_minibatch), batch_sharding
+            )
 
             (scaled_loss, update_state), scaled_grads = compute_loss(
                 model_backward_dtype,
@@ -286,7 +289,7 @@ def train(
                 rope_freqs=jax.tree_util.tree_map(lambda x: x, rope_freqs),
                 expected_outputs=expected_outputs_minibatch,
                 scale=jnp.array(grad_scale, dtype=jnp.float16),
-                key=key,
+                key=minibatch_key,
             )
 
             scaled_grads_leaves, treedef = jax.tree_util.tree_flatten(scaled_grads)
@@ -307,10 +310,11 @@ def train(
         audio_minibatches = einops.rearrange(audio, "(b m) ... -> b m ...", m=minibatch_size)
         expected_outputs_minibatches = einops.rearrange(expected_outputs, "(b m) ... -> b m ...", m=minibatch_size)
         minibatch_steps = audio_minibatches.shape[0]
+        minibatch_keys = jax.random.split(key, num=minibatch_steps)
         (accumulated_grads, update_state), losses = jax.lax.scan(
             minibatch_scan_body,
             (zero_grads, state),
-            (audio_minibatches, expected_outputs_minibatches)
+            (audio_minibatches, expected_outputs_minibatches, minibatch_keys)
         )
         scaled_loss = jnp.mean(losses)
 
