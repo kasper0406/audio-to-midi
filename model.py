@@ -47,7 +47,7 @@ def _split_key(key, num: int = 2):
         return jax.random.split(key, num)
 
 class StochasticDepthDropout(eqx.Module, strict=True):
-    p: float
+    p: float = eqx.field(static=True)
     inference: bool
 
     def __init__(
@@ -55,7 +55,7 @@ class StochasticDepthDropout(eqx.Module, strict=True):
         p: float = 0.2,
         inference: bool = False,
     ):
-        self.p = p
+        self.p = float(p)
         self.inference = inference
 
     @jax.named_scope("kapper.StochasticDepthDropout")
@@ -68,17 +68,19 @@ class StochasticDepthDropout(eqx.Module, strict=True):
     ) -> Array:
         if inference is None:
             inference = self.inference
-        if isinstance(self.p, (int, float)) and self.p == 0:
+        if self.p <= 0.0:
             inference = True
         if inference:
             return x
-        elif key is None:
+        if self.p >= 1.0:
+            return jnp.zeros_like(x)
+        if key is None:
             raise RuntimeError(
                 "Dropout requires a key when running in non-deterministic mode."
             )
-        else:
-            rand = jax.random.uniform(key, shape=(1,))
-            return jnp.where(rand < self.p, jnp.zeros_like(x), x)
+        rand = jax.random.uniform(key, shape=(1,))
+        keep_prob = 1.0 - self.p
+        return jnp.where(rand < self.p, jnp.zeros_like(x), x / keep_prob)
 
 
 class Stem(eqx.Module):
@@ -164,7 +166,8 @@ class Block(eqx.Module):
         out = jax.nn.gelu(out)
         out = self.point_conv_2(out)
         out = self.gamma[:, None] * out  # Layer scale
-        return self.stochastic_depth_dropout(out, inference=not enable_dropout, key=key) + x
+        inference = self.stochastic_depth_dropout.inference or (not enable_dropout)
+        return self.stochastic_depth_dropout(out, inference=inference, key=key) + x
 
 class Decoder(eqx.Module):
     decoder_pooling: eqx.nn.Linear
@@ -692,7 +695,13 @@ class OutputSequenceGenerator(eqx.Module):
         self.layers = []
 
         layer_keys = _split_key(layers_key, len(dims))
-        sdd_rates = jnp.linspace(0.0, conf["sdd_rate"], sum(depths))
+        total_depth = sum(depths)
+        if total_depth > 1:
+            sdd_rates = [conf["sdd_rate"] * idx / (total_depth - 1) for idx in range(total_depth)]
+        elif total_depth == 1:
+            sdd_rates = [0.0]
+        else:
+            sdd_rates = []
         depth_count = 0
         for i, layer_key in zip(range(len(dims)), layer_keys):
             downsample_key, blocks_key = _split_key(layer_key, 2)
@@ -755,8 +764,13 @@ class OutputSequenceGenerator(eqx.Module):
 
         # Compute ConvNext layers
         h = samples
-        for layer, layer_key in zip(self.layers, layer_keys):
-            h = layer(h, key=layer_key)
+        for stage, stage_key in zip(self.layers, layer_keys):
+            sub_keys = _split_key(stage_key, num=len(stage.layers))
+            for sublayer, sub_key in zip(stage.layers, sub_keys):
+                if isinstance(sublayer, Block):
+                    h = sublayer(h, enable_dropout=enable_dropout, key=sub_key)
+                else:
+                    h = sublayer(h, key=sub_key)
         h = jax.vmap(self.norm, in_axes=1, out_axes=1)(h.astype(jnp.float32)).astype(h.dtype)
 
         # Compute Transformer layers
