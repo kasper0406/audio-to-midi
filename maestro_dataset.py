@@ -5,26 +5,26 @@ Supports:
   with split filtering (``train``, ``validation``, ``test``).
 - Reading WAV or FLAC audio files (resampling to the model's sample rate and applying
   the same stereo RMS normalization used by the Rust loader).
-- Exact multi-track MIDI parsing with absolute-time track merging, full tempo-map
-  integration, velocity-0 note-off handling, and sustain pedal (CC64) extraction for
-  future pedal heads.
-- Converting parsed MIDI notes into the repository's ``(T, 90)`` decaying-envelope
-  frame label format (matching ``rust-plugins/src/python.rs::convert_to_frame_events``).
-- Co-training on MAESTRO + SwiftMidiBouncer with a configurable mixing ratio.
+- Multi-track MIDI parsing via ``labels.parse_midi_file`` with tempo-map integration,
+  velocity-0 note-off handling, continuous MIDI velocities, and CC64 sustain pedal intervals.
+- Converting parsed MIDI notes and sustain pedal intervals into the repository's packed
+  ``(T, 356)`` factored target layout via ``labels.build_factored_targets`` (matching
+  ``rust-plugins/src/python.rs::convert_to_frame_events`` for SwiftMidiBouncer), with
+  ``pedal_mask = 1.0`` on all valid frames.
+- Co-training on MAESTRO + SwiftMidiBouncer with a configurable per-sample mixing ratio.
 """
 
 from __future__ import annotations
 
-from collections import OrderedDict, defaultdict, deque
+from collections import OrderedDict, defaultdict
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import math
 from pathlib import Path
-from typing import Deque, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 import grain.python as grain
-import mido
 import modelutil
 import numpy as np
 from scipy.signal import resample_poly
@@ -37,6 +37,25 @@ from audio_to_midi_dataset import (
 )
 from eval_metrics import NoteList, NUM_PIANO_KEYS, PIANO_MAX_MIDI, PIANO_MIN_MIDI
 from grain_loader import TransformSettings, create_dataset_loader, rebatch_chunks
+from labels import (
+    FRAME_OFFSET,
+    FRAME_SLICE,
+    OFFSET_SLICE,
+    ONSET_OFFSET,
+    ONSET_SLICE,
+    PACKED_HEAD_DIM,
+    PACKED_TARGET_DIM,
+    PEDAL_MASK_INDEX,
+    PEDAL_OFFSET,
+    PEDAL_SLICE,
+    VELOCITY_OFFSET,
+    VELOCITY_SLICE,
+    NoteEvent as LabelNoteEvent,
+    PedalEvent as LabelPedalEvent,
+    build_factored_targets,
+    normalize_velocity,
+    parse_midi_file as labels_parse_midi_file,
+)
 
 DEFAULT_MIDI_TEMPO_US = 500_000  # 120 BPM
 SUSTAIN_PEDAL_CC = 64
@@ -77,51 +96,84 @@ class PedalEvent:
 
 @dataclass
 class ParsedMidi:
-    """Parsed MIDI notes and sustain pedal (CC64) data."""
+    """Parsed MIDI notes and sustain pedal (CC64) data backed by ``labels.parse_midi_file``."""
 
     notes: List[MidiNote]
     pedal_events: List[PedalEvent]
     pedal_intervals: List[Tuple[float, float]]
     duration_sec: float
+    label_notes: List[LabelNoteEvent] = field(default_factory=list)
+    label_pedals: List[LabelPedalEvent] = field(default_factory=list)
+    has_pedal: bool = True
 
-    def sustain_extended_notes(self) -> List[MidiNote]:
-        """Extend note offsets while sustain pedal (CC64 >= 64) is held.
+    def __post_init__(self) -> None:
+        if not self.label_notes and self.notes:
+            self.label_notes = [
+                LabelNoteEvent(
+                    onset_sec=n.onset_sec,
+                    offset_sec=n.offset_sec,
+                    key=n.pitch - PIANO_MIN_MIDI,
+                    velocity=normalize_velocity(n.velocity),
+                )
+                for n in self.notes
+                if PIANO_MIN_MIDI <= n.pitch <= PIANO_MAX_MIDI
+            ]
+        if not self.label_pedals and self.pedal_intervals:
+            self.label_pedals = [
+                LabelPedalEvent(onset_sec=start, offset_sec=end, value=1.0)
+                for start, end in self.pedal_intervals
+            ]
+
+    def sustain_extended_label_notes(self) -> List[LabelNoteEvent]:
+        """Extend ``labels.NoteEvent`` offsets while sustain pedal (CC64 >= 64) is held.
 
         Follows the standard MAESTRO / Kong et al. convention: if a note ends while
         the sustain pedal is depressed, its offset is extended until either the pedal
         is released or the same pitch is struck again.
         """
-        if not self.notes or not self.pedal_intervals:
-            return list(self.notes)
+        if not self.label_notes or not self.pedal_intervals:
+            return list(self.label_notes)
 
-        notes_by_pitch: Dict[int, List[MidiNote]] = defaultdict(list)
-        for n in self.notes:
-            notes_by_pitch[n.pitch].append(n)
+        notes_by_key: Dict[int, List[LabelNoteEvent]] = defaultdict(list)
+        for n in self.label_notes:
+            notes_by_key[n.key].append(n)
 
-        extended: List[MidiNote] = []
-        for pitch, pitch_notes in notes_by_pitch.items():
-            pitch_notes.sort(key=lambda n: n.onset_sec)
-            for idx, note in enumerate(pitch_notes):
+        extended: List[LabelNoteEvent] = []
+        for key, key_notes in notes_by_key.items():
+            key_notes.sort(key=lambda n: n.onset_sec)
+            for idx, note in enumerate(key_notes):
                 new_offset = note.offset_sec
                 for ped_start, ped_end in self.pedal_intervals:
                     if ped_start <= note.offset_sec <= ped_end:
                         new_offset = max(new_offset, ped_end)
                         break
-                if idx + 1 < len(pitch_notes):
-                    next_onset = pitch_notes[idx + 1].onset_sec
+                if idx + 1 < len(key_notes):
+                    next_onset = key_notes[idx + 1].onset_sec
                     if new_offset > next_onset:
                         new_offset = max(note.offset_sec, next_onset)
                 extended.append(
-                    MidiNote(
+                    LabelNoteEvent(
                         onset_sec=note.onset_sec,
                         offset_sec=new_offset,
-                        pitch=pitch,
+                        key=key,
                         velocity=note.velocity,
                     )
                 )
 
-        extended.sort(key=lambda n: (n.onset_sec, n.pitch))
+        extended.sort(key=lambda n: (n.onset_sec, n.key, n.offset_sec))
         return extended
+
+    def sustain_extended_notes(self) -> List[MidiNote]:
+        """Extend ``MidiNote`` offsets while sustain pedal (CC64 >= 64) is held."""
+        return [
+            MidiNote(
+                onset_sec=n.onset_sec,
+                offset_sec=n.offset_sec,
+                pitch=n.midi_key,
+                velocity=n.midi_velocity,
+            )
+            for n in self.sustain_extended_label_notes()
+        ]
 
     def to_note_list(
         self,
@@ -166,47 +218,28 @@ class ParsedMidi:
         duration_per_frame: float,
         *,
         num_frames_with_backing_samples: Optional[int] = None,
-        vocab_size: int = MIDI_EVENT_VOCCAB_SIZE,
         apply_sustain: bool = False,
     ) -> np.ndarray:
-        """Convert notes to the repo's ``(num_frames, vocab_size)`` decaying-envelope labels.
+        """Convert parsed notes and sustain pedal into packed ``(num_frames, 356)`` factored targets.
 
-        Matches ``rust-plugins/src/python.rs::convert_to_frame_events``:
-        - Pitch index ``key = midi_pitch - 21`` (0..87 for A0..C8).
-        - Frame attack position ``round(onset_sec / dpf)``, duration ``max(round(dur / dpf), 1)``.
-        - Value at frame ``t`` relative to ``frame_start`` is ``max(exp(-0.05 * t), 0.6)``.
-        - ``frame_start - 1`` is forced to ``0.0`` to mark fast re-attacks.
+        Delegates to ``labels.build_factored_targets`` so MAESTRO windows produce the exact same
+        packed layout as SwiftMidiBouncer:
+            ``[onset(88), offset(88), frame(88), velocity(88), pedal(3), pedal_mask(1)]``
+        with ``has_pedal=self.has_pedal`` (``True`` for MAESTRO MIDI files).
         """
         if duration_per_frame <= 0:
             raise ValueError(f"duration_per_frame must be positive, got {duration_per_frame}")
 
-        backing_limit = (
-            num_frames if num_frames_with_backing_samples is None else int(num_frames_with_backing_samples)
+        source_notes = self.sustain_extended_label_notes() if apply_sustain else self.label_notes
+        return build_factored_targets(
+            source_notes,
+            num_frames=num_frames,
+            duration_per_frame=duration_per_frame,
+            pedals=self.label_pedals,
+            has_pedal=self.has_pedal,
+            window_start_sec=float(start_frame) * float(duration_per_frame),
+            valid_frames=num_frames_with_backing_samples,
         )
-        frames = np.zeros((num_frames, vocab_size), dtype=np.float32)
-
-        source_notes = self.sustain_extended_notes() if apply_sustain else self.notes
-        for note in source_notes:
-            key = note.pitch - PIANO_MIN_MIDI
-            if key < 0 or key >= min(NUM_PIANO_KEYS, vocab_size):
-                continue
-
-            attack_frame = int(round(note.onset_sec / duration_per_frame))
-            dur_frames = max(int(round((note.offset_sec - note.onset_sec) / duration_per_frame)), 1)
-
-            frame_start = attack_frame - start_frame
-            frame_end = frame_start + dur_frames
-
-            if 0 < frame_start < num_frames:
-                frames[frame_start - 1, key] = 0.0
-
-            lo = max(frame_start, 0)
-            hi = min(frame_end, num_frames, backing_limit)
-            if lo < hi:
-                t = np.arange(lo, hi, dtype=np.float32) - float(frame_start)
-                frames[lo:hi, key] = np.maximum(np.exp(-0.05 * t), 0.6)
-
-        return frames
 
     def to_pedal_frames(
         self,
@@ -219,8 +252,7 @@ class ParsedMidi:
     ) -> np.ndarray:
         """Rasterize sustain pedal (CC64) onto ``(num_frames,)`` float32 in ``[0, 1]``.
 
-        Preserves CC64 state for future sustain-pedal output heads. When ``binary=False``
-        (default), outputs normalized continuous pedal values ``cc64 / 127.0``; when
+        When ``binary=False`` (default), outputs normalized pedal values ``cc64 / 127.0``; when
         ``binary=True``, outputs ``1.0`` where ``cc64 >= 64`` and ``0.0`` otherwise.
         """
         if duration_per_frame <= 0:
@@ -250,126 +282,50 @@ class ParsedMidi:
         return pedal
 
 
-def parse_midi_file(midi_path: Path) -> ParsedMidi:
-    """Parse a MIDI file by merging all tracks on absolute tick time.
+def parse_midi_file(
+    midi_path: Path | str,
+    *,
+    pedal_threshold: int = SUSTAIN_PEDAL_THRESHOLD,
+) -> ParsedMidi:
+    """Parse a MIDI file using ``labels.parse_midi_file`` for factored targets and evaluation.
 
-    Properly handles:
-    - Multi-track Type 0 / Type 1 MIDI files (all tracks merged onto a single global
-      tick timeline before tempo integration).
-    - Full tempo map (multiple ``set_tempo`` meta messages across the piece).
-    - Velocity-0 ``note_on`` messages treated identically to ``note_off``.
-    - Sustain pedal CC64 events and active sustain intervals (``value >= 64``).
-    - Filtering to the 88-key piano range (MIDI 21..108).
+    Delegates MIDI track merging, tempo-map integration, velocity-0 note-off handling,
+    88-key range filtering (MIDI 21..108), and CC64 sustain pedal interval extraction
+    to ``labels.parse_midi_file`` so MAESTRO labels share the exact same parser as the
+    rest of the factored-head pipeline.
     """
-    mid = mido.MidiFile(str(midi_path))
-    ticks_per_beat = int(mid.ticks_per_beat)
-    if ticks_per_beat <= 0:
-        raise ValueError(f"Invalid ticks_per_beat ({ticks_per_beat}) in {midi_path}")
+    label_notes, label_pedals, has_pedal = labels_parse_midi_file(
+        midi_path, pedal_threshold=pedal_threshold
+    )
 
-    # Priority at identical tick: tempo changes -> CC64 -> note_off (incl vel-0 note_on) -> note_on
-    def _event_priority(msg: mido.Message) -> int:
-        if msg.type == "set_tempo":
-            return 0
-        if msg.type == "control_change":
-            return 1
-        if msg.type == "note_off" or (msg.type == "note_on" and msg.velocity == 0):
-            return 2
-        if msg.type == "note_on":
-            return 3
-        return 4
-
-    merged: List[Tuple[int, int, int, int, mido.Message]] = []
-    for track_idx, track in enumerate(mid.tracks):
-        abs_tick = 0
-        for msg_idx, msg in enumerate(track):
-            abs_tick += int(msg.time)
-            merged.append((abs_tick, _event_priority(msg), track_idx, msg_idx, msg))
-
-    merged.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
-
-    current_tick = 0
-    current_time_sec = 0.0
-    current_tempo_us = DEFAULT_MIDI_TEMPO_US
-
-    active_notes: Dict[int, Deque[Tuple[float, int]]] = defaultdict(deque)
-    notes: List[MidiNote] = []
-
+    notes = [
+        MidiNote(
+            onset_sec=n.onset_sec,
+            offset_sec=n.offset_sec,
+            pitch=n.midi_key,
+            velocity=n.midi_velocity,
+        )
+        for n in label_notes
+    ]
+    pedal_intervals = [(p.onset_sec, p.offset_sec) for p in label_pedals]
     pedal_events: List[PedalEvent] = []
-    pedal_intervals: List[Tuple[float, float]] = []
-    pedal_down_since: Optional[float] = None
+    for p in label_pedals:
+        down_val = int(min(max(int(math.floor(p.value * 127.0 + 0.5)), 0), 127))
+        pedal_events.append(PedalEvent(time_sec=p.onset_sec, value=down_val))
+        pedal_events.append(PedalEvent(time_sec=p.offset_sec, value=0))
+    pedal_events.sort(key=lambda ev: ev.time_sec)
 
-    for abs_tick, _prio, _track_idx, _msg_idx, msg in merged:
-        delta_ticks = abs_tick - current_tick
-        if delta_ticks > 0:
-            current_time_sec += (delta_ticks / float(ticks_per_beat)) * (current_tempo_us / 1_000_000.0)
-            current_tick = abs_tick
+    end_times = [n.offset_sec for n in label_notes] + [p.offset_sec for p in label_pedals]
+    duration_sec = max(end_times) if end_times else 0.0
 
-        if msg.type == "set_tempo":
-            current_tempo_us = int(msg.tempo)
-        elif msg.type == "control_change" and msg.control == SUSTAIN_PEDAL_CC:
-            val = int(msg.value)
-            pedal_events.append(PedalEvent(time_sec=current_time_sec, value=val))
-            if val >= SUSTAIN_PEDAL_THRESHOLD and pedal_down_since is None:
-                pedal_down_since = current_time_sec
-            elif val < SUSTAIN_PEDAL_THRESHOLD and pedal_down_since is not None:
-                if current_time_sec > pedal_down_since:
-                    pedal_intervals.append((pedal_down_since, current_time_sec))
-                pedal_down_since = None
-        elif msg.type == "note_on" and msg.velocity > 0:
-            pitch = int(msg.note)
-            if PIANO_MIN_MIDI <= pitch <= PIANO_MAX_MIDI:
-                # Close any already-active note on the same piano key (re-strike)
-                if active_notes[pitch]:
-                    prev_onset, prev_vel = active_notes[pitch].popleft()
-                    if current_time_sec > prev_onset:
-                        notes.append(
-                            MidiNote(
-                                onset_sec=prev_onset,
-                                offset_sec=current_time_sec,
-                                pitch=pitch,
-                                velocity=prev_vel,
-                            )
-                        )
-                active_notes[pitch].append((current_time_sec, int(msg.velocity)))
-        elif msg.type == "note_off" or (msg.type == "note_on" and msg.velocity == 0):
-            pitch = int(msg.note)
-            if PIANO_MIN_MIDI <= pitch <= PIANO_MAX_MIDI and active_notes[pitch]:
-                onset_sec, vel = active_notes[pitch].popleft()
-                if current_time_sec > onset_sec:
-                    notes.append(
-                        MidiNote(
-                            onset_sec=onset_sec,
-                            offset_sec=current_time_sec,
-                            pitch=pitch,
-                            velocity=vel,
-                        )
-                    )
-
-    end_time_sec = current_time_sec
-
-    # Close any notes still open at EOF
-    for pitch, queue in active_notes.items():
-        while queue:
-            onset_sec, vel = queue.popleft()
-            if end_time_sec > onset_sec:
-                notes.append(
-                    MidiNote(
-                        onset_sec=onset_sec,
-                        offset_sec=end_time_sec,
-                        pitch=pitch,
-                        velocity=vel,
-                    )
-                )
-
-    if pedal_down_since is not None and end_time_sec > pedal_down_since:
-        pedal_intervals.append((pedal_down_since, end_time_sec))
-
-    notes.sort(key=lambda n: (n.onset_sec, n.pitch))
     return ParsedMidi(
         notes=notes,
         pedal_events=pedal_events,
         pedal_intervals=pedal_intervals,
-        duration_sec=end_time_sec,
+        duration_sec=duration_sec,
+        label_notes=label_notes,
+        label_pedals=label_pedals,
+        has_pedal=has_pedal,
     )
 
 
@@ -698,7 +654,7 @@ def load_maestro_window(
     """Decode and slice a single fixed-duration training window from a MAESTRO performance.
 
     Returns ``(events, audio)`` (or ``(events, audio, pedal)`` when ``include_pedal=True``):
-    - ``events``: ``(output_divisions, 90)`` float32
+    - ``events``: ``(output_divisions, 356)`` float32 packed factored targets (including pedal & pedal_mask)
     - ``audio``: ``(2, int(round(sample_rate * audio_duration)))`` float32
     - ``pedal`` (optional): ``(output_divisions,)`` float32 in ``[0, 1]``
     """
@@ -767,7 +723,7 @@ def load_maestro_entry_windows(
     Applies per-window stereo RMS normalization matching ``load_maestro_window``.
     Returns ``(events, audio)`` (or ``(events, audio, pedal)`` when ``include_pedal=True``)
     matching the exact shapes and window-splitting convention of ``load_events_and_audio_rust``:
-    - ``events``: ``(num_windows, output_divisions, 90)`` float32
+    - ``events``: ``(num_windows, output_divisions, 356)`` float32 packed factored targets
     - ``audio``: ``(num_windows, 2, int(sample_rate * audio_duration))`` float32
     - ``pedal`` (optional): ``(num_windows, output_divisions)`` float32 in ``[0, 1]``
     """
@@ -837,17 +793,6 @@ def load_maestro_entry_windows(
     return events_arr, audio_arr
 
 
-def _sample_event_count(prob: float, count: int, rng: np.random.Generator) -> int:
-    if count <= 0 or prob <= 0.0:
-        return 0
-    expected = float(prob) * float(count)
-    base = int(math.floor(expected))
-    frac = expected - base
-    if frac > 0.0 and float(rng.random()) < frac:
-        return base + 1
-    return base
-
-
 def _apply_transformations_numpy(
     events: np.ndarray,
     audio: np.ndarray,
@@ -857,7 +802,8 @@ def _apply_transformations_numpy(
     rng: Optional[np.random.Generator] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Pure-NumPy fallback matching ``rust-plugins/src/python.rs::transform_for_training_with_options``."""
-    rng = rng if rng is not None else np.random.default_rng()
+    if rng is None:
+        rng = np.random.default_rng(settings.seed) if settings.seed is not None else np.random.default_rng()
     aug_audio = np.array(audio, dtype=np.float32, copy=True)
     aug_events = np.array(events, dtype=np.float32, copy=True)
     size = aug_audio.shape[0]
@@ -866,15 +812,16 @@ def _apply_transformations_numpy(
 
     num_samples = aug_audio.shape[2]
     num_frames = aug_events.shape[1]
-
-    stereo_indices = [
-        i for i in range(size) if allow_stereo_augment_on_mono or not bool(is_mono[i])
-    ]
+    num_channels = aug_events.shape[2]
+    is_factored = num_channels >= PACKED_HEAD_DIM
 
     # 1. Pan (only stereo-eligible items)
-    if stereo_indices:
-        for _ in range(_sample_event_count(settings.pan_probability, len(stereo_indices), rng)):
-            idx = stereo_indices[int(rng.integers(0, len(stereo_indices)))]
+    if settings.pan_probability > 0.0:
+        for idx in range(size):
+            if not allow_stereo_augment_on_mono and bool(is_mono[idx]):
+                continue
+            if float(rng.random()) >= settings.pan_probability:
+                continue
             left = aug_audio[idx, 0]
             right = aug_audio[idx, 1]
             if np.all(np.abs(left) < 0.01) or np.all(np.abs(right) < 0.01):
@@ -884,71 +831,93 @@ def _apply_transformations_numpy(
             aug_audio[idx, 1] = right * min(2.0 * pan_factor, 1.0)
 
     # 2. Channel switch (only stereo-eligible items)
-    if stereo_indices:
-        for _ in range(
-            _sample_event_count(settings.channel_switch_probability, len(stereo_indices), rng)
-        ):
-            idx = stereo_indices[int(rng.integers(0, len(stereo_indices)))]
+    if settings.channel_switch_probability > 0.0:
+        for idx in range(size):
+            if not allow_stereo_augment_on_mono and bool(is_mono[idx]):
+                continue
+            if float(rng.random()) >= settings.channel_switch_probability:
+                continue
             aug_audio[idx] = aug_audio[idx, ::-1].copy()
 
-    # 3. CutMix
-    for _ in range(_sample_event_count(settings.cut_probability, size, rng)):
-        a = int(rng.integers(0, size))
-        b = int(rng.integers(0, size))
-        min_cut = 0.01
-        cut_start = float(rng.uniform(0.0, 1.0 - min_cut))
-        cut_length = float(rng.uniform(min_cut, 1.0 - cut_start))
-        a_lo = int(cut_start * num_samples)
-        a_hi = int((cut_start + cut_length) * num_samples)
-        e_lo = int(cut_start * num_frames)
-        e_hi = int((cut_start + cut_length) * num_frames)
-        aug_audio[a, :, a_lo:a_hi] = aug_audio[b, :, a_lo:a_hi].copy()
-        aug_events[a, e_lo:e_hi, :] = aug_events[b, e_lo:e_hi, :].copy()
+    # 3. Random erasing (frame-aligned audio + label masking with re-attack onset labeling)
+    if settings.random_erasing_probability > 0.0 and num_samples > 0 and num_frames > 0:
+        min_frames = min(num_frames, max(1, int(math.ceil(0.01 * num_frames))))
+        max_frames = min(num_frames, max(min_frames, int(math.floor(0.10 * num_frames))))
+        for idx in range(size):
+            if float(rng.random()) >= settings.random_erasing_probability:
+                continue
+            erase_frames = min_frames if min_frames == max_frames else int(rng.integers(min_frames, max_frames + 1))
+            max_start = max(0, num_frames - erase_frames)
+            frame_start = 0 if max_start == 0 else int(rng.integers(0, max_start + 1))
+            frame_end = min(num_frames, frame_start + erase_frames)
+            audio_start = int(round((frame_start / float(num_frames)) * num_samples))
+            audio_end = min(num_samples, int(round((frame_end / float(num_frames)) * num_samples)))
+            aug_audio[idx, :, audio_start:audio_end] = 0.0
+            aug_events[idx, frame_start:frame_end, :] = 0.0
+            if frame_start < frame_end < num_frames and is_factored:
+                active_keys = aug_events[idx, frame_end, FRAME_SLICE] > 0.5
+                aug_events[idx, frame_end, ONSET_SLICE] = np.where(
+                    active_keys, 1.0, aug_events[idx, frame_end, ONSET_SLICE]
+                )
+                if aug_events[idx, frame_end, PEDAL_OFFSET + 2] > 0.5:
+                    aug_events[idx, frame_end, PEDAL_OFFSET] = 1.0
 
-    # 4. Rotate
-    for _ in range(_sample_event_count(settings.rotate_probability, size, rng)):
-        idx = int(rng.integers(0, size))
-        roll_dist = float(rng.uniform(0.0, 1.0))
-        a_rot = int(roll_dist * num_samples)
-        e_rot = int(roll_dist * num_frames)
-        aug_audio[idx] = np.roll(aug_audio[idx], shift=a_rot, axis=1)
-        aug_events[idx] = np.roll(aug_events[idx], shift=e_rot, axis=0)
+    # 4. MixUp (snapshot originals, clamp lambda to [0.25, 0.75], preserve factored velocity & pedal_mask)
+    if size >= 2 and settings.mixup_probability > 0.0:
+        orig_audio = aug_audio.copy()
+        orig_events = aug_events.copy()
+        for a in range(size):
+            if float(rng.random()) >= settings.mixup_probability:
+                continue
+            b = int(rng.integers(0, size))
+            if b == a:
+                b = (a + 1) % size
+            lam = float(np.clip(rng.beta(2.0, 2.0), 0.25, 0.75))
+            aug_audio[a] = lam * orig_audio[a] + (1.0 - lam) * orig_audio[b]
+            if is_factored:
+                mixed = np.maximum(orig_events[a], orig_events[b])
+                active_a = orig_events[a, :, FRAME_SLICE] > 0.5
+                active_b = orig_events[b, :, FRAME_SLICE] > 0.5
+                vel_a = orig_events[a, :, VELOCITY_SLICE]
+                vel_b = orig_events[b, :, VELOCITY_SLICE]
+                mixed[:, VELOCITY_SLICE] = np.where(
+                    active_a & active_b,
+                    lam * vel_a + (1.0 - lam) * vel_b,
+                    np.where(active_a, vel_a, np.where(active_b, vel_b, 0.0)),
+                )
+                if num_channels > PEDAL_MASK_INDEX:
+                    mixed[:, PEDAL_MASK_INDEX] = np.minimum(
+                        orig_events[a, :, PEDAL_MASK_INDEX],
+                        orig_events[b, :, PEDAL_MASK_INDEX],
+                    )
+                aug_events[a] = mixed
+            else:
+                aug_events[a] = np.maximum(orig_events[a], orig_events[b])
 
-    # 5. Random erasing
-    for _ in range(_sample_event_count(settings.random_erasing_probability, size, rng)):
-        idx = int(rng.integers(0, size))
-        min_erase = 0.01
-        max_erase = 0.10
-        erase_start = float(rng.uniform(0.0, 1.0 - min_erase))
-        erase_len = float(rng.uniform(min_erase, min(max_erase, 1.0 - erase_start)))
-        a_lo = int(erase_start * num_samples)
-        a_hi = int((erase_start + erase_len) * num_samples)
-        aug_audio[idx, :, a_lo:a_hi] = 0.0
+    # 5. Gain
+    if settings.gain_probability > 0.0:
+        for idx in range(size):
+            if float(rng.random()) >= settings.gain_probability:
+                continue
+            gain = float(np.clip(rng.normal(1.0, 0.25), 0.5, 1.5))
+            aug_audio[idx] *= gain
 
-    # 6. MixUp
-    for _ in range(_sample_event_count(settings.mixup_probability, size, rng)):
-        a = int(rng.integers(0, size))
-        b = int(rng.integers(0, size))
-        lam = float(rng.beta(2.0, 2.0))
-        aug_audio[a] = lam * aug_audio[a] + (1.0 - lam) * aug_audio[b]
-        aug_events[a] = np.maximum(aug_events[a], aug_events[b])
+    # 6. Noise
+    if settings.noise_probability > 0.0:
+        for idx in range(size):
+            if float(rng.random()) >= settings.noise_probability:
+                continue
+            sigma = float(rng.uniform(0.0, 0.25))
+            aug_audio[idx] += rng.normal(0.0, sigma, size=aug_audio[idx].shape).astype(np.float32)
 
-    # 7. Gain
-    for _ in range(_sample_event_count(settings.gain_probability, size, rng)):
-        idx = int(rng.integers(0, size))
-        gain = float(np.clip(rng.normal(1.0, 0.25), 0.5, 1.5))
-        aug_audio[idx] *= gain
-
-    # 8. Noise
-    for _ in range(_sample_event_count(settings.noise_probability, size, rng)):
-        idx = int(rng.integers(0, size))
-        sigma = float(rng.uniform(0.0, 0.25))
-        aug_audio[idx] += rng.normal(0.0, sigma, size=aug_audio[idx].shape).astype(np.float32)
-
-    # 9. Label smoothing
+    # 7. Label smoothing (never smooth continuous velocity or pedal validity mask)
     alpha = float(settings.label_smoothing_alpha)
     if alpha > 0.0:
-        aug_events = np.clip(aug_events, alpha, 1.0 - alpha)
+        if is_factored:
+            for sl in (ONSET_SLICE, OFFSET_SLICE, FRAME_SLICE, PEDAL_SLICE):
+                aug_events[:, :, sl] = np.clip(aug_events[:, :, sl], alpha, 1.0 - alpha)
+        else:
+            aug_events = np.clip(aug_events, alpha, 1.0 - alpha)
 
     return aug_events, aug_audio
 
@@ -960,6 +929,7 @@ def apply_maestro_augmentations(
     *,
     is_mono: Optional[Sequence[bool]] = None,
     allow_stereo_augment_on_mono: bool = False,
+    sample_rate: int = AudioToMidiDatasetLoader.SAMPLE_RATE,
     rng: Optional[np.random.Generator] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Apply the repository's training augmentation pipeline to a batch of MAESTRO windows.
@@ -996,6 +966,7 @@ def apply_maestro_augmentations(
             transform_settings.to_modelutils(),
             is_mono=mono_flags,
             allow_stereo_augment_on_mono=allow_stereo_augment_on_mono,
+            sample_rate=int(sample_rate),
         )
     else:
         aug_events, aug_audio = _apply_transformations_numpy(
@@ -1016,6 +987,7 @@ class _MaestroBatchTransform:
 
     transform_settings: TransformSettings
     allow_stereo_augment_on_mono: bool = False
+    sample_rate: int = AudioToMidiDatasetLoader.SAMPLE_RATE
 
     def __call__(
         self, batch: Tuple[np.ndarray, np.ndarray, np.ndarray]
@@ -1027,6 +999,7 @@ class _MaestroBatchTransform:
             self.transform_settings,
             is_mono=list(np.asarray(is_mono_batch, dtype=bool)),
             allow_stereo_augment_on_mono=self.allow_stereo_augment_on_mono,
+            sample_rate=self.sample_rate,
         )
 
 
@@ -1177,6 +1150,7 @@ def create_maestro_dataset_loader(
             _MaestroBatchTransform(
                 transform_settings=transform_settings,
                 allow_stereo_augment_on_mono=allow_stereo_augment_on_mono,
+                sample_rate=sample_rate,
             )
         )
 

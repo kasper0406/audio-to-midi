@@ -17,8 +17,24 @@ import soundfile as sf
 
 import audio_to_midi_dataset
 import evaluate as evaluate_module
+import labels as labels_module
 from audio_to_midi_dataset import AudioToMidiDatasetLoader, MIDI_EVENT_VOCCAB_SIZE
 from grain_loader import TransformSettings
+from labels import (
+    FRAME_OFFSET,
+    FRAME_SLICE,
+    OFFSET_OFFSET,
+    OFFSET_SLICE,
+    ONSET_OFFSET,
+    ONSET_SLICE,
+    PACKED_HEAD_DIM,
+    PACKED_TARGET_DIM,
+    PEDAL_MASK_INDEX,
+    PEDAL_OFFSET,
+    PEDAL_SLICE,
+    VELOCITY_OFFSET,
+    VELOCITY_SLICE,
+)
 from maestro_dataset import (
     MaestroSource,
     apply_maestro_augmentations,
@@ -205,26 +221,157 @@ def test_parse_midi_multitrack_tempo_vel0_and_cc64(tmp_path):
     # First C4 cannot extend past second C4 onset at 0.5
     assert ext_c4_first.offset_sec == pytest.approx(0.5)
 
-    # Frame conversion: 50 fps (dpf = 0.02s), 150 frames (3.0s)
+    # Factored packed frame conversion: 50 fps (dpf = 0.02s), 150 frames (3.0s)
     frames = parsed.to_frame_events(num_frames=150, start_frame=0, duration_per_frame=0.02)
-    assert frames.shape == (150, MIDI_EVENT_VOCCAB_SIZE)
+    assert frames.shape == (150, PACKED_TARGET_DIM)
+    assert PACKED_TARGET_DIM == MIDI_EVENT_VOCCAB_SIZE == 356
+
+    # Must match labels.parse_midi_file + labels.build_factored_targets bit-for-bit
+    direct_notes, direct_pedals, direct_has_pedal = labels_module.parse_midi_file(midi_path)
+    assert direct_has_pedal is True
+    expected_frames = labels_module.build_factored_targets(
+        direct_notes,
+        num_frames=150,
+        duration_per_frame=0.02,
+        pedals=direct_pedals,
+        has_pedal=direct_has_pedal,
+        window_start_sec=0.0,
+        valid_frames=150,
+    )
+    np.testing.assert_array_equal(frames, expected_frames)
+
     c4_key = 60 - 21
     e4_key = 64 - 21
-    assert frames[0, c4_key] == pytest.approx(1.0)
-    # Re-attack at frame 25 (0.5s) forces frame 24 to 0.0 and frame 25 to 1.0
-    assert frames[24, c4_key] == 0.0
-    assert frames[25, c4_key] == pytest.approx(1.0)
-    assert frames[25, e4_key] == pytest.approx(1.0)
-    # Sustain floor 0.6 at frame 49 (0.98s)
-    assert frames[49, e4_key] >= 0.6
-    assert frames[50, e4_key] == 0.0
+    # Onset peaks at frame 0 (C4), frame 25 (C4 re-attack & E4)
+    assert frames[0, ONSET_OFFSET + c4_key] == pytest.approx(1.0)
+    assert frames[25, ONSET_OFFSET + c4_key] == pytest.approx(1.0)
+    assert frames[25, ONSET_OFFSET + e4_key] == pytest.approx(1.0)
+    # Offset peaks at frame 25 (C4 #1), frame 50 (E4), frame 75 (C4 #2)
+    assert frames[25, OFFSET_OFFSET + c4_key] == pytest.approx(1.0)
+    assert frames[50, OFFSET_OFFSET + e4_key] == pytest.approx(1.0)
+    assert frames[75, OFFSET_OFFSET + c4_key] == pytest.approx(1.0)
+    # Binary active frame rolls
+    assert np.all(frames[0:75, FRAME_OFFSET + c4_key] == 1.0)
+    assert frames[75, FRAME_OFFSET + c4_key] == 0.0
+    assert np.all(frames[25:50, FRAME_OFFSET + e4_key] == 1.0)
+    assert frames[50, FRAME_OFFSET + e4_key] == 0.0
+    # Normalized velocities on active frames
+    assert frames[0, VELOCITY_OFFSET + c4_key] == pytest.approx(80.0 / 127.0)
+    assert frames[25, VELOCITY_OFFSET + c4_key] == pytest.approx(90.0 / 127.0)
+    assert frames[25, VELOCITY_OFFSET + e4_key] == pytest.approx(70.0 / 127.0)
+    assert frames[50, VELOCITY_OFFSET + e4_key] == 0.0
+    # Sustain pedal packed channels + pedal_mask = 1.0
+    assert frames[25, PEDAL_OFFSET] == pytest.approx(1.0)      # pedal_onset at 0.5s
+    assert frames[125, PEDAL_OFFSET + 1] == pytest.approx(1.0) # pedal_offset at 2.5s
+    assert np.all(frames[:25, PEDAL_OFFSET + 2] == 0.0)
+    assert np.all(frames[25:125, PEDAL_OFFSET + 2] == 1.0)     # pedal_frame [0.5s, 2.5s)
+    assert np.all(frames[125:, PEDAL_OFFSET + 2] == 0.0)
+    assert np.all(frames[:, PEDAL_MASK_INDEX] == 1.0)
 
-    # Pedal frame rasterization
+    # Legacy 1D pedal frame rasterization helper
     pedal_cont = parsed.to_pedal_frames(num_frames=150, start_frame=0, duration_per_frame=0.02)
     assert pedal_cont.shape == (150,)
     assert np.all(pedal_cont[:25] == 0.0)
     assert np.allclose(pedal_cont[25:125], 1.0)
     assert np.all(pedal_cont[125:] == 0.0)
+
+
+def test_maestro_fixture_yields_exact_packed_labels_with_pedal(tmp_path):
+    """A synthetic MAESTRO-layout fixture must yield identical packed labels to direct MIDI target building, with pedal set."""
+    maestro_dir = tmp_path / "maestro-packed-labels"
+    maestro_dir.mkdir(parents=True, exist_ok=True)
+    rows = [
+        {
+            "canonical_composer": "Fixture Composer",
+            "canonical_title": "Partial Tail With Sustain Pedal",
+            "split": "train",
+            "year": "2018",
+            "midi_filename": "2018/pedal_piece.midi",
+            "audio_filename": "2018/pedal_piece.wav",
+            "duration": "3.4",  # 2.0s windows -> window 0 (full 2.0s) + window 1 (partial 1.4s > 1.0s)
+        }
+    ]
+    with open(maestro_dir / "maestro-v3.0.0.csv", "w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+
+    audio_path = maestro_dir / "2018/pedal_piece.wav"
+    midi_path = maestro_dir / "2018/pedal_piece.midi"
+    _write_sine_audio(audio_path, duration_sec=3.4, sample_rate=16000, channels=2)
+    _write_multitrack_midi(midi_path)
+
+    sample_rate = 16000
+    duration = 2.0
+    output_divisions = 100  # dpf = 0.02s
+    dpf = duration / output_divisions
+
+    direct_notes, direct_pedals, has_pedal = labels_module.parse_midi_file(midi_path)
+    assert has_pedal is True
+    assert len(direct_pedals) == 1
+
+    # Compare every window returned by MaestroSource, load_maestro_window, and load_maestro_entry_windows
+    source = MaestroSource(
+        maestro_dir=maestro_dir,
+        output_divisions=output_divisions,
+        sample_rate=sample_rate,
+        audio_duration=duration,
+        split="train",
+    )
+    assert len(source) == 2
+
+    entry = source.entries[0]
+    full_events, _full_audio = load_maestro_entry_windows(
+        entry,
+        output_divisions=output_divisions,
+        sample_rate=sample_rate,
+        audio_duration=duration,
+    )
+    assert full_events.shape == (2, output_divisions, PACKED_TARGET_DIM)
+
+    samples_per_window = int(round(sample_rate * duration))
+    for idx in range(len(source)):
+        spec = source.window_spec(idx)
+        backing_frames = int(np.ceil((spec.samples_to_copy / float(samples_per_window)) * output_divisions))
+        expected = labels_module.build_factored_targets(
+            direct_notes,
+            num_frames=output_divisions,
+            duration_per_frame=dpf,
+            pedals=direct_pedals,
+            has_pedal=has_pedal,
+            window_start_sec=float(spec.split_idx * output_divisions) * dpf,
+            valid_frames=backing_frames,
+        )
+
+        win_events, _win_audio = load_maestro_window(
+            entry,
+            split_idx=spec.split_idx,
+            output_divisions=output_divisions,
+            sample_rate=sample_rate,
+            audio_duration=duration,
+            window_spec=spec,
+        )
+        np.testing.assert_array_equal(win_events, expected)
+        np.testing.assert_array_equal(full_events[spec.split_idx], expected)
+
+        src_events, _src_audio = source[idx]
+        assert src_events.shape == (output_divisions, PACKED_TARGET_DIM)
+        np.testing.assert_array_equal(src_events, expected.astype(np.float16))
+
+        # Verify pedal_mask is 1.0 on all valid frames and 0.0 on padded tail frames
+        assert np.all(win_events[:backing_frames, PEDAL_MASK_INDEX] == 1.0)
+        if backing_frames < output_divisions:
+            assert np.all(win_events[backing_frames:, PEDAL_MASK_INDEX] == 0.0)
+
+    # Window 0 covers [0.0s, 2.0s): pedal onset at 0.5s (frame 25) and pedal held through frame 99
+    assert full_events[0, 25, PEDAL_OFFSET] == pytest.approx(1.0)
+    assert np.all(full_events[0, 25:, PEDAL_OFFSET + 2] == 1.0)
+    # Window 1 covers [2.0s, 3.4s) (70 valid frames): pedal held [2.0s, 2.5s) (frames 0..25), offset at 2.5s (frame 25)
+    assert np.all(full_events[1, :25, PEDAL_OFFSET + 2] == 1.0)
+    assert full_events[1, 25, PEDAL_OFFSET + 1] == pytest.approx(1.0)
+    assert np.all(full_events[1, 25:, PEDAL_OFFSET + 2] == 0.0)
+    assert np.all(full_events[1, :70, PEDAL_MASK_INDEX] == 1.0)
+    assert np.all(full_events[1, 70:, PEDAL_MASK_INDEX] == 0.0)
 
 
 def test_maestro_metadata_csv_and_json_and_flac_fallback(tmp_path):
@@ -351,23 +498,22 @@ def test_maestro_grain_loader_and_cotraining_mixer(tmp_path, monkeypatch):
 def test_evaluate_maestro_test_split_smoke(tmp_path, monkeypatch, capsys):
     maestro_dir = _create_synthetic_maestro_fixture(tmp_path / "maestro-v3.0.0")
     dpf = 0.02  # 50 fps
+    test_midi = maestro_dir / "2018/test_piece.midi"
+    raw_notes, raw_pedals, _ = labels_module.parse_midi_file(test_midi)
 
-    # Decoder outputs exact raw notes from _write_multitrack_midi:
-    # C4 [0.0, 0.5] -> frames 0..25, C4 [0.5, 1.5] -> frames 25..75, E4 [0.5, 1.0] -> frames 25..50
+    # Model outputs packed (T, 355) factored probabilities matching the raw MIDI notes (no sustain extension).
+    # Evaluated through #42's mir_eval path with decode_packed_probs (extract_events_fn=None).
     def fake_predict_and_stitch(model, state, windows, window_duration, overlap=0.5):
         num_frames = int(round(window_duration / dpf))
-        probs = np.zeros((num_frames, MIDI_EVENT_VOCCAB_SIZE), dtype=np.float32)
-        probs[0:25, 60 - 21] = 0.9
-        probs[25:75, 60 - 21] = 0.9
-        probs[25:50, 64 - 21] = 0.9
+        packed_targets = labels_module.build_factored_targets(
+            raw_notes,
+            num_frames=num_frames,
+            duration_per_frame=dpf,
+            pedals=raw_pedals,
+            has_pedal=True,
+        )
+        probs = packed_targets[:, :PACKED_HEAD_DIM]
         return probs[None, ...], probs, dpf
-
-    def fake_extract_events(probs):
-        return [
-            (0, 60 - 21, 25, 7),
-            (25, 60 - 21, 50, 7),
-            (25, 64 - 21, 25, 7),
-        ]
 
     # Default for MAESTRO evaluation: sustain extension is ON (Onsets & Frames / Kong et al. convention)
     # E4 & second C4 extend to 2.5s -> onset F1 stays 1.0, onset+offset drops to 1/3
@@ -377,31 +523,30 @@ def test_evaluate_maestro_test_split_smoke(tmp_path, monkeypatch, capsys):
         maestro_dir=maestro_dir,
         split="test",
         predict_fn=fake_predict_and_stitch,
-        extract_events_fn=fake_extract_events,
     )
     assert list(per_sample.keys()) == ["2018/test_piece"]
     assert summary_default.note_onset_f1 == pytest.approx(1.0)
     assert summary_default.note_onset_offset_f1 == pytest.approx(1.0 / 3.0)
 
-    # Without sustain extension: exact 1.0 onset & onset+offset F1
+    # Without sustain extension (with velocity): exact 1.0 onset, onset+offset, onset+offset+velocity, & frame F1
     summary_raw, _ = evaluate_module.evaluate_maestro_split(
         model=None,
         state=None,
         maestro_dir=maestro_dir,
         split="test",
         apply_sustain=False,
+        include_velocity=True,
         predict_fn=fake_predict_and_stitch,
-        extract_events_fn=fake_extract_events,
     )
     assert summary_raw.note_onset_f1 == pytest.approx(1.0)
     assert summary_raw.note_onset_offset_f1 == pytest.approx(1.0)
+    assert summary_raw.note_onset_offset_velocity_f1 == pytest.approx(1.0)
     assert summary_raw.frame_f1 == pytest.approx(1.0)
 
-    # Exercise evaluate.py CLI auto-detection on MAESTRO test split (default sustain ON)
+    # Exercise evaluate.py CLI auto-detection on MAESTRO test split (default sustain ON, factored decode_packed_probs)
     json_out = tmp_path / "maestro_eval.json"
     monkeypatch.setattr(evaluate_module, "load_newest_checkpoint", lambda p: (None, None))
     monkeypatch.setattr(evaluate_module, "predict_and_stitch", fake_predict_and_stitch)
-    monkeypatch.setattr(evaluate_module.modelutil, "extract_events", fake_extract_events, raising=False)
 
     evaluate_module.main([str(maestro_dir), "--split", "test", "--checkpoint", str(tmp_path), "--json-out", str(json_out)])
     stdout_default = capsys.readouterr().out
@@ -415,13 +560,14 @@ def test_evaluate_maestro_test_split_smoke(tmp_path, monkeypatch, capsys):
     assert report["summary"]["note_onset_f1"] == pytest.approx(1.0)
     assert report["summary"]["note_onset_offset_f1"] == pytest.approx(1.0 / 3.0)
 
-    # Exercise --no-apply-sustain CLI mode and verify stdout + JSON state raw note-off mode
+    # Exercise --no-apply-sustain --include-velocity CLI mode and verify stdout + JSON state raw note-off mode
     json_out_raw = tmp_path / "maestro_eval_raw.json"
     evaluate_module.main([
         str(maestro_dir),
         "--split",
         "test",
         "--no-apply-sustain",
+        "--include-velocity",
         "--checkpoint",
         str(tmp_path),
         "--json-out",
@@ -433,6 +579,7 @@ def test_evaluate_maestro_test_split_smoke(tmp_path, monkeypatch, capsys):
     assert report_raw["apply_sustain"] is False
     assert report_raw["reference_offset_mode"] == "raw_note_off"
     assert report_raw["summary"]["note_onset_offset_f1"] == pytest.approx(1.0)
+    assert report_raw["summary"]["note_onset_offset_velocity_f1"] == pytest.approx(1.0)
 
 
 def _write_modulated_audio(
@@ -659,7 +806,7 @@ def test_maestro_batches_mix_multiple_pieces(tmp_path):
     for events_batch, _audio_batch in batches:
         batch_pieces = set()
         for row_idx in range(events_batch.shape[0]):
-            active_keys = [k for k in pitch_keys if np.any(events_batch[row_idx, :, k] > 0.5)]
+            active_keys = [k for k in pitch_keys if np.any(events_batch[row_idx, :, FRAME_OFFSET + k] > 0.5)]
             assert len(active_keys) == 1
             batch_pieces.add(active_keys[0])
             total_seen_per_piece[active_keys[0]] += 1
@@ -713,23 +860,26 @@ def test_maestro_augmentation_and_mono_stereo_gating(tmp_path):
     """MAESTRO windows route through TransformSettings while gating pan/channel-switch on mono audio."""
     # 1) Mono-duplicated audio: pan & channel_switch skipped by default, applied when flag is True
     mono_audio = np.ones((16, 2, 64), dtype=np.float32) * 0.75
-    events = np.zeros((16, 10, MIDI_EVENT_VOCCAB_SIZE), dtype=np.float32)
-    events[:, 2:5, 39] = 1.0
+    events = np.zeros((16, 10, PACKED_TARGET_DIM), dtype=np.float32)
+    events[:, 2:5, FRAME_OFFSET + 39] = 1.0
+    events[:, 2, ONSET_OFFSET + 39] = 1.0
+    events[:, 2:5, VELOCITY_OFFSET + 39] = 0.75
+    events[:, :, PEDAL_MASK_INDEX] = 1.0
 
     stereo_only_cfg = TransformSettings(
         pan_probability=1.0,
         channel_switch_probability=1.0,
-        cut_probability=0.0,
-        rotate_probability=0.0,
         random_erasing_probability=0.0,
         mixup_probability=0.0,
         gain_probability=0.0,
         noise_probability=0.0,
         label_smoothing_alpha=0.02,
+        seed=42,
     )
 
     # Default allow_stereo_augment_on_mono=False -> mono audio untouched by pan/channel-switch,
-    # while non-stereo transforms (label smoothing) still apply
+    # while non-stereo transforms (label smoothing) still apply to binary/triangular heads
+    # without altering continuous velocity or pedal_mask.
     ev_blocked, au_blocked = apply_maestro_augmentations(
         events,
         mono_audio,
@@ -738,8 +888,10 @@ def test_maestro_augmentation_and_mono_stereo_gating(tmp_path):
         allow_stereo_augment_on_mono=False,
     )
     np.testing.assert_allclose(au_blocked, mono_audio, atol=1e-6)
-    assert float(np.min(ev_blocked)) == pytest.approx(0.02, abs=1e-5)
-    assert float(np.max(ev_blocked)) == pytest.approx(0.98, abs=1e-5)
+    assert float(np.min(ev_blocked[:, :, FRAME_SLICE])) == pytest.approx(0.02, abs=1e-5)
+    assert float(np.max(ev_blocked[:, :, FRAME_SLICE])) == pytest.approx(0.98, abs=1e-5)
+    np.testing.assert_allclose(ev_blocked[:, :, VELOCITY_SLICE], events[:, :, VELOCITY_SLICE], atol=1e-6)
+    np.testing.assert_allclose(ev_blocked[:, :, PEDAL_MASK_INDEX], 1.0, atol=1e-6)
 
     # Explicit opt-in allow_stereo_augment_on_mono=True -> pan modifies L/R balance on mono audio
     _ev_allowed, au_allowed = apply_maestro_augmentations(
@@ -775,15 +927,15 @@ def test_maestro_augmentation_and_mono_stereo_gating(tmp_path):
         rng=np.random.default_rng(0),
     )
     np.testing.assert_allclose(au_np_blocked, mono_audio, atol=1e-6)
-    assert float(np.min(ev_np_blocked)) == pytest.approx(0.02, abs=1e-5)
+    assert float(np.min(ev_np_blocked[:, :, FRAME_SLICE])) == pytest.approx(0.02, abs=1e-5)
+    np.testing.assert_allclose(ev_np_blocked[:, :, VELOCITY_SLICE], events[:, :, VELOCITY_SLICE], atol=1e-6)
+    np.testing.assert_allclose(ev_np_blocked[:, :, PEDAL_MASK_INDEX], 1.0, atol=1e-6)
 
     # 2) End-to-end through create_maestro_dataset_loader on mono FLAC vs stereo WAV fixture
     maestro_dir = _create_synthetic_maestro_fixture(tmp_path / "maestro-aug")
     aug_cfg = TransformSettings(
         pan_probability=1.0,
         channel_switch_probability=1.0,
-        cut_probability=0.0,
-        rotate_probability=0.0,
         random_erasing_probability=0.0,
         mixup_probability=0.0,
         gain_probability=1.0,
@@ -804,8 +956,10 @@ def test_maestro_augmentation_and_mono_stereo_gating(tmp_path):
         seed=5,
     )
     ev_aug, au_aug = next(loader_aug)
-    assert float(np.min(ev_aug)) == pytest.approx(0.01, abs=1e-3)
-    assert float(np.max(ev_aug)) <= 0.99 + 1e-3
+    assert float(np.min(ev_aug[:, :, FRAME_SLICE])) == pytest.approx(0.01, abs=1e-3)
+    assert float(np.max(ev_aug[:, :, FRAME_SLICE])) <= 0.99 + 1e-3
+    # pedal_mask must remain exact 1.0 (unsmoothed) on valid frames
+    assert np.all(ev_aug[:, :, PEDAL_MASK_INDEX] == 1.0)
 
     # Verify the mono FLAC window kept L == R (gain scales both channels equally, pan/switch skipped)
     mono_window_matches = [
@@ -829,7 +983,8 @@ def test_maestro_augmentation_and_mono_stereo_gating(tmp_path):
         seed=5,
     )
     ev_no_aug, _au_no_aug = next(loader_no_aug)
-    assert float(np.min(ev_no_aug)) == 0.0
+    assert float(np.min(ev_no_aug[:, :, FRAME_SLICE])) == 0.0
+    assert np.all(ev_no_aug[:, :, PEDAL_MASK_INDEX] == 1.0)
 
 
 def test_maestro_cpu_training_smoke(tmp_path):
@@ -851,8 +1006,6 @@ def test_maestro_cpu_training_smoke(tmp_path):
         num_transformer_layers=1,
         num_transformer_heads=2,
         attention_size=8,
-        compressed_attention_q_size=8,
-        compressed_attention_kv_size=8,
         transformer_dropout_rate=0.0,
         sdd_rate=0.0,
     )
