@@ -62,7 +62,7 @@ def fft_audio(
     """Computes the spectrogram of an audio signal.
     """
     if window_size != next_power_of_2(window_size):
-        raise "samples_per_fft must be a power of 2"
+        raise ValueError("samples_per_fft must be a power of 2")
     hop_size = int(window_size * (1 - overlap))
 
     # Reshape the signal to match the expected input shape for conv_general_dilated_patches
@@ -343,14 +343,17 @@ class AudioToMidiDatasetLoader:
 
     @classmethod
     def load_sample_names(cls, dataset_dir: Path):
+        dataset_root = Path(dataset_dir)
         audio_extensions = [ ".aif", ".aac" ]
         audio_names = set()
         for extension in audio_extensions:
             audio_names = audio_names.union(set(
-                map(lambda path: path[(len(str(dataset_dir)) + 1):-4], glob.glob(f"{dataset_dir}/**/*{extension}", recursive=True))
+                str(Path(path).relative_to(dataset_root).with_suffix(""))
+                for path in glob.glob(f"{dataset_root}/**/*{extension}", recursive=True)
             ))
         label_names = set(
-            map(lambda path: path[(len(str(dataset_dir)) + 1):-4], glob.glob(f"{dataset_dir}/**/*.csv", recursive=True))
+            str(Path(path).relative_to(dataset_root).with_suffix(""))
+            for path in glob.glob(f"{dataset_root}/**/*.csv", recursive=True)
         )
 
         if audio_names != label_names:
@@ -520,6 +523,12 @@ def visualize_sample(
     # plot_with_frequency_normalization_domain_audio(sample_name, duration_per_frame_in_secs, frame_width, frames)
 
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Visualize samples from an audio-to-midi dataset.")
+    parser.add_argument("dataset_dir", type=Path, help="Path to the dataset directory.")
+    args = parser.parse_args()
+
     # os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
     jax.config.update("jax_threefry_partitionable", True)
     key = jax.random.PRNGKey(42)
@@ -538,13 +547,7 @@ if __name__ == "__main__":
 
     dataset_loader = AudioToMidiDatasetLoader(
         num_model_output_frames=150, # Just pick something sort of sensible
-        # dataset_dir=Path("/Volumes/git/ml/datasets/midi-to-sound/validation_set_only_yamaha"),
-        dataset_dir=Path("/Volumes/git/ml/datasets/midi-to-sound/logic/logic_dataset_2"),
-        # dataset_dir=Path("/Volumes/git/ml/datasets/midi-to-sound/debug"),
-        # dataset_dir=Path("/Volumes/git/ml/datasets/midi-to-sound/debug_logic"),
-        # dataset_dir=Path("/Volumes/git/ml/datasets/midi-to-sound/debug_logic_no_effects"),
-        # dataset_dir=Path("/Volumes/git/ml/datasets/midi-to-sound/dual_hands"),
-        # dataset_dir=Path("/Volumes/git/ml/datasets/midi-to-sound/curated/dataset_v2"),
+        dataset_dir=args.dataset_dir,
         batch_size=1,
         prefetch_count=1,
         transform_settings=transform_settings,

@@ -186,7 +186,7 @@ def load_newest_checkpoint(checkpoint_path: Path, ensemble_size: int = 1, ensemb
     checkpoint_manager = ocp.CheckpointManager(checkpoint_path, item_names=('params', 'state'))
     step_to_restore = checkpoint_manager.latest_step()
     if step_to_restore is None:
-        raise "There is no checkpoint to load! Inference will be useless"
+        raise FileNotFoundError("There is no checkpoint to load! Inference will be useless")
     else:
         current_metadata = get_model_metadata()
         if current_metadata != checkpoint_manager.metadata():
@@ -287,7 +287,10 @@ def compute_testset_loss(
             probs_all.append(probs)
             test_losses_all.append(test_losses)
 
-        stitched_probs = np.concatenate(probs, axis=0)
+        if not probs_all:
+            continue
+
+        stitched_probs = np.concatenate([p[0] for p in probs_all], axis=0)
         stitched_events = np.concatenate(midi_events, axis=0)
 
         # TODO(knielsen): Consider exposing more information
@@ -305,8 +308,10 @@ def main():
     parser = argparse.ArgumentParser(description="Process audio file to generate MIDI data.")
 
     # Add an argument for the input file
+    default_checkpoint = Path(__file__).resolve().parent / "audio_to_midi_checkpoints"
     parser.add_argument("input_file", help="Path to the input audio file.")
     parser.add_argument("--midi", help="Path to the output MIDI file.", default=None)
+    parser.add_argument("--checkpoint", help="Path to the model checkpoints directory.", type=Path, default=default_checkpoint)
     parser.add_argument("--validation", action="store_true", help="Instruct the CLI to expect a directory and calculate the validation loss", default=None)
 
     # Parse the command-line arguments
@@ -315,7 +320,7 @@ def main():
     # Access the input file path from the parsed arguments
     input_file = args.input_file
 
-    model, state = load_newest_checkpoint("/Volumes/git/ml/audio-to-midi/audio_to_midi_checkpoints")  # Assuming this function exists
+    model, state = load_newest_checkpoint(args.checkpoint)
 
     if args.validation:
         # Calculate and report the validation loss for the directory

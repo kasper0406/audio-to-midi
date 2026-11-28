@@ -1,6 +1,7 @@
 from functools import partial, lru_cache
 from pathlib import Path
 from typing import Optional, Callable
+import argparse
 import os
 import time
 import sys
@@ -733,12 +734,37 @@ def setup_optimizers(model, base_learning_rate: float, layer_lr_decay: float, we
 
 def main():
     current_directory = Path(__file__).resolve().parent
-    dataset_dir = Path("/Volumes/git/ml/datasets/midi-to-sound/test/")
-    testset_dirs = {
-        'validation_set': Path("/Volumes/git/ml/datasets/midi-to-sound/validation_set"),
-        'validation_sets_only_yamaha': Path("/Volumes/git/ml/datasets/midi-to-sound/validation_set_only_yamaha"),
-        'validation_set_generated': Path("/Volumes/git/ml/datasets/midi-to-sound/validation_set_generated"),
-    }
+    parser = argparse.ArgumentParser(description="Train the audio-to-midi model.")
+    parser.add_argument(
+        "--dataset-dir",
+        type=Path,
+        default=Path(os.environ.get("AUDIO_TO_MIDI_DATASET_DIR", current_directory / "dataset")),
+        help="Path to the training dataset directory (or set AUDIO_TO_MIDI_DATASET_DIR).",
+    )
+    parser.add_argument(
+        "--validation-dir",
+        action="append",
+        default=[],
+        metavar="NAME=PATH",
+        help="Validation dataset directory as name=path (repeatable).",
+    )
+    parser.add_argument(
+        "--checkpoint-dir",
+        type=Path,
+        default=current_directory / "audio_to_midi_checkpoints",
+        help="Path to store model checkpoints.",
+    )
+    args = parser.parse_args()
+
+    dataset_dir = args.dataset_dir
+    testset_dirs = {}
+    for entry in args.validation_dir:
+        if "=" in entry:
+            name, path_str = entry.split("=", 1)
+            testset_dirs[name] = Path(path_str)
+        else:
+            p = Path(entry)
+            testset_dirs[p.name] = p
 
     num_devices = len(jax.devices())
 
@@ -798,7 +824,7 @@ def main():
     audio_to_midi_ensemble = change_fp_precision(audio_to_midi_ensemble, dtype=MODEL_DTYPE)
     print(audio_to_midi_ensemble)
 
-    checkpoint_path = current_directory / "audio_to_midi_checkpoints"
+    checkpoint_path = args.checkpoint_dir
     checkpoint_options = ocp.CheckpointManagerOptions(
         max_to_keep=checkpoints_to_keep,
         save_interval_steps=checkpoint_every,

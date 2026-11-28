@@ -1,6 +1,7 @@
 from pathlib import Path
 from dataclasses import dataclass
 
+import equinox as eqx
 import jax
 
 from infer import load_newest_checkpoint
@@ -68,11 +69,13 @@ if __name__ == "__main__":
         model_replication=False,  # Disable model sharding as it is not supported by coremlutils
     )
 
-    # Get statistics for the model weights
+    # Get statistics for the model weights (arrays only)
+    array_model = eqx.filter(model, eqx.is_array)
+
     def reduce_min_max(acc, leaf):
         cur_min, cur_max = acc
-        return (min(np.min(leaf), cur_min), max(np.max(leaf), cur_max))
-    global_min, global_max = jax.tree_util.tree_reduce(reduce_min_max, model, (100, -100))
+        return (min(float(np.min(leaf)), cur_min), max(float(np.max(leaf)), cur_max))
+    global_min, global_max = jax.tree_util.tree_reduce(reduce_min_max, array_model, (np.inf, -np.inf))
 
     def collect_stats(leaf) -> NodeStats:
         return NodeStats(
@@ -83,7 +86,7 @@ if __name__ == "__main__":
             histogram=np.histogram(leaf),
             unit_histogram=np.histogram(leaf, range=(global_min, global_max)),
         )
-    stats = jax.tree_util.tree_map(collect_stats, model)
+    stats = jax.tree_util.tree_map(collect_stats, array_model)
     stats = jax.tree_util.tree_leaves_with_path(stats)
 
     warnings = []
