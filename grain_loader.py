@@ -11,30 +11,36 @@ import modelutil
 from dataclasses import dataclass
 
 
-# Wrapper around modelutil.DatasetTransformSettings to make it pickleable
+# Wrapper around modelutil.DatasetTransfromSettings to make it pickleable
 @dataclass(frozen=True)
 class TransformSettings:
-    pan_probability: float
-    channel_switch_probability: float
-    cut_probability: float
-    rotate_probability: float
-    random_erasing_probability: float
-    mixup_probability: float
-    gain_probability: float
-    noise_probability: float
-    label_smoothing_alpha: float
+    pan_probability: float = 0.0
+    channel_switch_probability: float = 0.0
+    random_erasing_probability: float = 0.0
+    mixup_probability: float = 0.0
+    gain_probability: float = 0.0
+    noise_probability: float = 0.0
+    label_smoothing_alpha: float = 0.0
+    tuning_jitter_probability: float = 0.0
+    reverb_probability: float = 0.0
+    eq_probability: float = 0.0
+    rir_dir: Optional[str] = None
+    seed: Optional[int] = None
 
     def to_modelutils(self):
         return modelutil.DatasetTransfromSettings(
             pan_probability=self.pan_probability,
             channel_switch_probability=self.channel_switch_probability,
-            cut_probability=self.cut_probability,
-            rotate_probability=self.rotate_probability,
             random_erasing_probability=self.random_erasing_probability,
             mixup_probability=self.mixup_probability,
             gain_probability=self.gain_probability,
             noise_probability=self.noise_probability,
             label_smoothing_alpha=self.label_smoothing_alpha,
+            tuning_jitter_probability=self.tuning_jitter_probability,
+            reverb_probability=self.reverb_probability,
+            eq_probability=self.eq_probability,
+            rir_dir=self.rir_dir,
+            seed=self.seed,
         )
 
 
