@@ -12,6 +12,7 @@ import einops
 from rope import calculate_rope, RopeFreqs
 
 from audio_to_midi_dataset import MIDI_EVENT_VOCCAB_SIZE, get_data_prep_config
+from losses import DEFAULT_FRAME_PRIOR, prior_to_bias
 
 @jax.jit
 def identity(arg):
@@ -29,6 +30,7 @@ model_config = {
     "transformer_hidden_expansion": 2.0,
 
     "sdd_rate": 0.1,
+    "output_frame_prior": DEFAULT_FRAME_PRIOR,
 }
 
 def get_model_metadata():
@@ -174,13 +176,20 @@ class Decoder(eqx.Module):
     def __init__(
         self,
         dim: int,
+        output_prior: float = DEFAULT_FRAME_PRIOR,
         key: Optional[jax.random.PRNGKey] = None,
     ):
-        self.decoder_pooling = eqx.nn.Linear(
+        linear = eqx.nn.Linear(
             in_features=dim,
             out_features=MIDI_EVENT_VOCCAB_SIZE,
             key=key,
         )
+        bias_init = jnp.full(
+            linear.bias.shape,
+            prior_to_bias(output_prior),
+            dtype=linear.bias.dtype,
+        )
+        self.decoder_pooling = eqx.tree_at(lambda layer: layer.bias, linear, bias_init)
         self.norm = eqx.nn.LayerNorm(dim)
 
     def __call__(
@@ -524,7 +533,11 @@ class OutputSequenceGenerator(eqx.Module):
             key=transformer_key,
         )
 
-        self.decoder = Decoder(transformer_hidden_dim, key=decoder_key)
+        self.decoder = Decoder(
+            transformer_hidden_dim,
+            output_prior=conf.get("output_frame_prior", DEFAULT_FRAME_PRIOR),
+            key=decoder_key,
+        )
 
     def __call__(
         self,
