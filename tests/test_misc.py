@@ -66,9 +66,10 @@ def test_infer_compute_testset_loss_stitches_all_windows(monkeypatch):
 
     captured = {}
 
-    def fake_detailed_loss(stitched_probs, stitched_events, generate_visualization=False):
+    def fake_detailed_loss(stitched_probs, stitched_events, generate_visualization=False, **kwargs):
         captured["probs_shape"] = stitched_probs.shape
         captured["events_shape"] = stitched_events.shape
+        captured["duration_per_frame"] = kwargs.get("duration_per_frame")
         return infer.DetailedEventLoss(0, 0.0, 0.0, 0, 1.0, None)
 
     monkeypatch.setattr(infer, "detailed_event_loss", fake_detailed_loss)

@@ -1,0 +1,639 @@
+"""Standard piano transcription evaluation metrics via ``mir_eval``.
+
+Computes the standard Music Information Retrieval (MIREX / MAESTRO) metrics:
+- Note onset Precision / Recall / F1 (50 ms onset tolerance, 50 cents pitch tolerance)
+- Note onset + offset Precision / Recall / F1 (offset ratio 0.2, min 50 ms)
+- Note onset + offset + velocity Precision / Recall / F1 (optional; enabled when
+  both reference and estimate velocities are provided)
+- Frame-level Precision / Recall / F1 (88 piano keys, MIDI 21..108)
+
+Also preserves the repository's legacy ``hit_rate`` field for continuity.
+"""
+
+from __future__ import annotations
+
+import csv
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+import warnings
+
+import mir_eval.transcription
+import mir_eval.transcription_velocity
+import numpy as np
+
+PIANO_MIN_MIDI = 21  # A0
+PIANO_MAX_MIDI = 108  # C8
+NUM_PIANO_KEYS = 88
+
+DEFAULT_ONSET_TOLERANCE = 0.05  # 50 ms
+DEFAULT_PITCH_TOLERANCE = 50.0  # 50 cents (half semitone)
+DEFAULT_OFFSET_RATIO = 0.2
+DEFAULT_OFFSET_MIN_TOLERANCE = 0.05  # 50 ms
+DEFAULT_VELOCITY_TOLERANCE = 0.1
+DEFAULT_FRAME_HOP_SEC = 0.01  # 10 ms (100 fps)
+
+
+def midi_to_hz(midi_notes: np.ndarray) -> np.ndarray:
+    """Convert MIDI note numbers (e.g. 69 -> 440 Hz) to frequencies in Hz."""
+    midi_arr = np.asarray(midi_notes, dtype=np.float64)
+    return 440.0 * np.power(2.0, (midi_arr - 69.0) / 12.0)
+
+
+def hz_to_midi(freqs_hz: np.ndarray) -> np.ndarray:
+    """Convert frequencies in Hz to continuous MIDI note numbers."""
+    freq_arr = np.asarray(freqs_hz, dtype=np.float64)
+    return 69.0 + 12.0 * np.log2(freq_arr / 440.0)
+
+
+@dataclass
+class NoteList:
+    """Container for note-level transcription annotations or predictions.
+
+    Attributes:
+        intervals: ``(N, 2)`` float64 array of ``[onset_sec, offset_sec]`` with
+            strictly positive durations (``offset > onset``).
+        pitches_hz: ``(N,)`` float64 array of fundamental frequencies in Hz.
+        velocities: Optional ``(N,)`` float64 array of MIDI velocities in ``[0, 127]``.
+    """
+
+    intervals: np.ndarray
+    pitches_hz: np.ndarray
+    velocities: Optional[np.ndarray] = None
+
+    def __post_init__(self) -> None:
+        intervals = np.asarray(self.intervals, dtype=np.float64)
+        if intervals.size == 0:
+            intervals = np.zeros((0, 2), dtype=np.float64)
+        elif intervals.ndim != 2 or intervals.shape[1] != 2:
+            raise ValueError(f"intervals must have shape (N, 2), got {intervals.shape}")
+        self.intervals = intervals
+
+        pitches = np.asarray(self.pitches_hz, dtype=np.float64).reshape(-1)
+        if pitches.shape[0] != intervals.shape[0]:
+            raise ValueError(
+                f"pitches_hz length ({pitches.shape[0]}) != intervals length ({intervals.shape[0]})"
+            )
+        self.pitches_hz = pitches
+
+        if self.velocities is not None:
+            vels = np.asarray(self.velocities, dtype=np.float64).reshape(-1)
+            if vels.shape[0] != intervals.shape[0]:
+                raise ValueError(
+                    f"velocities length ({vels.shape[0]}) != intervals length ({intervals.shape[0]})"
+                )
+            self.velocities = vels
+
+    @classmethod
+    def empty(cls, with_velocity: bool = False) -> "NoteList":
+        return cls(
+            intervals=np.zeros((0, 2), dtype=np.float64),
+            pitches_hz=np.zeros((0,), dtype=np.float64),
+            velocities=np.zeros((0,), dtype=np.float64) if with_velocity else None,
+        )
+
+    @classmethod
+    def from_midi_notes(
+        cls,
+        intervals: Sequence[Sequence[float]] | np.ndarray,
+        midi_pitches: Sequence[float] | np.ndarray,
+        velocities: Optional[Sequence[float] | np.ndarray] = None,
+    ) -> "NoteList":
+        intervals_arr = np.asarray(intervals, dtype=np.float64)
+        if intervals_arr.size == 0:
+            return cls.empty(with_velocity=velocities is not None)
+        pitches_hz = midi_to_hz(np.asarray(midi_pitches, dtype=np.float64))
+        vel_arr = None if velocities is None else np.asarray(velocities, dtype=np.float64)
+        return cls(intervals=intervals_arr, pitches_hz=pitches_hz, velocities=vel_arr)
+
+    def __len__(self) -> int:
+        return int(self.intervals.shape[0])
+
+
+@dataclass
+class TranscriptionMetrics:
+    """Standard ``mir_eval`` transcription metrics plus optional legacy ``hit_rate``."""
+
+    note_onset_precision: float
+    note_onset_recall: float
+    note_onset_f1: float
+
+    note_onset_offset_precision: float
+    note_onset_offset_recall: float
+    note_onset_offset_f1: float
+
+    note_onset_offset_velocity_precision: Optional[float] = None
+    note_onset_offset_velocity_recall: Optional[float] = None
+    note_onset_offset_velocity_f1: Optional[float] = None
+
+    frame_precision: float = 0.0
+    frame_recall: float = 0.0
+    frame_f1: float = 0.0
+
+    hit_rate: Optional[float] = None
+
+    def to_dict(self) -> Dict[str, Optional[float]]:
+        return {
+            "note_onset_precision": self.note_onset_precision,
+            "note_onset_recall": self.note_onset_recall,
+            "note_onset_f1": self.note_onset_f1,
+            "note_onset_offset_precision": self.note_onset_offset_precision,
+            "note_onset_offset_recall": self.note_onset_offset_recall,
+            "note_onset_offset_f1": self.note_onset_offset_f1,
+            "note_onset_offset_velocity_precision": self.note_onset_offset_velocity_precision,
+            "note_onset_offset_velocity_recall": self.note_onset_offset_velocity_recall,
+            "note_onset_offset_velocity_f1": self.note_onset_offset_velocity_f1,
+            "frame_precision": self.frame_precision,
+            "frame_recall": self.frame_recall,
+            "frame_f1": self.frame_f1,
+            "hit_rate": self.hit_rate,
+        }
+
+    def format_summary(self, prefix: str = "") -> str:
+        head = f"{prefix} " if prefix else ""
+        parts = [
+            (
+                f"Note Onset P/R/F1: "
+                f"{self.note_onset_precision:.4f}/{self.note_onset_recall:.4f}/{self.note_onset_f1:.4f}"
+            ),
+            (
+                f"Onset+Offset P/R/F1: "
+                f"{self.note_onset_offset_precision:.4f}/"
+                f"{self.note_onset_offset_recall:.4f}/"
+                f"{self.note_onset_offset_f1:.4f}"
+            ),
+        ]
+        if self.note_onset_offset_velocity_f1 is not None:
+            parts.append(
+                f"Onset+Offset+Vel P/R/F1: "
+                f"{self.note_onset_offset_velocity_precision:.4f}/"
+                f"{self.note_onset_offset_velocity_recall:.4f}/"
+                f"{self.note_onset_offset_velocity_f1:.4f}"
+            )
+        else:
+            parts.append("Onset+Offset+Vel F1: N/A")
+        parts.append(
+            f"Frame P/R/F1: {self.frame_precision:.4f}/{self.frame_recall:.4f}/{self.frame_f1:.4f}"
+        )
+        if self.hit_rate is not None:
+            parts.append(f"hit_rate (legacy): {self.hit_rate:.4f}")
+        return head + " | ".join(parts)
+
+
+def events_to_notes(
+    events: Iterable[Tuple[int, int, int, Any]],
+    duration_per_frame: float,
+    *,
+    include_velocity: bool = False,
+    key_offset: int = PIANO_MIN_MIDI,
+    num_velocity_categories: int = 10,
+    max_keys: int = NUM_PIANO_KEYS,
+) -> NoteList:
+    """Convert decoder frame events ``(attack_frame, key, duration_frame, velocity)`` to a ``NoteList``.
+
+    Designed for the current decoder (``modelutil.extract_events``) where ``key`` is
+    0-indexed from A0 (MIDI 21), ``duration_frame >= 1``, and velocity is currently a
+    placeholder category (so ``include_velocity`` defaults to ``False``). Future
+    factored heads can pass ``include_velocity=True`` once velocity is predicted.
+    """
+    if duration_per_frame <= 0:
+        raise ValueError(f"duration_per_frame must be positive, got {duration_per_frame}")
+
+    intervals: List[List[float]] = []
+    midi_pitches: List[float] = []
+    velocities: List[float] = []
+
+    for event in events:
+        attack_frame, key, duration_frame, velocity = event
+        key_int = int(key)
+        if key_int < 0 or key_int >= max_keys:
+            continue
+        dur_frames = max(int(duration_frame), 1)
+        onset_sec = float(attack_frame) * float(duration_per_frame)
+        offset_sec = float(attack_frame + dur_frames) * float(duration_per_frame)
+        intervals.append([onset_sec, offset_sec])
+        midi_pitches.append(float(key_int + key_offset))
+        if include_velocity:
+            vel_val = float(velocity)
+            if num_velocity_categories > 0 and vel_val <= num_velocity_categories:
+                vel_midi = (vel_val / float(num_velocity_categories)) * 127.0
+            else:
+                vel_midi = vel_val
+            velocities.append(float(np.clip(vel_midi, 0.0, 127.0)))
+
+    if not intervals:
+        return NoteList.empty(with_velocity=include_velocity)
+
+    return NoteList.from_midi_notes(
+        intervals=np.asarray(intervals, dtype=np.float64),
+        midi_pitches=np.asarray(midi_pitches, dtype=np.float64),
+        velocities=np.asarray(velocities, dtype=np.float64) if include_velocity else None,
+    )
+
+
+def factored_notes_to_note_list(
+    note_events: Iterable[Any],
+    *,
+    include_velocity: bool = True,
+    key_offset: int = PIANO_MIN_MIDI,
+) -> NoteList:
+    """Convert factored ``labels.NoteEvent`` objects (seconds + normalized velocity) to a ``NoteList``."""
+    intervals: List[List[float]] = []
+    midi_pitches: List[float] = []
+    velocities: List[float] = []
+
+    for note in note_events:
+        if note.offset_sec <= note.onset_sec:
+            continue
+        intervals.append([float(note.onset_sec), float(note.offset_sec)])
+        midi_pitches.append(float(int(note.key) + key_offset))
+        if include_velocity:
+            raw_vel = float(note.velocity)
+            vel_midi = raw_vel * 127.0 if raw_vel <= 1.0 else raw_vel
+            velocities.append(float(np.clip(vel_midi, 0.0, 127.0)))
+
+    if not intervals:
+        return NoteList.empty(with_velocity=include_velocity)
+
+    return NoteList.from_midi_notes(
+        intervals=np.asarray(intervals, dtype=np.float64),
+        midi_pitches=np.asarray(midi_pitches, dtype=np.float64),
+        velocities=np.asarray(velocities, dtype=np.float64) if include_velocity else None,
+    )
+
+
+def load_notes_from_csv(
+    csv_path: Path,
+    *,
+    include_velocity: bool = True,
+    max_duration_sec: Optional[float] = None,
+) -> NoteList:
+    """Load ground-truth note events from a SwiftMidiBouncer ``.csv`` annotation file.
+
+    Matches the parsing semantics of ``rust-plugins/src/python.rs::get_events_from_file``:
+    ignores ``%``-prefixed comment lines, skips the header row, reads
+    ``(time, duration, key, velocity)``, and keeps 88-key piano pitches (MIDI 21..108).
+    """
+    intervals: List[List[float]] = []
+    midi_pitches: List[float] = []
+    velocities: List[float] = []
+
+    with open(csv_path, "r", encoding="utf-8") as fh:
+        non_comment_lines = (
+            line for line in fh if line.strip() and not line.lstrip().startswith("%")
+        )
+        reader = csv.reader(non_comment_lines)
+        # Skip header row
+        next(reader, None)
+        for row in reader:
+            if len(row) < 4:
+                continue
+            if len(row) >= 5 and row[4].strip().lower() in ("pedal", "sustain", "cc64"):
+                continue
+            try:
+                onset = float(row[0].strip())
+                duration = float(row[1].strip())
+                midi_key = int(float(row[2].strip()))
+                raw_vel = float(row[3].strip())
+            except ValueError:
+                continue
+            if midi_key < PIANO_MIN_MIDI or midi_key > PIANO_MAX_MIDI:
+                continue
+            if duration <= 0.0:
+                continue
+            if max_duration_sec is not None and onset >= max_duration_sec:
+                continue
+            offset = onset + duration
+            if max_duration_sec is not None:
+                offset = min(offset, max_duration_sec)
+            if offset <= onset:
+                continue
+
+            intervals.append([onset, offset])
+            midi_pitches.append(float(midi_key))
+            if include_velocity:
+                vel_midi = raw_vel * 127.0 if raw_vel <= 1.0 else raw_vel
+                velocities.append(float(np.clip(vel_midi, 0.0, 127.0)))
+
+    if not intervals:
+        return NoteList.empty(with_velocity=include_velocity)
+
+    order = np.argsort([iv[0] for iv in intervals], kind="stable")
+    intervals_arr = np.asarray(intervals, dtype=np.float64)[order]
+    pitches_arr = np.asarray(midi_pitches, dtype=np.float64)[order]
+    vels_arr = np.asarray(velocities, dtype=np.float64)[order] if include_velocity else None
+    return NoteList.from_midi_notes(intervals_arr, pitches_arr, vels_arr)
+
+
+def extract_reference_events_from_frames(
+    frame_targets: np.ndarray,
+    *,
+    active_threshold: float = 0.1,
+    onset_threshold: float = 0.5,
+    max_keys: int = NUM_PIANO_KEYS,
+) -> List[Tuple[int, int, int, int]]:
+    """Recover frame-quantized note events from ground-truth decaying-envelope frames.
+
+    Ground-truth frame targets created by ``convert_to_frame_events`` place ``1.0`` at
+    note onset, decay exponentially down to ``0.6`` during sustain, and force ``0.0``
+    at ``frame_start - 1`` before re-attacks.
+    """
+    arr = np.asarray(frame_targets, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[0] == 0:
+        return []
+
+    num_frames, num_cols = arr.shape
+    num_keys = min(num_cols, max_keys)
+    events: List[Tuple[int, int, int, int]] = []
+
+    for key in range(num_keys):
+        col = arr[:, key]
+        active_start: Optional[int] = None
+        prev_val = 0.0
+        for frame in range(num_frames):
+            val = float(col[frame])
+            if active_start is None:
+                if val > onset_threshold:
+                    active_start = frame
+            else:
+                if val <= active_threshold:
+                    events.append((active_start, key, max(frame - active_start, 1), 7))
+                    active_start = None
+                elif val >= 0.99 and prev_val < 0.99:
+                    # Back-to-back re-attack without an intervening zero frame
+                    events.append((active_start, key, max(frame - active_start, 1), 7))
+                    active_start = frame
+            prev_val = val
+
+        if active_start is not None:
+            events.append((active_start, key, max(num_frames - active_start, 1), 7))
+
+    events.sort()
+    return events
+
+
+def notes_to_frame_roll(
+    notes: NoteList,
+    *,
+    frame_hop: float = DEFAULT_FRAME_HOP_SEC,
+    num_frames: Optional[int] = None,
+    num_keys: int = NUM_PIANO_KEYS,
+    key_offset: int = PIANO_MIN_MIDI,
+) -> np.ndarray:
+    """Rasterize a ``NoteList`` into a boolean ``(num_frames, num_keys)`` piano roll."""
+    if frame_hop <= 0:
+        raise ValueError(f"frame_hop must be positive, got {frame_hop}")
+
+    if num_frames is None:
+        if len(notes) == 0:
+            num_frames = 0
+        else:
+            max_offset = float(np.max(notes.intervals[:, 1]))
+            num_frames = int(np.ceil(max_offset / frame_hop - 1e-9))
+
+    roll = np.zeros((num_frames, num_keys), dtype=bool)
+    if len(notes) == 0 or num_frames == 0:
+        return roll
+
+    midi_keys = np.round(hz_to_midi(notes.pitches_hz)).astype(int) - key_offset
+    for (onset, offset), key in zip(notes.intervals, midi_keys):
+        if key < 0 or key >= num_keys:
+            continue
+        start_frame = max(0, int(np.floor(onset / frame_hop + 1e-9)))
+        end_frame = min(num_frames, max(start_frame + 1, int(np.ceil(offset / frame_hop - 1e-9))))
+        if start_frame < end_frame:
+            roll[start_frame:end_frame, key] = True
+    return roll
+
+
+def compute_frame_metrics(
+    ref_frames: np.ndarray,
+    est_frames: np.ndarray,
+    *,
+    ref_threshold: float = 0.0,
+    est_threshold: float = 0.5,
+    num_keys: int = NUM_PIANO_KEYS,
+) -> Tuple[float, float, float]:
+    """Compute frame-level Precision, Recall, and F1 over the 88 piano keys."""
+    ref_arr = np.asarray(ref_frames)
+    est_arr = np.asarray(est_frames)
+    if ref_arr.ndim != 2 or est_arr.ndim != 2:
+        raise ValueError(
+            f"Frame matrices must be 2D (T, K), got {ref_arr.shape} and {est_arr.shape}"
+        )
+
+    num_frames = min(ref_arr.shape[0], est_arr.shape[0])
+    keys = min(ref_arr.shape[1], est_arr.shape[1], num_keys)
+    if num_frames == 0 or keys == 0:
+        return 0.0, 0.0, 0.0
+
+    ref_slice = ref_arr[:num_frames, :keys]
+    est_slice = est_arr[:num_frames, :keys]
+
+    ref_active = ref_slice if ref_slice.dtype == np.bool_ else (ref_slice > ref_threshold)
+    est_active = est_slice if est_slice.dtype == np.bool_ else (est_slice > est_threshold)
+
+    tp = int(np.sum(est_active & ref_active))
+    fp = int(np.sum(est_active & ~ref_active))
+    fn = int(np.sum(~est_active & ref_active))
+
+    precision = float(tp / (tp + fp)) if (tp + fp) > 0 else 0.0
+    recall = float(tp / (tp + fn)) if (tp + fn) > 0 else 0.0
+    f1 = float(2.0 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
+    return precision, recall, f1
+
+
+def evaluate_notes(
+    ref_notes: NoteList,
+    est_notes: NoteList,
+    *,
+    ref_frames: Optional[np.ndarray] = None,
+    est_frames: Optional[np.ndarray] = None,
+    ref_frame_threshold: float = 0.0,
+    est_frame_threshold: float = 0.5,
+    frame_hop: float = DEFAULT_FRAME_HOP_SEC,
+    onset_tolerance: float = DEFAULT_ONSET_TOLERANCE,
+    pitch_tolerance: float = DEFAULT_PITCH_TOLERANCE,
+    offset_ratio: float = DEFAULT_OFFSET_RATIO,
+    offset_min_tolerance: float = DEFAULT_OFFSET_MIN_TOLERANCE,
+    velocity_tolerance: float = DEFAULT_VELOCITY_TOLERANCE,
+    hit_rate: Optional[float] = None,
+) -> TranscriptionMetrics:
+    """Evaluate estimated notes against reference notes using ``mir_eval``.
+
+    Velocity metrics (``note_onset_offset_velocity_*``) are computed when both
+    ``ref_notes.velocities`` and ``est_notes.velocities`` are present, and left as
+    ``None`` otherwise.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+
+        onset_p, onset_r, onset_f1, _ = mir_eval.transcription.precision_recall_f1_overlap(
+            ref_notes.intervals,
+            ref_notes.pitches_hz,
+            est_notes.intervals,
+            est_notes.pitches_hz,
+            onset_tolerance=onset_tolerance,
+            pitch_tolerance=pitch_tolerance,
+            offset_ratio=None,
+        )
+
+        off_p, off_r, off_f1, _ = mir_eval.transcription.precision_recall_f1_overlap(
+            ref_notes.intervals,
+            ref_notes.pitches_hz,
+            est_notes.intervals,
+            est_notes.pitches_hz,
+            onset_tolerance=onset_tolerance,
+            pitch_tolerance=pitch_tolerance,
+            offset_ratio=offset_ratio,
+            offset_min_tolerance=offset_min_tolerance,
+        )
+
+        vel_p: Optional[float] = None
+        vel_r: Optional[float] = None
+        vel_f1: Optional[float] = None
+        if ref_notes.velocities is not None and est_notes.velocities is not None:
+            vp, vr, vf, _ = mir_eval.transcription_velocity.precision_recall_f1_overlap(
+                ref_notes.intervals,
+                ref_notes.pitches_hz,
+                ref_notes.velocities,
+                est_notes.intervals,
+                est_notes.pitches_hz,
+                est_notes.velocities,
+                onset_tolerance=onset_tolerance,
+                pitch_tolerance=pitch_tolerance,
+                offset_ratio=offset_ratio,
+                offset_min_tolerance=offset_min_tolerance,
+                velocity_tolerance=velocity_tolerance,
+            )
+            vel_p, vel_r, vel_f1 = float(vp), float(vr), float(vf)
+
+    if ref_frames is not None and est_frames is not None:
+        frame_p, frame_r, frame_f1 = compute_frame_metrics(
+            ref_frames,
+            est_frames,
+            ref_threshold=ref_frame_threshold,
+            est_threshold=est_frame_threshold,
+        )
+    else:
+        max_time = 0.0
+        if len(ref_notes) > 0:
+            max_time = max(max_time, float(np.max(ref_notes.intervals[:, 1])))
+        if len(est_notes) > 0:
+            max_time = max(max_time, float(np.max(est_notes.intervals[:, 1])))
+        num_frames = int(np.ceil(max_time / frame_hop - 1e-9)) if max_time > 0.0 else 0
+        ref_roll = notes_to_frame_roll(ref_notes, frame_hop=frame_hop, num_frames=num_frames)
+        est_roll = notes_to_frame_roll(est_notes, frame_hop=frame_hop, num_frames=num_frames)
+        frame_p, frame_r, frame_f1 = compute_frame_metrics(ref_roll, est_roll)
+
+    return TranscriptionMetrics(
+        note_onset_precision=float(onset_p),
+        note_onset_recall=float(onset_r),
+        note_onset_f1=float(onset_f1),
+        note_onset_offset_precision=float(off_p),
+        note_onset_offset_recall=float(off_r),
+        note_onset_offset_f1=float(off_f1),
+        note_onset_offset_velocity_precision=vel_p,
+        note_onset_offset_velocity_recall=vel_r,
+        note_onset_offset_velocity_f1=vel_f1,
+        frame_precision=float(frame_p),
+        frame_recall=float(frame_r),
+        frame_f1=float(frame_f1),
+        hit_rate=None if hit_rate is None else float(hit_rate),
+    )
+
+
+def evaluate_decoded_events(
+    est_events: Iterable[Tuple[int, int, int, Any]],
+    duration_per_frame: float,
+    *,
+    ref_notes: Optional[NoteList] = None,
+    ref_frame_targets: Optional[np.ndarray] = None,
+    est_frame_roll: Optional[np.ndarray] = None,
+    include_velocity: bool = False,
+    hit_rate: Optional[float] = None,
+    onset_tolerance: float = DEFAULT_ONSET_TOLERANCE,
+    offset_ratio: float = DEFAULT_OFFSET_RATIO,
+    offset_min_tolerance: float = DEFAULT_OFFSET_MIN_TOLERANCE,
+) -> TranscriptionMetrics:
+    """Evaluate current-decoder note events against either ``ref_notes`` or frame targets."""
+    est_notes = events_to_notes(
+        est_events,
+        duration_per_frame,
+        include_velocity=include_velocity,
+    )
+
+    if ref_notes is None:
+        if ref_frame_targets is None:
+            raise ValueError("Either ref_notes or ref_frame_targets must be provided")
+        ref_events = extract_reference_events_from_frames(ref_frame_targets)
+        ref_notes = events_to_notes(
+            ref_events,
+            duration_per_frame,
+            include_velocity=False,
+        )
+
+    if ref_frame_targets is not None and est_frame_roll is not None:
+        ref_frames: Optional[np.ndarray] = np.asarray(ref_frame_targets) > 0.0
+        est_frames: Optional[np.ndarray] = np.asarray(est_frame_roll) > 0.0
+    else:
+        ref_frames = None
+        est_frames = None
+
+    return evaluate_notes(
+        ref_notes,
+        est_notes,
+        ref_frames=ref_frames,
+        est_frames=est_frames,
+        frame_hop=duration_per_frame,
+        onset_tolerance=onset_tolerance,
+        offset_ratio=offset_ratio,
+        offset_min_tolerance=offset_min_tolerance,
+        hit_rate=hit_rate,
+    )
+
+
+def aggregate_metrics(metrics_list: Sequence[TranscriptionMetrics]) -> TranscriptionMetrics:
+    """Compute the macro average across a sequence of ``TranscriptionMetrics``."""
+    if not metrics_list:
+        return TranscriptionMetrics(
+            note_onset_precision=0.0,
+            note_onset_recall=0.0,
+            note_onset_f1=0.0,
+            note_onset_offset_precision=0.0,
+            note_onset_offset_recall=0.0,
+            note_onset_offset_f1=0.0,
+            frame_precision=0.0,
+            frame_recall=0.0,
+            frame_f1=0.0,
+        )
+
+    def _mean(values: Sequence[float]) -> float:
+        return float(np.mean(np.asarray(values, dtype=np.float64)))
+
+    vel_items = [m for m in metrics_list if m.note_onset_offset_velocity_f1 is not None]
+    if vel_items:
+        vel_p: Optional[float] = _mean([m.note_onset_offset_velocity_precision for m in vel_items])  # type: ignore[misc]
+        vel_r: Optional[float] = _mean([m.note_onset_offset_velocity_recall for m in vel_items])  # type: ignore[misc]
+        vel_f1: Optional[float] = _mean([m.note_onset_offset_velocity_f1 for m in vel_items])  # type: ignore[misc]
+    else:
+        vel_p = vel_r = vel_f1 = None
+
+    hr_items = [m.hit_rate for m in metrics_list if m.hit_rate is not None]
+    hit_rate = _mean(hr_items) if hr_items else None
+
+    return TranscriptionMetrics(
+        note_onset_precision=_mean([m.note_onset_precision for m in metrics_list]),
+        note_onset_recall=_mean([m.note_onset_recall for m in metrics_list]),
+        note_onset_f1=_mean([m.note_onset_f1 for m in metrics_list]),
+        note_onset_offset_precision=_mean([m.note_onset_offset_precision for m in metrics_list]),
+        note_onset_offset_recall=_mean([m.note_onset_offset_recall for m in metrics_list]),
+        note_onset_offset_f1=_mean([m.note_onset_offset_f1 for m in metrics_list]),
+        note_onset_offset_velocity_precision=vel_p,
+        note_onset_offset_velocity_recall=vel_r,
+        note_onset_offset_velocity_f1=vel_f1,
+        frame_precision=_mean([m.frame_precision for m in metrics_list]),
+        frame_recall=_mean([m.frame_recall for m in metrics_list]),
+        frame_f1=_mean([m.frame_f1 for m in metrics_list]),
+        hit_rate=hit_rate,
+    )

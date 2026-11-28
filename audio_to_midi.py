@@ -86,11 +86,15 @@ if args.validation:
             loss = sample_losses["loss"]
             hit_rate = sample_losses["hit_rate"]
             eventized_diff = sample_losses["eventized_diff"]
-            phantom_note_diff = sample_losses["phantom_note_diff"]
-            missed_note_diff = sample_losses["missed_note_diff"]
-            print(f"{sample_name}\t{loss}\t{hit_rate}\t{eventized_diff}\t{phantom_note_diff}\t{missed_note_diff}")
+            mir_eval_m = sample_losses["mir_eval"][0] if sample_losses.get("mir_eval") else None
+            if mir_eval_m is not None:
+                print(f"{sample_name}\t{mir_eval_m.format_summary()}\tloss={loss}\teventized_diff={eventized_diff}")
+            else:
+                phantom_note_diff = sample_losses["phantom_note_diff"]
+                missed_note_diff = sample_losses["missed_note_diff"]
+                print(f"{sample_name}\t{loss}\t{hit_rate}\t{eventized_diff}\t{phantom_note_diff}\t{missed_note_diff}")
     else:
-        loss, hit_rate, eventized_diff, _visualizations = compute_testset_loss(
+        eval_result = compute_testset_loss(
             audio_to_midi,
             state,
             rope_freqs,
@@ -99,8 +103,14 @@ if args.validation:
             key,
             sharding=None,
         )
+        loss = eval_result["loss"]
+        hit_rate = eval_result["hit_rate"]
+        eventized_diff = eval_result["eventized_diff"]
+        mir_eval_metrics = eval_result.get("mir_eval")
+        if mir_eval_metrics:
+            print(mir_eval_metrics[0].format_summary("mir_eval:"))
         print(f"Validation loss: {loss}")
-        print(f"Hit rate: {hit_rate}")
+        print(f"Hit rate (legacy): {hit_rate}")
         print(f"Eventized diff: {eventized_diff}")
 
 plt.show() # Wait for matplotlib
