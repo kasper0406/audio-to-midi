@@ -297,12 +297,19 @@ class Decoder(eqx.Module):
     ) -> Tuple[TranscriptionHeads, TranscriptionHeads]:
         output = jax.vmap(self.norm)(x.astype(jnp.float32)).astype(x.dtype)
 
+        # Apply the heads as `x @ W.T + b` rather than `jax.vmap(linear)`: vmap lowers
+        # to `transpose(dot_general(W, x))`, and Core ML (macOS 26.6, CPU/ANE) drops
+        # the broadcast bias when several such matmul->transpose->add chains share
+        # one input, as these five heads do. Numerically identical in JAX.
+        def apply_head(head: eqx.nn.Linear) -> Array:
+            return output @ jnp.transpose(head.weight) + head.bias
+
         logits = TranscriptionHeads(
-            onset=jax.vmap(self.onset_head)(output),
-            offset=jax.vmap(self.offset_head)(output),
-            frame=jax.vmap(self.frame_head)(output),
-            velocity=jax.vmap(self.velocity_head)(output),
-            pedal=jax.vmap(self.pedal_head)(output),
+            onset=apply_head(self.onset_head),
+            offset=apply_head(self.offset_head),
+            frame=apply_head(self.frame_head),
+            velocity=apply_head(self.velocity_head),
+            pedal=apply_head(self.pedal_head),
         )
         probs = jax.tree_util.tree_map(jax.nn.sigmoid, logits)
 
