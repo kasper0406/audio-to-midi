@@ -96,7 +96,6 @@ def compute_testset_loss_individual(
     key: jax.random.PRNGKey,
     sharding,
     batch_size: int = 32,
-    return_detailed: bool = False,
 ):
     batches = load_test_set(testset_dir, num_model_output_frames, sharding, batch_size=batch_size)
     print("Loaded test set")

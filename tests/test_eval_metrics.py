@@ -293,10 +293,17 @@ def test_evaluate_dataset_smoke_and_json_output(tmp_path, monkeypatch):
     dpf = 0.02  # 50 fps -> 250 frames for 5s window
 
     def fake_predict_and_stitch(model, state, windows, window_duration, overlap=0.5):
+        from labels import NoteEvent, build_factored_targets
+
         num_frames = int(round(window_duration / dpf))
-        probs = np.zeros((num_frames, MIDI_EVENT_VOCCAB_SIZE), dtype=np.float32)
-        probs[10:40, 69 - 21] = 0.9
-        probs[50:75, 60 - 21] = 0.9
+        probs = build_factored_targets(
+            [
+                NoteEvent(onset_sec=0.20, offset_sec=0.80, key=69 - 21, velocity=0.7),
+                NoteEvent(onset_sec=1.00, offset_sec=1.50, key=60 - 21, velocity=0.8),
+            ],
+            num_frames=num_frames,
+            duration_per_frame=dpf,
+        )
         return probs[None, ...], probs, dpf
 
     def fake_extract_events(probs):
@@ -317,11 +324,23 @@ def test_evaluate_dataset_smoke_and_json_output(tmp_path, monkeypatch):
     assert summary.frame_f1 == pytest.approx(1.0)
     assert summary.hit_rate == pytest.approx(1.0)
 
+    # Also exercise factored decode_packed_probs path with real velocities via evaluate_dataset
+    summary_vel, _ = evaluate_module.evaluate_dataset(
+        model=None,
+        state=None,
+        dataset_dir=tmp_path,
+        overlap=0.5,
+        include_velocity=True,
+        predict_fn=fake_predict_and_stitch,
+    )
+    assert summary_vel.note_onset_f1 == pytest.approx(1.0)
+    assert summary_vel.note_onset_offset_f1 == pytest.approx(1.0)
+    assert summary_vel.note_onset_offset_velocity_f1 == pytest.approx(1.0)
+
     # Exercise CLI main() with --json-out and --individual
     json_out = tmp_path / "report.json"
     monkeypatch.setattr(evaluate_module, "load_newest_checkpoint", lambda p: (None, None))
     monkeypatch.setattr(evaluate_module, "predict_and_stitch", fake_predict_and_stitch)
-    monkeypatch.setattr(evaluate_module.modelutil, "extract_events", fake_extract_events, raising=False)
 
     evaluate_module.main([str(tmp_path), "--checkpoint", str(tmp_path), "--individual", "--json-out", str(json_out)])
     report = json.loads(json_out.read_text(encoding="utf-8"))
@@ -332,6 +351,8 @@ def test_evaluate_dataset_smoke_and_json_output(tmp_path, monkeypatch):
 
 def test_validation_loop_reports_mir_eval_and_hit_rate(monkeypatch):
     """Tiny CPU smoke test verifying train.compute_testset_loss and train() log mir_eval + hit_rate."""
+    from labels import DecodedTranscription, NoteEvent, build_factored_targets
+
     key = jax.random.PRNGKey(0)
     cfg = dict(model_config)
     cfg.update(
@@ -340,8 +361,6 @@ def test_validation_loop_reports_mir_eval_and_hit_rate(monkeypatch):
         num_transformer_layers=1,
         num_transformer_heads=2,
         attention_size=8,
-        compressed_attention_q_size=8,
-        compressed_attention_kv_size=8,
         transformer_dropout_rate=0.0,
         sdd_rate=0.0,
     )
@@ -353,11 +372,12 @@ def test_validation_loop_reports_mir_eval_and_hit_rate(monkeypatch):
 
     model_ens, state_ens = make_ens(jax.random.split(key, 1))
 
-    # Synthetic 1-window validation batch (audio len 100 -> 20 frames)
+    # Synthetic 1-window factored validation batch (audio len 100 -> 20 frames)
     num_frames = 20
+    dpf = train_module.MODEL_AUDIO_LENGTH / float(num_frames)
+    ref_note = NoteEvent(onset_sec=2 * dpf, offset_sec=8 * dpf, key=39, velocity=0.75)
     fake_audios = np.zeros((1, 2, 100), dtype=np.float32)
-    fake_targets = np.zeros((1, num_frames, MIDI_EVENT_VOCCAB_SIZE), dtype=np.float32)
-    fake_targets[0, 2:8, 39] = 1.0
+    fake_targets = build_factored_targets([ref_note], num_frames=num_frames, duration_per_frame=dpf)[None, ...]
 
     monkeypatch.setattr(
         train_module,
@@ -365,16 +385,9 @@ def test_validation_loop_reports_mir_eval_and_hit_rate(monkeypatch):
         lambda d, nf, sharding, batch_size=32: [("val_song", fake_audios, fake_targets)],
     )
     monkeypatch.setattr(
-        infer_module.modelutil,
-        "extract_events",
-        lambda probs: [(2, 39, 6, 7)],
-        raising=False,
-    )
-    monkeypatch.setattr(
-        infer_module.modelutil,
-        "to_frame_events",
-        lambda ev_list, nf: [fake_targets[0]],
-        raising=False,
+        infer_module,
+        "decode_packed_probs",
+        lambda packed, duration_per_frame=0.02, **kw: DecodedTranscription(notes=[ref_note], pedals=[]),
     )
 
     eval_result = train_module.compute_testset_loss(

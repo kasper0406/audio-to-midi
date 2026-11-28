@@ -32,10 +32,13 @@ from eval_metrics import (
     TranscriptionMetrics,
     aggregate_metrics,
     evaluate_decoded_events,
+    evaluate_notes,
+    factored_notes_to_note_list,
     load_notes_from_csv,
     notes_to_frame_roll,
 )
 from infer import load_newest_checkpoint, stitch_output_probs
+from labels import PACKED_HEAD_DIM, decode_packed_probs
 from model import model_config
 from rope import precompute_frequencies
 import modelutil
@@ -65,7 +68,7 @@ def predict_and_stitch(
     """
     if windows.shape[0] == 0:
         raise ValueError("Expected at least one audio window")
-    rope_freqs = precompute_frequencies(model_config["attention_size"], 300)
+    rope_freqs = precompute_frequencies(model_config["attention_size"], 512)
     chunk_size = max(1, min(int(batch_size), windows.shape[0]))
     chunks = []
     for start in range(0, windows.shape[0], chunk_size):
@@ -75,7 +78,8 @@ def predict_and_stitch(
             padding = np.zeros((chunk_size - num_valid, *chunk.shape[1:]), dtype=chunk.dtype)
             chunk = np.concatenate([chunk, padding], axis=0)
         _logits, probs = _predict_window_batch(model, state, jnp.asarray(chunk), rope_freqs)
-        chunks.append(np.asarray(probs, dtype=np.float32)[:num_valid])
+        packed_probs = probs.to_packed() if hasattr(probs, "to_packed") else probs
+        chunks.append(np.asarray(packed_probs, dtype=np.float32)[:num_valid])
     probs = np.concatenate(chunks, axis=0)
     duration_per_frame = window_duration / probs.shape[1]
     return probs, stitch_output_probs(probs, duration_per_frame, overlap), duration_per_frame
@@ -94,6 +98,8 @@ def discover_dataset_samples(dataset_dir: Path) -> List[Tuple[str, Path, Path]]:
     csv_by_name: Dict[str, Path] = {}
     for path_str in sorted(glob.glob(f"{root}/**/*.csv", recursive=True)):
         p = Path(path_str)
+        if p.name.endswith(".pedal.csv"):
+            continue
         rel = str(p.relative_to(root).with_suffix(""))
         csv_by_name[rel] = p
 
@@ -236,23 +242,46 @@ def evaluate_sample(
         model, state, windows, win_dur, overlap=overlap
     )
     stitched_probs_np = np.asarray(stitched_probs, dtype=np.float32)
+    num_frames = int(stitched_probs_np.shape[0])
+    dpf = float(duration_per_frame)
+
+    if extract_events_fn is None and stitched_probs_np.shape[-1] >= PACKED_HEAD_DIM:
+        decoded = decode_packed_probs(stitched_probs_np, duration_per_frame=dpf)
+        est_notes = factored_notes_to_note_list(decoded.notes, include_velocity=include_velocity)
+        ref_roll = notes_to_frame_roll(ref_notes, frame_hop=dpf, num_frames=num_frames)
+        est_roll = notes_to_frame_roll(est_notes, frame_hop=dpf, num_frames=num_frames)
+        tp = float(np.sum(est_roll & ref_roll))
+        fp = float(np.sum(est_roll & ~ref_roll))
+        fn = float(np.sum(~est_roll & ref_roll))
+        denom = tp + fp + fn
+        hit_rate = 1.0 if denom == 0.0 else float(tp / denom)
+        return evaluate_notes(
+            ref_notes,
+            est_notes,
+            ref_frames=ref_roll,
+            est_frames=est_roll,
+            frame_hop=dpf,
+            onset_tolerance=onset_tolerance,
+            offset_ratio=offset_ratio,
+            offset_min_tolerance=offset_min_tolerance,
+            hit_rate=hit_rate,
+        )
 
     extractor = extract_events_fn or modelutil.extract_events
     est_events = extractor(stitched_probs_np)
 
-    num_frames = int(stitched_probs_np.shape[0])
-    hit_rate = _compute_legacy_hit_rate(est_events, ref_notes, num_frames, float(duration_per_frame))
+    hit_rate = _compute_legacy_hit_rate(est_events, ref_notes, num_frames, dpf)
 
-    ref_roll = notes_to_frame_roll(ref_notes, frame_hop=float(duration_per_frame), num_frames=num_frames)
+    ref_roll = notes_to_frame_roll(ref_notes, frame_hop=dpf, num_frames=num_frames)
     est_roll = notes_to_frame_roll(
-        _events_to_quick_notes(est_events, float(duration_per_frame)),
-        frame_hop=float(duration_per_frame),
+        _events_to_quick_notes(est_events, dpf),
+        frame_hop=dpf,
         num_frames=num_frames,
     )
 
     return evaluate_decoded_events(
         est_events,
-        duration_per_frame=float(duration_per_frame),
+        duration_per_frame=dpf,
         ref_notes=ref_notes,
         ref_frame_targets=ref_roll,
         est_frame_roll=est_roll,
