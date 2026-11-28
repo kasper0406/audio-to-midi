@@ -233,6 +233,37 @@ mod tests {
     }
 
     #[test]
+    fn stitch_probs_partition_of_unity_and_alignment() {
+        // Each window holds the global frame index it covers; a correct stitch is a convex
+        // combination of identical values at every output frame, so it must reproduce the
+        // global index exactly (checks both alignment and that blend weights sum to one).
+        let dpf: f64 = 0.02;
+        let fpw = 50usize;
+        for &overlap in &[0.0f64, 0.01, 0.1, 0.25, 0.33, 0.5, 0.7, 0.98] {
+            for &num_windows in &[1usize, 2, 3, 5] {
+                let step = fpw as f64 - (overlap / dpf).min((fpw - 1) as f64);
+                let mut probs = Array3::<f32>::zeros((num_windows, fpw, 1));
+                for w in 0..num_windows {
+                    let base = ((w as f64) * step) as usize;
+                    for f in 0..fpw {
+                        probs[(w, f, 0)] = (base + f) as f32;
+                    }
+                }
+                let stitched = stitch_probs(&probs.view(), overlap, dpf);
+                let last_base = (((num_windows - 1) as f64) * step) as usize;
+                assert_eq!(stitched.shape(), &[last_base + fpw, 1]);
+                for t in 0..stitched.shape()[0] {
+                    assert!(
+                        (stitched[(t, 0)] - t as f32).abs() < 1e-3,
+                        "overlap={} windows={} frame {}: got {}",
+                        overlap, num_windows, t, stitched[(t, 0)]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn stitch_probs_integer_overlap_linear_blend() {
         // overlap=0.10, dpf=0.02 -> exactly 5 overlapping frames
         let mut probs = Array3::<f32>::zeros((2, 20, 1));
