@@ -55,6 +55,48 @@ def test_local_self_attention_preserves_token_alignment(seq_len, impulse_pos):
     assert int(jnp.argmax(diff)) == impulse_pos
 
 
+def _naive_local_attention(lsa, inputs, rope):
+    """Per-position reference: pad, attend every overlapping window, average per token."""
+    seq_len = inputs.shape[0]
+    window = lsa.context_length
+    stride = max(1, window // 2)
+    total_pad = 0
+    while (seq_len + total_pad) < window or (seq_len + total_pad - window) % stride != 0:
+        total_pad += 1
+    pad_left = total_pad // 2
+    padded = jnp.pad(inputs, ((pad_left, total_pad - pad_left), (0, 0)))
+    starts = list(range(0, padded.shape[0] - window + 1, stride))
+    window_outs = {s: lsa.self_attention(padded[s:s + window], rope) for s in starts}
+    rows = []
+    for t in range(seq_len):
+        u = t + pad_left
+        covering = [window_outs[s][u - s] for s in starts if s <= u < s + window]
+        assert covering, f"token {t} not covered by any window"
+        rows.append(sum(covering) / len(covering))
+    return jnp.stack(rows)
+
+
+@pytest.mark.parametrize("seq_len", [4, 16, 23, 24, 250, 251, 256])
+def test_local_self_attention_matches_naive_reference(seq_len):
+    key = jax.random.PRNGKey(7)
+    lsa = LocalSelfAttention(
+        context_length=16,
+        input_size=8,
+        output_size=6,
+        num_heads=2,
+        head_dim=4,
+        compressed_q_size=8,
+        compressed_kv_size=8,
+        key=key,
+    )
+    rope = precompute_frequencies(4, 300)
+    x = jax.random.normal(jax.random.PRNGKey(8), (seq_len, 8))
+    out = lsa(x, rope)
+    ref = _naive_local_attention(lsa, x, rope)
+    assert out.shape == (seq_len, 6)
+    assert jnp.allclose(out, ref, atol=1e-5), float(jnp.max(jnp.abs(out - ref)))
+
+
 def _small_model_config(**overrides):
     cfg = dict(model_config)
     cfg.update(
