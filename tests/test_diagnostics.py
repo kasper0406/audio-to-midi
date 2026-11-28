@@ -1,0 +1,296 @@
+import sys
+import types
+
+# Allow importing model/train without the compiled Rust extension installed
+if "modelutil" not in sys.modules:
+    _stub = types.ModuleType("modelutil")
+    _stub.DatasetTransfromSettings = object
+    sys.modules["modelutil"] = _stub
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import numpy as np
+import optax
+import pytest
+
+from metrics import (
+    AlertFlags,
+    DiagMetrics,
+    DomainMetrics,
+    MonitoringConfig,
+    MonitoringState,
+    TrainingMetricsLogger,
+    compute_alert_flags,
+    compute_drift_metrics,
+    compute_pos_neg_diagnostic,
+    update_eval_history_and_compute_slopes,
+)
+from model import OutputSequenceGenerator, model_config
+from rope import precompute_frequencies
+import train as train_module
+
+
+class _RecordingWriter:
+    def __init__(self):
+        self.scalars: dict[str, list[tuple[int, float]]] = {}
+        self.figures: dict[str, list[tuple[int, object]]] = {}
+        self.flush_count = 0
+
+    def add_scalar(self, tag, value, step):
+        self.scalars.setdefault(tag, []).append((step, float(value)))
+
+    def add_figure(self, tag, figure, step):
+        self.figures.setdefault(tag, []).append((step, figure))
+
+    def flush(self):
+        self.flush_count += 1
+
+
+class _DummyCheckpointManager:
+    def latest_step(self):
+        return None
+
+    def should_save(self, step):
+        return False
+
+
+def test_training_metrics_logger_writes_all_tags():
+    writer = _RecordingWriter()
+    logger = TrainingMetricsLogger(writer)
+
+    logger.log_train_step(10, 0.5, 1e-4)
+    logger.log_diag(10, DiagMetrics(0.8, 0.2, 0.04, 0.6, 0.1, 0.5, 4.0))
+    logger.log_domain_metrics(10, "validation_set", DomainMetrics(1.2, 0.85, 12.0, 3.0, 4.0))
+    logger.log_eval_visualizations(10, "validation_set", ["fig0"])
+    logger.log_drift(10, 1.5, -0.05)
+    logger.log_eval_trends(10, -0.1, 0.02, 0.03)
+    logger.log_alerts(10, AlertFlags(0.0, 0.0, 1.0, 0.0))
+    logger.flush()
+
+    expected_scalar_tags = {
+        "train/loss",
+        "train/learning_rate",
+        "diag/pos_loss",
+        "diag/neg_loss",
+        "diag/pos_frac",
+        "diag/mean_pos_pred",
+        "diag/mean_neg_pred",
+        "diag/separation_gap",
+        "diag/loss_ratio",
+        "train/test-loss-validation_set",
+        "eval/validation_set/loss",
+        "eval/validation_set/hit_rate",
+        "eval/validation_set/eventized_diff",
+        "eval/validation_set/phantom_note_diff",
+        "eval/validation_set/missed_note_diff",
+        "eval/drift/generated_vs_real_loss_ratio",
+        "eval/drift/generated_vs_yamaha_hit_rate_delta",
+        "eval/trends/loss_mean_slope",
+        "eval/trends/hit_rate_mean_slope",
+        "eval/trends/generated_vs_real_loss_ratio_slope",
+        "alerts/class_collapse_low_gap",
+        "alerts/class_collapse_trend",
+        "alerts/domain_generalization",
+        "alerts/optimization_instability",
+    }
+    assert expected_scalar_tags.issubset(set(writer.scalars.keys()))
+    assert "train/test-loss-validation_set-0" in writer.figures
+    assert writer.flush_count == 1
+
+
+def test_compute_pos_neg_diagnostic_values_and_all_negative_safety():
+    class ConstantProbModel(eqx.Module):
+        prob: float = eqx.field(static=True)
+
+        def __call__(self, audio, state, rope_freqs):
+            probs = jnp.full((4, 2), self.prob, dtype=audio.dtype)
+            logits = jnp.zeros_like(probs)
+            return (logits, probs), state
+
+    model = ConstantProbModel(prob=0.8)
+    audio = jnp.zeros((2, 2, 16), dtype=jnp.float32)
+    targets = jnp.array([
+        [[1.0, 0.0], [0.0, 0.0], [1.0, 0.0], [0.0, 0.0]],
+        [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]],
+    ], dtype=jnp.float32)
+
+    pos_loss, neg_loss, pos_frac, mean_pos, mean_neg = compute_pos_neg_diagnostic(
+        model, None, audio, targets, None, forward_dtype=jnp.float32
+    )
+    assert float(pos_frac) == pytest.approx(2.0 / 16.0)
+    assert float(mean_pos) == pytest.approx(0.8, abs=1e-5)
+    assert float(mean_neg) == pytest.approx(0.8, abs=1e-5)
+    assert float(pos_loss) == pytest.approx(-np.log(0.8 + 1e-7), abs=1e-5)
+    assert float(neg_loss) == pytest.approx(-np.log(0.2 + 1e-7), abs=1e-5)
+
+    # All-negative batch must not produce NaN
+    zero_targets = jnp.zeros_like(targets)
+    pos_loss_z, neg_loss_z, pos_frac_z, mean_pos_z, mean_neg_z = compute_pos_neg_diagnostic(
+        model, None, audio, zero_targets, None, forward_dtype=jnp.float32
+    )
+    assert float(pos_frac_z) == 0.0
+    assert float(pos_loss_z) == 0.0
+    assert float(mean_pos_z) == 0.0
+    assert np.isfinite(float(neg_loss_z))
+    assert float(mean_neg_z) == pytest.approx(0.8, abs=1e-5)
+
+
+def test_drift_trends_and_alert_flags():
+    cfg = MonitoringConfig()
+    state = MonitoringState.create()
+
+    # 1. Drift & domain generalization alert
+    domains = {
+        "validation_set": DomainMetrics(1.0, 0.80, 10.0, 2.0, 3.0),
+        "validation_set_generated": DomainMetrics(2.5, 0.50, 25.0, 5.0, 8.0),
+        "validation_sets_only_yamaha": DomainMetrics(1.1, 0.75, 11.0, 2.0, 4.0),
+    }
+    loss_ratio, hit_delta = compute_drift_metrics(domains, cfg)
+    assert loss_ratio == pytest.approx(2.5, rel=1e-5)
+    assert hit_delta == pytest.approx(-0.25, rel=1e-5)
+
+    # First snapshot -> no slopes yet
+    assert update_eval_history_and_compute_slopes(state, 10, domains, loss_ratio, cfg) is None
+
+    # 2. Class collapse alerts (low gap + downward trend with rising pos_loss)
+    for i, (mp, mn, pl) in enumerate([(0.20, 0.18, 1.5), (0.15, 0.14, 1.8), (0.10, 0.09, 2.2)]):
+        state.diag_history.append({
+            "step": i + 1,
+            "pos_loss": pl,
+            "mean_pos_pred": mp,
+            "mean_neg_pred": mn,
+            "separation_gap": mp - mn,
+        })
+
+    # 3. Optimization instability (high train loss CV + non-improving eval loss)
+    for loss_val in [1.0, 1.5, 0.8, 1.6, 0.9]:
+        state.train_loss_history.append(loss_val)
+    for step, eval_loss in [(20, 1.2), (30, 1.1), (40, 1.3), (50, 1.4)]:
+        d = {"validation_set": DomainMetrics(eval_loss, 0.7, 10.0, 2.0, 3.0)}
+        slopes = update_eval_history_and_compute_slopes(state, step, d, 1.0, cfg)
+        assert slopes is not None
+
+    flags, warnings = compute_alert_flags(state, domains, cfg)
+    assert flags.class_collapse_low_gap == 1.0
+    assert flags.class_collapse_trend == 1.0
+    assert flags.domain_generalization == 1.0
+    assert flags.optimization_instability == 1.0
+    assert len(warnings) == 4
+
+
+def test_train_logs_diagnostics_without_changing_training_behaviour(monkeypatch):
+    """Diagnostics must log to TensorBoard while leaving trained weights bit-for-bit identical."""
+    cfg = dict(model_config)
+    cfg.update(
+        dims=[4],
+        depths=[1],
+        num_transformer_layers=1,
+        num_transformer_heads=2,
+        attention_size=8,
+        compressed_attention_q_size=8,
+        compressed_attention_kv_size=8,
+        transformer_dropout_rate=0.0,
+        sdd_rate=0.0,
+    )
+    rope = precompute_frequencies(cfg["attention_size"], 300)
+    tx = optax.adamw(learning_rate=1e-3)
+
+    def make_init():
+        @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
+        def make_ens(k):
+            return eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, k)
+
+        m, s = make_ens(jax.random.split(jax.random.PRNGKey(99), 1))
+        o = eqx.filter_vmap(lambda x: tx.init(eqx.filter(x, eqx.is_inexact_array)))(m)
+        return m, s, o
+
+    batches = [
+        (
+            jnp.zeros((2, 20, 90), dtype=jnp.float32).at[:, 0, 0].set(1.0),
+            jax.random.normal(jax.random.PRNGKey(200 + i), (2, 2, 100), dtype=jnp.float32),
+        )
+        for i in range(2)
+    ]
+
+    def fake_testset_loss(*args, **kwargs):
+        if kwargs.get("return_detailed"):
+            return (
+                np.array([1.2]),
+                np.array([0.8]),
+                np.array([5.0]),
+                np.array([1.0]),
+                np.array([2.0]),
+                [],
+            )
+        return np.array([1.2]), np.array([0.8]), np.array([5.0]), []
+
+    monkeypatch.setattr(train_module, "compute_testset_loss", fake_testset_loss)
+
+    # Run 1: diagnostics & eval enabled on every step
+    writer_diag = _RecordingWriter()
+    m1, s1, o1 = make_init()
+    trained_with_diag, _, _ = train_module.train(
+        summary_writer=writer_diag,
+        model_ensemble=m1,
+        state_ensemble=s1,
+        tx=tx,
+        data_loader=batches,
+        opt_state_ensemble=o1,
+        checkpoint_manager=_DummyCheckpointManager(),
+        learning_rate_schedule=lambda step: 1e-3,
+        device_mesh=jax.experimental.mesh_utils.create_device_mesh((len(jax.devices()),)),
+        num_model_output_frames=20,
+        rope_freqs=rope,
+        testset_dirs={"validation_set": "dummy_real", "validation_set_generated": "dummy_gen"},
+        minibatch_size=1,
+        num_steps=2,
+        print_every=1,
+        testset_loss_every=1,
+        key=jax.random.PRNGKey(5),
+    )
+
+    # Confirm diagnostics, domain metrics, drift, trends, and alerts were all logged
+    for tag in (
+        "train/loss",
+        "train/learning_rate",
+        "diag/pos_loss",
+        "diag/neg_loss",
+        "diag/separation_gap",
+        "eval/validation_set/loss",
+        "eval/validation_set/hit_rate",
+        "eval/validation_set/phantom_note_diff",
+        "eval/validation_set/missed_note_diff",
+        "eval/drift/generated_vs_real_loss_ratio",
+        "eval/trends/loss_mean_slope",
+        "alerts/class_collapse_low_gap",
+    ):
+        assert tag in writer_diag.scalars, f"Missing expected TensorBoard tag {tag}"
+
+    # Run 2: diagnostics disabled (print_every=999), same eval cadence
+    writer_quiet = _RecordingWriter()
+    m2, s2, o2 = make_init()
+    trained_quiet, _, _ = train_module.train(
+        summary_writer=writer_quiet,
+        model_ensemble=m2,
+        state_ensemble=s2,
+        tx=tx,
+        data_loader=batches,
+        opt_state_ensemble=o2,
+        checkpoint_manager=_DummyCheckpointManager(),
+        learning_rate_schedule=lambda step: 1e-3,
+        device_mesh=jax.experimental.mesh_utils.create_device_mesh((len(jax.devices()),)),
+        num_model_output_frames=20,
+        rope_freqs=rope,
+        testset_dirs={"validation_set": "dummy_real", "validation_set_generated": "dummy_gen"},
+        minibatch_size=1,
+        num_steps=2,
+        print_every=999,
+        testset_loss_every=1,
+        key=jax.random.PRNGKey(5),
+    )
+
+    leaves_1 = jax.tree_util.tree_leaves(eqx.filter(trained_with_diag, eqx.is_inexact_array))
+    leaves_2 = jax.tree_util.tree_leaves(eqx.filter(trained_quiet, eqx.is_inexact_array))
+    for a, b in zip(leaves_1, leaves_2):
+        assert jnp.array_equal(a, b)
