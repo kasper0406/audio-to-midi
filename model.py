@@ -47,7 +47,7 @@ def _split_key(key, num: int = 2):
         return jax.random.split(key, num)
 
 class StochasticDepthDropout(eqx.Module, strict=True):
-    p: float
+    p: float = eqx.field(static=True)
     inference: bool
 
     def __init__(
@@ -55,7 +55,7 @@ class StochasticDepthDropout(eqx.Module, strict=True):
         p: float = 0.2,
         inference: bool = False,
     ):
-        self.p = p
+        self.p = float(p)
         self.inference = inference
 
     @jax.named_scope("kapper.StochasticDepthDropout")
@@ -68,17 +68,19 @@ class StochasticDepthDropout(eqx.Module, strict=True):
     ) -> Array:
         if inference is None:
             inference = self.inference
-        if isinstance(self.p, (int, float)) and self.p == 0:
+        if self.p <= 0.0:
             inference = True
         if inference:
             return x
-        elif key is None:
+        if self.p >= 1.0:
+            return jnp.zeros_like(x)
+        if key is None:
             raise RuntimeError(
                 "Dropout requires a key when running in non-deterministic mode."
             )
-        else:
-            rand = jax.random.uniform(key, shape=(1,))
-            return jnp.where(rand < self.p, jnp.zeros_like(x), x)
+        rand = jax.random.uniform(key, shape=(1,))
+        keep_prob = 1.0 - self.p
+        return jnp.where(rand < self.p, jnp.zeros_like(x), x / keep_prob)
 
 
 class Stem(eqx.Module):
@@ -164,7 +166,8 @@ class Block(eqx.Module):
         out = jax.nn.gelu(out)
         out = self.point_conv_2(out)
         out = self.gamma[:, None] * out  # Layer scale
-        return self.stochastic_depth_dropout(out, inference=not enable_dropout, key=key) + x
+        inference = self.stochastic_depth_dropout.inference or (not enable_dropout)
+        return self.stochastic_depth_dropout(out, inference=inference, key=key) + x
 
 class Decoder(eqx.Module):
     decoder_pooling: eqx.nn.Linear
@@ -416,20 +419,23 @@ class LocalSelfAttention(eqx.Module, strict = True):
     ):
         seq_len, hidden_dim = inputs.shape
         window_size = self.context_length
-        stride = window_size // 2
+        stride = max(1, window_size // 2)
 
-        # Pad the inputs to ensure everything is attended over
-        required_padding = stride - (seq_len - window_size) % stride
-        if required_padding != stride:
-            # TODO: Nicer way of doing this?
-            if required_padding % 2 == 0:
-                inputs = jnp.pad(inputs, ((required_padding // 2, required_padding // 2), (0, 0)), mode="constant")
-            else:
-                inputs = jnp.pad(inputs, ((required_padding // 2, required_padding // 2 + 1), (0, 0)), mode="constant")
+        # Pad the inputs so overlapping windows cover the entire sequence
+        if seq_len < window_size:
+            required_padding = window_size - seq_len
+        else:
+            required_padding = (stride - (seq_len - window_size) % stride) % stride
 
+        pad_left = required_padding // 2
+        pad_right = required_padding - pad_left
+        if required_padding > 0:
+            inputs = jnp.pad(inputs, ((pad_left, pad_right), (0, 0)), mode="constant")
+
+        padded_len = inputs.shape[0]
 
         # Compute number of windows
-        num_windows = (inputs.shape[0] - window_size) // stride + 1
+        num_windows = (padded_len - window_size) // stride + 1
         start_indices = jnp.arange(num_windows) * stride
 
         # Extract overlapping windows
@@ -446,34 +452,32 @@ class LocalSelfAttention(eqx.Module, strict = True):
             keys = None
         else:
             keys = jnp.stack(_split_key(key, num_windows))
-        output_windows = jax.vmap(attend_fn)(input_windows, keys)  # (num_windows, window_size, hidden_dim)
+        output_windows = jax.vmap(attend_fn)(input_windows, keys)  # (num_windows, window_size, output_dim)
 
-        # Prepare buffer for averaging overlapping results
+        # Prepare buffer for averaging overlapping results in padded coordinates
         token_offsets = jnp.arange(window_size)  # shape (window_size,)
         all_token_indices = start_indices[:, None] + token_offsets[None, :]  # shape (num_windows, window_size)
 
         # Flatten for scatter
+        output_dim = output_windows.shape[-1]
         flat_indices = all_token_indices.reshape(-1)  # shape (num_windows * window_size,)
-        flat_outputs = output_windows.reshape(-1, hidden_dim)  # shape (num_windows * window_size, hidden_dim)
+        flat_outputs = output_windows.reshape(-1, output_dim)  # shape (num_windows * window_size, output_dim)
 
-        # Step 4: Accumulate using scatter_add
-        output = jnp.zeros((seq_len, hidden_dim), dtype=inputs.dtype)
-        count = jnp.zeros((seq_len,), dtype=inputs.dtype)
+        # Accumulate using scatter_add into padded length, then strip padding
+        output = jnp.zeros((padded_len, output_dim), dtype=output_windows.dtype)
+        count = jnp.zeros((padded_len,), dtype=output_windows.dtype)
 
         output = output.at[flat_indices].add(flat_outputs)
         count = count.at[flat_indices].add(1)
 
-        # jax.debug.print("output: {o}", o=output)
-        # jax.debug.print("count: {c}", c=count)
-
         output = output / count[:, None]
 
-        return output
+        return output[pad_left : pad_left + seq_len]
 
 
 class TransformerLayer(eqx.Module):
     attention_norm: eqx.nn.LayerNorm
-    attention_block: SelfAttention
+    attention_block: SelfAttention | LocalSelfAttention
     feed_forward_norm: eqx.nn.LayerNorm
     feed_forward_block: FeedForwardBlock
 
@@ -691,7 +695,13 @@ class OutputSequenceGenerator(eqx.Module):
         self.layers = []
 
         layer_keys = _split_key(layers_key, len(dims))
-        sdd_rates = jnp.linspace(0.0, conf["sdd_rate"], sum(depths))
+        total_depth = sum(depths)
+        if total_depth > 1:
+            sdd_rates = [conf["sdd_rate"] * idx / (total_depth - 1) for idx in range(total_depth)]
+        elif total_depth == 1:
+            sdd_rates = [0.0]
+        else:
+            sdd_rates = []
         depth_count = 0
         for i, layer_key in zip(range(len(dims)), layer_keys):
             downsample_key, blocks_key = _split_key(layer_key, 2)
@@ -754,8 +764,13 @@ class OutputSequenceGenerator(eqx.Module):
 
         # Compute ConvNext layers
         h = samples
-        for layer, layer_key in zip(self.layers, layer_keys):
-            h = layer(h, key=layer_key)
+        for stage, stage_key in zip(self.layers, layer_keys):
+            sub_keys = _split_key(stage_key, num=len(stage.layers))
+            for sublayer, sub_key in zip(stage.layers, sub_keys):
+                if isinstance(sublayer, Block):
+                    h = sublayer(h, enable_dropout=enable_dropout, key=sub_key)
+                else:
+                    h = sublayer(h, key=sub_key)
         h = jax.vmap(self.norm, in_axes=1, out_axes=1)(h.astype(jnp.float32)).astype(h.dtype)
 
         # Compute Transformer layers

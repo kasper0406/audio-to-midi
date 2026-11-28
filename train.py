@@ -245,7 +245,7 @@ def train(
 
     @eqx.filter_vmap
     def make_loss_sum(models):
-        return jnp.array([0.0], dtype=jnp.float32)
+        return jnp.array(0.0, dtype=jnp.float32)
     loss_sum = make_loss_sum(model_ensemble)
 
     testset_hitrates = {}
@@ -277,7 +277,10 @@ def train(
         @partial(jax.checkpoint, policy=jax.checkpoint_policies.dots_with_no_batch_dims_saveable)
         def minibatch_scan_body(carry, batch):
             accumulated_grads, state = carry
-            audio_minibatch, expected_outputs_minibatch = jax.device_put(batch, batch_sharding)
+            audio_minibatch, expected_outputs_minibatch, minibatch_key = batch
+            audio_minibatch, expected_outputs_minibatch = jax.device_put(
+                (audio_minibatch, expected_outputs_minibatch), batch_sharding
+            )
 
             (scaled_loss, update_state), scaled_grads = compute_loss(
                 model_backward_dtype,
@@ -286,7 +289,7 @@ def train(
                 rope_freqs=jax.tree_util.tree_map(lambda x: x, rope_freqs),
                 expected_outputs=expected_outputs_minibatch,
                 scale=jnp.array(grad_scale, dtype=jnp.float16),
-                key=key,
+                key=minibatch_key,
             )
 
             scaled_grads_leaves, treedef = jax.tree_util.tree_flatten(scaled_grads)
@@ -307,16 +310,18 @@ def train(
         audio_minibatches = einops.rearrange(audio, "(b m) ... -> b m ...", m=minibatch_size)
         expected_outputs_minibatches = einops.rearrange(expected_outputs, "(b m) ... -> b m ...", m=minibatch_size)
         minibatch_steps = audio_minibatches.shape[0]
+        minibatch_keys = jax.random.split(key, num=minibatch_steps)
         (accumulated_grads, update_state), losses = jax.lax.scan(
             minibatch_scan_body,
             (zero_grads, state),
-            (audio_minibatches, expected_outputs_minibatches)
+            (audio_minibatches, expected_outputs_minibatches, minibatch_keys)
         )
         scaled_loss = jnp.mean(losses)
 
         # max_grad = jax.tree_util.tree_reduce(lambda acc, x: jnp.maximum(acc, jnp.max(jnp.abs(x))), scaled_grads, initializer=0.0)
         # jax.debug.print("L1 scaled grads: {l1}", l1=max_grad)
-        grads = jax.tree_util.tree_map(lambda g: g / (grad_scale * minibatch_steps), accumulated_grads)
+        grad_scale_f32 = grad_scale.astype(jnp.float32)
+        grads = jax.tree_util.tree_map(lambda g: g / (grad_scale_f32 * minibatch_steps), accumulated_grads)
         grads_valid = jnp.all(jnp.array(
             [jnp.all(jnp.isfinite(g)) for g in jax.tree_util.tree_leaves(grads)]
         ))
@@ -328,7 +333,7 @@ def train(
         update_flat_opt_state = jax.tree_util.tree_leaves(update_opt_state)
         update_update_state = jax.tree_util.tree_leaves(update_state)
 
-        loss = scaled_loss / grad_scale
+        loss = scaled_loss / grad_scale_f32
         return loss, update_flat_model, update_update_state, update_flat_opt_state, new_key, grads_valid, scaled_loss
 
     def copy_pytree(tree):
@@ -341,6 +346,8 @@ def train(
     recovery_model = copy_pytree(flat_model)
     recovery_state = copy_pytree(flat_state)
     recovery_opt_state = copy_pytree(flat_opt_state)
+    MAX_GRAD_SCALE = 32768.0  # Largest power of 2 representable in float16
+    MIN_GRAD_SCALE = 2.0 ** -14
     grad_scale = 1.0
     for step, batch in zip(range(start_step, num_steps + 1), data_loader):
         key, noise_key = jax.random.split(key, 2)
@@ -367,7 +374,7 @@ def train(
         # print(f"Finished executing step {step}")
 
         if not np.all(grads_valid) or not np.all(np.isfinite(loss)):
-            new_grad_scale = grad_scale / 2
+            new_grad_scale = max(grad_scale / 2, MIN_GRAD_SCALE)
             print(f"Encountered NAN/inf loss at step {step}, loss = {loss}. Trying to recover! Gradscale {grad_scale} -> {new_grad_scale}")
 
             grad_scale = new_grad_scale
@@ -376,8 +383,8 @@ def train(
             flat_opt_state = recovery_opt_state
             continue
 
-        if (scaled_loss < 10_000).all(): # TODO: Make this configurable
-            new_grad_scale = grad_scale * 2
+        if (scaled_loss < 10_000).all() and grad_scale < MAX_GRAD_SCALE: # TODO: Make this configurable
+            new_grad_scale = min(grad_scale * 2, MAX_GRAD_SCALE)
             print(f"Grad scale: {grad_scale} -> {new_grad_scale}")
             grad_scale = new_grad_scale
 
@@ -398,12 +405,12 @@ def train(
         if step % print_every == 0 and step != 0:
             learning_rate = learning_rate_schedule(step)
 
-            averaged_loss = (loss_sum / print_every)[0]
+            averaged_loss = loss_sum / print_every
 
             print(f"Step {step}/{num_steps}, Loss: {averaged_loss}, LR = {learning_rate}")
 
             # Pick the average loss of the best model in the ensemble
-            summary_writer.add_scalar("train/loss", jnp.min(averaged_loss), step)
+            summary_writer.add_scalar("train/loss", float(jnp.min(averaged_loss)), step)
             summary_writer.add_scalar("train/learning_rate", learning_rate, step)
             summary_writer.flush()
 
@@ -440,10 +447,12 @@ def train(
             # TODO(knielsen): Refactor this! 
             # TODO: Consider sum of testset losses
             # TODO: Reset optimizer state?
-            recombination_key, key = jax.random.split(key, num=2)
-            ensemble_testset_losses = np.mean(np.stack(testset_losses), axis=0)
-            print(f"Ensemble scores: {ensemble_testset_losses}")
-            model_ensemble = evolve_model_ensemble(model_ensemble, ensemble_testset_losses, recombination_key)
+            if testset_losses:
+                recombination_key, key = jax.random.split(key, num=2)
+                ensemble_testset_losses = np.mean(np.stack(testset_losses), axis=0)
+                print(f"Ensemble scores: {ensemble_testset_losses}")
+                model_ensemble = evolve_model_ensemble(model_ensemble, ensemble_testset_losses, recombination_key)
+                flat_model, treedef_model = jax.tree_util.tree_flatten(model_ensemble)
 
     model_ensemble = jax.tree.unflatten(treedef_model, flat_model)
     state_ensemble = jax.tree.unflatten(treedef_state, flat_state)
@@ -540,29 +549,22 @@ def evolve_model_ensemble(model_ensemble, ensemble_scores, key: jax.random.PRNGK
 
         return jax.tree.map(recombine_leaf, model_ensemble)
 
-    if ensemble_scores.shape[0] <= 2:
-        print("Not recombining due to low population")
-        return model_ensemble
-
-    recombined_ensemble = model_ensemble
-
-    # print(f"Ensemble scores: {ensemble_scores}")
-    # print(f"Sorted: {np.argsort(ensemble_scores)}")
     sorted_indices = list(np.argsort(ensemble_scores))
     # Keep the half best scoring models, and kill off the bottom half by recombination
     winner_indices = sorted_indices[0:(len(sorted_indices) // 2)]
     result_indices = sorted_indices[(len(sorted_indices) // 2):]
+    if len(winner_indices) < 2:
+        print("Not recombining due to low population")
+        return model_ensemble
+
+    recombined_ensemble = model_ensemble
+    winner_array = jnp.array(winner_indices)
     for result_idx in result_indices:
         key, winner_key, recombine_key = jax.random.split(key, 3)
 
-        random_integers = jax.random.randint(winner_key, shape=(100,), minval=0, maxval=len(winner_indices))
-        parent_a_idx = winner_indices[int(random_integers[0])]
-        # TODO(knielsen): Make this nicer...
-        #                 Pick the first random winner that is not the same as parent_a
-        i = 1
-        while int(random_integers[0]) == int(random_integers[i]):
-            i += 1
-        parent_b_idx = int(winner_indices[random_integers[i]])
+        parents = jax.random.choice(winner_key, winner_array, shape=(2,), replace=False)
+        parent_a_idx = int(parents[0])
+        parent_b_idx = int(parents[1])
         print(f"Recombining {parent_a_idx} + {parent_b_idx} -> {result_idx}")
 
         recombined_ensemble = recombine(recombined_ensemble, parent_a_idx=parent_a_idx, parent_b_idx=parent_b_idx, result_idx=result_idx, key=recombine_key)
@@ -610,8 +612,8 @@ def init_model(model, key: jax.random.PRNGKey):
     ])
     head_biases = get_head_biases(model)
     new_head_biases = [
-        jnp.zeros_like(weight)
-        for weight, subkey in zip(head_weights, jax.random.split(head_bias_key, len(head_biases)))
+        jnp.zeros_like(bias)
+        for bias in head_biases
     ]
     model = eqx.tree_at(get_head_biases, model, new_head_biases)
 
@@ -777,7 +779,7 @@ def main():
     print(f"Running on {num_devices} devices with an effective batch size of {batch_size} with mini-batches {minibatch_size}")
 
     summary_writer = configure_tensorboard()
-    h_params = model_config
+    h_params = dict(model_config)
     h_params["train/batch_size"] = batch_size
     h_params["train/total_steps"] = num_steps
     h_params["train/warmup_steps"] = warmup_steps
