@@ -6,7 +6,6 @@ import os
 import time
 import sys
 from typing import Dict
-import copy
 
 import equinox as eqx
 import jax
@@ -34,32 +33,32 @@ from metrics import configure_tensorboard
 from tensorboardX import SummaryWriter
 
 MODEL_DTYPE = jnp.float32
-FORWARD_DTYPE = jnp.float16
-BACKWARD_DTYPE = jnp.float16
+FORWARD_DTYPE = jnp.bfloat16
+BACKWARD_DTYPE = jnp.bfloat16
 
 @eqx.filter_jit(donate="all")
-def compute_loss_from_output(logits, expected_output, scale):
+def compute_loss_from_output(logits, expected_output):
     # loss = jax.vmap(partial(optax.losses.poly_loss_cross_entropy, epsilon=-1.0))(logits, expected_output)
     # jax.debug.print("logits = {l}", l=logits)
     loss = jax.vmap(optax.losses.sigmoid_binary_cross_entropy)(logits, expected_output)
-    scaled_loss = loss * scale
-    # jax.debug.print("loss = {l}, scaled_loss = {sl}", l=loss, sl=scaled_loss)
+    # jax.debug.print("loss = {l}", l=loss)
 
-    return jnp.sum(scaled_loss)
+    return jnp.sum(loss)
 
 @eqx.filter_jit(donate="all-except-first")
 @eqx.filter_value_and_grad(has_aux=True)
-def compute_loss(model_back_precision, state, audio, rope_freqs, expected_outputs, scale, key):
+def compute_loss(model_back_precision, state, audio, rope_freqs, expected_outputs, key):
     batch_size = audio.shape[0]
     batched_keys = jax.random.split(key, num=batch_size)
-    model_back_precision = change_fp_precision(model_back_precision, dtype=FORWARD_DTYPE)
+    model_forward = change_fp_precision(model_back_precision, dtype=FORWARD_DTYPE)
     audio = audio.astype(dtype=FORWARD_DTYPE)
     (logits, probs), state = jax.vmap(
-        model_back_precision, in_axes=(0, None, None, 0, None), out_axes=(0, None), axis_name="batch",
+        model_forward, in_axes=(0, None, None, 0, None), out_axes=(0, None), axis_name="batch",
     )(audio, state, rope_freqs, batched_keys, True)
 
     logits = logits.astype(dtype=jnp.float32)  # Calculate the actual losses with float32 precision
-    loss = jax.vmap(compute_loss_from_output, in_axes=(0, 0, None))(logits, expected_outputs, scale)
+    expected_outputs = expected_outputs.astype(dtype=jnp.float32)
+    loss = jax.vmap(compute_loss_from_output, in_axes=(0, 0))(logits, expected_outputs)
     return jnp.mean(loss), state
 
 @eqx.filter_vmap(in_axes=(None, None, None, eqx.if_array(0), eqx.if_array(0), None))
@@ -109,19 +108,22 @@ def compute_testset_loss_individual(
     )
     def run_inference_single_model(inference_model, state, audio, midi_events):
         # Compute the full batched model, even though we only compute one audio sample
-        pretend_batch_audio = jnp.zeros((1, *audio.shape))
-        pretend_batch_audio = pretend_batch_audio.at[0, ...].set(audio)
+        pretend_batch_audio = jnp.zeros((1, *audio.shape), dtype=FORWARD_DTYPE)
+        pretend_batch_audio = pretend_batch_audio.at[0, ...].set(audio.astype(FORWARD_DTYPE))
 
-        pretend_batch_midi_events = jnp.zeros((1, *midi_events.shape))
-        pretend_batch_midi_events = pretend_batch_midi_events.at[0, ...].set(midi_events)
+        pretend_batch_midi_events = jnp.zeros((1, *midi_events.shape), dtype=MODEL_DTYPE)
+        pretend_batch_midi_events = pretend_batch_midi_events.at[0, ...].set(midi_events.astype(MODEL_DTYPE))
 
         (logits, probs), _new_state = jax.vmap(inference_model, in_axes=(0, None, None), out_axes=(0, None), axis_name="batch")(pretend_batch_audio, state, rope_freqs)
+        logits = logits.astype(MODEL_DTYPE)
+        probs = probs.astype(MODEL_DTYPE)
         test_losses = jax.vmap(testset_loss_function)(logits, pretend_batch_midi_events)
         return logits[0, ...], probs[0, ...], test_losses[0, ...]
 
     generate_visualizations = len(batches) < 30
 
-    inference_model = eqx.nn.inference_mode(model_ensemble)
+    inference_model = change_fp_precision(model_ensemble, dtype=FORWARD_DTYPE)
+    inference_model = eqx.nn.inference_mode(inference_model)
     loss_map = {}
     for sample_name, audios, midi_events in batches:
         logits_all = []
@@ -260,12 +262,12 @@ def train(
     @eqx.filter_jit(donate="all-except-first")
     @eqx.filter_vmap(
         # TODO: Handle vmap'ed keys
-        in_axes=(None, eqx.if_array(0), eqx.if_array(0), eqx.if_array(0), None, None, None, None),
-        out_axes=(eqx.if_array(0), eqx.if_array(0), eqx.if_array(0), eqx.if_array(0), None, eqx.if_array(0), eqx.if_array(0)),
+        in_axes=(None, eqx.if_array(0), eqx.if_array(0), eqx.if_array(0), None, None, None),
+        out_axes=(eqx.if_array(0), eqx.if_array(0), eqx.if_array(0), eqx.if_array(0), None, eqx.if_array(0)),
     )
     def compute_training_step(
         tx: optax.GradientTransformation,
-        flat_model, flat_state, flat_opt_state, audio, expected_outputs, key, grad_scale,
+        flat_model, flat_state, flat_opt_state, audio, expected_outputs, key,
     ):
         model = jax.tree_util.tree_unflatten(treedef_model, flat_model)
         state = jax.tree_util.tree_unflatten(treedef_state, flat_state)
@@ -283,30 +285,27 @@ def train(
                 (audio_minibatch, expected_outputs_minibatch), batch_sharding
             )
 
-            (scaled_loss, update_state), scaled_grads = compute_loss(
+            (minibatch_loss, update_state), minibatch_grads = compute_loss(
                 model_backward_dtype,
                 state,
                 audio=audio_minibatch,
                 rope_freqs=jax.tree_util.tree_map(lambda x: x, rope_freqs),
                 expected_outputs=expected_outputs_minibatch,
-                scale=jnp.array(grad_scale, dtype=jnp.float16),
                 key=minibatch_key,
             )
 
-            scaled_grads_leaves, treedef = jax.tree_util.tree_flatten(scaled_grads)
-            acc_grads_leaves, _ = jax.tree_util.tree_flatten(accumulated_grads)
-            accumulated_grads = [
-                scaled_grad.astype(acc_grad.dtype) + acc_grad
-                for scaled_grad, acc_grad in zip(scaled_grads_leaves, acc_grads_leaves)
-            ]
-            accumulated_grads = treedef.unflatten(accumulated_grads)
+            accumulated_grads = jax.tree_util.tree_map(
+                lambda grad, acc_grad: acc_grad + grad.astype(acc_grad.dtype),
+                minibatch_grads,
+                accumulated_grads,
+            )
 
-            return (accumulated_grads, update_state), scaled_loss
+            return (accumulated_grads, update_state), minibatch_loss
 
-        # Keep the accumulated grads in the same precision as the model
+        # Keep the accumulated grads in the same precision as the fp32 master weights
         zero_grads = jax.tree_util.tree_map(
-            lambda x: None if x is None else jnp.zeros_like(x).astype(MODEL_DTYPE),
-            eqx.filter(model, eqx.is_array)
+            lambda x: None if x is None else jnp.zeros_like(x, dtype=MODEL_DTYPE),
+            eqx.filter(model, eqx.is_inexact_array)
         )
         audio_minibatches = einops.rearrange(audio, "(b m) ... -> b m ...", m=minibatch_size)
         expected_outputs_minibatches = einops.rearrange(expected_outputs, "(b m) ... -> b m ...", m=minibatch_size)
@@ -317,77 +316,53 @@ def train(
             (zero_grads, state),
             (audio_minibatches, expected_outputs_minibatches, minibatch_keys)
         )
-        scaled_loss = jnp.mean(losses)
+        loss = jnp.mean(losses)
 
-        # max_grad = jax.tree_util.tree_reduce(lambda acc, x: jnp.maximum(acc, jnp.max(jnp.abs(x))), scaled_grads, initializer=0.0)
-        # jax.debug.print("L1 scaled grads: {l1}", l1=max_grad)
-        grad_scale_f32 = grad_scale.astype(jnp.float32)
-        grads = jax.tree_util.tree_map(lambda g: g / (grad_scale_f32 * minibatch_steps), accumulated_grads)
-        grads_valid = jnp.all(jnp.array(
+        grads = jax.tree_util.tree_map(lambda g: g / jnp.float32(minibatch_steps), accumulated_grads)
+        grads_valid = jnp.isfinite(loss) & jnp.all(jnp.array(
             [jnp.all(jnp.isfinite(g)) for g in jax.tree_util.tree_leaves(grads)]
         ))
 
-        updates, update_opt_state = tx.update(grads, opt_state, eqx.filter(model, eqx.is_inexact_array))
-        update_model = eqx.apply_updates(model, updates)
+        params, static_model = eqx.partition(model, eqx.is_inexact_array)
+
+        def apply_step(_):
+            updates, next_opt_state = tx.update(grads, opt_state, params)
+            next_params = eqx.apply_updates(params, updates)
+            return next_params, update_state, next_opt_state
+
+        def skip_step(_):
+            return params, state, opt_state
+
+        update_params, update_state, update_opt_state = jax.lax.cond(
+            grads_valid, apply_step, skip_step, operand=None
+        )
+        update_model = eqx.combine(update_params, static_model)
 
         update_flat_model = jax.tree_util.tree_leaves(update_model)
         update_flat_opt_state = jax.tree_util.tree_leaves(update_opt_state)
         update_update_state = jax.tree_util.tree_leaves(update_state)
 
-        loss = scaled_loss / grad_scale_f32
-        return loss, update_flat_model, update_update_state, update_flat_opt_state, new_key, grads_valid, scaled_loss
+        return loss, update_flat_model, update_update_state, update_flat_opt_state, new_key, grads_valid
 
-    def copy_pytree(tree):
-        def copy_leaf(x):
-            if isinstance(x, jnp.ndarray):
-                return np.copy(x) # Copy in main memory
-            return copy.deepcopy(x)
-        return jax.tree.map(copy_leaf, tree)
-
-    recovery_model = copy_pytree(flat_model)
-    recovery_state = copy_pytree(flat_state)
-    recovery_opt_state = copy_pytree(flat_opt_state)
-    MAX_GRAD_SCALE = 32768.0  # Largest power of 2 representable in float16
-    MIN_GRAD_SCALE = 2.0 ** -14
-    grad_scale = 1.0
     for step, batch in zip(range(start_step, num_steps + 1), data_loader):
         key, noise_key = jax.random.split(key, 2)
 
-        # Keep the old model state in memory until we are sure the loss is not nan
-        # make sure to copy them so we can do donation
-        if step % 100 == 0:
-            recovery_model = copy_pytree(flat_model)
-            recovery_state = copy_pytree(flat_state)
-            recovery_opt_state = copy_pytree(flat_opt_state)
-
         # print(f"Executing step {step}")
         events, audio = batch
-        loss, flat_model, flat_state, flat_opt_state, key, grads_valid, scaled_loss = compute_training_step(
+        loss, flat_model, flat_state, flat_opt_state, key, grads_valid = compute_training_step(
             tx,
-            flat_model, 
+            flat_model,
             flat_state,
             flat_opt_state,
             audio,
             events,
             key,
-            jnp.array(grad_scale, dtype=jnp.float16),
         )
         # print(f"Finished executing step {step}")
 
         if not np.all(grads_valid) or not np.all(np.isfinite(loss)):
-            new_grad_scale = max(grad_scale / 2, MIN_GRAD_SCALE)
-            print(f"Encountered NAN/inf loss at step {step}, loss = {loss}. Trying to recover! Gradscale {grad_scale} -> {new_grad_scale}")
-
-            grad_scale = new_grad_scale
-            flat_model = recovery_model
-            flat_state = recovery_state
-            flat_opt_state = recovery_opt_state
+            print(f"Encountered non-finite loss or gradients at step {step}, loss = {loss}. Skipping step.")
             continue
-
-        if (scaled_loss < 10_000).all() and grad_scale < MAX_GRAD_SCALE: # TODO: Make this configurable
-            new_grad_scale = min(grad_scale * 2, MAX_GRAD_SCALE)
-            print(f"Grad scale: {grad_scale} -> {new_grad_scale}")
-            grad_scale = new_grad_scale
 
         if checkpoint_manager.should_save(step):
             model_ensemble = jax.tree.unflatten(treedef_model, flat_model)
@@ -484,7 +459,7 @@ def evolve_model_ensemble(model_ensemble, ensemble_scores, key: jax.random.PRNGK
     Genetic algorithm to re-combine models into new models
     """
     def mutate_leaf(leaf: jax.Array, index_to_mutate: int, key: jax.random.PRNGKey, mutation_rate = 0.0005):
-        if not eqx.is_array(leaf) or leaf.dtype not in (jnp.float16, jnp.float32):
+        if not eqx.is_array(leaf) or leaf.dtype not in (jnp.bfloat16, jnp.float16, jnp.float32):
             # Do not modify non-numpy arrays
             return leaf
 
@@ -504,7 +479,7 @@ def evolve_model_ensemble(model_ensemble, ensemble_scores, key: jax.random.PRNGK
         current_parent_idx = 1  # Always start with parent_a weights (inversed in first recombination_steps sampling)
 
         def recombine_leaf(leaf, *rest):
-            if not eqx.is_array(leaf) or leaf.dtype not in (jnp.float16, jnp.float32):
+            if not eqx.is_array(leaf) or leaf.dtype not in (jnp.bfloat16, jnp.float16, jnp.float32):
                 # Do not modify non-numpy arrays
                 return leaf
 

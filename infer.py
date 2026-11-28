@@ -101,7 +101,7 @@ def detailed_event_loss(
     to help evaluate how good a prediction is in a more detailed and "closer
     to the music way" than the ordinary loss function.
     """
-    predicted = modelutil.extract_events(np.array(output_probs))
+    predicted = modelutil.extract_events(np.array(output_probs, dtype=np.float32))
     predicted = modelutil.to_frame_events([predicted], output_probs.shape[0])[0]
     expected = expected[:predicted.shape[0]]
 
