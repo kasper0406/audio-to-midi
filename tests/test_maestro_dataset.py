@@ -282,7 +282,7 @@ def test_parse_midi_multitrack_tempo_vel0_and_cc64(tmp_path):
 
 
 def test_maestro_fixture_yields_exact_packed_labels_with_pedal(tmp_path):
-    """A synthetic MAESTRO-layout fixture must yield identical packed labels to direct MIDI target building, with pedal set."""
+    """MAESTRO loaders default to apply_sustain=True (extending frame/offset targets while keeping pedal intact) and support apply_sustain=False for raw note-offs."""
     maestro_dir = tmp_path / "maestro-packed-labels"
     maestro_dir.mkdir(parents=True, exist_ok=True)
     rows = [
@@ -312,10 +312,12 @@ def test_maestro_fixture_yields_exact_packed_labels_with_pedal(tmp_path):
     dpf = duration / output_divisions
 
     direct_notes, direct_pedals, has_pedal = labels_module.parse_midi_file(midi_path)
+    parsed_midi = parse_midi_file(midi_path)
+    sustain_notes = parsed_midi.sustain_extended_label_notes()
     assert has_pedal is True
     assert len(direct_pedals) == 1
 
-    # Compare every window returned by MaestroSource, load_maestro_window, and load_maestro_entry_windows
+    # 1) Default apply_sustain=True across MaestroSource, load_maestro_window, and load_maestro_entry_windows
     source = MaestroSource(
         maestro_dir=maestro_dir,
         output_divisions=output_divisions,
@@ -323,6 +325,7 @@ def test_maestro_fixture_yields_exact_packed_labels_with_pedal(tmp_path):
         audio_duration=duration,
         split="train",
     )
+    assert source.apply_sustain is True
     assert len(source) == 2
 
     entry = source.entries[0]
@@ -338,8 +341,8 @@ def test_maestro_fixture_yields_exact_packed_labels_with_pedal(tmp_path):
     for idx in range(len(source)):
         spec = source.window_spec(idx)
         backing_frames = int(np.ceil((spec.samples_to_copy / float(samples_per_window)) * output_divisions))
-        expected = labels_module.build_factored_targets(
-            direct_notes,
+        expected_sustained = labels_module.build_factored_targets(
+            sustain_notes,
             num_frames=output_divisions,
             duration_per_frame=dpf,
             pedals=direct_pedals,
@@ -356,17 +359,30 @@ def test_maestro_fixture_yields_exact_packed_labels_with_pedal(tmp_path):
             audio_duration=duration,
             window_spec=spec,
         )
-        np.testing.assert_array_equal(win_events, expected)
-        np.testing.assert_array_equal(full_events[spec.split_idx], expected)
+        np.testing.assert_array_equal(win_events, expected_sustained)
+        np.testing.assert_array_equal(full_events[spec.split_idx], expected_sustained)
 
         src_events, _src_audio = source[idx]
         assert src_events.shape == (output_divisions, PACKED_TARGET_DIM)
-        np.testing.assert_array_equal(src_events, expected.astype(np.float16))
+        np.testing.assert_array_equal(src_events, expected_sustained.astype(np.float16))
 
         # Verify pedal_mask is 1.0 on all valid frames and 0.0 on padded tail frames
         assert np.all(win_events[:backing_frames, PEDAL_MASK_INDEX] == 1.0)
         if backing_frames < output_divisions:
             assert np.all(win_events[backing_frames:, PEDAL_MASK_INDEX] == 0.0)
+
+    # Under sustain extension: E4 [0.5, 1.0] and C4 #2 [0.5, 1.5] extend to pedal release at 2.5s
+    c4_key = 60 - 21
+    e4_key = 64 - 21
+    assert full_events[0, 50, FRAME_OFFSET + e4_key] == 1.0
+    assert full_events[0, 50, OFFSET_OFFSET + e4_key] == 0.0
+    assert full_events[0, 75, FRAME_OFFSET + c4_key] == 1.0
+    assert full_events[0, 75, OFFSET_OFFSET + c4_key] == 0.0
+    # In window 1 [2.0s, 3.4s), both notes remain active until 2.5s (frame 25) where their offsets peak
+    assert np.all(full_events[1, :25, FRAME_OFFSET + e4_key] == 1.0)
+    assert full_events[1, 25, OFFSET_OFFSET + e4_key] == pytest.approx(1.0)
+    assert np.all(full_events[1, :25, FRAME_OFFSET + c4_key] == 1.0)
+    assert full_events[1, 25, OFFSET_OFFSET + c4_key] == pytest.approx(1.0)
 
     # Window 0 covers [0.0s, 2.0s): pedal onset at 0.5s (frame 25) and pedal held through frame 99
     assert full_events[0, 25, PEDAL_OFFSET] == pytest.approx(1.0)
@@ -377,6 +393,51 @@ def test_maestro_fixture_yields_exact_packed_labels_with_pedal(tmp_path):
     assert np.all(full_events[1, 25:, PEDAL_OFFSET + 2] == 0.0)
     assert np.all(full_events[1, :70, PEDAL_MASK_INDEX] == 1.0)
     assert np.all(full_events[1, 70:, PEDAL_MASK_INDEX] == 0.0)
+
+    # 2) Explicit apply_sustain=False reproduces exact raw note-off targets
+    raw_source = MaestroSource(
+        maestro_dir=maestro_dir,
+        output_divisions=output_divisions,
+        sample_rate=sample_rate,
+        audio_duration=duration,
+        split="train",
+        apply_sustain=False,
+    )
+    raw_full_events, _ = load_maestro_entry_windows(
+        entry,
+        output_divisions=output_divisions,
+        sample_rate=sample_rate,
+        audio_duration=duration,
+        apply_sustain=False,
+    )
+    for idx in range(len(raw_source)):
+        spec = raw_source.window_spec(idx)
+        backing_frames = int(np.ceil((spec.samples_to_copy / float(samples_per_window)) * output_divisions))
+        expected_raw = labels_module.build_factored_targets(
+            direct_notes,
+            num_frames=output_divisions,
+            duration_per_frame=dpf,
+            pedals=direct_pedals,
+            has_pedal=has_pedal,
+            window_start_sec=float(spec.split_idx * output_divisions) * dpf,
+            valid_frames=backing_frames,
+        )
+        raw_win_events, _ = load_maestro_window(
+            entry,
+            split_idx=spec.split_idx,
+            output_divisions=output_divisions,
+            sample_rate=sample_rate,
+            audio_duration=duration,
+            window_spec=spec,
+            apply_sustain=False,
+        )
+        raw_src_events, _ = raw_source[idx]
+        np.testing.assert_array_equal(raw_win_events, expected_raw)
+        np.testing.assert_array_equal(raw_full_events[spec.split_idx], expected_raw)
+        np.testing.assert_array_equal(raw_src_events, expected_raw.astype(np.float16))
+        # Pedal targets and pedal_mask remain identical between apply_sustain=True and False
+        np.testing.assert_array_equal(raw_win_events[:, PEDAL_SLICE], full_events[spec.split_idx][:, PEDAL_SLICE])
+        np.testing.assert_array_equal(raw_win_events[:, PEDAL_MASK_INDEX], full_events[spec.split_idx][:, PEDAL_MASK_INDEX])
 
 
 def test_maestro_metadata_csv_and_json_and_flac_fallback(tmp_path):
@@ -1491,6 +1552,8 @@ def test_maestro_source_caches_piece_rms_scale_and_pickles(tmp_path, monkeypatch
 
     monkeypatch.setattr(md, "compute_maestro_piece_rms_scale", spy_compute)
 
+    assert MaestroSource._MIDI_CACHE_MAXSIZE == 2048
+
     # Access every window twice -> each of the 3 pieces must compute its RMS scale exactly once
     first_pass = [source[idx] for idx in range(len(source))]
     second_pass = [source[idx] for idx in range(len(source))]
@@ -1500,7 +1563,8 @@ def test_maestro_source_caches_piece_rms_scale_and_pickles(tmp_path, monkeypatch
         np.testing.assert_array_equal(ev1, ev2)
         np.testing.assert_array_equal(au1, au2)
 
-    # Pickle and cloudpickle roundtrips (as used by Grain multiprocessing workers)
+    # Pickle and cloudpickle roundtrips (as used by Grain multiprocessing workers):
+    # 1) Warm source preserves its computed _rms_scale_cache so workers do 0 recomputation
     import cloudpickle
 
     for ser_name, dumps_fn, loads_fn in (
@@ -1508,10 +1572,35 @@ def test_maestro_source_caches_piece_rms_scale_and_pickles(tmp_path, monkeypatch
         ("cloudpickle", cloudpickle.dumps, cloudpickle.loads),
     ):
         restored = loads_fn(dumps_fn(source))
-        assert restored._rms_scale_cache == {}, ser_name
+        assert restored._rms_scale_cache == source._rms_scale_cache, ser_name
+        assert restored._rms_scale_cache is not source._rms_scale_cache, ser_name
+        assert len(restored._rms_scale_cache) == 3, ser_name
+        assert len(restored._midi_cache) == 0, ser_name
         calls.clear()
         restored_pass = [restored[idx] for idx in range(len(restored))]
-        restored_repeat = [restored[idx] for idx in range(len(restored))]
+        assert len(calls) == 0, ser_name
+        for (ev1, au1), (ev2, au2) in zip(first_pass, restored_pass):
+            np.testing.assert_array_equal(ev1, ev2)
+            np.testing.assert_array_equal(au1, au2)
+
+    # 2) Cold (lazy) source pickles cleanly with empty cache and lazily computes each piece once
+    lazy_source = MaestroSource(
+        maestro_dir=root,
+        output_divisions=100,
+        sample_rate=16000,
+        audio_duration=2.0,
+        split="train",
+    )
+    assert lazy_source._rms_scale_cache == {}
+    for ser_name, dumps_fn, loads_fn in (
+        ("pickle", pickle.dumps, pickle.loads),
+        ("cloudpickle", cloudpickle.dumps, cloudpickle.loads),
+    ):
+        restored_lazy = loads_fn(dumps_fn(lazy_source))
+        assert restored_lazy._rms_scale_cache == {}, ser_name
+        calls.clear()
+        restored_pass = [restored_lazy[idx] for idx in range(len(restored_lazy))]
+        restored_repeat = [restored_lazy[idx] for idx in range(len(restored_lazy))]
         assert len(calls) == 3, ser_name
         assert len(set(calls)) == 3, ser_name
         for (ev1, au1), (ev2, au2), (ev3, au3) in zip(first_pass, restored_pass, restored_repeat):
@@ -1678,3 +1767,430 @@ def test_maestro_rms_stream_respects_default_chunk_read_bound(tmp_path, monkeypa
     assert scale == pytest.approx(expected_scale, rel=1e-6)
     assert len(requested_frames) >= 3  # ceil(160_000 / 65_536) == 3
     assert all(0 < req <= DEFAULT_RMS_CHUNK_SAMPLES for req in requested_frames)
+
+
+def test_maestro_precompute_rms_and_json_cache(tmp_path, monkeypatch):
+    """precompute_rms and rms_cache_path compute scales in parallel, persist across sample rates, and skip recomputation."""
+    import maestro_dataset as md
+
+    root = _create_synthetic_maestro_fixture(tmp_path / "maestro-rms-json")
+    cache_path = tmp_path / "cache" / "maestro_rms.json"
+
+    calls = []
+    orig_compute = md.compute_maestro_piece_rms_scale
+
+    def spy_compute(audio_path, sample_rate, *args, **kwargs):
+        calls.append((Path(audio_path).name, int(sample_rate)))
+        return orig_compute(audio_path, sample_rate, *args, **kwargs)
+
+    monkeypatch.setattr(md, "compute_maestro_piece_rms_scale", spy_compute)
+
+    # 1) precompute_rms=True with no rms_cache_path computes all pieces upfront in memory without writing files
+    mem_source = MaestroSource(
+        maestro_dir=root,
+        output_divisions=50,
+        sample_rate=16000,
+        audio_duration=2.0,
+        split="train",
+        precompute_rms=True,
+    )
+    assert len(calls) == 2
+    assert len(mem_source._rms_scale_cache) == 2
+    assert not cache_path.exists()
+    calls.clear()
+    _ = [mem_source[i] for i in range(len(mem_source))]
+    assert len(calls) == 0
+
+    # 2) rms_cache_path computes once and writes JSON
+    cached_src_1 = MaestroSource(
+        maestro_dir=root,
+        output_divisions=50,
+        sample_rate=16000,
+        audio_duration=2.0,
+        split="train",
+        rms_cache_path=cache_path,
+    )
+    assert len(calls) == 2
+    assert cache_path.exists()
+
+    # 3) Second source pointing at the same JSON cache makes 0 compute_maestro_piece_rms_scale calls
+    calls.clear()
+    cached_src_2 = MaestroSource(
+        maestro_dir=root,
+        output_divisions=50,
+        sample_rate=16000,
+        audio_duration=2.0,
+        split="train",
+        rms_cache_path=cache_path,
+    )
+    assert len(calls) == 0
+    assert cached_src_2._rms_scale_cache == cached_src_1._rms_scale_cache
+    for i in range(len(cached_src_1)):
+        ev1, au1 = cached_src_1[i]
+        ev2, au2 = cached_src_2[i]
+        np.testing.assert_array_equal(ev1, ev2)
+        np.testing.assert_array_equal(au1, au2)
+
+    # 4) Different sample rate computes its own scales and merges into the same JSON without clobbering 16000 Hz
+    calls.clear()
+    cached_src_8k = MaestroSource(
+        maestro_dir=root,
+        output_divisions=50,
+        sample_rate=8000,
+        audio_duration=2.0,
+        split="train",
+        rms_cache_path=cache_path,
+    )
+    assert len(calls) == 2
+    payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert "16000" in payload["scales_by_sr"]
+    assert "8000" in payload["scales_by_sr"]
+
+    # 5) create_maestro_dataset_loader and create_mixed_dataset_loader forward rms_cache_path
+    calls.clear()
+    loader = create_mixed_dataset_loader(
+        bouncer_dir=None,
+        maestro_dir=root,
+        batch_size=2,
+        num_workers=0,
+        num_epochs=1,
+        maestro_ratio=1.0,
+        sample_rate=16000,
+        duration=2.0,
+        output_divisions=50,
+        rms_cache_path=cache_path,
+    )
+    _ev, _au = next(loader)
+    assert len(calls) == 0
+
+
+def test_maestro_loader_default_apply_sustain_and_train_cli(tmp_path):
+    """create_maestro_dataset_loader / create_mixed_dataset_loader default to apply_sustain=True and train.py exposes the CLI flags."""
+    import train as train_module
+
+    maestro_dir = tmp_path / "maestro-sustain-default"
+    maestro_dir.mkdir(parents=True, exist_ok=True)
+    rows = [
+        {
+            "canonical_composer": "Composer S",
+            "canonical_title": "Sustain Default Check",
+            "split": "train",
+            "year": "2018",
+            "midi_filename": "2018/sustain.midi",
+            "audio_filename": "2018/sustain.wav",
+            "duration": "2.0",
+        }
+    ]
+    with open(maestro_dir / "maestro-v3.0.0.csv", "w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+
+    _write_sine_audio(maestro_dir / "2018/sustain.wav", duration_sec=2.0, sample_rate=8000, channels=2)
+    _write_multitrack_midi(maestro_dir / "2018/sustain.midi")
+
+    e4_key = 64 - 21  # E4 raw [0.5s, 1.0s], sustained to 2.5s (past end of 2.0s window)
+
+    # Default apply_sustain=True via create_mixed_dataset_loader
+    ev_default, _ = next(
+        create_mixed_dataset_loader(
+            bouncer_dir=None,
+            maestro_dir=maestro_dir,
+            batch_size=1,
+            num_workers=0,
+            num_epochs=1,
+            maestro_ratio=1.0,
+            sample_rate=8000,
+            duration=2.0,
+            output_divisions=100,  # dpf = 0.02s -> frame 50 is t=1.0s
+            augment_maestro=False,
+        )
+    )
+    assert ev_default[0, 60, FRAME_OFFSET + e4_key] == 1.0
+    assert ev_default[0, 50, OFFSET_OFFSET + e4_key] == 0.0
+    assert np.all(ev_default[0, :, PEDAL_MASK_INDEX] == 1.0)
+    assert ev_default[0, 60, PEDAL_OFFSET + 2] == 1.0
+
+    # Explicit apply_sustain=False produces raw note-off at t=1.0s (frame 50)
+    ev_raw, _ = next(
+        create_mixed_dataset_loader(
+            bouncer_dir=None,
+            maestro_dir=maestro_dir,
+            batch_size=1,
+            num_workers=0,
+            num_epochs=1,
+            maestro_ratio=1.0,
+            sample_rate=8000,
+            duration=2.0,
+            output_divisions=100,
+            augment_maestro=False,
+            apply_sustain=False,
+        )
+    )
+    assert ev_raw[0, 60, FRAME_OFFSET + e4_key] == 0.0
+    assert ev_raw[0, 50, OFFSET_OFFSET + e4_key] == pytest.approx(1.0)
+    assert np.all(ev_raw[0, :, PEDAL_MASK_INDEX] == 1.0)
+    assert ev_raw[0, 60, PEDAL_OFFSET + 2] == 1.0
+
+    # Verify train.py CLI parser defaults, validation, and overrides
+    defaults = train_module.parse_args([])
+    assert defaults.maestro_apply_sustain is True
+    assert defaults.maestro_rms_cache is None
+    assert defaults.precompute_maestro_rms is False
+    assert defaults.num_steps == 200_000
+    assert defaults.warmup_steps == 1000
+    assert defaults.checkpoint_every == 20
+    assert defaults.print_every == 10
+    assert defaults.testset_loss_every == 20
+    assert defaults.num_workers == 3
+
+    # Short smoke runs auto-clamp default warmup_steps below --num-steps
+    short_run = train_module.parse_args(["--num-steps", "20"])
+    assert short_run.num_steps == 20
+    assert short_run.warmup_steps == 19
+    one_step_run = train_module.parse_args(["--num-steps", "1"])
+    assert one_step_run.warmup_steps == 0
+
+    custom = train_module.parse_args([
+        "--no-maestro-apply-sustain",
+        "--maestro-rms-cache",
+        str(tmp_path / "rms.json"),
+        "--precompute-maestro-rms",
+        "--num-steps",
+        "10000",
+        "--warmup-steps",
+        "500",
+        "--checkpoint-every",
+        "100",
+        "--print-every",
+        "50",
+        "--testset-loss-every",
+        "250",
+        "--num-workers",
+        "6",
+    ])
+    assert custom.maestro_apply_sustain is False
+    assert custom.maestro_rms_cache == tmp_path / "rms.json"
+    assert custom.precompute_maestro_rms is True
+    assert custom.num_steps == 10000
+    assert custom.warmup_steps == 500
+    assert custom.checkpoint_every == 100
+    assert custom.print_every == 50
+    assert custom.testset_loss_every == 250
+    assert custom.num_workers == 6
+
+    # Invalid numeric CLI options must be rejected via parser.error (SystemExit)
+    for bad_argv in (
+        ["--num-steps", "0"],
+        ["--warmup-steps", "-1"],
+        ["--checkpoint-every", "0"],
+        ["--print-every", "0"],
+        ["--testset-loss-every", "0"],
+        ["--num-workers", "-1"],
+        ["--num-steps", "20", "--warmup-steps", "50"],
+        ["--maestro-ratio", "1.5"],
+    ):
+        with pytest.raises(SystemExit):
+            train_module.parse_args(bad_argv)
+
+    # Verify deprecated --xla_gpu_graph_level=0 flag is removed from train.py
+    train_src = Path(train_module.__file__).read_text(encoding="utf-8")
+    assert "--xla_gpu_graph_level=0" not in train_src
+
+
+def test_train_configure_worker_rayon_threads(monkeypatch):
+    """configure_worker_rayon_threads budgets RAYON_NUM_THREADS per worker without overriding user env."""
+    import os
+    import train as train_module
+
+    monkeypatch.delenv("RAYON_NUM_THREADS", raising=False)
+    monkeypatch.setattr(os, "cpu_count", lambda: 32)
+    assert train_module.configure_worker_rayon_threads(0) is None
+    assert "RAYON_NUM_THREADS" not in os.environ
+
+    budget = train_module.configure_worker_rayon_threads(4)
+    assert budget == 8
+    assert os.environ["RAYON_NUM_THREADS"] == "8"
+
+    # Explicit user env var must not be overwritten
+    monkeypatch.setenv("RAYON_NUM_THREADS", "3")
+    assert train_module.configure_worker_rayon_threads(4) is None
+    assert os.environ["RAYON_NUM_THREADS"] == "3"
+
+
+def test_maestro_rms_cache_v2_invalidation_locking_warm_sync_and_compat(tmp_path, monkeypatch):
+    """v2 RMS cache validates resolved path + fingerprint, handles bad JSON/versions, locks concurrent saves, syncs warm caches, and loads legacy pickles."""
+    import os
+    import maestro_dataset as md
+
+    root = _create_synthetic_maestro_fixture(tmp_path / "maestro-rms-v2")
+    cache_path = tmp_path / "rms_v2.json"
+
+    calls = []
+    orig_compute = md.compute_maestro_piece_rms_scale
+
+    def spy_compute(audio_path, sample_rate, *args, **kwargs):
+        calls.append((Path(audio_path).name, int(sample_rate)))
+        return orig_compute(audio_path, sample_rate, *args, **kwargs)
+
+    monkeypatch.setattr(md, "compute_maestro_piece_rms_scale", spy_compute)
+
+    src = MaestroSource(
+        maestro_dir=root,
+        output_divisions=50,
+        sample_rate=16000,
+        audio_duration=2.0,
+        split="train",
+        rms_cache_path=cache_path,
+    )
+    assert len(calls) == 2
+    payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert payload["version"] == 2
+    sr_bucket = payload["scales_by_sr"]["16000"]
+    wav_key = str((root / "2004/train_piece.wav").resolve())
+    assert wav_key in sr_bucket
+    assert {"scale", "size", "mtime_ns"} <= set(sr_bucket[wav_key].keys())
+
+    # 1) Modifying an audio file invalidates only that entry
+    calls.clear()
+    wav_path = root / "2004/train_piece.wav"
+    orig_data, orig_sr = sf.read(str(wav_path), dtype="float32", always_2d=True)
+    sf.write(str(wav_path), orig_data * 0.5, orig_sr)
+    st = wav_path.stat()
+    os.utime(wav_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    src_mod = MaestroSource(
+        maestro_dir=root,
+        output_divisions=50,
+        sample_rate=16000,
+        audio_duration=2.0,
+        split="train",
+        rms_cache_path=cache_path,
+    )
+    assert [name for name, _sr in calls] == ["train_piece.wav"]
+    assert src_mod._rms_scale_cache[0] == pytest.approx(src._rms_scale_cache[0] * 2.0, rel=1e-2)
+
+    # 2) Switching WAV -> FLAC changes resolved path and invalidates cache entry cleanly
+    calls.clear()
+    flac_replacement = wav_path.with_suffix(".flac")
+    sf.write(str(flac_replacement), orig_data, orig_sr)
+    wav_path.unlink()
+    src_flac = MaestroSource(
+        maestro_dir=root,
+        output_divisions=50,
+        sample_rate=16000,
+        audio_duration=2.0,
+        split="train",
+        rms_cache_path=cache_path,
+    )
+    assert [name for name, _sr in calls] == ["train_piece.flac"]
+    assert src_flac._rms_scale_cache[0] == pytest.approx(src._rms_scale_cache[0], rel=1e-2)
+
+    # 3) Unknown schema version (e.g. v1 or v99) is ignored cleanly and rewritten as v2
+    calls.clear()
+    cache_path.write_text(json.dumps({"version": 1, "scales_by_sr": {"16000": {"2004/train_piece": 999.0}}}), encoding="utf-8")
+    _ = MaestroSource(
+        maestro_dir=root,
+        output_divisions=50,
+        sample_rate=16000,
+        audio_duration=2.0,
+        split="train",
+        rms_cache_path=cache_path,
+    )
+    assert len(calls) == 2
+    assert json.loads(cache_path.read_text(encoding="utf-8"))["version"] == 2
+
+    # 4) Oversized integer in JSON scale must not raise OverflowError; entry is recomputed
+    calls.clear()
+    bad_payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    flac_key = str(flac_replacement.resolve())
+    bad_payload["scales_by_sr"]["16000"][flac_key]["scale"] = 10**400
+    cache_path.write_text(json.dumps(bad_payload), encoding="utf-8")
+    src_overflow = MaestroSource(
+        maestro_dir=root,
+        output_divisions=50,
+        sample_rate=16000,
+        audio_duration=2.0,
+        split="train",
+        rms_cache_path=cache_path,
+    )
+    assert [name for name, _sr in calls] == ["train_piece.flac"]
+    assert np.isfinite(src_overflow._rms_scale_cache[0])
+
+    # 5) Warm in-memory source writes missing keys to a partial on-disk cache file
+    calls.clear()
+    partial_cache = tmp_path / "partial_rms.json"
+    partial_payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    partial_payload["scales_by_sr"]["16000"].pop(flac_key)
+    partial_cache.write_text(json.dumps(partial_payload), encoding="utf-8")
+    src_overflow.precompute_rms_scales(cache_path=partial_cache)
+    assert len(calls) == 0  # already warm in memory
+    reloaded_partial = json.loads(partial_cache.read_text(encoding="utf-8"))
+    assert flac_key in reloaded_partial["scales_by_sr"]["16000"]
+
+    # 6) Concurrent multi-rate saves preserve both sample-rate buckets without clobbering
+    concurrent_cache = tmp_path / "concurrent_rms.json"
+    src_16k = MaestroSource(maestro_dir=root, output_divisions=50, sample_rate=16000, audio_duration=2.0, split="train", precompute_rms=True)
+    src_8k = MaestroSource(maestro_dir=root, output_divisions=50, sample_rate=8000, audio_duration=2.0, split="train", precompute_rms=True)
+    barrier = threading.Barrier(2)
+    errors = []
+
+    def save_loop(s: MaestroSource) -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            for _ in range(5):
+                s._save_rms_cache_file(concurrent_cache)
+        except Exception as exc:  # pragma: no cover
+            errors.append(exc)
+
+    t1 = threading.Thread(target=save_loop, args=(src_16k,))
+    t2 = threading.Thread(target=save_loop, args=(src_8k,))
+    t1.start()
+    t2.start()
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
+    assert not errors
+    merged = json.loads(concurrent_cache.read_text(encoding="utf-8"))
+    assert "16000" in merged["scales_by_sr"]
+    assert "8000" in merged["scales_by_sr"]
+    assert len(merged["scales_by_sr"]["16000"]) == 2
+    assert len(merged["scales_by_sr"]["8000"]) == 2
+
+    # 7) Pre-commit pickle lacking rms_cache_path attribute unpickles cleanly and supports precompute_rms_scales()
+    legacy_state = src_16k.__getstate__()
+    legacy_state.pop("rms_cache_path", None)
+    legacy_state["_rms_scale_cache"] = {}
+    legacy_obj = MaestroSource.__new__(MaestroSource)
+    legacy_obj.__setstate__(legacy_state)
+    assert legacy_obj.rms_cache_path is None
+    scales = legacy_obj.precompute_rms_scales()
+    assert len(scales) == 2
+
+
+def test_parsed_midi_sustain_extended_label_notes_cached(tmp_path):
+    """ParsedMidi caches sustain_extended_label_notes() so repeated window queries do not rescan notes/pedals."""
+    midi_path = tmp_path / "cached_sustain.midi"
+    _write_multitrack_midi(midi_path)
+    parsed = parse_midi_file(midi_path)
+    assert parsed._sustain_extended_label_notes is None
+
+    first = parsed.sustain_extended_label_notes()
+    cached_tuple = parsed._sustain_extended_label_notes
+    assert cached_tuple is not None
+    assert len(first) == 3
+
+    # Mutating the returned list must not corrupt the cached tuple
+    first.clear()
+    second = parsed.sustain_extended_label_notes()
+    assert len(second) == 3
+    assert parsed._sustain_extended_label_notes is cached_tuple
+
+    # Repeated to_frame_events(..., apply_sustain=True) calls reuse the exact cached tuple
+    f0 = parsed.to_frame_events(num_frames=50, start_frame=0, duration_per_frame=0.02, apply_sustain=True)
+    f1 = parsed.to_frame_events(num_frames=50, start_frame=50, duration_per_frame=0.02, apply_sustain=True)
+    assert parsed._sustain_extended_label_notes is cached_tuple
+    assert f0.shape == (50, PACKED_TARGET_DIM)
+    assert f1.shape == (50, PACKED_TARGET_DIM)
+
+    # Pickle roundtrip preserves functionality
+    unpickled = pickle.loads(pickle.dumps(parsed))
+    assert unpickled.sustain_extended_label_notes() == second

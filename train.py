@@ -852,9 +852,10 @@ def setup_optimizers(
     )
 
     base_cnn_rate = base_learning_rate
+    decay_steps = max(1, num_steps - warmup_steps)
     conv_lr_by_depth = {
         f"conv_layer|{depth}": optax.adamw(
-            create_learning_rate_schedule(base_cnn_rate * (layer_lr_decay ** (max_conv_depth - depth)), warmup_steps, num_steps),
+            create_learning_rate_schedule(base_cnn_rate * (layer_lr_decay ** (max_conv_depth - depth)), warmup_steps, decay_steps),
             weight_decay=weight_decay, eps=eps, b1=b1, b2=b2,
         )
         for depth in range(max_conv_depth + 1)
@@ -863,14 +864,14 @@ def setup_optimizers(
         optax.set_to_zero()
         if effective_dft_lr_scale <= 0.0
         else optax.adamw(
-            create_learning_rate_schedule(base_learning_rate * effective_dft_lr_scale, warmup_steps, num_steps),
+            create_learning_rate_schedule(base_learning_rate * effective_dft_lr_scale, warmup_steps, decay_steps),
             weight_decay=weight_decay, eps=eps, b1=b1, b2=b2,
         )
     )
     dft_lr = {"dft_stem|0": dft_stem_tx}
     default_lr = {
         "default|0": optax.adamw(
-            create_learning_rate_schedule(base_learning_rate, warmup_steps, num_steps),
+            create_learning_rate_schedule(base_learning_rate, warmup_steps, decay_steps),
             weight_decay=weight_decay, eps=eps, b1=b1, b2=b2,
         )
     }
@@ -883,7 +884,7 @@ def setup_optimizers(
     # (tiny, lr-scaled) updates, which never reach norm 1.0, so it was a no-op.
     tx = optax.chain(optax.clip_by_global_norm(1.0), tx)
 
-    base_lr_schedule = create_learning_rate_schedule(base_learning_rate, warmup_steps, num_steps)
+    base_lr_schedule = create_learning_rate_schedule(base_learning_rate, warmup_steps, decay_steps)
     return tx, base_lr_schedule
 
 
@@ -956,8 +957,30 @@ def configure_jax_compilation_cache(cache_dir: Optional[Path | str]) -> Optional
     return resolved
 
 
-def main():
-    current_directory = Path(__file__).resolve().parent
+class _TrackExplicitInt(argparse.Action):
+    """Store an integer option and record that it was explicitly supplied on the CLI."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        explicit = getattr(namespace, "_explicit_args", None)
+        if explicit is None:
+            explicit = set()
+            setattr(namespace, "_explicit_args", explicit)
+        explicit.add(self.dest)
+
+
+def configure_worker_rayon_threads(num_workers: int) -> Optional[int]:
+    """Budget ``RAYON_NUM_THREADS`` per Grain worker unless already set in the environment."""
+    if num_workers <= 0 or "RAYON_NUM_THREADS" in os.environ:
+        return None
+    budget = max(1, (os.cpu_count() or 1) // max(1, int(num_workers)))
+    os.environ["RAYON_NUM_THREADS"] = str(budget)
+    return budget
+
+
+def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.ArgumentParser:
+    if current_directory is None:
+        current_directory = Path(__file__).resolve().parent
     parser = argparse.ArgumentParser(description="Train the audio-to-midi model.")
     parser.add_argument(
         "--dataset-dir",
@@ -984,6 +1007,24 @@ def main():
         help="Apply the training augmentation pipeline to MAESTRO windows (default: enabled; pass --no-maestro-augment to disable).",
     )
     parser.add_argument(
+        "--maestro-apply-sustain",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Extend MAESTRO note frame/offset targets while sustain pedal CC64 >= 64 is held (default: enabled; pass --no-maestro-apply-sustain for raw note-off targets).",
+    )
+    parser.add_argument(
+        "--maestro-rms-cache",
+        type=Path,
+        default=None,
+        help="Optional JSON file path to load/save precomputed per-piece MAESTRO stereo RMS normalization scales.",
+    )
+    parser.add_argument(
+        "--precompute-maestro-rms",
+        action="store_true",
+        default=False,
+        help="Precompute all MAESTRO piece stereo RMS scales in parallel at startup before spawning data workers.",
+    )
+    parser.add_argument(
         "--allow-stereo-augment-on-mono",
         action="store_true",
         help="Allow pan and channel-switch augmentations on mono-duplicated MAESTRO audio (default: disabled).",
@@ -1000,6 +1041,43 @@ def main():
         type=Path,
         default=current_directory / "audio_to_midi_checkpoints",
         help="Path to store model checkpoints.",
+    )
+    parser.add_argument(
+        "--num-steps",
+        type=int,
+        default=200_000,
+        help="Total number of training steps (default: 200000).",
+    )
+    parser.add_argument(
+        "--warmup-steps",
+        type=int,
+        default=1000,
+        action=_TrackExplicitInt,
+        help="Number of linear learning-rate warmup steps (default: 1000; auto-clamped below --num-steps if not explicitly set).",
+    )
+    parser.add_argument(
+        "--checkpoint-every",
+        type=int,
+        default=20,
+        help="Save a checkpoint every N steps (default: 20).",
+    )
+    parser.add_argument(
+        "--print-every",
+        type=int,
+        default=10,
+        help="Log training loss and diagnostics every N steps (default: 10).",
+    )
+    parser.add_argument(
+        "--testset-loss-every",
+        type=int,
+        default=20,
+        help="Evaluate validation datasets every N steps (default: 20).",
+    )
+    parser.add_argument(
+        "--num-workers",
+        type=int,
+        default=3,
+        help="Number of Grain data-loader worker processes (default: 3). When > 0 and RAYON_NUM_THREADS is unset, RAYON_NUM_THREADS is budgeted to max(1, cpu_count // num_workers).",
     )
     default_jax_cache_env = os.environ.get("JAX_COMPILATION_CACHE_DIR")
     default_jax_cache = (
@@ -1027,7 +1105,45 @@ def main():
         default=model_config["stem"],
         help=f"Audio front-end stem architecture (default: {model_config['stem']}).",
     )
-    args = parser.parse_args()
+    return parser
+
+
+def parse_args(
+    argv: Optional[list[str]] = None,
+    current_directory: Optional[Path] = None,
+) -> argparse.Namespace:
+    parser = build_arg_parser(current_directory)
+    args = parser.parse_args(argv)
+
+    if args.num_steps < 1:
+        parser.error("--num-steps must be >= 1")
+    if args.warmup_steps < 0:
+        parser.error("--warmup-steps must be >= 0")
+    if args.checkpoint_every < 1:
+        parser.error("--checkpoint-every must be >= 1")
+    if args.print_every < 1:
+        parser.error("--print-every must be >= 1")
+    if args.testset_loss_every < 1:
+        parser.error("--testset-loss-every must be >= 1")
+    if args.num_workers < 0:
+        parser.error("--num-workers must be >= 0")
+    if not (0.0 <= args.maestro_ratio <= 1.0):
+        parser.error("--maestro-ratio must be in [0.0, 1.0]")
+
+    explicit_args = getattr(args, "_explicit_args", set())
+    if "warmup_steps" in explicit_args:
+        if args.warmup_steps > args.num_steps:
+            parser.error("--warmup-steps must be <= --num-steps")
+    elif args.warmup_steps > args.num_steps:
+        args.warmup_steps = min(args.warmup_steps, max(0, args.num_steps - 1))
+
+    return args
+
+
+def main():
+    current_directory = Path(__file__).resolve().parent
+    args = parse_args(current_directory=current_directory)
+    configure_worker_rayon_threads(args.num_workers)
 
     cache_dir = configure_jax_compilation_cache(args.jax_cache_dir)
     if cache_dir is not None:
@@ -1050,8 +1166,8 @@ def main():
 
     batch_size = 64
     minibatch_size = 8 * num_devices
-    num_steps = 200_000
-    warmup_steps = 1000
+    num_steps = args.num_steps
+    warmup_steps = args.warmup_steps
     base_learning_rate = 1 * 1e-4
     # Applied per conv *block* (39 blocks): 0.7 would scale the stem's LR by 0.7**38 ~ 1e-6,
     # effectively freezing the early CNN. kn/local-attention also uses 1.0.
@@ -1078,9 +1194,9 @@ def main():
         eq_probability=0.5,
     )
 
-    checkpoint_every = 20
+    checkpoint_every = args.checkpoint_every
     checkpoints_to_keep = 3
-    dataset_num_workers = 3
+    dataset_num_workers = args.num_workers
 
     main_key = jax.random.PRNGKey(1234)
     training_key, = jax.random.split(main_key, num=1)
@@ -1197,6 +1313,9 @@ def main():
             transform_settings=transform_settings,
             augment_maestro=args.maestro_augment,
             allow_stereo_augment_on_mono=args.allow_stereo_augment_on_mono,
+            apply_sustain=args.maestro_apply_sustain,
+            rms_cache_path=args.maestro_rms_cache,
+            precompute_rms=args.precompute_maestro_rms,
         )
     else:
         dataset_loader = create_dataset_loader(
@@ -1226,9 +1345,9 @@ def main():
         num_model_output_frames=num_model_output_frames, # TODO: Consider getting rid of this
         testset_dirs=testset_dirs,
         num_steps=num_steps,
-        print_every=10,
+        print_every=args.print_every,
         key=training_key,
-        testset_loss_every=checkpoint_every,
+        testset_loss_every=args.testset_loss_every,
         minibatch_size=minibatch_size,
     )
 
@@ -1236,13 +1355,15 @@ def main():
 
 
 if __name__ == "__main__":
-    os.environ['XLA_PYTHON_CLIENT_MEM_FRACTION'] = '.9'
-    os.environ['XLA_FLAGS'] = (
-        '--xla_gpu_enable_triton_gemm=true '
-        '--xla_gpu_enable_latency_hiding_scheduler=true '
-        '--xla_gpu_enable_highest_priority_async_stream=true '
-        '--xla_gpu_all_reduce_combine_threshold_bytes=51200 '
-        '--xla_gpu_graph_level=0 '
+    os.environ.setdefault('XLA_PYTHON_CLIENT_MEM_FRACTION', '.9')
+    os.environ.setdefault(
+        'XLA_FLAGS',
+        (
+            '--xla_gpu_enable_triton_gemm=true '
+            '--xla_gpu_enable_latency_hiding_scheduler=true '
+            '--xla_gpu_enable_highest_priority_async_stream=true '
+            '--xla_gpu_all_reduce_combine_threshold_bytes=51200 '
+        ),
     )
 
     # os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=2"
