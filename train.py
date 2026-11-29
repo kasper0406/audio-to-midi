@@ -24,6 +24,12 @@ from dataclasses import dataclass
 import einops
 
 from audio_to_midi_dataset import AudioToMidiDatasetLoader, visualize_sample, MODEL_AUDIO_LENGTH
+from losses import (
+    DEFAULT_FRAME_PRIOR,
+    compute_transcription_loss,
+    estimate_class_prior,
+    prior_to_bias,
+)
 from model import OutputSequenceGenerator, model_config, get_model_metadata, SelfAttention
 from infer import detailed_event_loss, change_fp_precision, make_sharded_restore_target
 from grain_loader import TransformSettings, AudioToMidiSource, create_dataset_loader
@@ -38,12 +44,7 @@ BACKWARD_DTYPE = jnp.bfloat16
 
 @eqx.filter_jit(donate="all")
 def compute_loss_from_output(logits, expected_output):
-    # loss = jax.vmap(partial(optax.losses.poly_loss_cross_entropy, epsilon=-1.0))(logits, expected_output)
-    # jax.debug.print("logits = {l}", l=logits)
-    loss = jax.vmap(optax.losses.sigmoid_binary_cross_entropy)(logits, expected_output)
-    # jax.debug.print("loss = {l}", l=loss)
-
-    return jnp.sum(loss)
+    return compute_transcription_loss(logits, expected_output)
 
 @eqx.filter_jit(donate="all-except-first")
 @eqx.filter_value_and_grad(has_aux=True)
@@ -98,8 +99,7 @@ def compute_testset_loss_individual(
 
     @eqx.filter_jit(donate="all-except-first")
     def testset_loss_function(logits, expected_output):
-        loss = jax.vmap(optax.sigmoid_binary_cross_entropy)(logits, expected_output)
-        return jnp.sum(loss)
+        return compute_transcription_loss(logits, expected_output)
 
     @eqx.filter_jit
     @eqx.filter_vmap(
@@ -667,7 +667,10 @@ def setup_optimizers(model, base_learning_rate: float, layer_lr_decay: float, we
     # print(f"Max conv depth: {max_conv_depth}, max transformer depth: {max_transformer_depth}")
     print(f"Max conv depth: {max_conv_depth}")
 
-    eps = 1e-3
+    # Standard Adam eps=1e-8 for all optimizer groups: mean-normalized BCE reduces gradient
+    # magnitudes by ~T*C (~22,500x) compared to the old summed loss, so the previous eps=1e-3
+    # would dominate sqrt(v) and shrink effective step sizes once grad-norm < 1.
+    eps = 1e-8
     b1 = 0.9
     b2 = 0.999
 
@@ -707,6 +710,53 @@ def setup_optimizers(model, base_learning_rate: float, layer_lr_decay: float, we
 
     base_lr_schedule = create_learning_rate_schedule(base_learning_rate, warmup_steps, num_steps)
     return tx, base_lr_schedule
+
+
+def estimate_prior_from_dataset(
+    dataset_dir: Path,
+    num_model_output_frames: int,
+    max_samples: int = 32,
+    fallback: float = DEFAULT_FRAME_PRIOR,
+) -> float:
+    """Estimate positive class prior pi from up to `max_samples` training samples.
+
+    Falls back to `fallback` (default 0.04) when `max_samples <= 0`, the dataset is
+    missing or empty, or label loading fails.
+    """
+    if max_samples <= 0:
+        return fallback
+    dataset_path = Path(dataset_dir)
+    if not dataset_path.exists():
+        return fallback
+    try:
+        sample_names = AudioToMidiDatasetLoader.load_sample_names(dataset_path)
+        if not sample_names:
+            return fallback
+        subset = list(sample_names[:max_samples])
+        midi_events, _audio, _names = AudioToMidiDatasetLoader.load_samples(
+            dataset_path,
+            int(num_model_output_frames),
+            subset,
+            AudioToMidiDatasetLoader.SAMPLE_RATE,
+            MODEL_AUDIO_LENGTH,
+            skip_cache=True,
+        )
+        if midi_events.size == 0:
+            return fallback
+        return estimate_class_prior(midi_events)
+    except Exception as exc:
+        print(f"WARNING: Failed to estimate class prior from {dataset_path} ({exc}); using fallback {fallback}")
+        return fallback
+
+
+def apply_output_prior_bias(model_ensemble, prior: float):
+    """Initialize decoder output linear bias from `prior` across the ensemble."""
+    b0 = prior_to_bias(prior)
+    return eqx.tree_at(
+        lambda m: m.decoder.decoder_pooling.bias,
+        model_ensemble,
+        jnp.full_like(model_ensemble.decoder.decoder_pooling.bias, b0),
+    )
 
 
 def configure_jax_compilation_cache(cache_dir: Optional[Path | str]) -> Optional[Path]:
@@ -761,6 +811,12 @@ def main():
         type=str,
         default=default_jax_cache,
         help="Directory for JAX persistent compilation cache (or set JAX_COMPILATION_CACHE_DIR; empty string disables).",
+    )
+    parser.add_argument(
+        "--prior-sample-count",
+        type=int,
+        default=32,
+        help="Number of training samples used to estimate output class prior at startup (0 uses fallback 0.04).",
     )
     args = parser.parse_args()
 
@@ -857,6 +913,11 @@ def main():
     mesh_replicate_everywhere = Mesh(device_mesh, axis_names=("_",))
     replicate_everywhere = NamedSharding(mesh_replicate_everywhere, PartitionSpec())
 
+    sample_rate = AudioToMidiDatasetLoader.SAMPLE_RATE
+    audio_duration = MODEL_AUDIO_LENGTH
+    num_model_output_frames = compute_model_output_frames(minibatch_size, sample_rate, audio_duration, audio_to_midi_ensemble, model_states, rope_freqs)
+    print(f"Model output frames: {num_model_output_frames}")
+
     # Load latest model
     step_to_restore = checkpoint_manager.latest_step()
     if step_to_restore is not None:
@@ -878,6 +939,16 @@ def main():
         )
         audio_to_midi_ensemble = eqx.combine(restored_map["params"], static_model)
         model_states = restored_map["state"]
+    else:
+        num_frames_scalar = int(np.asarray(num_model_output_frames).reshape(-1)[0])
+        estimated_prior = estimate_prior_from_dataset(
+            dataset_dir,
+            num_frames_scalar,
+            max_samples=args.prior_sample_count,
+            fallback=model_config.get("output_frame_prior", DEFAULT_FRAME_PRIOR),
+        )
+        print(f"Initializing output bias from class prior pi={estimated_prior:.5f} (b0={prior_to_bias(estimated_prior):.3f})")
+        audio_to_midi_ensemble = apply_output_prior_bias(audio_to_midi_ensemble, estimated_prior)
 
     # TODO(knielsen): Refactor to a function?
     model_params, static_model = eqx.partition(audio_to_midi_ensemble, eqx.is_inexact_array)
@@ -893,11 +964,6 @@ def main():
         # The filtering is necessary to have the opt-state flattening working
         return tx.init(eqx.filter(model, eqx.is_inexact_array))
     opt_state_ensemble = make_opt_states(audio_to_midi_ensemble)
-
-    sample_rate = AudioToMidiDatasetLoader.SAMPLE_RATE
-    audio_duration = MODEL_AUDIO_LENGTH
-    num_model_output_frames = compute_model_output_frames(minibatch_size, sample_rate, audio_duration, audio_to_midi_ensemble, model_states, rope_freqs)
-    print(f"Model output frames: {num_model_output_frames}")
 
     print("Setting up dataset loader...")
     dataset_loader = create_dataset_loader(

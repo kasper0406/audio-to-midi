@@ -19,6 +19,7 @@ import argparse
 import matplotlib
 import optax
 
+from losses import compute_transcription_loss
 from model import OutputSequenceGenerator, model_config, get_model_metadata
 from audio_to_midi_dataset import NUM_VELOCITY_CATEGORIES, MIDI_EVENT_VOCCAB_SIZE, plot_output_probs, AudioToMidiDatasetLoader, MODEL_AUDIO_LENGTH
 import modelutil
@@ -277,8 +278,7 @@ def compute_testset_loss(
 
     @eqx.filter_jit(donate="all-except-first")
     def testset_loss_function(logits, expected_output):
-        loss = jax.vmap(optax.sigmoid_binary_cross_entropy)(logits, expected_output)
-        return jnp.sum(loss)
+        return compute_transcription_loss(logits, expected_output)
 
     @eqx.filter_jit
     def run_inference_single_model(inference_model, state, audio, midi_events):
