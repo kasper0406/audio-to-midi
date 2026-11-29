@@ -31,12 +31,44 @@ from losses import (
     DEFAULT_PEDAL_ONSET_PRIOR,
     prior_to_bias,
 )
+from stems import (
+    DEFAULT_BACKBONE_CHANNELS,
+    DEFAULT_DFT_LR_SCALE,
+    DEFAULT_FMAX,
+    DEFAULT_FMIN,
+    DEFAULT_LOG_SCALE,
+    DEFAULT_N_BINS,
+    DEFAULT_SAMPLE_RATE,
+    DEFAULT_SHORT_N_BINS,
+    DFTStem,
+    MultiResDFTStem,
+    StochasticDepthDropout,
+    VALID_STEMS,
+    compute_raw_hop_length,
+    is_dft_frontend_path,
+    resolve_dft_config,
+)
 
 @jax.jit
 def identity(arg):
     return arg
 
 model_config = {
+    "stem": "dft",
+    "sample_rate": DEFAULT_SAMPLE_RATE,
+    "stem_mono": True,
+    "dft_n_fft": None,          # auto-scaled from sample_rate (2048 @ 16 kHz, 4096 @ 32 kHz)
+    "dft_short_n_fft": None,    # auto-scaled for dft-multires (512 @ 16 kHz, 1024 @ 32 kHz)
+    "dft_hop_length": None,     # auto-matched to model frame hop (320 -> 20 ms @ 16 kHz)
+    "dft_n_bins": DEFAULT_N_BINS,
+    "dft_short_n_bins": DEFAULT_SHORT_N_BINS,
+    "dft_fmin": DEFAULT_FMIN,
+    "dft_fmax": DEFAULT_FMAX,
+    "dft_filterbank": "mel",
+    "dft_log_scale": DEFAULT_LOG_SCALE,
+    "dft_lr_scale": DEFAULT_DFT_LR_SCALE,
+    "dft_backbone_channels": list(DEFAULT_BACKBONE_CHANNELS),
+
     "dims": [4 * (2 ** i) for i in range(7)],
     "depths": [3, 3, 3, 3, 3, 21, 3],
     "cnn_hidden_expansion": 2.0,
@@ -58,9 +90,9 @@ model_config = {
     "output_pedal_frame_prior": DEFAULT_PEDAL_FRAME_PRIOR,
 }
 
-def get_model_metadata():
+def get_model_metadata(conf: Optional[Dict[str, any]] = None):
     metadata = {
-        'model': model_config,
+        'model': model_config if conf is None else conf,
         'data_prep': get_data_prep_config(),
     }
     return metadata
@@ -70,42 +102,6 @@ def _split_key(key, num: int = 2):
         return [ None ] * num
     else:
         return jax.random.split(key, num)
-
-class StochasticDepthDropout(eqx.Module, strict=True):
-    p: float = eqx.field(static=True)
-    inference: bool
-
-    def __init__(
-        self,
-        p: float = 0.2,
-        inference: bool = False,
-    ):
-        self.p = float(p)
-        self.inference = inference
-
-    @jax.named_scope("kapper.StochasticDepthDropout")
-    def __call__(
-        self,
-        x: Array,
-        *,
-        key: Optional[PRNGKeyArray] = None,
-        inference: Optional[bool] = None,
-    ) -> Array:
-        if inference is None:
-            inference = self.inference
-        if self.p <= 0.0:
-            inference = True
-        if inference:
-            return x
-        if self.p >= 1.0:
-            return jnp.zeros_like(x)
-        if key is None:
-            raise RuntimeError(
-                "Dropout requires a key when running in non-deterministic mode."
-            )
-        rand = jax.random.uniform(key, shape=(1,))
-        keep_prob = 1.0 - self.p
-        return jnp.where(rand < self.p, jnp.zeros_like(x), x / keep_prob)
 
 
 class Stem(eqx.Module):
@@ -554,8 +550,24 @@ class TransformerStack(eqx.Module):
         rope_freqs: RopeFreqs,
         enable_dropout: bool = False,
         key: Optional[jax.random.PRNGKey] = None,
+        *,
+        unroll: bool = False,
     ) -> Float[Array, "seq_len attention_size"]:
         dynamic_layers, static_layer = eqx.partition(self.layers, eqx.is_inexact_array)
+
+        if key is None:
+            layer_keys = None
+        else:
+            layer_keys = jnp.stack(_split_key(key, num=self.num_layers))
+
+        if unroll:
+            x = inputs
+            for i in range(self.num_layers):
+                dynamic_layer = jax.tree_util.tree_map(lambda a: a[i], dynamic_layers)
+                layer_key = None if layer_keys is None else layer_keys[i]
+                layer = eqx.combine(dynamic_layer, static_layer)
+                x = layer(x, rope_freqs=rope_freqs, enable_dropout=enable_dropout, key=layer_key)
+            return x
 
         @partial(jax.checkpoint, policy=jax.checkpoint_policies.dots_with_no_batch_dims_saveable)
         def f(x, spec):
@@ -563,19 +575,19 @@ class TransformerStack(eqx.Module):
             layer = eqx.combine(dynamic_layer, static_layer)
             return layer(x, rope_freqs=rope_freqs, enable_dropout=enable_dropout, key=layer_key), None
 
-        if key is None:
-            layer_keys = None
-        else:
-            layer_keys = jnp.stack(_split_key(key, num=self.num_layers))
         output, _ = jax.lax.scan(f, inputs, (dynamic_layers, layer_keys))
 
         return output
 
 
 class OutputSequenceGenerator(eqx.Module):
+    stem_type: str = eqx.field(static=True)
+    dft_lr_scale: float = eqx.field(static=True)
     layers: list[eqx.nn.Sequential]
-    norm: eqx.nn.LayerNorm
-    transformer_projection: eqx.nn.Linear | None = None
+    norm: Optional[eqx.nn.LayerNorm]
+    transformer_projection: Optional[eqx.nn.Linear]
+    dft_stem: Optional[DFTStem | MultiResDFTStem]
+    hybrid_fusion: Optional[eqx.nn.Linear]
     transformer: TransformerStack
     decoder: Decoder
 
@@ -584,52 +596,127 @@ class OutputSequenceGenerator(eqx.Module):
         conf: Dict[str, any],
         key: Optional[jax.random.PRNGKey] = None,
     ):
-        layers_key, decoder_key, transformer_projection_key, transformer_key = _split_key(key, 4)
+        dft_cfg = resolve_dft_config(conf)
+        self.stem_type = dft_cfg["stem"]
+        self.dft_lr_scale = dft_cfg["dft_lr_scale"]
+
+        if self.stem_type == "raw":
+            # Preserve exact PR #47 PRNG key stream so `raw` baseline is bit-for-bit identical
+            layers_key, decoder_key, transformer_projection_key, transformer_key = _split_key(key, 4)
+            dft_key, fusion_key = None, None
+        else:
+            (
+                layers_key,
+                dft_key,
+                fusion_key,
+                decoder_key,
+                transformer_projection_key,
+                transformer_key,
+            ) = _split_key(key, 6)
 
         dims = conf["dims"]
-        hidden_dims = [int(d * conf["cnn_hidden_expansion"]) for d in dims]
-        depths = conf["depths"]
-
-        self.layers = []
-
-        layer_keys = _split_key(layers_key, len(dims))
-        total_depth = sum(depths)
-        if total_depth > 1:
-            sdd_rates = [conf["sdd_rate"] * idx / (total_depth - 1) for idx in range(total_depth)]
-        elif total_depth == 1:
-            sdd_rates = [0.0]
-        else:
-            sdd_rates = []
-        depth_count = 0
-        for i, layer_key in zip(range(len(dims)), layer_keys):
-            downsample_key, blocks_key = _split_key(layer_key, 2)
-
-            downsample_layer = None
-            if i == 0:
-                downsample_layer = Stem(dims[0], key=downsample_key)
-            else:
-                downsample_layer = Downsample(dims[i - 1], dims[i], key=downsample_key)
-
-            block_keys = _split_key(blocks_key, depths[i])
-
-            self.layers.append(eqx.nn.Sequential([
-                downsample_layer,
-                *[
-                    Block(dims[i], hidden_dims[i], sdd_rate=sdd_rates[depth_count + j], key=block_key)
-                    for j, block_key in enumerate(block_keys)
-                ],
-            ]))
-            depth_count += depths[i]
-
-        self.norm = eqx.nn.LayerNorm(dims[-1])
-
         transformer_hidden_dim = conf.get("transformer_hidden_dim", dims[-1])
-        if transformer_hidden_dim != dims[-1]:
-            self.transformer_projection = eqx.nn.Linear(
-                dims[-1],
-                transformer_hidden_dim,
-                key=transformer_projection_key,
+
+        # Raw 1D ConvNeXt front end (used by "raw" and "hybrid")
+        if self.stem_type in ("raw", "hybrid"):
+            hidden_dims = [int(d * conf["cnn_hidden_expansion"]) for d in dims]
+            depths = conf["depths"]
+
+            self.layers = []
+            layer_keys = _split_key(layers_key, len(dims))
+            total_depth = sum(depths)
+            if total_depth > 1:
+                sdd_rates = [conf["sdd_rate"] * idx / (total_depth - 1) for idx in range(total_depth)]
+            elif total_depth == 1:
+                sdd_rates = [0.0]
+            else:
+                sdd_rates = []
+            depth_count = 0
+            for i, layer_key in zip(range(len(dims)), layer_keys):
+                downsample_key, blocks_key = _split_key(layer_key, 2)
+
+                if i == 0:
+                    downsample_layer = Stem(
+                        dims[0],
+                        kernel_size=int(conf.get("raw_stem_kernel_size", 5)),
+                        key=downsample_key,
+                    )
+                else:
+                    downsample_layer = Downsample(dims[i - 1], dims[i], key=downsample_key)
+
+                block_keys = _split_key(blocks_key, depths[i])
+
+                self.layers.append(eqx.nn.Sequential([
+                    downsample_layer,
+                    *[
+                        Block(dims[i], hidden_dims[i], sdd_rate=sdd_rates[depth_count + j], key=block_key)
+                        for j, block_key in enumerate(block_keys)
+                    ],
+                ]))
+                depth_count += depths[i]
+
+            self.norm = eqx.nn.LayerNorm(dims[-1])
+            if transformer_hidden_dim != dims[-1]:
+                self.transformer_projection = eqx.nn.Linear(
+                    dims[-1],
+                    transformer_hidden_dim,
+                    key=transformer_projection_key,
+                )
+            else:
+                self.transformer_projection = None
+        else:
+            self.layers = []
+            self.norm = None
+            self.transformer_projection = None
+
+        # In-graph Fourier-transform front end (used by "dft", "dft-learnable", "dft-multires", "hybrid")
+        if self.stem_type == "dft-multires":
+            self.dft_stem = MultiResDFTStem(
+                sample_rate=dft_cfg["sample_rate"],
+                long_n_fft=dft_cfg["n_fft"],
+                short_n_fft=dft_cfg["short_n_fft"],
+                hop_length=dft_cfg["hop_length"],
+                long_n_bins=dft_cfg["n_bins"],
+                short_n_bins=dft_cfg["short_n_bins"],
+                fmin=dft_cfg["fmin"],
+                fmax=dft_cfg["fmax"],
+                filterbank=dft_cfg["filterbank"],
+                log_scale=dft_cfg["log_scale"],
+                mono=dft_cfg["mono"],
+                trainable_frontend=False,
+                backbone_channels=dft_cfg["backbone_channels"],
+                out_dim=transformer_hidden_dim,
+                sdd_rate=conf["sdd_rate"],
+                key=dft_key,
             )
+        elif self.stem_type in ("dft", "dft-learnable", "hybrid"):
+            self.dft_stem = DFTStem(
+                sample_rate=dft_cfg["sample_rate"],
+                n_fft=dft_cfg["n_fft"],
+                hop_length=dft_cfg["hop_length"],
+                n_bins=dft_cfg["n_bins"],
+                fmin=dft_cfg["fmin"],
+                fmax=dft_cfg["fmax"],
+                filterbank=dft_cfg["filterbank"],
+                log_scale=dft_cfg["log_scale"],
+                mono=dft_cfg["mono"],
+                trainable_frontend=(self.stem_type == "dft-learnable"),
+                backbone_channels=dft_cfg["backbone_channels"],
+                out_dim=transformer_hidden_dim,
+                sdd_rate=conf["sdd_rate"],
+                key=dft_key,
+            )
+        else:
+            self.dft_stem = None
+
+        if self.stem_type == "hybrid":
+            self.hybrid_fusion = eqx.nn.Linear(
+                2 * transformer_hidden_dim,
+                transformer_hidden_dim,
+                key=fusion_key,
+            )
+        else:
+            self.hybrid_fusion = None
 
         self.transformer = TransformerStack(
             input_size=transformer_hidden_dim,
@@ -652,22 +739,14 @@ class OutputSequenceGenerator(eqx.Module):
             key=decoder_key,
         )
 
-    def __call__(
+    def _run_raw_branch(
         self,
-        samples: Float[Array, "frame_seq_len frame_size"],
-        state,
-        rope_freqs: RopeFreqs,
+        samples: Float[Array, "channels num_samples"],
+        *,
         key: Optional[jax.random.PRNGKey] = None,
         enable_dropout: bool = False,
-    ):
-        # samples = samples.astype(jnp.float16)
-
-        print(f"Enable dropout? {enable_dropout}")
-        print(f"Sample shape: {samples.shape}")
-        resnext_key, transformer_key = _split_key(key, 2)
-        layer_keys = _split_key(resnext_key, num=len(self.layers))
-
-        # Compute ConvNext layers
+    ) -> Array:
+        layer_keys = _split_key(key, num=len(self.layers))
         h = samples
         for stage, stage_key in zip(self.layers, layer_keys):
             sub_keys = _split_key(stage_key, num=len(stage.layers))
@@ -677,17 +756,104 @@ class OutputSequenceGenerator(eqx.Module):
                 else:
                     h = sublayer(h, key=sub_key)
         h = jax.vmap(self.norm, in_axes=1, out_axes=1)(h.astype(jnp.float32)).astype(h.dtype)
-
-        # Compute Transformer layers
         h = jnp.transpose(h)
         if self.transformer_projection is not None:
             h = jax.vmap(self.transformer_projection)(h)
-        h = self.transformer(h, rope_freqs=rope_freqs, enable_dropout=enable_dropout, key=transformer_key)
+        return h
+
+    def __call__(
+        self,
+        samples: Float[Array, "frame_seq_len frame_size"],
+        state,
+        rope_freqs: RopeFreqs,
+        key: Optional[jax.random.PRNGKey] = None,
+        enable_dropout: bool = False,
+        *,
+        unroll_transformer: bool = False,
+    ):
+        # samples = samples.astype(jnp.float16)
+
+        print(f"Enable dropout? {enable_dropout}")
+        print(f"Sample shape: {samples.shape}")
+        if self.stem_type == "raw":
+            raw_key, transformer_key = _split_key(key, 2)
+            h = self._run_raw_branch(samples, key=raw_key, enable_dropout=enable_dropout)
+        elif self.stem_type == "hybrid":
+            raw_key, dft_key, transformer_key = _split_key(key, 3)
+            h_raw = self._run_raw_branch(samples, key=raw_key, enable_dropout=enable_dropout)
+            h_dft = self.dft_stem(samples, enable_dropout=enable_dropout, key=dft_key)
+            h = jax.vmap(self.hybrid_fusion)(jnp.concatenate([h_raw, h_dft], axis=-1))
+        else:
+            dft_key, transformer_key = _split_key(key, 2)
+            h = self.dft_stem(samples, enable_dropout=enable_dropout, key=dft_key)
+
+        # Compute Transformer layers
+        h = self.transformer(
+            h,
+            rope_freqs=rope_freqs,
+            enable_dropout=enable_dropout,
+            key=transformer_key,
+            unroll=unroll_transformer,
+        )
 
         # Decode the result
         logits, probs = self.decoder(h)
         return (logits, probs), state
 
-    def predict(self, state, samples, rope_freqs: RopeFreqs):
-        (logits, probs), _state = self(samples, state, rope_freqs, None)
+    def predict(
+        self,
+        state,
+        samples,
+        rope_freqs: RopeFreqs,
+        *,
+        unroll_transformer: bool = False,
+    ):
+        (logits, probs), _state = self(
+            samples,
+            state,
+            rope_freqs,
+            None,
+            unroll_transformer=unroll_transformer,
+        )
         return logits, probs
+
+
+def count_model_parameters(model: OutputSequenceGenerator) -> Dict[str, int]:
+    """Return a breakdown of trainable parameter counts and fixed spectral buffers."""
+    counts = {
+        "raw_cnn": 0,
+        "dft_frontend": 0,
+        "dft_backbone": 0,
+        "hybrid_fusion": 0,
+        "transformer": 0,
+        "decoder": 0,
+    }
+    trainable = eqx.filter(model, eqx.is_inexact_array)
+    for path, leaf in jax.tree_util.tree_leaves_with_path(trainable):
+        size = int(leaf.size)
+        root = getattr(path[0], "name", "")
+        if root in ("layers", "norm", "transformer_projection"):
+            counts["raw_cnn"] += size
+        elif root == "dft_stem":
+            if is_dft_frontend_path(path):
+                counts["dft_frontend"] += size
+            else:
+                counts["dft_backbone"] += size
+        elif root == "hybrid_fusion":
+            counts["hybrid_fusion"] += size
+        elif root == "transformer":
+            counts["transformer"] += size
+        elif root == "decoder":
+            counts["decoder"] += size
+
+    counts["stem_trainable"] = (
+        counts["raw_cnn"]
+        + counts["dft_frontend"]
+        + counts["dft_backbone"]
+        + counts["hybrid_fusion"]
+    )
+    counts["trainable_total"] = sum(
+        counts[k] for k in ("raw_cnn", "dft_frontend", "dft_backbone", "hybrid_fusion", "transformer", "decoder")
+    )
+    counts["fixed_buffers"] = int(model.dft_stem.num_buffer_elements) if model.dft_stem is not None else 0
+    return counts

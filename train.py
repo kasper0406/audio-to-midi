@@ -33,6 +33,7 @@ from losses import (
     prior_to_bias,
 )
 from model import OutputSequenceGenerator, model_config, get_model_metadata, SelfAttention
+from stems import DEFAULT_DFT_LR_SCALE, VALID_STEMS, is_dft_frontend_path
 from infer import detailed_event_loss, change_fp_precision, make_sharded_restore_target
 from grain_loader import TransformSettings, AudioToMidiSource, create_dataset_loader
 from maestro_dataset import create_mixed_dataset_loader
@@ -741,78 +742,100 @@ def init_model(model, key: jax.random.PRNGKey):
     ]
     model = eqx.tree_at(get_head_biases, model, new_head_biases)
 
-    # Initialize CNN weights
+    # Initialize raw 1D CNN weights (only under `model.layers` so DFT front-end kernels are preserved)
     def is_conv_1d(node):
         return isinstance(node, eqx.nn.Conv1d)
     get_cnn_weights = lambda m: flatten([
         [x.weight]
-        for x in jax.tree_util.tree_leaves(m, is_leaf=is_conv_1d) if is_conv_1d(x)
+        for x in jax.tree_util.tree_leaves(m.layers, is_leaf=is_conv_1d) if is_conv_1d(x)
     ])
-    cnn_weights  = get_cnn_weights(model)
-    new_cnn_weights = [
-        jax.random.normal(subkey, weight.shape) * cnn_weight_std
-        for weight, subkey in zip(cnn_weights, jax.random.split(cnn_weight_key, len(cnn_weights)))
-    ]
-    model = eqx.tree_at(get_cnn_weights, model, new_cnn_weights)
+    cnn_weights = get_cnn_weights(model)
+    if cnn_weights:
+        new_cnn_weights = [
+            jax.random.normal(subkey, weight.shape) * cnn_weight_std
+            for weight, subkey in zip(cnn_weights, jax.random.split(cnn_weight_key, len(cnn_weights)))
+        ]
+        model = eqx.tree_at(get_cnn_weights, model, new_cnn_weights)
 
-    # Initialize CNN biases
+    # Initialize raw 1D CNN biases
     get_cnn_biases = lambda m: flatten([
         [x.bias]
-        for x in jax.tree_util.tree_leaves(m, is_leaf=is_conv_1d) if is_conv_1d(x)
+        for x in jax.tree_util.tree_leaves(m.layers, is_leaf=is_conv_1d)
+        if is_conv_1d(x) and x.bias is not None
     ])
     cnn_biases = get_cnn_biases(model)
-    new_cnn_biases = [
-        jax.random.normal(subkey, weight.shape) * cnn_bias_std
-        for weight, subkey in zip(cnn_biases, jax.random.split(cnn_bias_key, len(cnn_biases)))
-    ]
-    model = eqx.tree_at(get_cnn_biases, model, new_cnn_biases)
+    if cnn_biases:
+        new_cnn_biases = [
+            jax.random.normal(subkey, weight.shape) * cnn_bias_std
+            for weight, subkey in zip(cnn_biases, jax.random.split(cnn_bias_key, len(cnn_biases)))
+        ]
+        model = eqx.tree_at(get_cnn_biases, model, new_cnn_biases)
 
     return model
 
-def setup_optimizers(model, base_learning_rate: float, layer_lr_decay: float, weight_decay: float, warmup_steps: int, num_steps: int):
-    # Implement layer learning-rate decay by figuring out the depth from the PyTree path and adjusting the optimizer to the depth
+
+def build_optimizer_label_fn(depths: Optional[list[int]] = None):
+    """Build the optax.multi_transform label function for OutputSequenceGenerator PyTrees.
+
+    Routes:
+      - learnable DFT kernels & log-frequency projections -> `"dft_stem|0"`
+      - raw 1D ConvNeXt stages (`model.layers`)           -> `"conv_layer|{depth}"`
+      - 2D acoustic backbone, transformer, fusion, decoder -> `"default|0"`
+    """
+    stage_depths = model_config["depths"] if depths is None else depths
+
     def depth_extracting_label_fn(tree):
         def map_fn(path, value):
-            if path[0].name == "layers":
-                # We are inside our Conv-blocks
+            if is_dft_frontend_path(path):
+                return "dft_stem|0"
+            if len(path) >= 4 and getattr(path[0], "name", None) == "layers":
+                # We are inside our raw 1D ConvNeXt blocks
                 conv_depth = path[1].idx
                 layer_depth = path[3].idx
 
                 # Compute the prefix sum, and add the current layer depth
                 computed_depth = 0
                 for i in range(conv_depth):
-                    computed_depth += model_config["depths"][i]
+                    computed_depth += stage_depths[i]
                 computed_depth += layer_depth
 
-                # print(f"Conv path {path} at depth {computed_depth}")
                 return f"conv_layer|{computed_depth}"
-            # elif path[0].name == "transformer":
-            #     print(path)
-            #     seq_nr = path[2].idx
-            #     # We are inside the transformer stack
-            #     # print(f"Transformer path {path} at depth {seq_nr}")
-            #     return f"transformer_layer|{seq_nr}"
-            else:
-                return f"default|0"
+            return "default|0"
 
         return jax.tree_util.tree_map_with_path(map_fn, tree)
 
+    return depth_extracting_label_fn
+
+
+def setup_optimizers(
+    model,
+    base_learning_rate: float,
+    layer_lr_decay: float,
+    weight_decay: float,
+    warmup_steps: int,
+    num_steps: int,
+    dft_lr_scale: Optional[float] = None,
+):
+    # Implement layer learning-rate decay and lower DFT front-end LR via optax.multi_transform
+    stage_depths = (
+        [max(len(stage.layers) - 1, 1) for stage in model.layers]
+        if getattr(model, "layers", None)
+        else model_config["depths"]
+    )
+    depth_extracting_label_fn = build_optimizer_label_fn(stage_depths)
+
     def max_depth(acc, value: str):
-        # print(f"Value: {value}, acc: {acc}")
         layername, depth = value.split("|")
         depth = int(depth)
 
         if layername == "conv_layer":
             return max(acc[0], depth), acc[1]
-        # elif layername == "transformer_layer":
-        #     return acc[0], max(acc[1], depth)
-        else:
-            return acc
-    max_conv_depth, max_transformer_depth = jax.tree_util.tree_reduce(
+        return acc
+
+    max_conv_depth, _max_transformer_depth = jax.tree_util.tree_reduce(
         max_depth,
         depth_extracting_label_fn(model), (0, 0),
     )
-    # print(f"Max conv depth: {max_conv_depth}, max transformer depth: {max_transformer_depth}")
     print(f"Max conv depth: {max_conv_depth}")
 
     # Standard Adam eps=1e-8 for all optimizer groups: mean-normalized BCE reduces gradient
@@ -822,7 +845,13 @@ def setup_optimizers(model, base_learning_rate: float, layer_lr_decay: float, we
     b1 = 0.9
     b2 = 0.999
 
-    base_cnn_rate = base_learning_rate  # / 10.0
+    effective_dft_lr_scale = (
+        float(getattr(model, "dft_lr_scale", DEFAULT_DFT_LR_SCALE))
+        if dft_lr_scale is None
+        else float(dft_lr_scale)
+    )
+
+    base_cnn_rate = base_learning_rate
     conv_lr_by_depth = {
         f"conv_layer|{depth}": optax.adamw(
             create_learning_rate_schedule(base_cnn_rate * (layer_lr_decay ** (max_conv_depth - depth)), warmup_steps, num_steps),
@@ -830,24 +859,22 @@ def setup_optimizers(model, base_learning_rate: float, layer_lr_decay: float, we
         )
         for depth in range(max_conv_depth + 1)
     }
-    # conv_lr_by_depth = {
-    #     f"conv_layer|{depth}": optax.set_to_zero()
-    #     for depth in range(max_conv_depth + 1)
-    # }
-    # transformer_lr_by_depth = {
-    #     f"transformer_layer|{depth}": optax.adamw(
-    #         create_learning_rate_schedule(base_learning_rate * (layer_lr_decay ** (max_transformer_depth - depth)), warmup_steps, num_steps),
-    #         weight_decay=weight_decay, eps=eps, b1=b1, b2=b2,
-    #     )
-    #     for depth in range(max_transformer_depth + 1)
-    # }
+    dft_stem_tx = (
+        optax.set_to_zero()
+        if effective_dft_lr_scale <= 0.0
+        else optax.adamw(
+            create_learning_rate_schedule(base_learning_rate * effective_dft_lr_scale, warmup_steps, num_steps),
+            weight_decay=weight_decay, eps=eps, b1=b1, b2=b2,
+        )
+    )
+    dft_lr = {"dft_stem|0": dft_stem_tx}
     default_lr = {
-        f"default|0": optax.adamw(
+        "default|0": optax.adamw(
             create_learning_rate_schedule(base_learning_rate, warmup_steps, num_steps),
             weight_decay=weight_decay, eps=eps, b1=b1, b2=b2,
         )
     }
-    optimizers_by_depth = conv_lr_by_depth | default_lr  # | transformer_lr_by_depth
+    optimizers_by_depth = conv_lr_by_depth | dft_lr | default_lr
     tx = optax.multi_transform({
         depth: optimizer
         for depth, optimizer in optimizers_by_depth.items()
@@ -994,11 +1021,20 @@ def main():
         default=32,
         help="Number of training samples used to estimate output class prior at startup (0 uses fallback 0.04).",
     )
+    parser.add_argument(
+        "--stem",
+        choices=VALID_STEMS,
+        default=model_config["stem"],
+        help=f"Audio front-end stem architecture (default: {model_config['stem']}).",
+    )
     args = parser.parse_args()
 
     cache_dir = configure_jax_compilation_cache(args.jax_cache_dir)
     if cache_dir is not None:
         print(f"Using JAX persistent compilation cache at {cache_dir}")
+
+    active_config = dict(model_config)
+    active_config["stem"] = args.stem
 
     dataset_dir = args.dataset_dir
     testset_dirs = {}
@@ -1052,18 +1088,21 @@ def main():
     print(f"Running on {num_devices} devices with an effective batch size of {batch_size} with mini-batches {minibatch_size}")
 
     summary_writer = configure_tensorboard()
-    h_params = dict(model_config)
+    h_params = {
+        k: (str(v) if isinstance(v, (list, tuple)) or v is None else v)
+        for k, v in active_config.items()
+    }
     h_params["train/batch_size"] = batch_size
     h_params["train/total_steps"] = num_steps
     h_params["train/warmup_steps"] = warmup_steps
     summary_writer.add_hparams(h_params, {})
 
-    rope_freqs = precompute_frequencies(model_config["attention_size"], 300)
+    rope_freqs = precompute_frequencies(active_config["attention_size"], 512)
 
     @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
     def make_ensemble(key):
         init_key_1, init_key_2 = jax.random.split(key, num=2)
-        model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(model_config, init_key_1)
+        model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(active_config, init_key_1)
         # model = init_model(model, key=init_key_2)
         return model, state
 
@@ -1082,7 +1121,7 @@ def main():
         checkpoint_path,
         options=checkpoint_options,
         item_names=('params', 'state'),
-        metadata=get_model_metadata(),
+        metadata=get_model_metadata(active_config),
     )
 
     # Replicate the model on all JAX devices
@@ -1098,7 +1137,7 @@ def main():
     # Load latest model
     step_to_restore = checkpoint_manager.latest_step()
     if step_to_restore is not None:
-        current_metadata = get_model_metadata()
+        current_metadata = get_model_metadata(active_config)
         if current_metadata != checkpoint_manager.metadata():
             print(f"WARNING: The loaded model has metadata {checkpoint_manager.metadata()}")
             print(f"Current configuration is {current_metadata}")

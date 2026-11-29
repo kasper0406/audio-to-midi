@@ -159,6 +159,7 @@ def test_transformer_layer_keeps_pre_ln_rope_geglu():
 def _small_model_config(**overrides):
     cfg = dict(model_config)
     cfg.update(
+        stem="raw",
         dims=[4, 8],
         depths=[2, 2],
         num_transformer_layers=1,
