@@ -183,3 +183,28 @@ def test_load_samples_wav_and_flac_with_pedal_sidecar_end_to_end(tmp_path):
     assert np.all(events[:, 20, FRAME_OFFSET + (60 - 21)] == 1.0)
     assert np.all(events[:, 20, PEDAL_OFFSET + 2] == 1.0)
     assert np.all(events[:, :, PEDAL_MASK_INDEX] == 1.0)
+
+
+def test_load_sample_names_preserves_pedal_stem_and_rejects_ambiguity(tmp_path):
+    """Valid `*.pedal.<ext>` audio samples stay discoverable while ambiguous sidecar collisions raise ValueError."""
+    # 1) Valid `take.pedal.aif` + `take.pedal.csv` (no `take.aif`) must be preserved as sample "take.pedal"
+    clean_dir = tmp_path / "clean"
+    clean_dir.mkdir()
+    (clean_dir / "take.pedal.aif").write_bytes(b"")
+    (clean_dir / "take.pedal.csv").write_text("time,duration,key,velocity\n0.1,0.5,60,80\n")
+    (clean_dir / "other.wav").write_bytes(b"")
+    (clean_dir / "other.csv").write_text("time,duration,key,velocity\n0.1,0.5,60,80\n")
+    (clean_dir / "other.pedal.csv").write_text("time,duration,value\n0.1,0.5,1.0\n")
+
+    assert AudioToMidiDatasetLoader.load_sample_names(clean_dir) == ["other", "take.pedal"]
+
+    # 2) Both `take.aif` and `take.pedal.aif` alongside `take.pedal.csv` is ambiguous -> clear ValueError
+    ambig_dir = tmp_path / "ambig"
+    ambig_dir.mkdir()
+    (ambig_dir / "take.aif").write_bytes(b"")
+    (ambig_dir / "take.csv").write_text("time,duration,key,velocity\n0.1,0.5,60,80\n")
+    (ambig_dir / "take.pedal.aif").write_bytes(b"")
+    (ambig_dir / "take.pedal.csv").write_text("time,duration,key,velocity\n0.1,0.5,60,80\n")
+
+    with pytest.raises(ValueError, match="Ambiguous pedal sidecar"):
+        AudioToMidiDatasetLoader.load_sample_names(ambig_dir)

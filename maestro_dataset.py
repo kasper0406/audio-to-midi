@@ -24,6 +24,10 @@ from collections import OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import csv
 from dataclasses import dataclass, field, replace
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None
 import hashlib
 import json
 import math
@@ -31,7 +35,7 @@ import os
 from pathlib import Path
 import tempfile
 import threading
-from typing import Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 import grain.python as grain
 import modelutil
@@ -70,6 +74,17 @@ DEFAULT_MIDI_TEMPO_US = 500_000  # 120 BPM
 SUSTAIN_PEDAL_CC = 64
 SUSTAIN_PEDAL_THRESHOLD = 64
 DEFAULT_RMS_CHUNK_SAMPLES = 65_536
+RMS_CACHE_SCHEMA_VERSION = 2
+
+
+def _audio_file_fingerprint(audio_path: Path) -> Optional[Tuple[str, int, int]]:
+    """Return ``(resolved_path, size_bytes, mtime_ns)`` for an audio file, or ``None`` if unreadable."""
+    try:
+        resolved = audio_path.resolve()
+        st = resolved.stat()
+        return str(resolved), int(st.st_size), int(st.st_mtime_ns)
+    except OSError:
+        return None
 
 
 @dataclass(frozen=True)
@@ -115,6 +130,9 @@ class ParsedMidi:
     label_notes: List[LabelNoteEvent] = field(default_factory=list)
     label_pedals: List[LabelPedalEvent] = field(default_factory=list)
     has_pedal: bool = True
+    _sustain_extended_label_notes: Optional[Tuple[LabelNoteEvent, ...]] = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         if not self.label_notes and self.notes:
@@ -134,15 +152,15 @@ class ParsedMidi:
                 for start, end in self.pedal_intervals
             ]
 
-    def sustain_extended_label_notes(self) -> List[LabelNoteEvent]:
-        """Extend ``labels.NoteEvent`` offsets while sustain pedal (CC64 >= 64) is held.
+    def _get_sustain_extended_label_notes(self) -> Tuple[LabelNoteEvent, ...]:
+        cached = getattr(self, "_sustain_extended_label_notes", None)
+        if cached is not None:
+            return cached
 
-        Follows the standard MAESTRO / Kong et al. convention: if a note ends while
-        the sustain pedal is depressed, its offset is extended until either the pedal
-        is released or the same pitch is struck again.
-        """
         if not self.label_notes or not self.pedal_intervals:
-            return list(self.label_notes)
+            result = tuple(self.label_notes)
+            self._sustain_extended_label_notes = result
+            return result
 
         notes_by_key: Dict[int, List[LabelNoteEvent]] = defaultdict(list)
         for n in self.label_notes:
@@ -171,7 +189,19 @@ class ParsedMidi:
                 )
 
         extended.sort(key=lambda n: (n.onset_sec, n.key, n.offset_sec))
-        return extended
+        result = tuple(extended)
+        self._sustain_extended_label_notes = result
+        return result
+
+    def sustain_extended_label_notes(self) -> List[LabelNoteEvent]:
+        """Extend ``labels.NoteEvent`` offsets while sustain pedal (CC64 >= 64) is held.
+
+        Follows the standard MAESTRO / Kong et al. convention: if a note ends while
+        the sustain pedal is depressed, its offset is extended until either the pedal
+        is released or the same pitch is struck again. The computed result is cached
+        lazily on the ``ParsedMidi`` instance so repeated window queries avoid rescanning.
+        """
+        return list(self._get_sustain_extended_label_notes())
 
     def sustain_extended_notes(self) -> List[MidiNote]:
         """Extend ``MidiNote`` offsets while sustain pedal (CC64 >= 64) is held."""
@@ -240,7 +270,7 @@ class ParsedMidi:
         if duration_per_frame <= 0:
             raise ValueError(f"duration_per_frame must be positive, got {duration_per_frame}")
 
-        source_notes = self.sustain_extended_label_notes() if apply_sustain else self.label_notes
+        source_notes = self._get_sustain_extended_label_notes() if apply_sustain else self.label_notes
         return build_factored_targets(
             source_notes,
             num_frames=num_frames,
@@ -1289,99 +1319,145 @@ class MaestroSource(grain.RandomAccessDataSource):
             self._rms_scale_cache = {}
         else:
             self._rms_scale_cache = dict(self._rms_scale_cache)
+        if "rms_cache_path" not in self.__dict__:
+            self.rms_cache_path = None
         self._midi_cache_lock = threading.Lock()
         self._rms_cache_lock = threading.Lock()
         self._rms_entry_locks = {}
 
-    def _load_rms_cache_file(self, cache_path: Path) -> int:
-        """Load cached per-piece RMS scales for ``self.sample_rate`` from a JSON file."""
+    def _load_rms_cache_file(self, cache_path: Path) -> Set[int]:
+        """Load valid v2 cached per-piece RMS scales for ``self.sample_rate`` from JSON.
+
+        Returns the set of ``entry_idx`` whose on-disk cache record matched the current
+        resolved audio path and ``(size, mtime_ns)`` fingerprint.
+        """
+        matched_on_disk: Set[int] = set()
         if not cache_path.exists():
-            return 0
+            return matched_on_disk
         try:
             payload = json.loads(cache_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError, ValueError):
-            return 0
+            return matched_on_disk
         if not isinstance(payload, dict):
-            return 0
+            return matched_on_disk
+        version = payload.get("version")
+        if isinstance(version, bool) or version != RMS_CACHE_SCHEMA_VERSION:
+            return matched_on_disk
 
         sr_key = str(int(self.sample_rate))
-        raw_scales: object = None
         scales_by_sr = payload.get("scales_by_sr")
-        if isinstance(scales_by_sr, dict):
-            raw_scales = scales_by_sr.get(sr_key)
-        elif (
-            isinstance(payload.get("scales"), dict)
-            and payload.get("sample_rate") == int(self.sample_rate)
-        ):
-            raw_scales = payload["scales"]
+        if not isinstance(scales_by_sr, dict):
+            return matched_on_disk
+        raw_scales = scales_by_sr.get(sr_key)
         if not isinstance(raw_scales, dict):
-            return 0
+            return matched_on_disk
 
-        entry_indices_by_id: Dict[str, List[int]] = defaultdict(list)
+        validated: List[Tuple[int, float]] = []
         for entry_idx, entry in enumerate(self.entries):
-            entry_indices_by_id[entry.entry_id].append(entry_idx)
-
-        loaded = 0
-        with self._rms_cache_lock:
-            for entry_id, raw_val in raw_scales.items():
-                if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
-                    continue
+            fp = _audio_file_fingerprint(entry.audio_path)
+            if fp is None:
+                continue
+            resolved_key, size, mtime_ns = fp
+            record = raw_scales.get(resolved_key)
+            if not isinstance(record, dict):
+                continue
+            rec_size = record.get("size")
+            rec_mtime = record.get("mtime_ns")
+            if type(rec_size) is not int or type(rec_mtime) is not int:
+                continue
+            if rec_size != size or rec_mtime != mtime_ns:
+                continue
+            raw_val = record.get("scale")
+            if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+                continue
+            try:
                 scale = float(raw_val)
-                if not math.isfinite(scale) or scale <= 0.0:
-                    continue
-                for entry_idx in entry_indices_by_id.get(str(entry_id), ()):
-                    if entry_idx not in self._rms_scale_cache:
-                        self._rms_scale_cache[entry_idx] = scale
-                        loaded += 1
-        return loaded
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if not math.isfinite(scale) or scale <= 0.0:
+                continue
+            validated.append((entry_idx, scale))
+
+        with self._rms_cache_lock:
+            for entry_idx, scale in validated:
+                matched_on_disk.add(entry_idx)
+                if entry_idx not in self._rms_scale_cache:
+                    self._rms_scale_cache[entry_idx] = scale
+        return matched_on_disk
 
     def _save_rms_cache_file(self, cache_path: Path) -> None:
-        """Atomically save per-piece RMS scales to JSON, merging with any existing entries."""
+        """Atomically save v2 per-piece RMS scales to JSON under an interprocess file lock."""
         with self._rms_cache_lock:
             cache_snapshot = dict(self._rms_scale_cache)
 
-        existing_scales_by_sr: Dict[str, Dict[str, float]] = {}
-        if cache_path.exists():
-            try:
-                existing = json.loads(cache_path.read_text(encoding="utf-8"))
-                if isinstance(existing, dict) and isinstance(existing.get("scales_by_sr"), dict):
-                    for k, v in existing["scales_by_sr"].items():
-                        if isinstance(v, dict):
-                            existing_scales_by_sr[str(k)] = dict(v)
-            except (OSError, json.JSONDecodeError, ValueError):
-                pass
-
-        sr_key = str(int(self.sample_rate))
-        sr_scales = existing_scales_by_sr.setdefault(sr_key, {})
+        new_records: Dict[str, Dict[str, object]] = {}
         for entry_idx, scale in cache_snapshot.items():
-            if 0 <= entry_idx < len(self.entries) and math.isfinite(scale) and scale > 0.0:
-                sr_scales[self.entries[entry_idx].entry_id] = float(scale)
+            if not (0 <= entry_idx < len(self.entries)) or not math.isfinite(scale) or scale <= 0.0:
+                continue
+            fp = _audio_file_fingerprint(self.entries[entry_idx].audio_path)
+            if fp is None:
+                continue
+            resolved_key, size, mtime_ns = fp
+            new_records[resolved_key] = {
+                "scale": float(scale),
+                "size": size,
+                "mtime_ns": mtime_ns,
+            }
 
-        payload = {
-            "version": 1,
-            "scales_by_sr": existing_scales_by_sr,
-        }
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path: Optional[Path] = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=str(cache_path.parent),
-                prefix=f".{cache_path.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as tmp_fh:
-                tmp_path = Path(tmp_fh.name)
-                json.dump(payload, tmp_fh, indent=2, sort_keys=True)
-            os.replace(tmp_path, cache_path)
-        except Exception:
-            if tmp_path is not None and tmp_path.exists():
+        lock_path = cache_path.with_name(f"{cache_path.name}.lock")
+        with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+            if fcntl is not None:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                existing_scales_by_sr: Dict[str, Dict[str, object]] = {}
+                if cache_path.exists():
+                    try:
+                        existing = json.loads(cache_path.read_text(encoding="utf-8"))
+                        existing_ver = existing.get("version") if isinstance(existing, dict) else None
+                        if (
+                            isinstance(existing, dict)
+                            and not isinstance(existing_ver, bool)
+                            and existing_ver == RMS_CACHE_SCHEMA_VERSION
+                            and isinstance(existing.get("scales_by_sr"), dict)
+                        ):
+                            for k, v in existing["scales_by_sr"].items():
+                                if isinstance(v, dict):
+                                    existing_scales_by_sr[str(k)] = dict(v)
+                    except (OSError, json.JSONDecodeError, ValueError):
+                        pass
+
+                sr_key = str(int(self.sample_rate))
+                sr_scales = existing_scales_by_sr.setdefault(sr_key, {})
+                sr_scales.update(new_records)
+
+                payload = {
+                    "version": RMS_CACHE_SCHEMA_VERSION,
+                    "scales_by_sr": existing_scales_by_sr,
+                }
+                tmp_path: Optional[Path] = None
                 try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
-            raise
+                    with tempfile.NamedTemporaryFile(
+                        mode="w",
+                        encoding="utf-8",
+                        dir=str(cache_path.parent),
+                        prefix=f".{cache_path.name}.",
+                        suffix=".tmp",
+                        delete=False,
+                    ) as tmp_fh:
+                        tmp_path = Path(tmp_fh.name)
+                        json.dump(payload, tmp_fh, indent=2, sort_keys=True)
+                    os.replace(tmp_path, cache_path)
+                except Exception:
+                    if tmp_path is not None and tmp_path.exists():
+                        try:
+                            tmp_path.unlink()
+                        except OSError:
+                            pass
+                    raise
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
     def precompute_rms_scales(
         self,
@@ -1393,9 +1469,11 @@ class MaestroSource(grain.RandomAccessDataSource):
         Preserved across ``pickle``/``cloudpickle`` so Grain worker processes inherit the
         precomputed cache without rescanning every piece on startup.
         """
-        target_path = Path(cache_path) if cache_path is not None else self.rms_cache_path
+        default_cache_path = getattr(self, "rms_cache_path", None)
+        target_path = Path(cache_path) if cache_path is not None else default_cache_path
+        matched_on_disk: Set[int] = set()
         if target_path is not None:
-            self._load_rms_cache_file(target_path)
+            matched_on_disk = self._load_rms_cache_file(target_path)
 
         # Collect one representative window spec per unique piece referenced by self.windows
         representative_specs: Dict[int, MaestroWindowSpec] = {}
@@ -1428,11 +1506,15 @@ class MaestroSource(grain.RandomAccessDataSource):
                     for fut in futures:
                         fut.result()
 
-        if target_path is not None and (missing or not target_path.exists()):
-            self._save_rms_cache_file(target_path)
-
         with self._rms_cache_lock:
-            return dict(self._rms_scale_cache)
+            cache_snapshot = dict(self._rms_scale_cache)
+
+        if target_path is not None:
+            has_unsaved_entries = any(idx not in matched_on_disk for idx in cache_snapshot)
+            if missing or has_unsaved_entries or not target_path.exists():
+                self._save_rms_cache_file(target_path)
+
+        return cache_snapshot
 
     def _get_parsed_midi(self, entry_idx: int) -> ParsedMidi:
         with self._midi_cache_lock:

@@ -852,9 +852,10 @@ def setup_optimizers(
     )
 
     base_cnn_rate = base_learning_rate
+    decay_steps = max(1, num_steps - warmup_steps)
     conv_lr_by_depth = {
         f"conv_layer|{depth}": optax.adamw(
-            create_learning_rate_schedule(base_cnn_rate * (layer_lr_decay ** (max_conv_depth - depth)), warmup_steps, num_steps),
+            create_learning_rate_schedule(base_cnn_rate * (layer_lr_decay ** (max_conv_depth - depth)), warmup_steps, decay_steps),
             weight_decay=weight_decay, eps=eps, b1=b1, b2=b2,
         )
         for depth in range(max_conv_depth + 1)
@@ -863,14 +864,14 @@ def setup_optimizers(
         optax.set_to_zero()
         if effective_dft_lr_scale <= 0.0
         else optax.adamw(
-            create_learning_rate_schedule(base_learning_rate * effective_dft_lr_scale, warmup_steps, num_steps),
+            create_learning_rate_schedule(base_learning_rate * effective_dft_lr_scale, warmup_steps, decay_steps),
             weight_decay=weight_decay, eps=eps, b1=b1, b2=b2,
         )
     )
     dft_lr = {"dft_stem|0": dft_stem_tx}
     default_lr = {
         "default|0": optax.adamw(
-            create_learning_rate_schedule(base_learning_rate, warmup_steps, num_steps),
+            create_learning_rate_schedule(base_learning_rate, warmup_steps, decay_steps),
             weight_decay=weight_decay, eps=eps, b1=b1, b2=b2,
         )
     }
@@ -883,7 +884,7 @@ def setup_optimizers(
     # (tiny, lr-scaled) updates, which never reach norm 1.0, so it was a no-op.
     tx = optax.chain(optax.clip_by_global_norm(1.0), tx)
 
-    base_lr_schedule = create_learning_rate_schedule(base_learning_rate, warmup_steps, num_steps)
+    base_lr_schedule = create_learning_rate_schedule(base_learning_rate, warmup_steps, decay_steps)
     return tx, base_lr_schedule
 
 
@@ -954,6 +955,27 @@ def configure_jax_compilation_cache(cache_dir: Optional[Path | str]) -> Optional
         "xla_gpu_per_fusion_autotune_cache_dir",
     )
     return resolved
+
+
+class _TrackExplicitInt(argparse.Action):
+    """Store an integer option and record that it was explicitly supplied on the CLI."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        explicit = getattr(namespace, "_explicit_args", None)
+        if explicit is None:
+            explicit = set()
+            setattr(namespace, "_explicit_args", explicit)
+        explicit.add(self.dest)
+
+
+def configure_worker_rayon_threads(num_workers: int) -> Optional[int]:
+    """Budget ``RAYON_NUM_THREADS`` per Grain worker unless already set in the environment."""
+    if num_workers <= 0 or "RAYON_NUM_THREADS" in os.environ:
+        return None
+    budget = max(1, (os.cpu_count() or 1) // max(1, int(num_workers)))
+    os.environ["RAYON_NUM_THREADS"] = str(budget)
+    return budget
 
 
 def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.ArgumentParser:
@@ -1030,7 +1052,8 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         "--warmup-steps",
         type=int,
         default=1000,
-        help="Number of linear learning-rate warmup steps (default: 1000).",
+        action=_TrackExplicitInt,
+        help="Number of linear learning-rate warmup steps (default: 1000; auto-clamped below --num-steps if not explicitly set).",
     )
     parser.add_argument(
         "--checkpoint-every",
@@ -1041,20 +1064,20 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
     parser.add_argument(
         "--print-every",
         type=int,
-        default=1000,
-        help="Log training loss and diagnostics every N steps (default: 1000).",
+        default=10,
+        help="Log training loss and diagnostics every N steps (default: 10).",
     )
     parser.add_argument(
         "--testset-loss-every",
         type=int,
-        default=1000,
-        help="Evaluate validation datasets every N steps (default: 1000).",
+        default=20,
+        help="Evaluate validation datasets every N steps (default: 20).",
     )
     parser.add_argument(
         "--num-workers",
         type=int,
         default=3,
-        help="Number of Grain data-loader worker processes (default: 3).",
+        help="Number of Grain data-loader worker processes (default: 3). When > 0 and RAYON_NUM_THREADS is unset, RAYON_NUM_THREADS is budgeted to max(1, cpu_count // num_workers).",
     )
     default_jax_cache_env = os.environ.get("JAX_COMPILATION_CACHE_DIR")
     default_jax_cache = (
@@ -1085,10 +1108,42 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
     return parser
 
 
+def parse_args(
+    argv: Optional[list[str]] = None,
+    current_directory: Optional[Path] = None,
+) -> argparse.Namespace:
+    parser = build_arg_parser(current_directory)
+    args = parser.parse_args(argv)
+
+    if args.num_steps < 1:
+        parser.error("--num-steps must be >= 1")
+    if args.warmup_steps < 0:
+        parser.error("--warmup-steps must be >= 0")
+    if args.checkpoint_every < 1:
+        parser.error("--checkpoint-every must be >= 1")
+    if args.print_every < 1:
+        parser.error("--print-every must be >= 1")
+    if args.testset_loss_every < 1:
+        parser.error("--testset-loss-every must be >= 1")
+    if args.num_workers < 0:
+        parser.error("--num-workers must be >= 0")
+    if not (0.0 <= args.maestro_ratio <= 1.0):
+        parser.error("--maestro-ratio must be in [0.0, 1.0]")
+
+    explicit_args = getattr(args, "_explicit_args", set())
+    if "warmup_steps" in explicit_args:
+        if args.warmup_steps > args.num_steps:
+            parser.error("--warmup-steps must be <= --num-steps")
+    elif args.warmup_steps > args.num_steps:
+        args.warmup_steps = min(args.warmup_steps, max(0, args.num_steps - 1))
+
+    return args
+
+
 def main():
     current_directory = Path(__file__).resolve().parent
-    parser = build_arg_parser(current_directory)
-    args = parser.parse_args()
+    args = parse_args(current_directory=current_directory)
+    configure_worker_rayon_threads(args.num_workers)
 
     cache_dir = configure_jax_compilation_cache(args.jax_cache_dir)
     if cache_dir is not None:

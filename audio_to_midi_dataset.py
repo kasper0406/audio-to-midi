@@ -362,11 +362,18 @@ class AudioToMidiDatasetLoader:
                 str(Path(path).relative_to(dataset_root).with_suffix(""))
                 for path in glob.glob(f"{dataset_root}/**/*{extension}", recursive=True)
             ))
-        label_names = set(
-            str(Path(path).relative_to(dataset_root).with_suffix(""))
-            for path in glob.glob(f"{dataset_root}/**/*.csv", recursive=True)
-            if not path.endswith(".pedal.csv")
-        )
+        label_names = set()
+        for path in glob.glob(f"{dataset_root}/**/*.csv", recursive=True):
+            rel_stem = str(Path(path).relative_to(dataset_root).with_suffix(""))
+            if rel_stem.endswith(".pedal"):
+                base_stem = rel_stem[: -len(".pedal")]
+                if rel_stem in audio_names and base_stem in audio_names:
+                    raise ValueError(
+                        f"Ambiguous pedal sidecar '{rel_stem}.csv': both '{base_stem}' and '{rel_stem}' audio samples exist"
+                    )
+                if rel_stem not in audio_names:
+                    continue
+            label_names.add(rel_stem)
 
         if audio_names != label_names:
             audio_no_csv = audio_names - label_names
