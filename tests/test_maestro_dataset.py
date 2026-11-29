@@ -1,6 +1,9 @@
 import csv
 import json
+import pickle
 import sys
+import threading
+import time
 import types
 from pathlib import Path
 
@@ -36,8 +39,10 @@ from labels import (
     VELOCITY_SLICE,
 )
 from maestro_dataset import (
+    DEFAULT_RMS_CHUNK_SAMPLES,
     MaestroSource,
     apply_maestro_augmentations,
+    compute_maestro_piece_rms_scale,
     create_maestro_dataset_loader,
     create_mixed_dataset_loader,
     is_maestro_dir,
@@ -1084,3 +1089,592 @@ def test_maestro_seeded_augmentation_differs_across_batches():
     # Same batch + same seed stays reproducible
     _ev, again = apply_maestro_augmentations(events, batches[0], settings, is_mono=[False] * 4)
     np.testing.assert_allclose(again[:, 0, 0] / batches[0][:, 0, 0], gains[0])
+
+
+def test_maestro_per_piece_rms_dynamic_range_parity(tmp_path):
+    """Per-piece RMS normalization preserves intra-piece dynamic range and matches eval/full-piece loaders."""
+    root = tmp_path / "maestro-dynamic-range"
+    root.mkdir(parents=True, exist_ok=True)
+    sample_rate = 16000
+    duration = 2.0
+    output_divisions = 100
+    samples_per_window = int(round(sample_rate * duration))
+
+    # 3 windows of 2.0s each: loud (0.8), quiet-above-threshold (0.08), very-quiet-below-threshold (0.025)
+    t_win = np.arange(samples_per_window, dtype=np.float64) / float(sample_rate)
+    amplitudes = (0.8, 0.08, 0.025)
+    left_chunks = []
+    right_chunks = []
+    for i, amp in enumerate(amplitudes):
+        freq = 220.0 * (i + 1)
+        left_chunks.append((amp * np.sin(2.0 * np.pi * freq * t_win)).astype(np.float32))
+        right_chunks.append((amp * 0.85 * np.cos(2.0 * np.pi * (freq * 1.1) * t_win)).astype(np.float32))
+    stereo_raw = np.stack([np.concatenate(left_chunks), np.concatenate(right_chunks)], axis=1)
+
+    audio_path = root / "2018/dynamic_piece.wav"
+    midi_path = root / "2018/dynamic_piece.midi"
+    audio_path.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(audio_path), stereo_raw, sample_rate)
+    _write_single_pitch_midi(midi_path, pitch=60, duration_sec=6.0)
+
+    rows = [
+        {
+            "canonical_composer": "Dynamic Composer",
+            "canonical_title": "Loud Quiet VeryQuiet",
+            "split": "train",
+            "year": "2018",
+            "midi_filename": "2018/dynamic_piece.midi",
+            "audio_filename": "2018/dynamic_piece.wav",
+            "duration": "6.0",
+        }
+    ]
+    with open(root / "maestro-v3.0.0.csv", "w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+
+    source = MaestroSource(
+        maestro_dir=root,
+        output_divisions=output_divisions,
+        sample_rate=sample_rate,
+        audio_duration=duration,
+        split="train",
+    )
+    assert len(source) == 3
+    entry = source.entries[0]
+
+    raw_full = load_maestro_audio(entry.audio_path, sample_rate, normalize=False)
+    norm_full = load_maestro_audio(entry.audio_path, sample_rate, normalize=True)
+    eval_py_norm = evaluate_module._normalize_stereo_rms(raw_full)
+    eval_full = evaluate_module._load_full_audio_fallback(entry.audio_path, sample_rate)
+    _entry_ev, entry_au = load_maestro_entry_windows(
+        entry,
+        output_divisions=output_divisions,
+        sample_rate=sample_rate,
+        audio_duration=duration,
+    )
+    piece_scale = compute_maestro_piece_rms_scale(entry.audio_path, sample_rate)
+    assert piece_scale > 1.0
+
+    # Always exercise evaluate.py's Python normalizer directly regardless of whether modelutil is installed
+    np.testing.assert_allclose(eval_py_norm, norm_full, rtol=1e-6, atol=1e-6)
+
+    # Whole normalized piece has unit RMS
+    assert float(np.sqrt(np.mean(norm_full.astype(np.float64) ** 2))) == pytest.approx(1.0, rel=1e-4)
+
+    win_rms = []
+    for idx in range(3):
+        spec = source.window_spec(idx)
+        s0, s1 = spec.start_sample, spec.start_sample + spec.samples_to_copy
+        ref_slice = norm_full[:, s0:s1]
+        eval_slice = eval_full[:, s0:s1]
+
+        win_audio_auto = load_maestro_audio_window(
+            entry.audio_path, sample_rate, s0, spec.samples_to_copy, normalize=True
+        )
+        win_audio_scaled = load_maestro_audio_window(
+            entry.audio_path,
+            sample_rate,
+            s0,
+            spec.samples_to_copy,
+            normalize=True,
+            rms_scale=piece_scale,
+        )
+        _ev_win, au_win = load_maestro_window(
+            entry,
+            split_idx=spec.split_idx,
+            output_divisions=output_divisions,
+            sample_rate=sample_rate,
+            audio_duration=duration,
+            window_spec=spec,
+        )
+        _ev_src, au_src = source[idx]
+
+        np.testing.assert_allclose(entry_au[idx], ref_slice, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(win_audio_auto, ref_slice, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(win_audio_scaled, ref_slice, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(au_win, ref_slice, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(au_src, ref_slice.astype(np.float16), rtol=1e-3, atol=1e-3)
+        # evaluate._load_full_audio_fallback may go through modelutil (f16) or soundfile (f32)
+        np.testing.assert_allclose(eval_slice, ref_slice, rtol=1e-2, atol=1e-2)
+
+        win_rms.append(float(np.sqrt(np.mean(au_win.astype(np.float64) ** 2))))
+
+    # Quiet 0.08 window stays quiet (RMS well below 1.0, preserving 10x dynamic range vs loud window)
+    assert win_rms[0] > 1.0
+    assert win_rms[1] < 0.3
+    assert win_rms[0] / win_rms[1] == pytest.approx(0.8 / 0.08, rel=1e-3)
+
+    # Very quiet 0.025 window (below 0.05 per-window threshold) IS scaled by the whole-piece factor
+    raw_w2_rms = float(
+        np.sqrt(np.mean(raw_full[:, 2 * samples_per_window : 3 * samples_per_window].astype(np.float64) ** 2))
+    )
+    assert win_rms[2] == pytest.approx(raw_w2_rms * piece_scale, rel=1e-4)
+    assert win_rms[2] > raw_w2_rms * 2.0
+    assert win_rms[0] / win_rms[2] == pytest.approx(0.8 / 0.025, rel=1e-3)
+
+
+def test_maestro_silent_near_silent_nan_and_early_eof_rms_scale(tmp_path, monkeypatch):
+    """Near-silent, silent, non-finite (NaN), and early-EOF pieces return safe RMS scale factors."""
+    sample_rate = 16000
+    n = sample_rate * 4  # 4.0s
+    t = np.arange(n, dtype=np.float64) / float(sample_rate)
+
+    # 1) Near-silent piece (max_abs = 0.02 <= 0.05) -> scale == 1.0, audio untouched
+    quiet_path = tmp_path / "near_silent.wav"
+    quiet_wave = (0.02 * np.sin(2.0 * np.pi * 261.63 * t)).astype(np.float32)
+    sf.write(str(quiet_path), np.stack([quiet_wave, quiet_wave * 0.9], axis=1), sample_rate)
+
+    assert compute_maestro_piece_rms_scale(quiet_path, sample_rate) == 1.0
+    raw_q = load_maestro_audio(quiet_path, sample_rate, normalize=False)
+    norm_q = load_maestro_audio(quiet_path, sample_rate, normalize=True)
+    win_q = load_maestro_audio_window(quiet_path, sample_rate, 0, sample_rate * 2, normalize=True)
+    np.testing.assert_array_equal(norm_q, raw_q)
+    np.testing.assert_array_equal(win_q, raw_q[:, : sample_rate * 2])
+
+    # 2) All-zero silent piece -> scale == 1.0
+    zero_path = tmp_path / "silent.wav"
+    sf.write(str(zero_path), np.zeros((n, 2), dtype=np.float32), sample_rate)
+    assert compute_maestro_piece_rms_scale(zero_path, sample_rate) == 1.0
+
+    # 3) Float32 WAV with a NaN sample in a later chunk -> must return 1.0 (not swallowed by max)
+    nan_path = tmp_path / "with_nan.wav"
+    nan_data = np.stack(
+        [
+            (0.5 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32),
+            (0.5 * np.cos(2.0 * np.pi * 440.0 * t)).astype(np.float32),
+        ],
+        axis=1,
+    )
+    nan_data[n // 2 + 17, 0] = np.nan
+    sf.write(str(nan_path), nan_data, sample_rate, subtype="FLOAT")
+    assert compute_maestro_piece_rms_scale(nan_path, sample_rate, chunk_samples=4096) == 1.0
+    assert compute_maestro_piece_rms_scale(nan_path, 8000, chunk_samples=2048) == 1.0
+
+    # 4) Early EOF (header/file_frames larger than actual frames) terminates gracefully
+    short_path = tmp_path / "short_44k.wav"
+    _write_modulated_audio(short_path, duration_sec=2.0, sample_rate=44100, channels=2)
+    actual_frames = sf.info(str(short_path)).frames
+    exact_scale_native = compute_maestro_piece_rms_scale(short_path, 44100)
+    early_eof_native = compute_maestro_piece_rms_scale(
+        short_path, 44100, file_frames=actual_frames + 50_000, chunk_samples=8192
+    )
+    assert early_eof_native == pytest.approx(exact_scale_native, rel=1e-6)
+
+    exact_scale_resamp = compute_maestro_piece_rms_scale(short_path, 16000)
+    early_eof_resamp = compute_maestro_piece_rms_scale(
+        short_path, 16000, file_frames=actual_frames + 50_000, chunk_samples=4096
+    )
+    assert early_eof_resamp == pytest.approx(exact_scale_resamp, rel=1e-5)
+
+    # 5) Real truncated FLAC file -> both full-piece decode and streaming RMS / window load reject it
+    trunc_flac = tmp_path / "truncated.flac"
+    _write_modulated_audio(trunc_flac, duration_sec=4.0, sample_rate=48000, channels=2, base_freq=220.0)
+    flac_bytes = trunc_flac.read_bytes()
+    trunc_flac.write_bytes(flac_bytes[:-64])
+    trunc_midi = tmp_path / "truncated.midi"
+    _write_single_pitch_midi(trunc_midi, pitch=60, duration_sec=4.0)
+    trunc_entry = load_maestro_metadata_entry_for_test(trunc_flac, trunc_midi)
+    with pytest.raises(sf.LibsndfileError):
+        load_maestro_audio(trunc_flac, 16000, normalize=True)
+    with pytest.raises(sf.LibsndfileError):
+        compute_maestro_piece_rms_scale(trunc_flac, 16000)
+    with pytest.raises(sf.LibsndfileError):
+        load_maestro_window(
+            trunc_entry,
+            split_idx=0,
+            output_divisions=100,
+            sample_rate=16000,
+            audio_duration=2.0,
+        )
+
+    # 6) Simulated clean early EOF where fh.read stops before fh.frames:
+    #    - streaming RMS scale matches the exact RMS scale of the decoded prefix
+    #    - load_maestro_window restricts pedal_mask / backing_frames to actual_copy
+    cutoff_frames = actual_frames // 2
+    prefix_raw_native = load_maestro_audio(short_path, 44100, normalize=False)[:, :cutoff_frames]
+    expected_prefix_native_scale = float(1.0 / np.sqrt(np.mean(prefix_raw_native.astype(np.float64) ** 2)))
+
+    prefix_path = tmp_path / "short_44k_prefix.wav"
+    sf.write(str(prefix_path), prefix_raw_native.T, 44100, subtype="FLOAT")
+    prefix_raw_resamp = load_maestro_audio(prefix_path, 16000, normalize=False)
+    expected_prefix_resamp_scale = float(1.0 / np.sqrt(np.mean(prefix_raw_resamp.astype(np.float64) ** 2)))
+
+    short_midi = tmp_path / "short_44k.midi"
+    _write_single_pitch_midi(short_midi, pitch=60, duration_sec=2.0)
+    short_entry = load_maestro_metadata_entry_for_test(short_path, short_midi)
+
+    orig_read = sf.SoundFile.read
+
+    def truncated_read(self, frames=-1, *args, **kwargs):
+        pos = self.tell()
+        if pos >= cutoff_frames:
+            return np.zeros((0, self.channels), dtype=np.float32)
+        allow = cutoff_frames - pos
+        req = allow if frames < 0 else min(frames, allow)
+        return orig_read(self, req, *args, **kwargs)
+
+    monkeypatch.setattr(sf.SoundFile, "read", truncated_read)
+    trunc_native = compute_maestro_piece_rms_scale(short_path, 44100, chunk_samples=8192)
+    trunc_resamp = compute_maestro_piece_rms_scale(short_path, 16000, chunk_samples=4096)
+    assert trunc_native == pytest.approx(expected_prefix_native_scale, rel=1e-6)
+    assert trunc_resamp == pytest.approx(expected_prefix_resamp_scale, rel=1e-4)
+
+    # Recoverable short read on a 2.0s window where only ~1.0s (half) is readable ->
+    # pedal_mask and active labels must stop at frame 50 (actual_copy), not frame 100 (samples_to_copy)
+    short_ev, short_au = load_maestro_window(
+        short_entry,
+        split_idx=0,
+        output_divisions=100,
+        sample_rate=44100,
+        audio_duration=2.0,
+    )
+    expected_backing = int(np.ceil((cutoff_frames / float(44100 * 2)) * 100))
+    assert expected_backing == 50
+    assert np.all(short_ev[:expected_backing, PEDAL_MASK_INDEX] == 1.0)
+    assert np.all(short_ev[expected_backing:, PEDAL_MASK_INDEX] == 0.0)
+    assert np.all(short_au[:, cutoff_frames:] == 0.0)
+
+
+def test_maestro_multirate_and_above_nyquist_rms_parity(tmp_path):
+    """Streaming RMS scale + window loading match full-piece decode across rates and above-Nyquist energy."""
+    target_sr = 16000
+    duration = 2.0
+    output_divisions = 100
+
+    # 1) 44.1 kHz stereo WAV with strong above-Nyquist (12 kHz) tone + 440 Hz tone
+    p_nyq = tmp_path / "nyquist_44k.wav"
+    dur_nyq = 5.2
+    sr_nyq = 44100
+    n_nyq = int(round(dur_nyq * sr_nyq))
+    t_nyq = np.arange(n_nyq, dtype=np.float64) / float(sr_nyq)
+    # Strong 12 kHz tone (> 8 kHz Nyquist at 16 kHz) that resample_poly removes, plus modulated 440 Hz
+    env = np.where(t_nyq < 2.0, 0.25, 0.06)
+    l_nyq = (env * np.sin(2.0 * np.pi * 440.0 * t_nyq) + 0.65 * np.sin(2.0 * np.pi * 12000.0 * t_nyq)).astype(
+        np.float32
+    )
+    r_nyq = (env * 0.8 * np.cos(2.0 * np.pi * 550.0 * t_nyq) + 0.65 * np.cos(2.0 * np.pi * 12500.0 * t_nyq)).astype(
+        np.float32
+    )
+    sf.write(str(p_nyq), np.stack([l_nyq, r_nyq], axis=1), sr_nyq)
+
+    # Confirm the 12 kHz tone genuinely made pre-resample RMS much larger than post-resample RMS
+    pre_rms = float(np.sqrt(np.mean(np.stack([l_nyq, r_nyq], axis=0).astype(np.float64) ** 2)))
+    post_raw = load_maestro_audio(p_nyq, target_sr, normalize=False)
+    post_rms = float(np.sqrt(np.mean(post_raw.astype(np.float64) ** 2)))
+    assert pre_rms > post_rms * 3.0
+
+    # 2) 48 kHz mono FLAC
+    p_48k = tmp_path / "mono_48k.flac"
+    _write_modulated_audio(p_48k, duration_sec=4.6, sample_rate=48000, channels=1, base_freq=330.0)
+
+    # 3) 22.05 kHz stereo WAV
+    p_22k = tmp_path / "stereo_22k.wav"
+    _write_modulated_audio(p_22k, duration_sec=4.4, sample_rate=22050, channels=2, base_freq=260.0)
+
+    # 4) 16 kHz stereo WAV
+    p_16k = tmp_path / "stereo_16k.wav"
+    _write_modulated_audio(p_16k, duration_sec=4.4, sample_rate=16000, channels=2, base_freq=300.0)
+
+    midi_path = tmp_path / "dummy.midi"
+    _write_single_pitch_midi(midi_path, pitch=64, duration_sec=6.0)
+
+    for audio_path in (p_nyq, p_48k, p_22k, p_16k):
+        ref_full = load_maestro_audio(audio_path, target_sr, normalize=True)
+        raw_full = load_maestro_audio(audio_path, target_sr, normalize=False)
+        expected_scale = float(1.0 / np.sqrt(np.mean(raw_full.astype(np.float64) ** 2)))
+
+        scale_default = compute_maestro_piece_rms_scale(audio_path, target_sr)
+        scale_small_chunk = compute_maestro_piece_rms_scale(audio_path, target_sr, chunk_samples=4096)
+        assert scale_default == pytest.approx(expected_scale, rel=1e-5, abs=1e-5)
+        assert scale_small_chunk == pytest.approx(expected_scale, rel=1e-5, abs=1e-5)
+
+        entry = load_maestro_metadata_entry_for_test(audio_path, midi_path)
+        _full_ev, full_au = load_maestro_entry_windows(
+            entry,
+            output_divisions=output_divisions,
+            sample_rate=target_sr,
+            audio_duration=duration,
+        )
+        samples_per_window = int(round(target_sr * duration))
+        for split_idx in range(full_au.shape[0]):
+            s0 = split_idx * samples_per_window
+            s1 = min(ref_full.shape[1], s0 + samples_per_window)
+            expected_win = np.zeros((2, samples_per_window), dtype=np.float32)
+            expected_win[:, : s1 - s0] = ref_full[:, s0:s1]
+
+            _ev_auto, au_auto = load_maestro_window(
+                entry,
+                split_idx=split_idx,
+                output_divisions=output_divisions,
+                sample_rate=target_sr,
+                audio_duration=duration,
+            )
+            _ev_cached, au_cached = load_maestro_window(
+                entry,
+                split_idx=split_idx,
+                output_divisions=output_divisions,
+                sample_rate=target_sr,
+                audio_duration=duration,
+                rms_scale=scale_default,
+            )
+            np.testing.assert_allclose(full_au[split_idx], expected_win, rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(au_auto, expected_win, rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(au_cached, expected_win, rtol=1e-5, atol=1e-5)
+
+
+def load_maestro_metadata_entry_for_test(audio_path: Path, midi_path: Path):
+    from maestro_dataset import MaestroEntry
+
+    info = sf.info(str(audio_path))
+    return MaestroEntry(
+        canonical_composer="Test",
+        canonical_title=audio_path.stem,
+        split="train",
+        year=2018,
+        midi_path=midi_path,
+        audio_path=audio_path,
+        duration=float(info.frames) / float(info.samplerate),
+        entry_id=audio_path.stem,
+    )
+
+
+def test_maestro_source_caches_piece_rms_scale_and_pickles(tmp_path, monkeypatch):
+    """MaestroSource computes each piece's RMS scale at most once and survives pickling."""
+    import maestro_dataset as md
+
+    root = tmp_path / "maestro-cache-pickle"
+    root.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for i, sr in enumerate((44100, 48000, 16000)):
+        ext = ".flac" if sr == 48000 else ".wav"
+        rows.append(
+            {
+                "canonical_composer": f"Composer {i}",
+                "canonical_title": f"Piece {i}",
+                "split": "train",
+                "year": "2018",
+                "midi_filename": f"2018/p_{i}.midi",
+                "audio_filename": f"2018/p_{i}{ext}",
+                "duration": "6.0",  # 3 windows of 2.0s each
+            }
+        )
+        _write_modulated_audio(
+            root / f"2018/p_{i}{ext}",
+            duration_sec=6.0,
+            sample_rate=sr,
+            channels=1 if sr == 48000 else 2,
+            base_freq=220.0 + 40.0 * i,
+        )
+        _write_single_pitch_midi(root / f"2018/p_{i}.midi", pitch=60 + i * 2, duration_sec=6.0)
+
+    with open(root / "maestro-v3.0.0.csv", "w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+
+    source = MaestroSource(
+        maestro_dir=root,
+        output_divisions=100,
+        sample_rate=16000,
+        audio_duration=2.0,
+        split="train",
+    )
+    assert len(source) == 9  # 3 pieces * 3 windows
+
+    calls = []
+    orig_compute = md.compute_maestro_piece_rms_scale
+
+    def spy_compute(audio_path, sample_rate, *args, **kwargs):
+        calls.append(Path(audio_path).name)
+        return orig_compute(audio_path, sample_rate, *args, **kwargs)
+
+    monkeypatch.setattr(md, "compute_maestro_piece_rms_scale", spy_compute)
+
+    # Access every window twice -> each of the 3 pieces must compute its RMS scale exactly once
+    first_pass = [source[idx] for idx in range(len(source))]
+    second_pass = [source[idx] for idx in range(len(source))]
+    assert len(calls) == 3
+    assert len(set(calls)) == 3
+    for (ev1, au1), (ev2, au2) in zip(first_pass, second_pass):
+        np.testing.assert_array_equal(ev1, ev2)
+        np.testing.assert_array_equal(au1, au2)
+
+    # Pickle and cloudpickle roundtrips (as used by Grain multiprocessing workers)
+    import cloudpickle
+
+    for ser_name, dumps_fn, loads_fn in (
+        ("pickle", pickle.dumps, pickle.loads),
+        ("cloudpickle", cloudpickle.dumps, cloudpickle.loads),
+    ):
+        restored = loads_fn(dumps_fn(source))
+        assert restored._rms_scale_cache == {}, ser_name
+        calls.clear()
+        restored_pass = [restored[idx] for idx in range(len(restored))]
+        restored_repeat = [restored[idx] for idx in range(len(restored))]
+        assert len(calls) == 3, ser_name
+        assert len(set(calls)) == 3, ser_name
+        for (ev1, au1), (ev2, au2), (ev3, au3) in zip(first_pass, restored_pass, restored_repeat):
+            np.testing.assert_array_equal(ev1, ev2)
+            np.testing.assert_array_equal(au1, au2)
+            np.testing.assert_array_equal(ev2, ev3)
+            np.testing.assert_array_equal(au2, au3)
+
+    # Concurrent cold cache miss on the same piece: two threads hitting windows 0 & 1 simultaneously
+    # must serialize per piece and invoke compute_maestro_piece_rms_scale exactly once.
+    cold_source = MaestroSource(
+        maestro_dir=root,
+        output_divisions=100,
+        sample_rate=16000,
+        audio_duration=2.0,
+        split="train",
+    )
+    assert cold_source.window_spec(0).entry_idx == cold_source.window_spec(1).entry_idx == 0
+
+    concurrent_calls = []
+    calls_lock = threading.Lock()
+    entered_compute = threading.Event()
+    release_compute = threading.Event()
+
+    def gated_compute(audio_path, sample_rate, *args, **kwargs):
+        with calls_lock:
+            concurrent_calls.append(Path(audio_path).name)
+        entered_compute.set()
+        release_compute.wait(timeout=5.0)
+        return orig_compute(audio_path, sample_rate, *args, **kwargs)
+
+    monkeypatch.setattr(md, "compute_maestro_piece_rms_scale", gated_compute)
+
+    results = {}
+    errors = []
+
+    def worker(idx: int) -> None:
+        try:
+            results[idx] = cold_source[idx]
+        except Exception as exc:  # pragma: no cover
+            errors.append(exc)
+
+    t0 = threading.Thread(target=worker, args=(0,))
+    t1 = threading.Thread(target=worker, args=(1,))
+    t0.start()
+    assert entered_compute.wait(timeout=5.0)
+    t1.start()
+    time.sleep(0.05)
+    release_compute.set()
+    t0.join(timeout=5.0)
+    t1.join(timeout=5.0)
+    assert not t0.is_alive() and not t1.is_alive()
+    assert not errors
+    assert len(concurrent_calls) == 1
+    np.testing.assert_array_equal(results[0][1], first_pass[0][1])
+    np.testing.assert_array_equal(results[1][1], first_pass[1][1])
+
+
+def test_maestro_loud_dropped_tail_contributes_to_piece_rms_scale(tmp_path):
+    """A loud trailing tail dropped from window indexing still contributes to the piece RMS scale."""
+    root = tmp_path / "maestro-loud-tail"
+    root.mkdir(parents=True, exist_ok=True)
+    sample_rate = 16000
+    duration = 2.0
+    output_divisions = 100
+    n_quiet = int(round(4.0 * sample_rate))
+    n_tail = int(round(0.6 * sample_rate))  # 0.6s <= 1.0s half-window -> dropped from window index
+
+    t_q = np.arange(n_quiet, dtype=np.float64) / float(sample_rate)
+    t_t = np.arange(n_tail, dtype=np.float64) / float(sample_rate)
+    l_q = (0.1 * np.sin(2.0 * np.pi * 220.0 * t_q)).astype(np.float32)
+    r_q = (0.1 * np.cos(2.0 * np.pi * 260.0 * t_q)).astype(np.float32)
+    l_t = (0.9 * np.sin(2.0 * np.pi * 440.0 * t_t)).astype(np.float32)
+    r_t = (0.9 * np.cos(2.0 * np.pi * 550.0 * t_t)).astype(np.float32)
+    stereo_raw = np.stack([np.concatenate([l_q, l_t]), np.concatenate([r_q, r_t])], axis=1)
+
+    audio_path = root / "2018/loud_tail.wav"
+    midi_path = root / "2018/loud_tail.midi"
+    audio_path.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(audio_path), stereo_raw, sample_rate)
+    _write_single_pitch_midi(midi_path, pitch=60, duration_sec=4.6)
+
+    rows = [
+        {
+            "canonical_composer": "Tail Composer",
+            "canonical_title": "Quiet Body Loud Dropped Tail",
+            "split": "train",
+            "year": "2018",
+            "midi_filename": "2018/loud_tail.midi",
+            "audio_filename": "2018/loud_tail.wav",
+            "duration": "4.6",
+        }
+    ]
+    with open(root / "maestro-v3.0.0.csv", "w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+
+    source = MaestroSource(
+        maestro_dir=root,
+        output_divisions=output_divisions,
+        sample_rate=sample_rate,
+        audio_duration=duration,
+        split="train",
+    )
+    # Only the first two 2.0s windows are indexed; the 0.6s tail is dropped
+    assert len(source) == 2
+
+    norm_full = load_maestro_audio(audio_path, sample_rate, normalize=True)
+    quiet_only_rms = float(np.sqrt(np.mean(np.stack([l_q, r_q], axis=0).astype(np.float64) ** 2)))
+    quiet_only_scale = 1.0 / quiet_only_rms
+    piece_scale = compute_maestro_piece_rms_scale(audio_path, sample_rate)
+    # Loud 0.6s tail significantly increases whole-piece RMS, lowering piece_scale well below quiet_only_scale
+    assert piece_scale < quiet_only_scale * 0.5
+
+    _entry_ev, entry_au = load_maestro_entry_windows(
+        source.entries[0],
+        output_divisions=output_divisions,
+        sample_rate=sample_rate,
+        audio_duration=duration,
+    )
+    assert entry_au.shape[0] == 2
+    for idx in range(2):
+        spec = source.window_spec(idx)
+        s0, s1 = spec.start_sample, spec.start_sample + spec.samples_to_copy
+        ref_slice = norm_full[:, s0:s1]
+        _ev_win, au_win = load_maestro_window(
+            source.entries[0],
+            split_idx=spec.split_idx,
+            output_divisions=output_divisions,
+            sample_rate=sample_rate,
+            audio_duration=duration,
+            window_spec=spec,
+        )
+        _ev_src, au_src = source[idx]
+        np.testing.assert_allclose(entry_au[idx], ref_slice, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(au_win, ref_slice, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(au_src, ref_slice.astype(np.float16), rtol=1e-3, atol=1e-3)
+        # Quiet body windows must have RMS well below 1.0 because the loud dropped tail dominated piece RMS
+        assert float(np.sqrt(np.mean(au_win.astype(np.float64) ** 2))) < 0.5
+
+
+def test_maestro_rms_stream_respects_default_chunk_read_bound(tmp_path, monkeypatch):
+    """Streaming RMS on a piece longer than DEFAULT_RMS_CHUNK_SAMPLES bounds every sf.SoundFile.read."""
+    sample_rate = 16000
+    duration_sec = 10.0  # 160,000 samples > DEFAULT_RMS_CHUNK_SAMPLES (65,536)
+    audio_path = tmp_path / "long_16k.wav"
+    _write_modulated_audio(audio_path, duration_sec=duration_sec, sample_rate=sample_rate, channels=2)
+    assert sf.info(str(audio_path)).frames == 160_000
+    assert 160_000 > DEFAULT_RMS_CHUNK_SAMPLES
+
+    ref_raw = load_maestro_audio(audio_path, sample_rate, normalize=False)
+    expected_scale = float(1.0 / np.sqrt(np.mean(ref_raw.astype(np.float64) ** 2)))
+
+    requested_frames = []
+    orig_read = sf.SoundFile.read
+
+    def spy_read(self, frames=-1, *args, **kwargs):
+        requested_frames.append(frames)
+        return orig_read(self, frames, *args, **kwargs)
+
+    monkeypatch.setattr(sf.SoundFile, "read", spy_read)
+    scale = compute_maestro_piece_rms_scale(audio_path, sample_rate)
+    assert scale == pytest.approx(expected_scale, rel=1e-6)
+    assert len(requested_frames) >= 3  # ceil(160_000 / 65_536) == 3
+    assert all(0 < req <= DEFAULT_RMS_CHUNK_SAMPLES for req in requested_frames)

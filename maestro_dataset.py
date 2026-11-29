@@ -3,8 +3,12 @@
 Supports:
 - Loading MAESTRO v3.0.0 metadata from ``maestro-v3.0.0.csv`` or ``maestro-v3.0.0.json``
   with split filtering (``train``, ``validation``, ``test``).
-- Reading WAV or FLAC audio files (resampling to the model's sample rate and applying
-  the same stereo RMS normalization used by the Rust loader).
+- Reading WAV or FLAC audio files (resampling to the model's sample rate via
+  ``scipy.signal.resample_poly`` and applying per-piece stereo RMS normalization matching
+  ``load_maestro_audio(..., normalize=True)`` and ``evaluate.py::_normalize_stereo_rms``,
+  using the shared nominal ``0.05`` quiet cutoff — compared in ``float64`` in Python vs an
+  ``f32`` literal in Rust — and ``sqrt(1 / variance)`` unit-RMS scaling formula as
+  ``rust-plugins/src/python.rs::normalize_stereo_samples``).
 - Multi-track MIDI parsing via ``labels.parse_midi_file`` with tempo-map integration,
   velocity-0 note-off handling, continuous MIDI velocities, and CC64 sustain pedal intervals.
 - Converting parsed MIDI notes and sustain pedal intervals into the repository's packed
@@ -23,6 +27,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import threading
 from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 import grain.python as grain
@@ -61,6 +66,7 @@ from labels import (
 DEFAULT_MIDI_TEMPO_US = 500_000  # 120 BPM
 SUSTAIN_PEDAL_CC = 64
 SUSTAIN_PEDAL_THRESHOLD = 64
+DEFAULT_RMS_CHUNK_SAMPLES = 65_536
 
 
 @dataclass(frozen=True)
@@ -441,7 +447,13 @@ def load_maestro_metadata(
 
 
 def _normalize_stereo_rms(stereo: np.ndarray) -> np.ndarray:
-    """Match ``rust-plugins/src/python.rs::normalize_stereo_samples``."""
+    """Apply unit-RMS stereo normalization matching ``evaluate.py::_normalize_stereo_rms``.
+
+    Uses the shared nominal ``0.05`` quiet cutoff (``max_abs <= 0.05`` in ``float64`` vs an
+    ``f32`` literal in Rust) and ``sqrt(1 / variance)`` scaling formula as
+    ``rust-plugins/src/python.rs::normalize_stereo_samples`` (in float64 accumulation and
+    float32 output, independent of the Rust/FFmpeg decode/downmix/f16-rounding pipeline).
+    """
     if stereo.size == 0:
         return stereo.astype(np.float32)
     max_abs = float(np.max(np.abs(stereo)))
@@ -451,6 +463,13 @@ def _normalize_stereo_rms(stereo: np.ndarray) -> np.ndarray:
     if variance <= 0.0 or not np.isfinite(variance):
         return stereo.astype(np.float32)
     return (stereo.astype(np.float64) * math.sqrt(1.0 / variance)).astype(np.float32)
+
+
+def _apply_rms_scale(stereo: np.ndarray, scale: float) -> np.ndarray:
+    """Apply a scalar stereo RMS factor matching ``_normalize_stereo_rms`` and ``evaluate.py::_normalize_stereo_rms``."""
+    if stereo.size == 0 or not math.isfinite(scale) or scale == 1.0:
+        return stereo.astype(np.float32)
+    return (stereo.astype(np.float64) * float(scale)).astype(np.float32)
 
 
 def _frames_to_stereo(data: np.ndarray) -> np.ndarray:
@@ -565,6 +584,191 @@ def load_maestro_audio(
     return _normalize_stereo_rms(stereo) if normalize else stereo.astype(np.float32)
 
 
+def _read_resampled_audio_slice(
+    fh: sf.SoundFile,
+    sr: int,
+    total_in_frames: int,
+    target_sample_rate: int,
+    start_sample: int,
+    num_samples: int,
+) -> np.ndarray:
+    """Seek and read ``[start_sample, start_sample + num_samples)`` at ``target_sample_rate``.
+
+    Because ``scipy.signal.resample_poly`` uses a finite-support FIR polyphase filter with
+    block period ``(down, up)``, aligning the read start to a multiple of ``down`` with a
+    margin exceeding the filter half-length guarantees that the returned segment matches the
+    corresponding slice of a full-piece decode and resample (within floating-point precision)
+    while keeping memory O(slice) instead of O(piece).
+    """
+    if num_samples <= 0 or total_in_frames <= 0:
+        return np.zeros((2, 0), dtype=np.float32)
+
+    target_sr = int(target_sample_rate)
+    if sr == target_sr:
+        read_start = min(max(0, int(start_sample)), total_in_frames)
+        frames_to_read = min(int(num_samples), total_in_frames - read_start)
+        if frames_to_read <= 0:
+            return np.zeros((2, 0), dtype=np.float32)
+        fh.seek(read_start)
+        data = fh.read(frames=frames_to_read, dtype="float32", always_2d=True)
+        return _frames_to_stereo(data)
+
+    gcd = math.gcd(sr, target_sr)
+    up = target_sr // gcd
+    down = sr // gcd
+    max_rate = max(up, down)
+    # resample_poly default Kaiser window has half_len = 10 * max(up, down) in the
+    # upsampled domain -> <= ceil(10 * max_rate / up) input samples on each side.
+    filter_half_in = math.ceil(10 * max_rate / up) + 2
+    margin_blocks = max(1, math.ceil(filter_half_in / down))
+
+    out_start = max(0, int(start_sample))
+    out_end = out_start + int(num_samples)
+    start_block = out_start // up
+    end_block = (out_end + up - 1) // up
+
+    read_start_block = max(0, start_block - margin_blocks)
+    read_start_in = read_start_block * down
+    read_end_in = min(total_in_frames, (end_block + margin_blocks) * down)
+    frames_to_read = max(0, read_end_in - read_start_in)
+    if frames_to_read <= 0:
+        return np.zeros((2, 0), dtype=np.float32)
+
+    fh.seek(read_start_in)
+    data = fh.read(frames=frames_to_read, dtype="float32", always_2d=True)
+    stereo = _frames_to_stereo(data)
+    if stereo.shape[1] == 0:
+        return np.zeros((2, 0), dtype=np.float32)
+
+    left = resample_poly(stereo[0], up, down)
+    right = resample_poly(stereo[1], up, down)
+    seg_out_offset = read_start_block * up
+    rel_start = out_start - seg_out_offset
+    rel_end = rel_start + int(num_samples)
+    return np.stack([left[rel_start:rel_end], right[rel_start:rel_end]], axis=0).astype(
+        np.float32
+    )
+
+
+def _compute_piece_rms_scale_from_fh(
+    fh: sf.SoundFile,
+    sr: int,
+    total_in_frames: int,
+    target_sample_rate: int,
+    *,
+    chunk_samples: Optional[int] = None,
+) -> float:
+    """Stream an open ``SoundFile`` in O(chunk) memory and return its stereo RMS scale factor."""
+    if total_in_frames <= 0:
+        return 1.0
+    target_sr = int(target_sample_rate)
+    total_output_samples = _resampled_length(total_in_frames, sr, target_sr)
+    if total_output_samples <= 0:
+        return 1.0
+
+    if chunk_samples is None:
+        effective_chunk = DEFAULT_RMS_CHUNK_SAMPLES
+        if total_output_samples > 1:
+            effective_chunk = min(effective_chunk, max(1, total_output_samples // 2))
+    else:
+        if int(chunk_samples) <= 0:
+            raise ValueError(f"chunk_samples must be positive, got {chunk_samples}")
+        effective_chunk = int(chunk_samples)
+
+    max_abs = 0.0
+    sum_sq = 0.0
+    total_elements = 0
+
+    if sr == target_sr:
+        fh.seek(0)
+        frames_read = 0
+        while frames_read < total_in_frames:
+            frames_to_read = min(effective_chunk, total_in_frames - frames_read)
+            data = fh.read(frames=frames_to_read, dtype="float32", always_2d=True)
+            if data.shape[0] == 0:
+                break
+            frames_read += int(data.shape[0])
+            chunk = _frames_to_stereo(data)
+            if chunk.size == 0:
+                continue
+            chunk_max = float(np.max(np.abs(chunk)))
+            if not math.isfinite(chunk_max):
+                return 1.0
+            if chunk_max > max_abs:
+                max_abs = chunk_max
+            chunk_sum_sq = float(np.sum(chunk.astype(np.float64) ** 2))
+            if not math.isfinite(chunk_sum_sq):
+                return 1.0
+            sum_sq += chunk_sum_sq
+            total_elements += int(chunk.size)
+    else:
+        for out_start in range(0, total_output_samples, effective_chunk):
+            chunk_len = min(effective_chunk, total_output_samples - out_start)
+            chunk = _read_resampled_audio_slice(
+                fh,
+                sr,
+                total_in_frames,
+                target_sr,
+                out_start,
+                chunk_len,
+            )
+            if chunk.shape[1] == 0:
+                break
+            chunk_max = float(np.max(np.abs(chunk)))
+            if not math.isfinite(chunk_max):
+                return 1.0
+            if chunk_max > max_abs:
+                max_abs = chunk_max
+            chunk_sum_sq = float(np.sum(chunk.astype(np.float64) ** 2))
+            if not math.isfinite(chunk_sum_sq):
+                return 1.0
+            sum_sq += chunk_sum_sq
+            total_elements += int(chunk.size)
+            if chunk.shape[1] < chunk_len:
+                break
+
+    if total_elements == 0 or max_abs <= 0.05 or not math.isfinite(max_abs):
+        return 1.0
+    variance = sum_sq / float(total_elements)
+    if variance <= 0.0 or not math.isfinite(variance):
+        return 1.0
+    return math.sqrt(1.0 / variance)
+
+
+def compute_maestro_piece_rms_scale(
+    audio_path: Path,
+    sample_rate: int,
+    *,
+    file_sr: Optional[int] = None,
+    file_frames: Optional[int] = None,
+    chunk_samples: Optional[int] = None,
+) -> float:
+    """Compute the whole-piece stereo RMS normalization scale factor in O(chunk) memory.
+
+    Streams the full piece in fixed-size chunks (using block-aligned ``scipy.signal.resample_poly``
+    when ``file_sr != sample_rate`` so energy above target Nyquist is filtered identically to
+    ``load_maestro_audio(..., normalize=True)``) and returns the scalar multiplier matching
+    ``load_maestro_audio(..., normalize=True)`` and ``evaluate.py::_normalize_stereo_rms``,
+    using the shared nominal ``0.05`` quiet cutoff (``float64`` comparison in Python vs ``f32``
+    literal in Rust) and ``sqrt(1 / variance)`` unit-RMS scaling formula as
+    ``rust-plugins/src/python.rs::normalize_stereo_samples``.
+
+    Because this scans the full stream, corrupt or truncated audio files that raise
+    ``sf.LibsndfileError`` are rejected consistently with ``load_maestro_audio(..., normalize=True)``.
+    """
+    with sf.SoundFile(str(audio_path)) as fh:
+        sr = int(fh.samplerate) if file_sr is None else int(file_sr)
+        fh_frames = int(fh.frames)
+        total_in_frames = fh_frames if file_frames is None else min(int(file_frames), fh_frames)
+        return _compute_piece_rms_scale_from_fh(
+            fh,
+            sr,
+            total_in_frames,
+            sample_rate,
+            chunk_samples=chunk_samples,
+        )
+
+
 def load_maestro_audio_window(
     audio_path: Path,
     sample_rate: int,
@@ -574,70 +778,48 @@ def load_maestro_audio_window(
     file_sr: Optional[int] = None,
     file_frames: Optional[int] = None,
     normalize: bool = True,
+    rms_scale: Optional[float] = None,
 ) -> np.ndarray:
     """Seek and decode ONLY the needed window segment plus a polyphase resampler margin.
 
-    Because ``scipy.signal.resample_poly`` uses a finite-support FIR polyphase filter with
-    block period ``(down, up)``, aligning the read start to a multiple of ``down`` with a
-    margin exceeding the filter half-length guarantees that the returned segment matches the
-    corresponding slice of a full-piece decode and resample (within floating-point precision)
-    while keeping per-worker memory O(window) instead of O(piece).
+    When ``normalize=True``, scales the window by the whole-piece stereo RMS factor
+    (``rms_scale`` if provided, otherwise computed by streaming the piece in O(chunk) memory),
+    matching ``load_maestro_audio(..., normalize=True)`` and ``evaluate.py::_normalize_stereo_rms``
+    (using the shared nominal ``0.05`` quiet cutoff — ``float64`` comparison in Python vs ``f32``
+    literal in Rust — and ``sqrt(1 / variance)`` unit-RMS formula as
+    ``rust-plugins/src/python.rs::normalize_stereo_samples``) while keeping memory
+    O(window + chunk). When ``rms_scale is None``, the whole-piece scan rejects corrupt or
+    truncated streams that raise ``sf.LibsndfileError`` consistently with
+    ``load_maestro_audio(..., normalize=True)``.
     """
     if num_samples <= 0:
         return np.zeros((2, 0), dtype=np.float32)
 
     with sf.SoundFile(str(audio_path)) as fh:
         sr = int(fh.samplerate) if file_sr is None else int(file_sr)
-        total_in_frames = int(fh.frames) if file_frames is None else int(file_frames)
+        fh_frames = int(fh.frames)
+        total_in_frames = fh_frames if file_frames is None else min(int(file_frames), fh_frames)
         if total_in_frames <= 0:
             return np.zeros((2, 0), dtype=np.float32)
 
-        if sr == int(sample_rate):
-            read_start = min(max(0, int(start_sample)), total_in_frames)
-            frames_to_read = min(int(num_samples), total_in_frames - read_start)
-            if frames_to_read <= 0:
-                return np.zeros((2, 0), dtype=np.float32)
-            fh.seek(read_start)
-            data = fh.read(frames=frames_to_read, dtype="float32", always_2d=True)
-            segment = _frames_to_stereo(data)
-        else:
-            gcd = math.gcd(sr, int(sample_rate))
-            up = int(sample_rate) // gcd
-            down = sr // gcd
-            max_rate = max(up, down)
-            # resample_poly default Kaiser window has half_len = 10 * max(up, down) in the
-            # upsampled domain -> <= ceil(10 * max_rate / up) input samples on each side.
-            filter_half_in = math.ceil(10 * max_rate / up) + 2
-            margin_blocks = max(1, math.ceil(filter_half_in / down))
+        segment = _read_resampled_audio_slice(
+            fh,
+            sr,
+            total_in_frames,
+            int(sample_rate),
+            start_sample,
+            num_samples,
+        )
+        if not normalize or segment.size == 0:
+            return segment.astype(np.float32)
 
-            out_start = int(start_sample)
-            out_end = out_start + int(num_samples)
-            start_block = out_start // up
-            end_block = (out_end + up - 1) // up
+        scale = (
+            _compute_piece_rms_scale_from_fh(fh, sr, total_in_frames, int(sample_rate))
+            if rms_scale is None
+            else float(rms_scale)
+        )
 
-            read_start_block = max(0, start_block - margin_blocks)
-            read_start_in = read_start_block * down
-            read_end_in = min(total_in_frames, (end_block + margin_blocks) * down)
-            frames_to_read = max(0, read_end_in - read_start_in)
-            if frames_to_read <= 0:
-                return np.zeros((2, 0), dtype=np.float32)
-
-            fh.seek(read_start_in)
-            data = fh.read(frames=frames_to_read, dtype="float32", always_2d=True)
-            stereo = _frames_to_stereo(data)
-            if stereo.shape[1] == 0:
-                return np.zeros((2, 0), dtype=np.float32)
-
-            left = resample_poly(stereo[0], up, down)
-            right = resample_poly(stereo[1], up, down)
-            seg_out_offset = read_start_block * up
-            rel_start = out_start - seg_out_offset
-            rel_end = rel_start + int(num_samples)
-            segment = np.stack([left[rel_start:rel_end], right[rel_start:rel_end]], axis=0).astype(
-                np.float32
-            )
-
-    return _normalize_stereo_rms(segment) if normalize else segment.astype(np.float32)
+    return _apply_rms_scale(segment, scale)
 
 
 def load_maestro_window(
@@ -649,10 +831,15 @@ def load_maestro_window(
     *,
     parsed_midi: Optional[ParsedMidi] = None,
     window_spec: Optional[MaestroWindowSpec] = None,
+    rms_scale: Optional[float] = None,
     apply_sustain: bool = False,
     include_pedal: bool = False,
 ) -> Tuple[np.ndarray, ...]:
     """Decode and slice a single fixed-duration training window from a MAESTRO performance.
+
+    Applies per-piece stereo RMS normalization (using ``rms_scale`` when supplied, or
+    streaming the piece once in O(chunk) memory otherwise) matching
+    ``load_maestro_audio(..., normalize=True)``.
 
     Returns ``(events, audio)`` (or ``(events, audio, pedal)`` when ``include_pedal=True``):
     - ``events``: ``(output_divisions, 356)`` float32 packed factored targets (including pedal & pedal_mask)
@@ -682,6 +869,7 @@ def load_maestro_window(
         file_sr=file_sr,
         file_frames=file_frames,
         normalize=True,
+        rms_scale=rms_scale,
     )
     actual_copy = min(samples_per_window, valid_audio.shape[1])
     window_audio = np.zeros((2, samples_per_window), dtype=np.float32)
@@ -690,7 +878,7 @@ def load_maestro_window(
 
     parsed = parsed_midi if parsed_midi is not None else parse_midi_file(entry.midi_path)
     start_frame = int(split_idx) * output_divisions
-    backing_frames = int(math.ceil((samples_to_copy / float(samples_per_window)) * output_divisions))
+    backing_frames = int(math.ceil((actual_copy / float(samples_per_window)) * output_divisions))
     window_events = parsed.to_frame_events(
         output_divisions,
         start_frame,
@@ -721,14 +909,20 @@ def load_maestro_entry_windows(
 ) -> Tuple[np.ndarray, ...]:
     """Load one MAESTRO performance in full and slice it into fixed-duration training windows.
 
-    Applies per-window stereo RMS normalization matching ``load_maestro_window``.
-    Returns ``(events, audio)`` (or ``(events, audio, pedal)`` when ``include_pedal=True``)
-    matching the exact shapes and window-splitting convention of ``load_events_and_audio_rust``:
+    Applies per-piece stereo RMS normalization matching ``load_maestro_window``,
+    ``load_maestro_audio(..., normalize=True)``, and ``evaluate.py::_normalize_stereo_rms``
+    (using the shared nominal ``0.05`` quiet cutoff — ``float64`` comparison in Python vs ``f32``
+    literal in Rust — and ``sqrt(1 / variance)`` unit-RMS formula as
+    ``rust-plugins/src/python.rs::normalize_stereo_samples``).
+    Slices into windows of ``int(round(sample_rate * audio_duration))`` samples (matching
+    ``build_maestro_window_index``), dropping a trailing partial window of at most half a
+    window when ``num_splits > 1`` while retaining a sole short window.
+    Returns ``(events, audio)`` (or ``(events, audio, pedal)`` when ``include_pedal=True``):
     - ``events``: ``(num_windows, output_divisions, 356)`` float32 packed factored targets
-    - ``audio``: ``(num_windows, 2, int(sample_rate * audio_duration))`` float32
+    - ``audio``: ``(num_windows, 2, int(round(sample_rate * audio_duration)))`` float32
     - ``pedal`` (optional): ``(num_windows, output_divisions)`` float32 in ``[0, 1]``
     """
-    stereo = load_maestro_audio(entry.audio_path, sample_rate, normalize=False)
+    stereo = load_maestro_audio(entry.audio_path, sample_rate, normalize=True)
     parsed = parse_midi_file(entry.midi_path)
 
     samples_per_window = int(round(sample_rate * audio_duration))
@@ -755,8 +949,7 @@ def load_maestro_entry_windows(
             continue
 
         window_audio = np.zeros((2, samples_per_window), dtype=np.float32)
-        raw_slice = stereo[:, start_sample : start_sample + samples_to_copy]
-        window_audio[:, :samples_to_copy] = _normalize_stereo_rms(raw_slice)
+        window_audio[:, :samples_to_copy] = stereo[:, start_sample : start_sample + samples_to_copy]
 
         start_frame = split_idx * output_divisions
         backing_frames = int(math.ceil((samples_to_copy / float(samples_per_window)) * output_divisions))
@@ -1021,8 +1214,10 @@ class MaestroSource(grain.RandomAccessDataSource):
     """Grain ``RandomAccessDataSource`` indexed by individual ``(piece, window_start)`` windows.
 
     Each item decodes and resamples only a single fixed-duration window (plus a small polyphase
-    resampler margin) so per-worker memory stays O(window) rather than O(piece) and shuffling
-    mixes windows from different pieces inside every batch.
+    resampler margin) and normalizes it with the piece's stereo RMS scale factor (computed once
+    per piece by streaming in O(chunk) memory and cached per worker), so per-worker memory stays
+    O(window + chunk) rather than O(piece) and shuffling mixes windows from different pieces
+    inside every batch.
     """
 
     _MIDI_CACHE_MAXSIZE = 16
@@ -1059,27 +1254,72 @@ class MaestroSource(grain.RandomAccessDataSource):
             audio_duration=self.audio_duration,
         )
         self._midi_cache: "OrderedDict[int, ParsedMidi]" = OrderedDict()
+        self._midi_cache_lock = threading.Lock()
+        self._rms_scale_cache: Dict[int, float] = {}
+        self._rms_cache_lock = threading.Lock()
+        self._rms_entry_locks: Dict[int, threading.Lock] = {}
 
     def __getstate__(self):
         state = self.__dict__.copy()
         state["_midi_cache"] = OrderedDict()
+        state["_rms_scale_cache"] = {}
+        state.pop("_midi_cache_lock", None)
+        state.pop("_rms_cache_lock", None)
+        state.pop("_rms_entry_locks", None)
         return state
 
     def __setstate__(self, state):
         self.__dict__.update(state)
         if "_midi_cache" not in self.__dict__:
             self._midi_cache = OrderedDict()
+        if "_rms_scale_cache" not in self.__dict__:
+            self._rms_scale_cache = {}
+        self._midi_cache_lock = threading.Lock()
+        self._rms_cache_lock = threading.Lock()
+        self._rms_entry_locks = {}
 
     def _get_parsed_midi(self, entry_idx: int) -> ParsedMidi:
-        cached = self._midi_cache.get(entry_idx)
-        if cached is not None:
-            self._midi_cache.move_to_end(entry_idx)
-            return cached
+        with self._midi_cache_lock:
+            cached = self._midi_cache.get(entry_idx)
+            if cached is not None:
+                self._midi_cache.move_to_end(entry_idx)
+                return cached
         parsed = parse_midi_file(self.entries[entry_idx].midi_path)
-        self._midi_cache[entry_idx] = parsed
-        if len(self._midi_cache) > self._MIDI_CACHE_MAXSIZE:
-            self._midi_cache.popitem(last=False)
+        with self._midi_cache_lock:
+            existing = self._midi_cache.get(entry_idx)
+            if existing is not None:
+                self._midi_cache.move_to_end(entry_idx)
+                return existing
+            self._midi_cache[entry_idx] = parsed
+            if len(self._midi_cache) > self._MIDI_CACHE_MAXSIZE:
+                self._midi_cache.popitem(last=False)
         return parsed
+
+    def _get_piece_rms_scale(self, entry_idx: int, spec: MaestroWindowSpec) -> float:
+        with self._rms_cache_lock:
+            cached = self._rms_scale_cache.get(entry_idx)
+            if cached is not None:
+                return cached
+            entry_lock = self._rms_entry_locks.get(entry_idx)
+            if entry_lock is None:
+                entry_lock = threading.Lock()
+                self._rms_entry_locks[entry_idx] = entry_lock
+
+        with entry_lock:
+            with self._rms_cache_lock:
+                cached = self._rms_scale_cache.get(entry_idx)
+                if cached is not None:
+                    return cached
+            scale = compute_maestro_piece_rms_scale(
+                self.entries[entry_idx].audio_path,
+                self.sample_rate,
+                file_sr=spec.file_sr,
+                file_frames=spec.file_frames,
+            )
+            with self._rms_cache_lock:
+                self._rms_scale_cache[entry_idx] = scale
+                self._rms_entry_locks.pop(entry_idx, None)
+            return scale
 
     def window_spec(self, idx: int) -> MaestroWindowSpec:
         return self.windows[idx]
@@ -1091,6 +1331,7 @@ class MaestroSource(grain.RandomAccessDataSource):
         spec = self.windows[idx]
         entry = self.entries[spec.entry_idx]
         parsed = self._get_parsed_midi(spec.entry_idx)
+        rms_scale = self._get_piece_rms_scale(spec.entry_idx, spec)
         result = load_maestro_window(
             entry,
             split_idx=spec.split_idx,
@@ -1099,6 +1340,7 @@ class MaestroSource(grain.RandomAccessDataSource):
             audio_duration=self.audio_duration,
             parsed_midi=parsed,
             window_spec=spec,
+            rms_scale=rms_scale,
             apply_sustain=self.apply_sustain,
             include_pedal=self.include_pedal,
         )
