@@ -21,12 +21,15 @@ Supports:
 from __future__ import annotations
 
 from collections import OrderedDict, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 import csv
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
+import tempfile
 import threading
 from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
@@ -832,7 +835,7 @@ def load_maestro_window(
     parsed_midi: Optional[ParsedMidi] = None,
     window_spec: Optional[MaestroWindowSpec] = None,
     rms_scale: Optional[float] = None,
-    apply_sustain: bool = False,
+    apply_sustain: bool = True,
     include_pedal: bool = False,
 ) -> Tuple[np.ndarray, ...]:
     """Decode and slice a single fixed-duration training window from a MAESTRO performance.
@@ -904,7 +907,7 @@ def load_maestro_entry_windows(
     sample_rate: int = AudioToMidiDatasetLoader.SAMPLE_RATE,
     audio_duration: float = MODEL_AUDIO_LENGTH,
     *,
-    apply_sustain: bool = False,
+    apply_sustain: bool = True,
     include_pedal: bool = False,
 ) -> Tuple[np.ndarray, ...]:
     """Load one MAESTRO performance in full and slice it into fixed-duration training windows.
@@ -1220,7 +1223,7 @@ class MaestroSource(grain.RandomAccessDataSource):
     inside every batch.
     """
 
-    _MIDI_CACHE_MAXSIZE = 16
+    _MIDI_CACHE_MAXSIZE = 2048
 
     def __init__(
         self,
@@ -1230,10 +1233,12 @@ class MaestroSource(grain.RandomAccessDataSource):
         audio_duration: float = MODEL_AUDIO_LENGTH,
         split: str = "train",
         metadata_file: Optional[Path] = None,
-        apply_sustain: bool = False,
+        apply_sustain: bool = True,
         include_pedal: bool = False,
         return_is_mono: bool = False,
         seed: int = 0xBEEF,
+        rms_cache_path: Optional[Path] = None,
+        precompute_rms: bool = False,
     ):
         self.maestro_dir = Path(maestro_dir)
         self.output_divisions = output_divisions
@@ -1244,6 +1249,7 @@ class MaestroSource(grain.RandomAccessDataSource):
         self.include_pedal = include_pedal
         self.return_is_mono = return_is_mono
         self.seed = seed
+        self.rms_cache_path = Path(rms_cache_path) if rms_cache_path is not None else None
 
         self.entries = load_maestro_metadata(
             self.maestro_dir, split=split, metadata_file=metadata_file
@@ -1259,10 +1265,17 @@ class MaestroSource(grain.RandomAccessDataSource):
         self._rms_cache_lock = threading.Lock()
         self._rms_entry_locks: Dict[int, threading.Lock] = {}
 
+        if self.rms_cache_path is not None:
+            self.precompute_rms_scales(cache_path=self.rms_cache_path)
+        elif precompute_rms:
+            self.precompute_rms_scales()
+
     def __getstate__(self):
+        with self._rms_cache_lock:
+            rms_cache_copy = dict(self._rms_scale_cache)
         state = self.__dict__.copy()
         state["_midi_cache"] = OrderedDict()
-        state["_rms_scale_cache"] = {}
+        state["_rms_scale_cache"] = rms_cache_copy
         state.pop("_midi_cache_lock", None)
         state.pop("_rms_cache_lock", None)
         state.pop("_rms_entry_locks", None)
@@ -1272,11 +1285,154 @@ class MaestroSource(grain.RandomAccessDataSource):
         self.__dict__.update(state)
         if "_midi_cache" not in self.__dict__:
             self._midi_cache = OrderedDict()
-        if "_rms_scale_cache" not in self.__dict__:
+        if "_rms_scale_cache" not in self.__dict__ or self._rms_scale_cache is None:
             self._rms_scale_cache = {}
+        else:
+            self._rms_scale_cache = dict(self._rms_scale_cache)
         self._midi_cache_lock = threading.Lock()
         self._rms_cache_lock = threading.Lock()
         self._rms_entry_locks = {}
+
+    def _load_rms_cache_file(self, cache_path: Path) -> int:
+        """Load cached per-piece RMS scales for ``self.sample_rate`` from a JSON file."""
+        if not cache_path.exists():
+            return 0
+        try:
+            payload = json.loads(cache_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            return 0
+        if not isinstance(payload, dict):
+            return 0
+
+        sr_key = str(int(self.sample_rate))
+        raw_scales: object = None
+        scales_by_sr = payload.get("scales_by_sr")
+        if isinstance(scales_by_sr, dict):
+            raw_scales = scales_by_sr.get(sr_key)
+        elif (
+            isinstance(payload.get("scales"), dict)
+            and payload.get("sample_rate") == int(self.sample_rate)
+        ):
+            raw_scales = payload["scales"]
+        if not isinstance(raw_scales, dict):
+            return 0
+
+        entry_indices_by_id: Dict[str, List[int]] = defaultdict(list)
+        for entry_idx, entry in enumerate(self.entries):
+            entry_indices_by_id[entry.entry_id].append(entry_idx)
+
+        loaded = 0
+        with self._rms_cache_lock:
+            for entry_id, raw_val in raw_scales.items():
+                if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+                    continue
+                scale = float(raw_val)
+                if not math.isfinite(scale) or scale <= 0.0:
+                    continue
+                for entry_idx in entry_indices_by_id.get(str(entry_id), ()):
+                    if entry_idx not in self._rms_scale_cache:
+                        self._rms_scale_cache[entry_idx] = scale
+                        loaded += 1
+        return loaded
+
+    def _save_rms_cache_file(self, cache_path: Path) -> None:
+        """Atomically save per-piece RMS scales to JSON, merging with any existing entries."""
+        with self._rms_cache_lock:
+            cache_snapshot = dict(self._rms_scale_cache)
+
+        existing_scales_by_sr: Dict[str, Dict[str, float]] = {}
+        if cache_path.exists():
+            try:
+                existing = json.loads(cache_path.read_text(encoding="utf-8"))
+                if isinstance(existing, dict) and isinstance(existing.get("scales_by_sr"), dict):
+                    for k, v in existing["scales_by_sr"].items():
+                        if isinstance(v, dict):
+                            existing_scales_by_sr[str(k)] = dict(v)
+            except (OSError, json.JSONDecodeError, ValueError):
+                pass
+
+        sr_key = str(int(self.sample_rate))
+        sr_scales = existing_scales_by_sr.setdefault(sr_key, {})
+        for entry_idx, scale in cache_snapshot.items():
+            if 0 <= entry_idx < len(self.entries) and math.isfinite(scale) and scale > 0.0:
+                sr_scales[self.entries[entry_idx].entry_id] = float(scale)
+
+        payload = {
+            "version": 1,
+            "scales_by_sr": existing_scales_by_sr,
+        }
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(cache_path.parent),
+                prefix=f".{cache_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_fh:
+                tmp_path = Path(tmp_fh.name)
+                json.dump(payload, tmp_fh, indent=2, sort_keys=True)
+            os.replace(tmp_path, cache_path)
+        except Exception:
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            raise
+
+    def precompute_rms_scales(
+        self,
+        max_workers: Optional[int] = None,
+        cache_path: Optional[Path] = None,
+    ) -> Dict[int, float]:
+        """Compute all missing piece stereo RMS scales in parallel, optionally loading/saving JSON.
+
+        Preserved across ``pickle``/``cloudpickle`` so Grain worker processes inherit the
+        precomputed cache without rescanning every piece on startup.
+        """
+        target_path = Path(cache_path) if cache_path is not None else self.rms_cache_path
+        if target_path is not None:
+            self._load_rms_cache_file(target_path)
+
+        # Collect one representative window spec per unique piece referenced by self.windows
+        representative_specs: Dict[int, MaestroWindowSpec] = {}
+        for spec in self.windows:
+            if spec.entry_idx not in representative_specs:
+                representative_specs[spec.entry_idx] = spec
+
+        with self._rms_cache_lock:
+            missing = [
+                (entry_idx, spec)
+                for entry_idx, spec in representative_specs.items()
+                if entry_idx not in self._rms_scale_cache
+            ]
+
+        if missing:
+            effective_workers = (
+                min(32, max(1, os.cpu_count() or 1), len(missing))
+                if max_workers is None
+                else max(1, min(int(max_workers), len(missing)))
+            )
+            if effective_workers == 1 or len(missing) == 1:
+                for entry_idx, spec in missing:
+                    self._get_piece_rms_scale(entry_idx, spec)
+            else:
+                with ThreadPoolExecutor(max_workers=effective_workers) as pool:
+                    futures = [
+                        pool.submit(self._get_piece_rms_scale, entry_idx, spec)
+                        for entry_idx, spec in missing
+                    ]
+                    for fut in futures:
+                        fut.result()
+
+        if target_path is not None and (missing or not target_path.exists()):
+            self._save_rms_cache_file(target_path)
+
+        with self._rms_cache_lock:
+            return dict(self._rms_scale_cache)
 
     def _get_parsed_midi(self, entry_idx: int) -> ParsedMidi:
         with self._midi_cache_lock:
@@ -1373,9 +1529,11 @@ def create_maestro_dataset_loader(
     transform_settings: Optional[TransformSettings] = None,
     allow_stereo_augment_on_mono: bool = False,
     seed: int = 42,
-    apply_sustain: bool = False,
+    apply_sustain: bool = True,
     drop_remainder: bool = True,
     metadata_file: Optional[Path] = None,
+    rms_cache_path: Optional[Path] = None,
+    precompute_rms: bool = False,
 ) -> Iterator[Tuple[np.ndarray, np.ndarray]]:
     """Create a Grain-backed streaming iterator of window-shuffled ``(events, audio)`` MAESTRO batches."""
     if batch_size <= 0:
@@ -1390,6 +1548,8 @@ def create_maestro_dataset_loader(
         metadata_file=metadata_file,
         apply_sustain=apply_sustain,
         return_is_mono=(transform_settings is not None),
+        rms_cache_path=rms_cache_path,
+        precompute_rms=precompute_rms,
     )
     if len(source) == 0:
         raise ValueError(f"No MAESTRO windows found in {maestro_dir} for split={split!r}")
@@ -1505,7 +1665,9 @@ def create_mixed_dataset_loader(
     allow_stereo_augment_on_mono: bool = False,
     seed: int = 42,
     mini_batch_size: int = 16,
-    apply_sustain: bool = False,
+    apply_sustain: bool = True,
+    rms_cache_path: Optional[Path] = None,
+    precompute_rms: bool = False,
 ) -> Iterator[Tuple[np.ndarray, np.ndarray]]:
     """Create a training data loader mixing SwiftMidiBouncer and MAESTRO v3.0.0.
 
@@ -1551,6 +1713,8 @@ def create_mixed_dataset_loader(
             allow_stereo_augment_on_mono=allow_stereo_augment_on_mono,
             seed=seed,
             apply_sustain=apply_sustain,
+            rms_cache_path=rms_cache_path,
+            precompute_rms=precompute_rms,
         )
 
     bouncer_workers = max(0, num_workers // 2) if num_workers > 0 else 0
@@ -1583,6 +1747,8 @@ def create_mixed_dataset_loader(
         seed=seed + 1,
         apply_sustain=apply_sustain,
         drop_remainder=False,
+        rms_cache_path=rms_cache_path,
+        precompute_rms=precompute_rms,
     )
     return mix_batch_iterators(
         bouncer_loader,

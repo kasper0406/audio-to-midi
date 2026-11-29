@@ -34,6 +34,7 @@ from labels import (
 MIDI_EVENT_VOCCAB_SIZE = PACKED_TARGET_DIM
 
 MODEL_AUDIO_LENGTH = 5.0
+AUDIO_EXTENSIONS = (".aac", ".aif", ".wav", ".flac")
 ACTIVE_EVENT_SEPARATOR = 2
 BLANK_MIDI_EVENT = -1
 BLANK_VELOCITY = 0
@@ -318,10 +319,9 @@ class AudioToMidiDatasetLoader:
     def load_audio_frames_from_sample_name(cls, dataset_dir: Path, sample_names: [str], sharding = None):
         # HACK: Consider getting rid of this approach by qualifying the sample names
         filenames = []
-        audio_extensions = [ ".aac", ".aif" ]
         for sample in sample_names:
             found = False
-            for extension in audio_extensions:
+            for extension in AUDIO_EXTENSIONS:
                 candidate = dataset_dir / f"{sample}{extension}"
                 if candidate.exists():
                     filenames.append(candidate)
@@ -356,9 +356,8 @@ class AudioToMidiDatasetLoader:
     @classmethod
     def load_sample_names(cls, dataset_dir: Path):
         dataset_root = Path(dataset_dir)
-        audio_extensions = [ ".aif", ".aac" ]
         audio_names = set()
-        for extension in audio_extensions:
+        for extension in AUDIO_EXTENSIONS:
             audio_names = audio_names.union(set(
                 str(Path(path).relative_to(dataset_root).with_suffix(""))
                 for path in glob.glob(f"{dataset_root}/**/*{extension}", recursive=True)
@@ -366,6 +365,7 @@ class AudioToMidiDatasetLoader:
         label_names = set(
             str(Path(path).relative_to(dataset_root).with_suffix(""))
             for path in glob.glob(f"{dataset_root}/**/*.csv", recursive=True)
+            if not path.endswith(".pedal.csv")
         )
 
         if audio_names != label_names:
