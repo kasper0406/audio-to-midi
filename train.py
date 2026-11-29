@@ -37,7 +37,17 @@ from infer import detailed_event_loss, change_fp_precision, make_sharded_restore
 from grain_loader import TransformSettings, AudioToMidiSource, create_dataset_loader
 from rope import precompute_frequencies, RopeFreqs
 
-from metrics import configure_tensorboard
+from metrics import (
+    DomainMetrics,
+    MonitoringConfig,
+    MonitoringState,
+    TrainingMetricsLogger,
+    compute_alert_flags,
+    compute_and_record_diag,
+    compute_drift_metrics,
+    configure_tensorboard,
+    update_eval_history_and_compute_slopes,
+)
 from tensorboardX import SummaryWriter
 
 MODEL_DTYPE = jnp.float32
@@ -291,6 +301,10 @@ def train(
         return jnp.array(0.0, dtype=jnp.float32)
     loss_sum = make_loss_sum(model_ensemble)
 
+    logger = TrainingMetricsLogger(summary_writer)
+    monitoring_config = MonitoringConfig()
+    monitoring_state = MonitoringState.create()
+
     testset_hitrates = {}
     for name in testset_dirs.keys():
         testset_hitrates[name] = sys.float_info.max
@@ -425,13 +439,33 @@ def train(
 
             print(f"Step {step}/{num_steps}, Loss: {averaged_loss}, LR = {learning_rate}")
 
-            # Pick the average loss of the best model in the ensemble
-            summary_writer.add_scalar("train/loss", float(jnp.min(averaged_loss)), step)
-            summary_writer.add_scalar("train/learning_rate", learning_rate, step)
-            summary_writer.flush()
-
             model_ensemble = jax.tree.unflatten(treedef_model, flat_model)
-            loss_sum = make_loss_sum(model_ensemble) 
+            state_ensemble = jax.tree.unflatten(treedef_state, flat_state)
+
+            # Pos/neg loss diagnostic on a small slice of the current batch (inference-only, no effect on training)
+            try:
+                diag_metrics = compute_and_record_diag(
+                    step=step,
+                    model_ensemble=model_ensemble,
+                    state_ensemble=state_ensemble,
+                    audio=audio,
+                    events=events,
+                    rope_freqs=rope_freqs,
+                    monitoring_state=monitoring_state,
+                    config=monitoring_config,
+                    forward_dtype=FORWARD_DTYPE,
+                )
+                logger.log_diag(step, diag_metrics)
+            except Exception as e:
+                print(f"  Diagnostic failed: {e}")
+
+            # Pick the average loss of the best model in the ensemble
+            train_loss = float(jnp.min(averaged_loss))
+            logger.log_train_step(step, train_loss, float(learning_rate))
+            monitoring_state.train_loss_history.append(train_loss)
+            logger.flush()
+
+            loss_sum = make_loss_sum(model_ensemble)
 
         if step % testset_loss_every == 0:
             model_ensemble = jax.tree.unflatten(treedef_model, flat_model)
@@ -439,6 +473,7 @@ def train(
 
             print("Evaluating test losses...")
             testset_losses = []
+            per_domain_metrics: dict[str, DomainMetrics] = {}
             for (name, testset_dir) in testset_dirs.items():
                 eval_key, key = jax.random.split(key, num=2)
                 eval_result = compute_testset_loss(
@@ -449,22 +484,36 @@ def train(
                     num_model_output_frames,
                     eval_key,
                     batch_sharding,
+                    return_detailed=True,
                 )
                 if isinstance(eval_result, dict):
                     testset_loss = eval_result["loss"]
                     hit_rate = eval_result["hit_rate"]
                     eventized_diff = eval_result["eventized_diff"]
+                    phantom_note_diff = eval_result.get("phantom_note_diff", np.zeros_like(testset_loss))
+                    missed_note_diff = eval_result.get("missed_note_diff", np.zeros_like(testset_loss))
                     visualizations = eval_result["visualizations"]
                     mir_eval_list = eval_result.get("mir_eval")
+                elif len(eval_result) == 6:
+                    testset_loss, hit_rate, eventized_diff, phantom_note_diff, missed_note_diff, visualizations = eval_result
+                    mir_eval_list = None
                 elif len(eval_result) == 5:
                     testset_loss, hit_rate, eventized_diff, visualizations, mir_eval_list = eval_result
+                    phantom_note_diff = np.zeros_like(testset_loss)
+                    missed_note_diff = np.zeros_like(testset_loss)
                 else:
                     testset_loss, hit_rate, eventized_diff, visualizations = eval_result
+                    phantom_note_diff = np.zeros_like(testset_loss)
+                    missed_note_diff = np.zeros_like(testset_loss)
                     mir_eval_list = None
 
                 if mir_eval_list:
                     primary_metrics = mir_eval_list[0]
-                    print(f"Validation [{name}] {primary_metrics.format_summary()} | loss={testset_loss} | eventized_diff={eventized_diff}")
+                    print(
+                        f"Validation [{name}] {primary_metrics.format_summary()} | loss={testset_loss} | "
+                        f"eventized_diff={eventized_diff} | phantom_note_diff={phantom_note_diff} | "
+                        f"missed_note_diff={missed_note_diff}"
+                    )
                     summary_writer.add_scalar(f"val/{name}/note_onset_precision", primary_metrics.note_onset_precision, step)
                     summary_writer.add_scalar(f"val/{name}/note_onset_recall", primary_metrics.note_onset_recall, step)
                     summary_writer.add_scalar(f"val/{name}/note_onset_f1", primary_metrics.note_onset_f1, step)
@@ -478,13 +527,44 @@ def train(
                     summary_writer.add_scalar(f"val/{name}/frame_f1", primary_metrics.frame_f1, step)
                     summary_writer.add_scalar(f"val/{name}/hit_rate", float(hit_rate[0]), step)
                 else:
-                    print(f"Test loss {name}: {testset_loss}, hit_rate = {hit_rate}, eventized_diff = {eventized_diff}")
+                    print(
+                        f"Test loss {name}: {testset_loss}, hit_rate = {hit_rate}, eventized_diff = {eventized_diff}, "
+                        f"phantom_note_diff = {phantom_note_diff}, missed_note_diff = {missed_note_diff}"
+                    )
                 testset_losses.append(testset_loss)
 
-                summary_writer.add_scalar(f"train/test-loss-{name}", testset_loss[0], step)
-                for i, visualization in enumerate(visualizations):
-                    summary_writer.add_figure(f"train/test-loss-{name}-{i}", visualization, step)
-            summary_writer.flush()
+                domain_metrics = DomainMetrics(
+                    loss=float(np.mean(testset_loss)),
+                    hit_rate=float(np.mean(hit_rate)),
+                    eventized_diff=float(np.mean(eventized_diff)),
+                    phantom_note_diff=float(np.mean(phantom_note_diff)),
+                    missed_note_diff=float(np.mean(missed_note_diff)),
+                )
+                per_domain_metrics[name] = domain_metrics
+                logger.log_domain_metrics(step, name, domain_metrics, legacy_test_loss=float(testset_loss[0]))
+                logger.log_eval_visualizations(step, name, visualizations)
+
+            if per_domain_metrics:
+                generated_vs_real_loss_ratio, generated_vs_yamaha_hit_rate_delta = compute_drift_metrics(
+                    per_domain_metrics, monitoring_config
+                )
+                logger.log_drift(step, generated_vs_real_loss_ratio, generated_vs_yamaha_hit_rate_delta)
+                trend_slopes = update_eval_history_and_compute_slopes(
+                    monitoring_state,
+                    step,
+                    per_domain_metrics,
+                    generated_vs_real_loss_ratio,
+                    monitoring_config,
+                )
+                if trend_slopes is not None:
+                    logger.log_eval_trends(step, trend_slopes[0], trend_slopes[1], trend_slopes[2])
+                alert_flags, warning_messages = compute_alert_flags(
+                    monitoring_state, per_domain_metrics, monitoring_config
+                )
+                for warning_message in warning_messages:
+                    print(warning_message)
+                logger.log_alerts(step, alert_flags)
+            logger.flush()
 
             # Recombine
             # TODO(knielsen): Refactor this! 
