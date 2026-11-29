@@ -7,5 +7,6 @@ optax
 more-itertools
 einops
 mido
+mir_eval
 tensorboardx
 grain

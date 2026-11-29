@@ -33,6 +33,16 @@ from labels import (
     build_factored_targets,
     decode_packed_probs,
 )
+from eval_metrics import (
+    NoteList,
+    TranscriptionMetrics,
+    aggregate_metrics,
+    evaluate_notes,
+    events_to_notes,
+    extract_reference_events_from_frames,
+    factored_notes_to_note_list,
+    load_notes_from_csv,
+)
 import modelutil
 from rope import precompute_frequencies, RopeFreqs
 
@@ -141,25 +151,30 @@ class DetailedEventLoss:
     notes_hit: int
     hit_rate: float
     visualization: matplotlib.figure.Figure | None = None
+    mir_eval_metrics: TranscriptionMetrics | None = None
 
 def detailed_event_loss(
     output_probs: Float[Array, "seq_len midi_voccab_size"],
     expected: Float[Array, "seq_len midi_voccab_size"],
     generate_visualization: bool = False,
-    duration_per_frame: float = 0.02,
+    duration_per_frame: float | None = 0.02,
+    ref_notes: NoteList | None = None,
+    include_velocity: bool = True,
 ) -> DetailedEventLoss:
     """
     Given predicted and expected factored frame arrays, decode note events from
-    the factored heads and compute frame-level hit/miss summary statistics.
+    the factored heads via ``decode_packed_probs`` and compute standard ``mir_eval``
+    transcription metrics alongside the legacy frame-level ``hit_rate`` metric.
     """
     output_probs_np = np.asarray(output_probs, dtype=np.float32)
     expected_np = np.asarray(expected, dtype=np.float32)
+    dpf = float(duration_per_frame) if duration_per_frame is not None else 0.02
 
-    decoded = decode_packed_probs(output_probs_np, duration_per_frame=duration_per_frame)
+    decoded = decode_packed_probs(output_probs_np, duration_per_frame=dpf)
     predicted_packed = build_factored_targets(
         decoded.notes,
         num_frames=output_probs_np.shape[0],
-        duration_per_frame=duration_per_frame,
+        duration_per_frame=dpf,
         pedals=decoded.pedals,
         has_pedal=True,
     )
@@ -179,6 +194,30 @@ def detailed_event_loss(
     hit_rate = 1.0
     if notes_hit + phantom_notes_diff + missed_notes_diff > 0:
         hit_rate = float(notes_hit / (notes_hit + phantom_notes_diff + missed_notes_diff))
+
+    mir_eval_metrics = None
+    if duration_per_frame is not None:
+        est_notes = factored_notes_to_note_list(decoded.notes, include_velocity=include_velocity)
+        resolved_ref_notes = ref_notes
+        if resolved_ref_notes is None:
+            if expected_np.shape[-1] >= PACKED_HEAD_DIM:
+                ref_decoded = decode_packed_probs(
+                    expected_np[:predicted_frame.shape[0]], duration_per_frame=dpf
+                )
+                resolved_ref_notes = factored_notes_to_note_list(
+                    ref_decoded.notes, include_velocity=include_velocity
+                )
+            else:
+                ref_events = extract_reference_events_from_frames(expected_frame)
+                resolved_ref_notes = events_to_notes(ref_events, dpf, include_velocity=False)
+        mir_eval_metrics = evaluate_notes(
+            resolved_ref_notes,
+            est_notes,
+            ref_frames=expected_frame > 0.5,
+            est_frames=predicted_frame > 0.5,
+            frame_hop=dpf,
+            hit_rate=float(hit_rate),
+        )
 
     visualization = None
     if generate_visualization:
@@ -207,6 +246,7 @@ def detailed_event_loss(
         notes_hit=notes_hit,
         hit_rate=hit_rate,
         visualization=visualization,
+        mir_eval_metrics=mir_eval_metrics,
     )
 
 def plot_prob_dist(quantity: str, dist: Float[Array, "len"]):
@@ -354,11 +394,25 @@ def compute_testset_loss(
 
         stitched_probs = np.concatenate([p[0] for p in probs_all], axis=0)
         stitched_events = np.concatenate(midi_events, axis=0)
+        duration_per_frame = MODEL_AUDIO_LENGTH / float(num_model_output_frames)
 
-        # TODO(knielsen): Consider exposing more information
-        detailed_loss = detailed_event_loss(stitched_probs, stitched_events, generate_visualization=generate_visualizations)
+        ref_notes = None
+        csv_path = Path(testset_dir) / f"{sample_name}.csv"
+        if csv_path.exists():
+            max_dur = stitched_events.shape[0] * duration_per_frame
+            ref_notes = load_notes_from_csv(csv_path, include_velocity=True, max_duration_sec=max_dur)
+
+        detailed_loss = detailed_event_loss(
+            stitched_probs,
+            stitched_events,
+            generate_visualization=generate_visualizations,
+            duration_per_frame=duration_per_frame,
+            ref_notes=ref_notes,
+        )
         loss_map[sample_name] = {
             "loss": np.mean(test_losses_all),
+            "hit_rate": detailed_loss.hit_rate,
+            "mir_eval": detailed_loss.mir_eval_metrics,
         }
 
     print("Finished evaluating test loss")
@@ -400,6 +454,10 @@ def main():
             num_model_output_frames,
         )
         losses = np.stack([v["loss"] for v in loss_map.values()])
+        mir_list = [v["mir_eval"] for v in loss_map.values() if v.get("mir_eval") is not None]
+        if mir_list:
+            agg = aggregate_metrics(mir_list)
+            print(agg.format_summary("mir_eval:"))
         print("Average loss: ", np.mean(losses))
         return
 

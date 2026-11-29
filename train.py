@@ -24,6 +24,7 @@ from dataclasses import dataclass
 import einops
 
 from audio_to_midi_dataset import AudioToMidiDatasetLoader, visualize_sample, MODEL_AUDIO_LENGTH
+from eval_metrics import aggregate_metrics, load_notes_from_csv
 from labels import FRAME_SLICE, PACKED_HEAD_DIM
 from losses import (
     DEFAULT_FRAME_PRIOR,
@@ -162,17 +163,31 @@ def compute_testset_loss_individual(
         eventized_diffs = []
         phantom_note_diffs = []
         missed_note_diffs = []
+        mir_eval_metrics = []
         visualizations = []
+        duration_per_frame = MODEL_AUDIO_LENGTH / float(num_model_output_frames)
+        csv_path = Path(testset_dir) / f"{sample_name}.csv"
         for _logits, probs, np_test_losses in zip(logits_all, probs_all, test_losses_all):
             stitched_probs = np.concatenate(probs, axis=0)
             stitched_events = np.concatenate(midi_events, axis=0)
+            ref_notes = None
+            if csv_path.exists():
+                max_dur = stitched_events.shape[0] * duration_per_frame
+                ref_notes = load_notes_from_csv(csv_path, include_velocity=True, max_duration_sec=max_dur)
 
-            detailed_loss = detailed_event_loss(stitched_probs, stitched_events, generate_visualization=generate_visualizations)
+            detailed_loss = detailed_event_loss(
+                stitched_probs,
+                stitched_events,
+                generate_visualization=generate_visualizations,
+                duration_per_frame=duration_per_frame,
+                ref_notes=ref_notes,
+            )
             test_losses.append(np.mean(np_test_losses))
             hit_rates.append(detailed_loss.hit_rate)
             eventized_diffs.append(detailed_loss.full_diff)
             phantom_note_diffs.append(detailed_loss.phantom_notes_diff)
             missed_note_diffs.append(detailed_loss.missed_notes_diff)
+            mir_eval_metrics.append(detailed_loss.mir_eval_metrics)
 
             if generate_visualizations:
                 visualizations.append(detailed_loss.visualization)
@@ -183,6 +198,7 @@ def compute_testset_loss_individual(
             "eventized_diff": np.array(eventized_diffs),
             "phantom_note_diff": np.array(phantom_note_diffs),
             "missed_note_diff": np.array(missed_note_diffs),
+            "mir_eval": mir_eval_metrics,
             "visualizations": visualizations,
         }
 
@@ -211,12 +227,15 @@ def compute_testset_loss(
         batch_size,
     )
 
-    test_loss = np.zeros_like(list(per_sample_map.values())[0]["loss"])
-    hit_rate = np.zeros_like(list(per_sample_map.values())[0]["hit_rate"])
-    eventized_diff = np.zeros_like(list(per_sample_map.values())[0]["eventized_diff"])
-    phantom_note_diff = np.zeros_like(list(per_sample_map.values())[0]["phantom_note_diff"])
-    missed_note_diff = np.zeros_like(list(per_sample_map.values())[0]["missed_note_diff"])
+    first_entry = list(per_sample_map.values())[0]
+    test_loss = np.zeros_like(first_entry["loss"])
+    hit_rate = np.zeros_like(first_entry["hit_rate"])
+    eventized_diff = np.zeros_like(first_entry["eventized_diff"])
+    phantom_note_diff = np.zeros_like(first_entry["phantom_note_diff"])
+    missed_note_diff = np.zeros_like(first_entry["missed_note_diff"])
     visualizations = []
+    num_members = len(first_entry["mir_eval"])
+    per_member_mir_eval = [[] for _ in range(num_members)]
 
     count = 0
     for losses in per_sample_map.values():
@@ -226,18 +245,21 @@ def compute_testset_loss(
         phantom_note_diff += losses["phantom_note_diff"]
         missed_note_diff += losses["missed_note_diff"]
         visualizations += losses["visualizations"]
+        for member_idx, m in enumerate(losses["mir_eval"]):
+            if m is not None:
+                per_member_mir_eval[member_idx].append(m)
         count += 1
 
-    if return_detailed:
-        return (
-            (test_loss / count),
-            (hit_rate / count),
-            (eventized_diff / count),
-            (phantom_note_diff / count),
-            (missed_note_diff / count),
-            visualizations,
-        )
-    return (test_loss / count), (hit_rate / count), (eventized_diff / count), visualizations
+    aggregated_mir_eval = [aggregate_metrics(ms) for ms in per_member_mir_eval]
+    return {
+        "loss": test_loss / count,
+        "hit_rate": hit_rate / count,
+        "eventized_diff": eventized_diff / count,
+        "phantom_note_diff": phantom_note_diff / count,
+        "missed_note_diff": missed_note_diff / count,
+        "visualizations": visualizations,
+        "mir_eval": aggregated_mir_eval,
+    }
 
 def train(
     summary_writer: SummaryWriter,
@@ -464,17 +486,51 @@ def train(
                     batch_sharding,
                     return_detailed=True,
                 )
-                if len(eval_result) == 6:
+                if isinstance(eval_result, dict):
+                    testset_loss = eval_result["loss"]
+                    hit_rate = eval_result["hit_rate"]
+                    eventized_diff = eval_result["eventized_diff"]
+                    phantom_note_diff = eval_result.get("phantom_note_diff", np.zeros_like(testset_loss))
+                    missed_note_diff = eval_result.get("missed_note_diff", np.zeros_like(testset_loss))
+                    visualizations = eval_result["visualizations"]
+                    mir_eval_list = eval_result.get("mir_eval")
+                elif len(eval_result) == 6:
                     testset_loss, hit_rate, eventized_diff, phantom_note_diff, missed_note_diff, visualizations = eval_result
+                    mir_eval_list = None
+                elif len(eval_result) == 5:
+                    testset_loss, hit_rate, eventized_diff, visualizations, mir_eval_list = eval_result
+                    phantom_note_diff = np.zeros_like(testset_loss)
+                    missed_note_diff = np.zeros_like(testset_loss)
                 else:
                     testset_loss, hit_rate, eventized_diff, visualizations = eval_result
                     phantom_note_diff = np.zeros_like(testset_loss)
                     missed_note_diff = np.zeros_like(testset_loss)
+                    mir_eval_list = None
 
-                print(
-                    f"Test loss {name}: {testset_loss}, hit_rate = {hit_rate}, eventized_diff = {eventized_diff}, "
-                    f"phantom_note_diff = {phantom_note_diff}, missed_note_diff = {missed_note_diff}"
-                )
+                if mir_eval_list:
+                    primary_metrics = mir_eval_list[0]
+                    print(
+                        f"Validation [{name}] {primary_metrics.format_summary()} | loss={testset_loss} | "
+                        f"eventized_diff={eventized_diff} | phantom_note_diff={phantom_note_diff} | "
+                        f"missed_note_diff={missed_note_diff}"
+                    )
+                    summary_writer.add_scalar(f"val/{name}/note_onset_precision", primary_metrics.note_onset_precision, step)
+                    summary_writer.add_scalar(f"val/{name}/note_onset_recall", primary_metrics.note_onset_recall, step)
+                    summary_writer.add_scalar(f"val/{name}/note_onset_f1", primary_metrics.note_onset_f1, step)
+                    summary_writer.add_scalar(f"val/{name}/note_onset_offset_precision", primary_metrics.note_onset_offset_precision, step)
+                    summary_writer.add_scalar(f"val/{name}/note_onset_offset_recall", primary_metrics.note_onset_offset_recall, step)
+                    summary_writer.add_scalar(f"val/{name}/note_onset_offset_f1", primary_metrics.note_onset_offset_f1, step)
+                    if primary_metrics.note_onset_offset_velocity_f1 is not None:
+                        summary_writer.add_scalar(f"val/{name}/note_onset_offset_velocity_f1", primary_metrics.note_onset_offset_velocity_f1, step)
+                    summary_writer.add_scalar(f"val/{name}/frame_precision", primary_metrics.frame_precision, step)
+                    summary_writer.add_scalar(f"val/{name}/frame_recall", primary_metrics.frame_recall, step)
+                    summary_writer.add_scalar(f"val/{name}/frame_f1", primary_metrics.frame_f1, step)
+                    summary_writer.add_scalar(f"val/{name}/hit_rate", float(hit_rate[0]), step)
+                else:
+                    print(
+                        f"Test loss {name}: {testset_loss}, hit_rate = {hit_rate}, eventized_diff = {eventized_diff}, "
+                        f"phantom_note_diff = {phantom_note_diff}, missed_note_diff = {missed_note_diff}"
+                    )
                 testset_losses.append(testset_loss)
 
                 domain_metrics = DomainMetrics(

@@ -1,0 +1,441 @@
+"""Standalone evaluation CLI using standard ``mir_eval.transcription`` metrics.
+
+Runs a saved checkpoint over a dataset directory (SwiftMidiBouncer audio + CSV
+layout) and reports:
+- Note Onset P / R / F1 (50 ms tolerance) — primary metric
+- Note Onset + Offset P / R / F1 (offset ratio 0.2, min 50 ms)
+- Note Onset + Offset + Velocity P / R / F1 (when velocity predictions are available)
+- Frame-level P / R / F1 (88 piano keys)
+- Legacy ``hit_rate`` for continuity with earlier runs
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import math
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from audio_to_midi_dataset import AudioToMidiDatasetLoader, MODEL_AUDIO_LENGTH
+from eval_metrics import (
+    DEFAULT_OFFSET_MIN_TOLERANCE,
+    DEFAULT_OFFSET_RATIO,
+    DEFAULT_ONSET_TOLERANCE,
+    NoteList,
+    TranscriptionMetrics,
+    aggregate_metrics,
+    evaluate_decoded_events,
+    evaluate_notes,
+    factored_notes_to_note_list,
+    load_notes_from_csv,
+    notes_to_frame_roll,
+)
+from infer import load_newest_checkpoint, stitch_output_probs
+from labels import PACKED_HEAD_DIM, decode_packed_probs
+from model import model_config
+from rope import precompute_frequencies
+import modelutil
+
+SUPPORTED_AUDIO_EXTENSIONS = (".aif", ".aac", ".wav", ".flac")
+DEFAULT_EVAL_BATCH_SIZE = 8
+
+
+@eqx.filter_jit
+def _predict_window_batch(model, state, windows, rope_freqs):
+    return jax.vmap(model.predict, in_axes=(None, 0, None))(state, windows, rope_freqs)
+
+
+def predict_and_stitch(
+    model,
+    state,
+    windows: np.ndarray,
+    window_duration: float,
+    overlap: float = 0.0,
+    batch_size: int = DEFAULT_EVAL_BATCH_SIZE,
+):
+    """Batched variant of ``infer.predict_and_stitch`` returning ``(probs, stitched_probs, dpf)``.
+
+    Runs the model over fixed-size chunks of windows (the last chunk zero-padded so every call
+    has the same shape) instead of one batch holding every window of the recording, so long
+    pieces such as 20+ minute MAESTRO performances fit in memory.
+    """
+    if windows.shape[0] == 0:
+        raise ValueError("Expected at least one audio window")
+    rope_freqs = precompute_frequencies(model_config["attention_size"], 512)
+    chunk_size = max(1, min(int(batch_size), windows.shape[0]))
+    chunks = []
+    for start in range(0, windows.shape[0], chunk_size):
+        chunk = windows[start : start + chunk_size]
+        num_valid = chunk.shape[0]
+        if num_valid < chunk_size:
+            padding = np.zeros((chunk_size - num_valid, *chunk.shape[1:]), dtype=chunk.dtype)
+            chunk = np.concatenate([chunk, padding], axis=0)
+        _logits, probs = _predict_window_batch(model, state, jnp.asarray(chunk), rope_freqs)
+        packed_probs = probs.to_packed() if hasattr(probs, "to_packed") else probs
+        chunks.append(np.asarray(packed_probs, dtype=np.float32)[:num_valid])
+    probs = np.concatenate(chunks, axis=0)
+    duration_per_frame = window_duration / probs.shape[1]
+    return probs, stitch_output_probs(probs, duration_per_frame, overlap), duration_per_frame
+
+
+def discover_dataset_samples(dataset_dir: Path) -> List[Tuple[str, Path, Path]]:
+    """Find ``(sample_name, audio_path, csv_path)`` entries under ``dataset_dir``."""
+    root = Path(dataset_dir)
+    audio_by_name: Dict[str, Path] = {}
+    for ext in SUPPORTED_AUDIO_EXTENSIONS:
+        for path_str in sorted(glob.glob(f"{root}/**/*{ext}", recursive=True)):
+            p = Path(path_str)
+            rel = str(p.relative_to(root).with_suffix(""))
+            audio_by_name.setdefault(rel, p)
+
+    csv_by_name: Dict[str, Path] = {}
+    for path_str in sorted(glob.glob(f"{root}/**/*.csv", recursive=True)):
+        p = Path(path_str)
+        if p.name.endswith(".pedal.csv"):
+            continue
+        rel = str(p.relative_to(root).with_suffix(""))
+        csv_by_name[rel] = p
+
+    missing_csv = sorted(set(audio_by_name) - set(csv_by_name))
+    missing_audio = sorted(set(csv_by_name) - set(audio_by_name))
+    if missing_csv or missing_audio:
+        raise ValueError(
+            f"Mismatched audio and CSV annotations in {root}: "
+            f"audio_without_csv={missing_csv[:5]}, csv_without_audio={missing_audio[:5]}"
+        )
+
+    return [(name, audio_by_name[name], csv_by_name[name]) for name in sorted(audio_by_name)]
+
+
+def _normalize_stereo_rms(stereo: np.ndarray) -> np.ndarray:
+    """Match ``rust-plugins/src/python.rs::normalize_stereo_samples`` RMS normalization."""
+    if stereo.size == 0:
+        return stereo.astype(np.float32)
+    max_abs = float(np.max(np.abs(stereo)))
+    if max_abs <= 0.05 or not np.isfinite(max_abs):
+        return stereo.astype(np.float32)
+    variance = float(np.mean(stereo.astype(np.float64) ** 2))
+    if variance <= 0.0 or not np.isfinite(variance):
+        return stereo.astype(np.float32)
+    return (stereo.astype(np.float64) * math.sqrt(1.0 / variance)).astype(np.float32)
+
+
+def _load_full_audio_fallback(audio_path: Path, sample_rate: int) -> np.ndarray:
+    """Load stereo ``(2, N)`` float32 audio via ``modelutil`` or ``soundfile``/``wave``."""
+    if hasattr(modelutil, "load_full_audio"):
+        try:
+            return np.asarray(modelutil.load_full_audio(str(audio_path), sample_rate), dtype=np.float32)
+        except Exception:
+            # Fall back to Python audio decoding when e.g. ffmpeg is unavailable for WAV/FLAC
+            if audio_path.suffix.lower() not in (".wav", ".flac", ".aif", ".aiff"):
+                raise
+
+    try:
+        import soundfile as sf  # type: ignore[import-untyped]
+    except ImportError as exc:
+        raise RuntimeError(
+            f"Failed to load {audio_path}: modelutil/ffmpeg unavailable and soundfile not installed"
+        ) from exc
+
+    data, file_sr = sf.read(str(audio_path), dtype="float32", always_2d=True)
+    # data has shape (num_samples, channels)
+    if data.shape[1] == 1:
+        stereo = np.stack([data[:, 0], data[:, 0]], axis=0)
+    elif data.shape[1] >= 2:
+        stereo = data[:, :2].T.copy()
+    else:
+        stereo = np.zeros((2, 0), dtype=np.float32)
+
+    if file_sr != sample_rate and stereo.shape[1] > 0:
+        from scipy.signal import resample_poly  # type: ignore[import-untyped]
+
+        gcd = math.gcd(int(file_sr), int(sample_rate))
+        up = int(sample_rate) // gcd
+        down = int(file_sr) // gcd
+        left = resample_poly(stereo[0], up, down)
+        right = resample_poly(stereo[1], up, down)
+        stereo = np.stack([left, right], axis=0).astype(np.float32)
+
+    return _normalize_stereo_rms(stereo)
+
+
+def slice_audio_windows(
+    audio_samples: np.ndarray,
+    sample_rate: int,
+    window_duration: float = MODEL_AUDIO_LENGTH,
+    overlap: float = 0.5,
+) -> Tuple[np.ndarray, float]:
+    """Slice ``(2, N)`` stereo audio into ``(num_windows, 2, window_samples)``."""
+    window_size = round(window_duration * sample_rate)
+    overlap_samples = round(overlap * sample_rate)
+    step = window_size - overlap_samples
+    if step <= 0:
+        raise ValueError(f"overlap ({overlap}s) must be smaller than window_duration ({window_duration}s)")
+
+    n_windows = max(1, math.ceil((audio_samples.shape[1] - overlap_samples) / step))
+    windows = []
+    for i in range(n_windows):
+        chunk = audio_samples[:, i * step : i * step + window_size]
+        if chunk.shape[1] < window_size:
+            chunk = np.pad(chunk, ((0, 0), (0, window_size - chunk.shape[1])), mode="constant")
+        windows.append(chunk)
+    return np.stack(windows, axis=0).astype(np.float32), window_duration
+
+
+def _compute_legacy_hit_rate(
+    est_events: Sequence[Tuple[int, int, int, int]],
+    ref_notes: NoteList,
+    num_frames: int,
+    duration_per_frame: float,
+) -> float:
+    """Compute the legacy frame-IoU ``hit_rate`` for continuity."""
+    est_roll = notes_to_frame_roll(
+        NoteList.empty() if not est_events else _events_to_quick_notes(est_events, duration_per_frame),
+        frame_hop=duration_per_frame,
+        num_frames=num_frames,
+    )
+    ref_roll = notes_to_frame_roll(ref_notes, frame_hop=duration_per_frame, num_frames=num_frames)
+    tp = float(np.sum(est_roll & ref_roll))
+    fp = float(np.sum(est_roll & ~ref_roll))
+    fn = float(np.sum(~est_roll & ref_roll))
+    denom = tp + fp + fn
+    return 1.0 if denom == 0.0 else float(tp / denom)
+
+
+def _events_to_quick_notes(
+    events: Sequence[Tuple[int, int, int, int]], duration_per_frame: float
+) -> NoteList:
+    from eval_metrics import events_to_notes
+
+    return events_to_notes(events, duration_per_frame, include_velocity=False)
+
+
+def evaluate_sample(
+    model,
+    state,
+    audio_path: Path,
+    ref_notes: NoteList,
+    *,
+    sample_rate: int = AudioToMidiDatasetLoader.SAMPLE_RATE,
+    window_duration: float = MODEL_AUDIO_LENGTH,
+    overlap: float = 0.5,
+    include_velocity: bool = False,
+    onset_tolerance: float = DEFAULT_ONSET_TOLERANCE,
+    offset_ratio: float = DEFAULT_OFFSET_RATIO,
+    offset_min_tolerance: float = DEFAULT_OFFSET_MIN_TOLERANCE,
+    predict_fn: Optional[Callable] = None,
+    extract_events_fn: Optional[Callable] = None,
+) -> TranscriptionMetrics:
+    """Run inference on a single audio file and evaluate against ``ref_notes``."""
+    audio = _load_full_audio_fallback(audio_path, sample_rate)
+    windows, win_dur = slice_audio_windows(audio, sample_rate, window_duration=window_duration, overlap=overlap)
+
+    runner = predict_fn or predict_and_stitch
+    _individual_probs, stitched_probs, duration_per_frame = runner(
+        model, state, windows, win_dur, overlap=overlap
+    )
+    stitched_probs_np = np.asarray(stitched_probs, dtype=np.float32)
+    num_frames = int(stitched_probs_np.shape[0])
+    dpf = float(duration_per_frame)
+
+    if extract_events_fn is None and stitched_probs_np.shape[-1] >= PACKED_HEAD_DIM:
+        decoded = decode_packed_probs(stitched_probs_np, duration_per_frame=dpf)
+        est_notes = factored_notes_to_note_list(decoded.notes, include_velocity=include_velocity)
+        ref_roll = notes_to_frame_roll(ref_notes, frame_hop=dpf, num_frames=num_frames)
+        est_roll = notes_to_frame_roll(est_notes, frame_hop=dpf, num_frames=num_frames)
+        tp = float(np.sum(est_roll & ref_roll))
+        fp = float(np.sum(est_roll & ~ref_roll))
+        fn = float(np.sum(~est_roll & ref_roll))
+        denom = tp + fp + fn
+        hit_rate = 1.0 if denom == 0.0 else float(tp / denom)
+        return evaluate_notes(
+            ref_notes,
+            est_notes,
+            ref_frames=ref_roll,
+            est_frames=est_roll,
+            frame_hop=dpf,
+            onset_tolerance=onset_tolerance,
+            offset_ratio=offset_ratio,
+            offset_min_tolerance=offset_min_tolerance,
+            hit_rate=hit_rate,
+        )
+
+    extractor = extract_events_fn or modelutil.extract_events
+    est_events = extractor(stitched_probs_np)
+
+    hit_rate = _compute_legacy_hit_rate(est_events, ref_notes, num_frames, dpf)
+
+    ref_roll = notes_to_frame_roll(ref_notes, frame_hop=dpf, num_frames=num_frames)
+    est_roll = notes_to_frame_roll(
+        _events_to_quick_notes(est_events, dpf),
+        frame_hop=dpf,
+        num_frames=num_frames,
+    )
+
+    return evaluate_decoded_events(
+        est_events,
+        duration_per_frame=dpf,
+        ref_notes=ref_notes,
+        ref_frame_targets=ref_roll,
+        est_frame_roll=est_roll,
+        include_velocity=include_velocity,
+        hit_rate=hit_rate,
+        onset_tolerance=onset_tolerance,
+        offset_ratio=offset_ratio,
+        offset_min_tolerance=offset_min_tolerance,
+    )
+
+
+def evaluate_dataset(
+    model,
+    state,
+    dataset_dir: Path,
+    *,
+    overlap: float = 0.5,
+    include_velocity: bool = False,
+    max_samples: Optional[int] = None,
+    onset_tolerance: float = DEFAULT_ONSET_TOLERANCE,
+    offset_ratio: float = DEFAULT_OFFSET_RATIO,
+    offset_min_tolerance: float = DEFAULT_OFFSET_MIN_TOLERANCE,
+    predict_fn: Optional[Callable] = None,
+    extract_events_fn: Optional[Callable] = None,
+) -> Tuple[TranscriptionMetrics, Dict[str, TranscriptionMetrics]]:
+    """Evaluate a checkpoint over a SwiftMidiBouncer-layout dataset directory."""
+    samples = discover_dataset_samples(dataset_dir)
+    if max_samples is not None:
+        samples = samples[:max_samples]
+
+    per_sample: Dict[str, TranscriptionMetrics] = {}
+    for sample_name, audio_path, csv_path in samples:
+        ref_notes = load_notes_from_csv(csv_path, include_velocity=True)
+        metrics = evaluate_sample(
+            model,
+            state,
+            audio_path,
+            ref_notes,
+            overlap=overlap,
+            include_velocity=include_velocity,
+            onset_tolerance=onset_tolerance,
+            offset_ratio=offset_ratio,
+            offset_min_tolerance=offset_min_tolerance,
+            predict_fn=predict_fn,
+            extract_events_fn=extract_events_fn,
+        )
+        per_sample[sample_name] = metrics
+
+    summary = aggregate_metrics(list(per_sample.values()))
+    return summary, per_sample
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    default_checkpoint = Path(__file__).resolve().parent / "audio_to_midi_checkpoints"
+    parser = argparse.ArgumentParser(
+        description="Evaluate an audio-to-midi checkpoint with standard mir_eval metrics."
+    )
+    parser.add_argument(
+        "dataset_dir",
+        type=Path,
+        help="Path to dataset directory containing audio files and CSV annotations.",
+    )
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=default_checkpoint,
+        help="Path to the model checkpoint directory.",
+    )
+    parser.add_argument(
+        "--overlap",
+        type=float,
+        default=0.5,
+        help="Window overlap in seconds for stitched inference (default: 0.5).",
+    )
+    parser.add_argument(
+        "--include-velocity",
+        action="store_true",
+        help="Compute onset+offset+velocity F1 (enable once velocity predictions are supported).",
+    )
+    parser.add_argument(
+        "--onset-tolerance",
+        type=float,
+        default=DEFAULT_ONSET_TOLERANCE,
+        help="Onset tolerance in seconds (default: 0.05).",
+    )
+    parser.add_argument(
+        "--offset-ratio",
+        type=float,
+        default=DEFAULT_OFFSET_RATIO,
+        help="Offset tolerance ratio (default: 0.2).",
+    )
+    parser.add_argument(
+        "--offset-min-tolerance",
+        type=float,
+        default=DEFAULT_OFFSET_MIN_TOLERANCE,
+        help="Minimum offset tolerance in seconds (default: 0.05).",
+    )
+    parser.add_argument(
+        "--max-samples",
+        type=int,
+        default=None,
+        help="Limit evaluation to the first N samples (for quick checks).",
+    )
+    parser.add_argument(
+        "--individual",
+        action="store_true",
+        help="Print per-piece mir_eval metrics.",
+    )
+    parser.add_argument(
+        "--json-out",
+        type=Path,
+        default=None,
+        help="Optional path to write JSON evaluation results.",
+    )
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    jax.threefry_partitionable(True)
+    model, state = load_newest_checkpoint(args.checkpoint)
+
+    summary, per_sample = evaluate_dataset(
+        model,
+        state,
+        args.dataset_dir,
+        overlap=args.overlap,
+        include_velocity=args.include_velocity,
+        max_samples=args.max_samples,
+        onset_tolerance=args.onset_tolerance,
+        offset_ratio=args.offset_ratio,
+        offset_min_tolerance=args.offset_min_tolerance,
+    )
+
+    if args.individual:
+        for name, metrics in per_sample.items():
+            print(metrics.format_summary(prefix=f"[{name}]"))
+
+    print(f"Evaluated {len(per_sample)} sample(s) from {args.dataset_dir}")
+    print(summary.format_summary(prefix="Summary:"))
+
+    if args.json_out is not None:
+        payload = {
+            "dataset_dir": str(args.dataset_dir),
+            "num_samples": len(per_sample),
+            "summary": summary.to_dict(),
+            "per_sample": {name: m.to_dict() for name, m in per_sample.items()},
+        }
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        print(f"Wrote JSON report to {args.json_out}")
+
+
+if __name__ == "__main__":
+    main()
