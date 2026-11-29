@@ -536,13 +536,14 @@ if __name__ == "__main__":
     transform_settings = modelutil.DatasetTransfromSettings(
         pan_probability=0.8,
         channel_switch_probability=0.5,
-        cut_probability=0.4,
-        rotate_probability=0.9,
-        random_erasing_probability=0.3,
+        random_erasing_probability=0.2,
         mixup_probability=0.6,
         gain_probability=0.8,
         noise_probability=0.8,
         label_smoothing_alpha=0.005,
+        tuning_jitter_probability=0.5,
+        reverb_probability=0.5,
+        eq_probability=0.5,
     )
 
     dataset_loader = AudioToMidiDatasetLoader(
