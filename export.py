@@ -40,7 +40,8 @@ def export_model_to_stablehlo(
 
     @jax.jit
     def infer_fn(samples):
-        return eqxi.finalise_fn(model.predict)(state, samples, rope_freqs)
+        _logits, probs = eqxi.finalise_fn(model.predict)(state, samples, rope_freqs)
+        return probs
 
     # Target portable CPU/XLA StableHLO so dot_product_attention lowers to standard
     # StableHLO ops rather than GPU-only cuDNN custom_calls.
@@ -48,6 +49,9 @@ def export_model_to_stablehlo(
     mlir_text = jax_exported.mlir_module()
     hlo_module = ir.Module.parse(mlir_text, context=context)
     return jax_exported, hlo_module
+
+
+COREML_OUTPUT_NAMES = ["onset", "offset", "frame", "velocity", "pedal"]
 
 
 def export_model_to_coreml(model, state):
@@ -84,7 +88,7 @@ def export_model_to_coreml(model, state):
     spec = coreml_model.get_spec()
     for input_description, new_name in zip(coreml_model.input_description, ["samples"]):
         ct.utils.rename_feature(spec, input_description, new_name)
-    for ouput_description, new_name in zip(coreml_model.output_description, ["logits", "probs"]):
+    for ouput_description, new_name in zip(coreml_model.output_description, COREML_OUTPUT_NAMES):
         ct.utils.rename_feature(spec, ouput_description, new_name)
     coreml_model = ct.models.model.MLModel(spec, weights_dir=coreml_model.weights_dir)
 
@@ -120,9 +124,9 @@ if __name__ == "__main__":
     )
     
     test_samples = np.zeros((2, int(DURATION * SAMPLE_RATE)), dtype=np.float16)
-    rope_freqs = precompute_frequencies(model_config["attention_size"], 300)
+    rope_freqs = precompute_frequencies(model_config["attention_size"], 512)
     logits, probs = model.predict(state, test_samples, rope_freqs)
-    plot_output(probs)
+    plot_output(probs.frame)
 
     print("Exporting the model itself...")
     cml_model = export_model_to_coreml(model, state)
@@ -135,5 +139,5 @@ if __name__ == "__main__":
     prediction = cml_model.predict({
         "samples": test_samples,
     })
-    plot_output(prediction["probs"])
+    plot_output(prediction["frame"])
     plt.show(block = True)

@@ -1,20 +1,389 @@
-use ndarray::ArrayView2;
-use ndarray::ArrayView3;
-use ndarray::Array;
-use ndarray::Array2;
-use num_traits::Zero;
-
+use ndarray::{s, Array, Array2, ArrayView2, ArrayView3};
 use num_traits::cast::AsPrimitive;
+use num_traits::Zero;
 
 use log::debug;
 
+/// Legacy-compatible note tuple `(onset_frame, key_0_to_87, duration_frames, midi_velocity_1_to_127)`.
 pub type MidiEvents = Vec<(u32, u32, u32, u32)>;
+
+/// Number of piano keys (A0 = MIDI 21 .. C8 = MIDI 108).
+pub const NUM_PIANO_KEYS: usize = 88;
+pub const MIDI_KEY_MIN: u32 = 21;
+pub const MIDI_KEY_MAX: u32 = 108;
+pub const SUSTAIN_PEDAL_CC: i32 = 64;
+
+/// Sustain pedal channels: [pedal_onset, pedal_offset, pedal_frame].
+pub const NUM_PEDAL_CHANNELS: usize = 3;
+
+/// Packed channel offsets matching `labels.py`.
+pub const ONSET_OFFSET: usize = 0;
+pub const OFFSET_OFFSET: usize = NUM_PIANO_KEYS;
+pub const FRAME_OFFSET: usize = 2 * NUM_PIANO_KEYS;
+pub const VELOCITY_OFFSET: usize = 3 * NUM_PIANO_KEYS;
+pub const PEDAL_OFFSET: usize = 4 * NUM_PIANO_KEYS;
+pub const PEDAL_MASK_INDEX: usize = PEDAL_OFFSET + NUM_PEDAL_CHANNELS;
+
+/// Model prediction width: 4 * 88 + 3 = 355.
+pub const PACKED_HEAD_DIM: usize = PEDAL_MASK_INDEX;
+/// Training target width: 355 + 1 (pedal_mask) = 356.
+pub const PACKED_TARGET_DIM: usize = PACKED_HEAD_DIM + 1;
+
+/// Kong et al. (2021) triangular regression radius (50 ms -> J=5 @ 10 ms, J=2.5 @ 20 ms).
+pub const DEFAULT_ONSET_RADIUS_SECS: f32 = 0.05;
+pub const DEFAULT_OFFSET_RADIUS_SECS: f32 = 0.05;
+pub const DEFAULT_PEDAL_RADIUS_SECS: f32 = 0.05;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NoteEvent {
+    pub onset_sec: f32,
+    pub offset_sec: f32,
+    /// Piano key index in 0..88 (MIDI note = key + 21).
+    pub key: u8,
+    /// Normalized velocity in [0.0, 1.0].
+    pub velocity: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PedalEvent {
+    pub onset_sec: f32,
+    pub offset_sec: f32,
+    /// Normalized CC64 sustain pedal value in [0.0, 1.0].
+    pub value: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedTrackEvents {
+    pub notes: Vec<NoteEvent>,
+    pub pedals: Vec<PedalEvent>,
+    /// True when the CSV/MIDI source carried pedal annotations (even if 0 pedal events occurred).
+    pub has_pedal: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedNote {
+    pub onset_frame: u32,
+    pub offset_frame: u32,
+    pub onset_time_frames: f32,
+    pub offset_time_frames: f32,
+    /// Piano key index in 0..88 (MIDI note = key + 21).
+    pub key: u8,
+    /// Decoded MIDI velocity in 1..=127.
+    pub velocity: u8,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedPedal {
+    pub onset_frame: u32,
+    pub offset_frame: u32,
+    pub onset_time_frames: f32,
+    pub offset_time_frames: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedEvents {
+    pub notes: Vec<DecodedNote>,
+    pub pedals: Vec<DecodedPedal>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DecodeConfig {
+    pub onset_threshold: f32,
+    pub offset_threshold: f32,
+    pub frame_threshold: f32,
+    pub pedal_onset_threshold: f32,
+    pub pedal_offset_threshold: f32,
+    pub pedal_frame_threshold: f32,
+}
+
+impl Default for DecodeConfig {
+    fn default() -> Self {
+        Self {
+            onset_threshold: 0.3,
+            offset_threshold: 0.3,
+            frame_threshold: 0.3,
+            pedal_onset_threshold: 0.3,
+            pedal_offset_threshold: 0.3,
+            pedal_frame_threshold: 0.3,
+        }
+    }
+}
+
+#[inline]
+pub fn normalize_velocity(raw: f32) -> f32 {
+    let v = if raw > 1.0 { raw / 127.0 } else { raw };
+    v.clamp(0.0, 1.0)
+}
+
+#[inline]
+pub fn velocity_norm_to_midi(velocity_norm: f32) -> u8 {
+    let scaled = (velocity_norm.clamp(0.0, 1.0) * 127.0 + 0.5).floor();
+    scaled.clamp(1.0, 127.0) as u8
+}
+
+#[inline]
+fn round_half_up(x: f32) -> i32 {
+    (x + 0.5).floor() as i32
+}
+
+pub fn key_to_piano_index(midi_key: i32) -> Option<u8> {
+    if midi_key >= MIDI_KEY_MIN as i32 && midi_key <= MIDI_KEY_MAX as i32 {
+        Some((midi_key - MIDI_KEY_MIN as i32) as u8)
+    } else {
+        None
+    }
+}
+
+/// Parse note and optional sustain-pedal events from CSV text.
+///
+/// Supports:
+/// - Legacy 4-column CSV (`time,duration,key,velocity`) -> `has_pedal = false`
+/// - Extended 5-column CSV (`time,duration,key,velocity,event_type`) where `event_type` is
+///   `note` or `pedal`/`sustain`/`cc64` -> `has_pedal = true`
+/// - Optional sidecar pedal CSV text (`time,duration[,value]`) -> `has_pedal = true`
+pub fn parse_events_csv_str(csv_contents: &str, pedal_csv_contents: Option<&str>) -> ParsedTrackEvents {
+    let mut notes: Vec<NoteEvent> = Vec::new();
+    let mut pedals: Vec<PedalEvent> = Vec::new();
+    let mut has_pedal = false;
+
+    let lines: Vec<&str> = csv_contents
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('%'))
+        .collect();
+
+    if !lines.is_empty() {
+        let first_cols: Vec<&str> = lines[0].split(',').map(|c| c.trim()).collect();
+        let has_header = first_cols.len() >= 2
+            && (first_cols[0].parse::<f32>().is_err() || first_cols[1].parse::<f32>().is_err());
+
+        let start_idx = if has_header {
+            if first_cols.len() >= 5 {
+                let col4 = first_cols[4].to_ascii_lowercase();
+                if col4 == "event_type" || col4 == "type" || col4 == "kind" {
+                    has_pedal = true;
+                }
+            }
+            1
+        } else {
+            0
+        };
+
+        for line in &lines[start_idx..] {
+            let cols: Vec<&str> = line.split(',').map(|c| c.trim()).collect();
+            if cols.len() < 4 {
+                continue;
+            }
+            let Ok(t_start) = cols[0].parse::<f32>() else {
+                continue;
+            };
+            let Ok(duration) = cols[1].parse::<f32>() else {
+                continue;
+            };
+            let Ok(key_f) = cols[2].parse::<f32>() else {
+                continue;
+            };
+            let key_raw = key_f as i32;
+            let Ok(vel_raw) = cols[3].parse::<f32>() else {
+                continue;
+            };
+            let event_type = if cols.len() >= 5 {
+                cols[4].to_ascii_lowercase()
+            } else {
+                String::from("note")
+            };
+
+            if event_type == "pedal" || event_type == "sustain" || event_type == "cc64" {
+                has_pedal = true;
+                if key_raw == SUSTAIN_PEDAL_CC || key_raw == -1 || key_raw == 0 {
+                    pedals.push(PedalEvent {
+                        onset_sec: t_start,
+                        offset_sec: t_start + duration.max(0.0),
+                        value: normalize_velocity(vel_raw),
+                    });
+                }
+            } else if event_type.is_empty() || event_type == "note" {
+                if let Some(key) = key_to_piano_index(key_raw) {
+                    notes.push(NoteEvent {
+                        onset_sec: t_start,
+                        offset_sec: t_start + duration.max(0.0),
+                        key,
+                        velocity: normalize_velocity(vel_raw),
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(pedal_str) = pedal_csv_contents {
+        has_pedal = true;
+        let p_lines: Vec<&str> = pedal_str
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty() && !l.starts_with('%'))
+            .collect();
+        if !p_lines.is_empty() {
+            let first_col = p_lines[0].split(',').next().unwrap_or("").trim();
+            let start_idx = if first_col.parse::<f32>().is_err() { 1 } else { 0 };
+            for line in &p_lines[start_idx..] {
+                let cols: Vec<&str> = line.split(',').map(|c| c.trim()).collect();
+                if cols.len() < 2 {
+                    continue;
+                }
+                let Ok(t_start) = cols[0].parse::<f32>() else {
+                    continue;
+                };
+                let Ok(duration) = cols[1].parse::<f32>() else {
+                    continue;
+                };
+                let value = if cols.len() >= 3 {
+                    cols[2].parse::<f32>().map(normalize_velocity).unwrap_or(1.0)
+                } else {
+                    1.0
+                };
+                pedals.push(PedalEvent {
+                    onset_sec: t_start,
+                    offset_sec: t_start + duration.max(0.0),
+                    value,
+                });
+            }
+        }
+    }
+
+    notes.sort_by(|a, b| {
+        a.onset_sec
+            .total_cmp(&b.onset_sec)
+            .then_with(|| a.key.cmp(&b.key))
+            .then_with(|| a.offset_sec.total_cmp(&b.offset_sec))
+    });
+    pedals.sort_by(|a, b| {
+        a.onset_sec
+            .total_cmp(&b.onset_sec)
+            .then_with(|| a.offset_sec.total_cmp(&b.offset_sec))
+    });
+
+    ParsedTrackEvents {
+        notes,
+        pedals,
+        has_pedal,
+    }
+}
+
+fn write_triangular_target(
+    frames: &mut [Vec<f32>],
+    col: usize,
+    center_frame: f32,
+    radius_frames: f32,
+    valid_frames: usize,
+) {
+    if valid_frames == 0 {
+        return;
+    }
+    let start = ((center_frame - radius_frames).ceil() as i32).max(0) as usize;
+    let end = ((center_frame + radius_frames).floor() as i32)
+        .min((valid_frames as i32) - 1);
+    if end < start as i32 {
+        return;
+    }
+    for f in start..=(end as usize) {
+        let val = 1.0 - ((f as f32) - center_frame).abs() / radius_frames;
+        if val > frames[f][col] {
+            frames[f][col] = val;
+        }
+    }
+}
+
+/// Construct packed `(num_frames, 356)` factored targets matching `labels.build_factored_targets`.
+pub fn build_factored_frame_targets(
+    notes: &[NoteEvent],
+    pedals: &[PedalEvent],
+    has_pedal: bool,
+    num_frames: usize,
+    window_start_sec: f32,
+    duration_per_frame: f32,
+    valid_frames: usize,
+) -> Vec<Vec<f32>> {
+    let mut frames = vec![vec![0.0f32; PACKED_TARGET_DIM]; num_frames];
+    let valid_frames = valid_frames.min(num_frames);
+    if duration_per_frame <= 0.0 || valid_frames == 0 {
+        return frames;
+    }
+
+    let onset_radius_frames = (DEFAULT_ONSET_RADIUS_SECS / duration_per_frame).max(1.0);
+    let offset_radius_frames = (DEFAULT_OFFSET_RADIUS_SECS / duration_per_frame).max(1.0);
+    let pedal_radius_frames = (DEFAULT_PEDAL_RADIUS_SECS / duration_per_frame).max(1.0);
+
+    let mut sorted_notes = notes.to_vec();
+    sorted_notes.sort_by(|a, b| {
+        a.onset_sec
+            .total_cmp(&b.onset_sec)
+            .then_with(|| a.key.cmp(&b.key))
+            .then_with(|| a.offset_sec.total_cmp(&b.offset_sec))
+    });
+
+    for note in &sorted_notes {
+        let k = note.key as usize;
+        if k >= NUM_PIANO_KEYS {
+            continue;
+        }
+        let onset_pos = (note.onset_sec - window_start_sec) / duration_per_frame;
+        let raw_offset_pos = (note.offset_sec - window_start_sec) / duration_per_frame;
+        let offset_pos = raw_offset_pos.max(onset_pos + 1.0);
+
+        let frame_start = round_half_up(onset_pos);
+        let frame_end = round_half_up(offset_pos).max(frame_start + 1);
+
+        write_triangular_target(&mut frames, ONSET_OFFSET + k, onset_pos, onset_radius_frames, valid_frames);
+        write_triangular_target(&mut frames, OFFSET_OFFSET + k, offset_pos, offset_radius_frames, valid_frames);
+
+        let vel_norm = normalize_velocity(note.velocity);
+        let active_start = frame_start.max(0) as usize;
+        let active_end = (frame_end.max(0) as usize).min(valid_frames);
+        for f in active_start..active_end {
+            frames[f][FRAME_OFFSET + k] = 1.0;
+            frames[f][VELOCITY_OFFSET + k] = vel_norm;
+        }
+    }
+
+    if has_pedal {
+        for f in 0..valid_frames {
+            frames[f][PEDAL_MASK_INDEX] = 1.0;
+        }
+        let mut sorted_pedals = pedals.to_vec();
+        sorted_pedals.sort_by(|a, b| {
+            a.onset_sec
+                .total_cmp(&b.onset_sec)
+                .then_with(|| a.offset_sec.total_cmp(&b.offset_sec))
+        });
+        for ped in &sorted_pedals {
+            let onset_pos = (ped.onset_sec - window_start_sec) / duration_per_frame;
+            let raw_offset_pos = (ped.offset_sec - window_start_sec) / duration_per_frame;
+            let offset_pos = raw_offset_pos.max(onset_pos + 1.0);
+
+            let frame_start = round_half_up(onset_pos);
+            let frame_end = round_half_up(offset_pos).max(frame_start + 1);
+
+            write_triangular_target(&mut frames, PEDAL_OFFSET, onset_pos, pedal_radius_frames, valid_frames);
+            write_triangular_target(&mut frames, PEDAL_OFFSET + 1, offset_pos, pedal_radius_frames, valid_frames);
+
+            let active_start = frame_start.max(0) as usize;
+            let active_end = (frame_end.max(0) as usize).min(valid_frames);
+            for f in active_start..active_end {
+                frames[f][PEDAL_OFFSET + 2] = 1.0;
+            }
+        }
+    }
+
+    frames
+}
 
 pub fn stitch_probs<'a, T>(all_probs: &ArrayView3<'a, T>, overlap: f64, duration_per_frame: f64) -> Array2<f32>
 where
-    T: Zero + Clone + Copy + std::ops::Div<Output = T> + AsPrimitive<f32>
+    T: Zero + Clone + Copy + std::ops::Div<Output = T> + AsPrimitive<f32>,
 {
-    let [num_windows, frames_per_window, event_categories] = *all_probs.shape() else { todo!() };
+    let [num_windows, frames_per_window, event_categories] = *all_probs.shape() else {
+        panic!("Expected 3D probs array (num_windows, frames_per_window, channels)")
+    };
     if num_windows == 0 || frames_per_window == 0 {
         return Array::zeros((0, event_categories));
     }
@@ -24,7 +393,10 @@ where
     } else {
         0.0
     };
-    debug!("Overlapping frames: {}, overlap: {}, dpf: {}", overlapping_frames, overlap, duration_per_frame);
+    debug!(
+        "Overlapping frames: {}, overlap: {}, dpf: {}",
+        overlapping_frames, overlap, duration_per_frame
+    );
 
     let step = (frames_per_window as f64) - overlapping_frames;
     let window_bases: Vec<usize> = (0..num_windows)
@@ -50,7 +422,9 @@ where
                 // Linearly blend strictly within the actual overlapping region [0, actual_overlap)
                 if frame < actual_overlap {
                     let blend = (frame as f64) / (actual_overlap as f64); // Strictly in [0.0, 1.0)
-                    stitched[stitched_idx] = ((1.0 - blend) * (stitched[stitched_idx] as f64) + blend * (all_probs[probs_idx].as_() as f64)) as f32;
+                    stitched[stitched_idx] = ((1.0 - blend) * (stitched[stitched_idx] as f64)
+                        + blend * (all_probs[probs_idx].as_() as f64))
+                        as f32;
                 } else {
                     stitched[stitched_idx] = all_probs[probs_idx].as_();
                 }
@@ -61,105 +435,245 @@ where
     stitched
 }
 
-pub fn extract_events<T>(probs: &ArrayView2<T>) -> MidiEvents
+fn parabolic_shift(series: &[f32], idx: usize) -> f32 {
+    let n = series.len();
+    if idx == 0 || idx + 1 >= n {
+        return 0.0;
+    }
+    let prev_v = series[idx - 1];
+    let curr_v = series[idx];
+    let next_v = series[idx + 1];
+    let denom = 2.0 * (2.0 * curr_v - prev_v - next_v);
+    if denom.abs() < 1e-6 {
+        return 0.0;
+    }
+    ((next_v - prev_v) / denom).clamp(-0.5, 0.5)
+}
+
+/// True for a peak on the first/last frame whose frame head is inactive there.
+///
+/// `find_local_peaks` pads with 0 beyond the edges, so the tail of an onset triangle from an
+/// event just outside the window (or an onset ramp cut off at the end) looks like a peak and
+/// would otherwise decode as a phantom 1-frame note/pedal. Mirrors `labels.py`.
+fn is_edge_peak_without_activity(t: usize, num_frames: usize, activity: &[f32], threshold: f32) -> bool {
+    (t == 0 || t + 1 == num_frames) && activity[t] < threshold
+}
+
+fn find_local_peaks(series: &[f32], threshold: f32) -> Vec<bool> {
+    let n = series.len();
+    let mut peaks = vec![false; n];
+    for t in 0..n {
+        let v = series[t];
+        if v < threshold {
+            continue;
+        }
+        let prev_v = if t > 0 { series[t - 1] } else { 0.0 };
+        let next_v = if t + 1 < n { series[t + 1] } else { 0.0 };
+        if v >= prev_v && v > next_v {
+            peaks[t] = true;
+        }
+    }
+    peaks
+}
+
+/// Decode factored onset/offset/frame/velocity/pedal outputs into note and pedal events.
+///
+/// Replaces the legacy 6-frame moving-average re-activation state machine with direct
+/// onset-peak / offset-peak / frame-activity decoding (Kong et al. 2021 lineage) and
+/// real velocity readout (no longer hardcoded to 7).
+pub fn decode_factored_events<T>(
+    onset: &ArrayView2<T>,
+    offset: &ArrayView2<T>,
+    frame: &ArrayView2<T>,
+    velocity: &ArrayView2<T>,
+    pedal: Option<&ArrayView2<T>>,
+    config: &DecodeConfig,
+) -> DecodedEvents
 where
     T: AsPrimitive<f32>,
 {
-    let reactivation_gap = 0.1 as f32;
-    let reactivation_threshold = 0.4 as f32;
-    let activation_threshold = 0.5 as f32;
-    let deactivation_threshold = 0.1 as f32;
-
-    let mut events: MidiEvents = vec![];
-    let [num_frames, num_notes] = *probs.shape() else { todo!("Unsupported probs format") };
-
-    let duration = |end_frame: usize, start_frame: usize| -> u32 {
-        ((end_frame as i32) - (start_frame as i32)).max(1) as u32
+    let [num_frames, num_keys] = *onset.shape() else {
+        panic!("Expected 2D onset array")
     };
+    let mut notes: Vec<DecodedNote> = Vec::new();
 
-    let velocity = |_activation_prob: f32| -> u32 {
-        // TODO(knielsen): Implement this
-        7
-    };
+    for key in 0..num_keys {
+        let onset_col: Vec<f32> = (0..num_frames).map(|t| onset[(t, key)].as_()).collect();
+        let offset_col: Vec<f32> = (0..num_frames).map(|t| offset[(t, key)].as_()).collect();
+        let frame_col: Vec<f32> = (0..num_frames).map(|t| frame[(t, key)].as_()).collect();
+        let vel_col: Vec<f32> = (0..num_frames).map(|t| velocity[(t, key)].as_()).collect();
 
-    let mut currently_playing: Vec<Option<(usize, f32)>> = vec![None; num_notes];
-    for frame in 0..num_frames {
-        for key in 0..num_notes {
-            let get_activation_prob = || -> f32 {
-                let mut activation_prob = probs[(frame, key)].as_();
-                let lookahead = 10;
-                for i in (frame + 1)..num_frames {
-                    if probs[(i, key)].as_() > activation_prob {
-                        activation_prob = probs[(i, key)].as_();
+        let onset_peaks = find_local_peaks(&onset_col, config.onset_threshold);
+        let offset_peaks = find_local_peaks(&offset_col, config.offset_threshold);
+
+        let mut active: Option<(usize, f32, f32)> = None; // (start_frame, onset_sub, vel_norm)
+
+        for t in 0..num_frames {
+            if onset_peaks[t]
+                && !is_edge_peak_without_activity(t, num_frames, &frame_col, config.frame_threshold)
+            {
+                let sub_t = (t as f32) + parabolic_shift(&onset_col, t);
+                if let Some((start_f, start_sub, vel_norm)) = active {
+                    let end_f = t.max(start_f + 1);
+                    let end_sub = sub_t.max(start_sub + 1.0);
+                    notes.push(DecodedNote {
+                        onset_frame: start_f as u32,
+                        offset_frame: end_f as u32,
+                        onset_time_frames: start_sub.max(0.0),
+                        offset_time_frames: end_sub,
+                        key: key as u8,
+                        velocity: velocity_norm_to_midi(vel_norm),
+                    });
+                }
+                active = Some((t, sub_t, vel_col[t].clamp(0.0, 1.0)));
+            } else if let Some((start_f, start_sub, vel_norm)) = active {
+                if t > start_f && (offset_peaks[t] || frame_col[t] < config.frame_threshold) {
+                    let end_sub = if offset_peaks[t] {
+                        (t as f32) + parabolic_shift(&offset_col, t)
                     } else {
-                        if i - frame > lookahead {
-                            break;
-                        }
+                        t as f32
+                    };
+                    let end_f = t.max(start_f + 1);
+                    notes.push(DecodedNote {
+                        onset_frame: start_f as u32,
+                        offset_frame: end_f as u32,
+                        onset_time_frames: start_sub.max(0.0),
+                        offset_time_frames: end_sub.max(start_sub + 1.0),
+                        key: key as u8,
+                        velocity: velocity_norm_to_midi(vel_norm),
+                    });
+                    active = None;
+                }
+            }
+        }
+
+        if let Some((start_f, start_sub, vel_norm)) = active {
+            let end_f = num_frames.max(start_f + 1);
+            let end_sub = (num_frames as f32).max(start_sub + 1.0);
+            notes.push(DecodedNote {
+                onset_frame: start_f as u32,
+                offset_frame: end_f as u32,
+                onset_time_frames: start_sub.max(0.0),
+                offset_time_frames: end_sub,
+                key: key as u8,
+                velocity: velocity_norm_to_midi(vel_norm),
+            });
+        }
+    }
+
+    notes.sort_by(|a, b| {
+        a.onset_time_frames
+            .total_cmp(&b.onset_time_frames)
+            .then_with(|| a.key.cmp(&b.key))
+            .then_with(|| a.offset_time_frames.total_cmp(&b.offset_time_frames))
+    });
+
+    let mut pedals: Vec<DecodedPedal> = Vec::new();
+    if let Some(pedal_view) = pedal {
+        if pedal_view.ncols() >= NUM_PEDAL_CHANNELS && pedal_view.nrows() == num_frames {
+            let p_onset: Vec<f32> = (0..num_frames).map(|t| pedal_view[(t, 0)].as_()).collect();
+            let p_offset: Vec<f32> = (0..num_frames).map(|t| pedal_view[(t, 1)].as_()).collect();
+            let p_frame: Vec<f32> = (0..num_frames).map(|t| pedal_view[(t, 2)].as_()).collect();
+
+            let p_onset_peaks = find_local_peaks(&p_onset, config.pedal_onset_threshold);
+            let p_offset_peaks = find_local_peaks(&p_offset, config.pedal_offset_threshold);
+
+            let mut active_pedal: Option<(usize, f32)> = None;
+            for t in 0..num_frames {
+                if p_onset_peaks[t]
+                    && !is_edge_peak_without_activity(t, num_frames, &p_frame, config.pedal_frame_threshold)
+                {
+                    let sub_t = (t as f32) + parabolic_shift(&p_onset, t);
+                    if let Some((start_f, start_sub)) = active_pedal {
+                        pedals.push(DecodedPedal {
+                            onset_frame: start_f as u32,
+                            offset_frame: t.max(start_f + 1) as u32,
+                            onset_time_frames: start_sub.max(0.0),
+                            offset_time_frames: sub_t.max(start_sub + 1.0),
+                        });
+                    }
+                    active_pedal = Some((t, sub_t));
+                } else if active_pedal.is_none() && p_frame[t] >= config.pedal_frame_threshold {
+                    active_pedal = Some((t, t as f32));
+                } else if let Some((start_f, start_sub)) = active_pedal {
+                    if t > start_f
+                        && (p_offset_peaks[t] || p_frame[t] < config.pedal_frame_threshold)
+                    {
+                        let end_sub = if p_offset_peaks[t] {
+                            (t as f32) + parabolic_shift(&p_offset, t)
+                        } else {
+                            t as f32
+                        };
+                        pedals.push(DecodedPedal {
+                            onset_frame: start_f as u32,
+                            offset_frame: t.max(start_f + 1) as u32,
+                            onset_time_frames: start_sub.max(0.0),
+                            offset_time_frames: end_sub.max(start_sub + 1.0),
+                        });
+                        active_pedal = None;
                     }
                 }
-                activation_prob
-            };
+            }
 
-            if let Some((started_at, activation_prob)) = currently_playing[key] {
-                if probs[(frame, key)].as_() < deactivation_threshold {
-                    // Handle case where a currently playing note stopped playing
-                    events.push((started_at as u32, key as u32, duration(frame, started_at), velocity(activation_prob)));
-                    currently_playing[key] = None;
-                } else {
-                    // Handle the case where there may be a re-activation
-                    let frames_since_activation = frame - started_at;
-
-                    // The way note re-activation has been implemented during training is quite implicit
-                    // We expect the probability of a note to increase (instead of decrease) when a note is re-attacked
-                    // We try to figure this out by computing the average probability of the past frames and the next frames
-                    let mut should_reactivate = false;
-                    let samples = 6;
-                    if frames_since_activation >= samples {
-                        let mut prev_average = 0.0;
-                        for i in (frame - samples)..frame {
-                            prev_average += probs[(i, key)].as_();
-                        }
-                        prev_average /= samples as f32;
-
-                        let next_end = (frame + samples).min(num_frames);
-                        let next_count = next_end - frame;
-                        let mut next_average: f32 = 0.0;
-                        for i in frame..next_end {
-                            next_average += probs[(i, key)].as_();
-                        }
-                        next_average /= next_count as f32;
-
-                        should_reactivate = next_average - prev_average > reactivation_gap;
-                    }
-
-                    if frame < num_frames - 1 && probs[(frame, key)].as_() < probs[(frame + 1, key)].as_() {
-                        // We handle the re-activation in the next frame where the probability is larger
-                        continue;
-                    }
-
-                    if probs[(frame, key)].as_() > reactivation_threshold && should_reactivate {
-                        events.push((started_at as u32, key as u32, duration(frame - 1, started_at), velocity(activation_prob))); // Close the old event
-                        currently_playing[key] = Some((frame, get_activation_prob()));
-                    }
-                }
-            } else {
-                if probs[(frame, key)].as_() > activation_threshold {
-                    currently_playing[key] = Some((frame, get_activation_prob()));
-                }
+            if let Some((start_f, start_sub)) = active_pedal {
+                pedals.push(DecodedPedal {
+                    onset_frame: start_f as u32,
+                    offset_frame: num_frames.max(start_f + 1) as u32,
+                    onset_time_frames: start_sub.max(0.0),
+                    offset_time_frames: (num_frames as f32).max(start_sub + 1.0),
+                });
             }
         }
     }
 
-    // There may be currently playing events we need to meit
-    for key in 0..num_notes {
-        if let Some((started_at, activation_prob)) = currently_playing[key] {
-            events.push((started_at as u32, key as u32, duration(num_frames, started_at), velocity(activation_prob)));
-            currently_playing[key] = None;
-        }
-    }
+    DecodedEvents { notes, pedals }
+}
 
-    events.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Greater));
-    events
+/// Decode a packed `(T, 355)` or `(T, 356)` array into factored note and pedal events.
+pub fn decode_packed_events<T>(packed: &ArrayView2<T>, config: &DecodeConfig) -> Option<DecodedEvents>
+where
+    T: AsPrimitive<f32>,
+{
+    let cols = packed.ncols();
+    if cols < VELOCITY_OFFSET + NUM_PIANO_KEYS {
+        return None;
+    }
+    let onset = packed.slice(s![.., ONSET_OFFSET..OFFSET_OFFSET]);
+    let offset = packed.slice(s![.., OFFSET_OFFSET..FRAME_OFFSET]);
+    let frame = packed.slice(s![.., FRAME_OFFSET..VELOCITY_OFFSET]);
+    let velocity = packed.slice(s![.., VELOCITY_OFFSET..PEDAL_OFFSET]);
+    let pedal_opt = if cols >= PACKED_HEAD_DIM {
+        Some(packed.slice(s![.., PEDAL_OFFSET..PEDAL_MASK_INDEX]))
+    } else {
+        None
+    };
+    Some(decode_factored_events(
+        &onset,
+        &offset,
+        &frame,
+        &velocity,
+        pedal_opt.as_ref(),
+        config,
+    ))
+}
+
+/// Convenience helper returning note tuples `(onset_frame, key, duration_frames, midi_velocity)`
+/// for packed `(T, 355|356)` inputs.
+pub fn extract_events<T>(packed_probs: &ArrayView2<T>) -> MidiEvents
+where
+    T: AsPrimitive<f32>,
+{
+    let Some(decoded) = decode_packed_events(packed_probs, &DecodeConfig::default()) else {
+        return Vec::new();
+    };
+    decoded
+        .notes
+        .into_iter()
+        .map(|n| {
+            let dur = n.offset_frame.saturating_sub(n.onset_frame).max(1);
+            (n.onset_frame, n.key as u32, dur, n.velocity as u32)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -193,12 +707,9 @@ mod tests {
 
     #[test]
     fn stitch_probs_fractional_overlap_0_25_stays_in_range_and_preserves_constants() {
-        // 5.0s / 250 frames = 0.02s per frame -> overlap=0.25 gives 12.5 overlapping frames
         let dpf = 0.02;
         let overlap = 0.25;
 
-        // Constant 0.8 across 4 windows must remain 0.8 everywhere (no >1.04 extrapolation,
-        // no blending against unwritten zeros, no trailing zero frames).
         let const_probs = Array3::<f32>::from_elem((4, 250, 3), 0.8);
         let stitched_const = stitch_probs(&const_probs.view(), overlap, dpf);
         assert_eq!(stitched_const.shape(), &[962, 3]);
@@ -211,8 +722,6 @@ mod tests {
             );
         }
 
-        // Step transition: window 0 is 0.0, window 1 is 1.0.
-        // Every stitched value must stay strictly within [0.0, 1.0].
         let mut step_probs = Array3::<f32>::zeros((2, 250, 2));
         step_probs.slice_mut(ndarray::s![1, .., ..]).fill(1.0);
         let stitched_step = stitch_probs(&step_probs.view(), overlap, dpf);
@@ -225,18 +734,14 @@ mod tests {
                 v
             );
         }
-        // Before overlap: 0.0; after overlap (frame 13 of window 1 -> index 250): exactly 1.0
         assert_eq!(stitched_step[(236, 0)], 0.0);
-        assert_eq!(stitched_step[(237, 0)], 0.0); // blend = 0/13
+        assert_eq!(stitched_step[(237, 0)], 0.0);
         assert!(stitched_step[(243, 0)] > 0.4 && stitched_step[(243, 0)] < 0.6);
         assert_eq!(stitched_step[(250, 0)], 1.0);
     }
 
     #[test]
     fn stitch_probs_partition_of_unity_and_alignment() {
-        // Each window holds the global frame index it covers; a correct stitch is a convex
-        // combination of identical values at every output frame, so it must reproduce the
-        // global index exactly (checks both alignment and that blend weights sum to one).
         let dpf: f64 = 0.02;
         let fpw = 50usize;
         for &overlap in &[0.0f64, 0.01, 0.1, 0.25, 0.33, 0.5, 0.7, 0.98] {
@@ -256,7 +761,10 @@ mod tests {
                     assert!(
                         (stitched[(t, 0)] - t as f32).abs() < 1e-3,
                         "overlap={} windows={} frame {}: got {}",
-                        overlap, num_windows, t, stitched[(t, 0)]
+                        overlap,
+                        num_windows,
+                        t,
+                        stitched[(t, 0)]
                     );
                 }
             }
@@ -265,7 +773,6 @@ mod tests {
 
     #[test]
     fn stitch_probs_integer_overlap_linear_blend() {
-        // overlap=0.10, dpf=0.02 -> exactly 5 overlapping frames
         let mut probs = Array3::<f32>::zeros((2, 20, 1));
         probs.slice_mut(ndarray::s![0, .., ..]).fill(0.0);
         probs.slice_mut(ndarray::s![1, .., ..]).fill(1.0);
@@ -290,22 +797,114 @@ mod tests {
         assert!(out.iter().all(|&v| v == 0.5));
     }
 
-    #[test]
-    fn extract_events_reactivation_near_end_of_audio() {
-        // Note starts at frame 0 (high), decays to 0.5 at frames 5..10, then re-attacks at frame 11..12
-        let mut probs = Array2::<f32>::zeros((13, 1));
-        for f in 0..5 {
-            probs[(f, 0)] = 0.9;
-        }
-        for f in 5..11 {
-            probs[(f, 0)] = 0.5;
-        }
-        probs[(11, 0)] = 0.95;
-        probs[(12, 0)] = 0.9;
+    fn vec2_to_array2(rows: &[Vec<f32>]) -> Array2<f32> {
+        let nrows = rows.len();
+        let ncols = rows.first().map(|r| r.len()).unwrap_or(0);
+        let flat: Vec<f32> = rows.iter().flat_map(|r| r.iter().copied()).collect();
+        Array2::from_shape_vec((nrows, ncols), flat).unwrap()
+    }
 
-        let events = extract_events(&probs.view());
-        assert_eq!(events.len(), 2, "expected re-activation near end of audio, got {:?}", events);
-        assert_eq!(events[0].0, 0);
-        assert_eq!(events[1].0, 11);
+    #[test]
+    fn factored_labels_roundtrip_notes_velocities_repeated_and_pedal() {
+        let dpf = 0.02f32;
+        let num_frames = 200usize;
+        let notes = vec![
+            // Chord with distinct velocities
+            NoteEvent { onset_sec: 0.20, offset_sec: 0.60, key: 39, velocity: 0.25 },
+            NoteEvent { onset_sec: 0.20, offset_sec: 0.80, key: 43, velocity: 0.85 },
+            // Fast repeated notes only 2 frames (40 ms) apart — impossible for old 6-frame MA heuristic!
+            NoteEvent { onset_sec: 1.00, offset_sec: 1.04, key: 50, velocity: 0.40 },
+            NoteEvent { onset_sec: 1.04, offset_sec: 1.24, key: 50, velocity: 0.95 },
+            // Off-grid fractional timestamp
+            NoteEvent { onset_sec: 2.01, offset_sec: 2.31, key: 0, velocity: 0.60 },
+            // Top key C8
+            NoteEvent { onset_sec: 3.00, offset_sec: 3.40, key: 87, velocity: 0.50 },
+        ];
+        let pedals = vec![
+            PedalEvent { onset_sec: 0.18, offset_sec: 0.90, value: 1.0 },
+            PedalEvent { onset_sec: 1.50, offset_sec: 2.50, value: 1.0 },
+        ];
+
+        let targets = build_factored_frame_targets(&notes, &pedals, true, num_frames, 0.0, dpf, num_frames);
+        let arr = vec2_to_array2(&targets);
+        assert_eq!(arr.shape(), &[num_frames, PACKED_TARGET_DIM]);
+        assert!(arr.slice(s![.., PEDAL_MASK_INDEX]).iter().all(|&m| m == 1.0));
+
+        let decoded = decode_packed_events(&arr.view(), &DecodeConfig::default()).unwrap();
+        assert_eq!(decoded.notes.len(), notes.len());
+        for (orig, dec) in notes.iter().zip(decoded.notes.iter()) {
+            assert_eq!(dec.key, orig.key);
+            let dec_onset = dec.onset_time_frames * dpf;
+            let dec_offset = dec.offset_time_frames * dpf;
+            assert!(
+                (dec_onset - orig.onset_sec).abs() < 0.015,
+                "onset mismatch for key {}: orig={} dec={}",
+                orig.key, orig.onset_sec, dec_onset
+            );
+            assert!(
+                (dec_offset - orig.offset_sec).abs() < 0.015,
+                "offset mismatch for key {}: orig={} dec={}",
+                orig.key, orig.offset_sec, dec_offset
+            );
+            let expected_vel = velocity_norm_to_midi(orig.velocity);
+            assert_eq!(dec.velocity, expected_vel, "velocity mismatch for key {}", orig.key);
+            assert_ne!(dec.velocity, 7, "velocity must not be hardcoded to 7");
+        }
+
+        assert_eq!(decoded.pedals.len(), pedals.len());
+        for (orig, dec) in pedals.iter().zip(decoded.pedals.iter()) {
+            let dec_onset = dec.onset_time_frames * dpf;
+            let dec_offset = dec.offset_time_frames * dpf;
+            assert!((dec_onset - orig.onset_sec).abs() < 0.015);
+            assert!((dec_offset - orig.offset_sec).abs() < 0.015);
+        }
+    }
+
+    #[test]
+    fn decode_ignores_triangle_tails_of_events_outside_window() {
+        let dpf = 0.02f32;
+        let num_frames = 250usize;
+        let notes = vec![
+            // Ended just before the window: only its onset tail (and the 1-frame minimum) reach frame 0.
+            NoteEvent { onset_sec: -0.0184, offset_sec: -0.0072, key: 87, velocity: 0.76 },
+            // Starts just after the window: only the rising onset tail reaches the last frame.
+            NoteEvent { onset_sec: 5.0044, offset_sec: 5.039, key: 35, velocity: 0.50 },
+            NoteEvent { onset_sec: 2.0, offset_sec: 2.5, key: 40, velocity: 0.60 },
+        ];
+        let pedals = vec![PedalEvent { onset_sec: 5.004, offset_sec: 6.0, value: 1.0 }];
+        let targets = build_factored_frame_targets(&notes, &pedals, true, num_frames, 0.0, dpf, num_frames);
+        let arr = vec2_to_array2(&targets);
+        let decoded = decode_packed_events(&arr.view(), &DecodeConfig::default()).unwrap();
+        assert!(decoded.notes.iter().all(|n| n.key != 35), "phantom note from onset tail at last frame");
+        assert_eq!(decoded.notes.iter().filter(|n| n.key == 40).count(), 1);
+        assert!(decoded.pedals.is_empty(), "phantom pedal from onset tail at last frame");
+    }
+
+    #[test]
+    fn parse_csv_legacy_4col_extended_5col_and_sidecar_pedal() {
+        // Legacy 4-column note-only CSV -> has_pedal = false
+        let legacy = "time,duration,key,velocity\n0.5,0.4,60,0.75\n1.0,0.2,108,0.5\n1.2,0.2,20,0.5\n";
+        let parsed_legacy = parse_events_csv_str(legacy, None);
+        assert!(!parsed_legacy.has_pedal);
+        assert_eq!(parsed_legacy.notes.len(), 2); // key 20 out of range ignored
+        assert!(parsed_legacy.pedals.is_empty());
+        assert_eq!(parsed_legacy.notes[0].key, 39); // 60 - 21
+        assert!((parsed_legacy.notes[0].velocity - 0.75).abs() < 1e-6);
+
+        // Extended 5-column CSV with sustain pedal -> has_pedal = true
+        let ext = "time,duration,key,velocity,event_type\n0.5,0.4,60,0.8,note\n0.48,1.2,64,1.0,pedal\n";
+        let parsed_ext = parse_events_csv_str(ext, None);
+        assert!(parsed_ext.has_pedal);
+        assert_eq!(parsed_ext.notes.len(), 1);
+        assert_eq!(parsed_ext.pedals.len(), 1);
+        assert!((parsed_ext.pedals[0].onset_sec - 0.48).abs() < 1e-6);
+        assert!((parsed_ext.pedals[0].offset_sec - 1.68).abs() < 1e-6);
+
+        // Legacy note CSV + companion pedal CSV -> has_pedal = true
+        let sidecar = "time,duration,value\n0.25,0.75,1.0\n";
+        let parsed_sidecar = parse_events_csv_str(legacy, Some(sidecar));
+        assert!(parsed_sidecar.has_pedal);
+        assert_eq!(parsed_sidecar.notes.len(), 2);
+        assert_eq!(parsed_sidecar.pedals.len(), 1);
     }
 }

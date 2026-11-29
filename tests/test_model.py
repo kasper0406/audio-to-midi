@@ -13,12 +13,15 @@ import jax.numpy as jnp
 import optax
 import pytest
 
+from labels import PACKED_TARGET_DIM
+from losses import compute_transcription_loss
 import model as model_module
 from export import export_model_to_stablehlo
 from model import (
     OutputSequenceGenerator,
     SelfAttention,
     StochasticDepthDropout,
+    TranscriptionHeads,
     TransformerLayer,
     model_config,
 )
@@ -216,21 +219,26 @@ def test_init_model_works_with_standard_mha():
 
 
 def test_cpu_smoke_train_loss_decreases():
-    """A few gradient steps on CPU with synthetic data must reduce the training loss."""
+    """A few gradient steps on CPU with synthetic data must reduce the factored training loss."""
     cfg = _small_model_config(dims=[4, 8], depths=[1, 1], num_transformer_layers=2, sdd_rate=0.0)
     model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(50))
     rope = precompute_frequencies(cfg["attention_size"], 64)
 
     # Synthetic batch: (B=2, C=2, S=100) -> 10 frames (stem stride 5 * downsample stride 2)
     x = jax.random.normal(jax.random.PRNGKey(51), (2, 2, 100), dtype=jnp.float32)
-    y = jnp.zeros((2, 10, 90), dtype=jnp.float32).at[:, 2:6, 40].set(1.0)
+    y = jnp.zeros((2, 10, PACKED_TARGET_DIM), dtype=jnp.float32)
+    y = y.at[:, 2, 40].set(1.0)             # onset
+    y = y.at[:, 6, 88 + 40].set(1.0)        # offset
+    y = y.at[:, 2:6, 176 + 40].set(1.0)     # frame
+    y = y.at[:, 2:6, 264 + 40].set(0.8)     # velocity
+    y = y.at[:, :, 355].set(1.0)            # pedal_mask
 
     tx = optax.chain(optax.clip_by_global_norm(1.0), optax.adamw(learning_rate=2e-2))
     opt_state = tx.init(eqx.filter(model, eqx.is_inexact_array))
 
     def loss_fn(m):
         (logits, _), _ = jax.vmap(m, in_axes=(0, None, None), out_axes=(0, None))(x, state, rope)
-        return jnp.mean(optax.losses.sigmoid_binary_cross_entropy(logits.astype(jnp.float32), y))
+        return compute_transcription_loss(logits, y)
 
     @eqx.filter_jit
     def step_fn(m, opt_s):
@@ -302,16 +310,16 @@ def test_stochastic_depth_propagates_enable_dropout_and_respects_inference_mode(
     # enable_dropout=False: deterministic, no blocks dropped
     (logits_off_1, _), _ = model(x, state, rope, key=jax.random.PRNGKey(10), enable_dropout=False)
     (logits_off_2, _), _ = model(x, state, rope, key=jax.random.PRNGKey(11), enable_dropout=False)
-    assert jnp.allclose(logits_off_1, logits_off_2)
+    assert jnp.allclose(logits_off_1.frame, logits_off_2.frame)
 
     # enable_dropout=True: SDD is active (blocks with p > 0 drop/scale)
     (logits_on, _), _ = model(x, state, rope, key=jax.random.PRNGKey(10), enable_dropout=True)
-    assert not jnp.allclose(logits_on, logits_off_1)
+    assert not jnp.allclose(logits_on.frame, logits_off_1.frame)
 
     # eqx.nn.inference_mode disables SDD even if enable_dropout=True is passed
     inf_model = eqx.nn.inference_mode(model)
     (logits_inf, _), _ = inf_model(x, state, rope, key=jax.random.PRNGKey(10), enable_dropout=True)
-    assert jnp.allclose(logits_inf, logits_off_1)
+    assert jnp.allclose(logits_inf.frame, logits_off_1.frame)
 
 
 def test_setup_optimizers_still_works_with_conv_stages():
@@ -393,7 +401,7 @@ def test_train_propagates_evolved_model_ensemble(monkeypatch):
 
     # 1 step with minibatch_size=1, batch_size=2 (2 minibatches), audio length 100 -> 20 frames
     audio = jnp.zeros((2, 2, 100), dtype=jnp.float32)
-    events = jnp.zeros((2, 20, 90), dtype=jnp.float32)
+    events = jnp.zeros((2, 20, PACKED_TARGET_DIM), dtype=jnp.float32)
 
     returned_model, _, _ = train_module.train(
         summary_writer=DummyWriter(),

@@ -17,6 +17,8 @@ import pytest
 import audio_to_midi_dataset
 import infer
 from audio_to_midi_dataset import AudioToMidiDatasetLoader, MIDI_EVENT_VOCCAB_SIZE, fft_audio
+from labels import PACKED_HEAD_DIM
+from model import TranscriptionHeads
 from rope import precompute_frequencies
 
 
@@ -50,11 +52,11 @@ def test_infer_compute_testset_loss_stitches_all_windows(monkeypatch):
 
     class DummyModel(eqx.Module):
         def __call__(self, audio, state, rope_freqs):
-            # Return shape (num_frames=4, vocab=90) filled with audio[0, 0]
+            # Return factored TranscriptionHeads (num_frames=4) filled with audio[0, 0]
             val = audio[0, 0]
-            logits = jnp.full((4, MIDI_EVENT_VOCCAB_SIZE), val, dtype=jnp.float32)
-            probs = jnp.full((4, MIDI_EVENT_VOCCAB_SIZE), val, dtype=jnp.float32)
-            return (logits, probs), state
+            packed = jnp.full((4, PACKED_HEAD_DIM), val, dtype=jnp.float32)
+            heads = TranscriptionHeads.from_packed(packed)
+            return (heads, heads), state
 
     num_windows = 3
     fake_audios = np.stack([np.full((2, 16), float(w + 1) * 0.1, dtype=np.float32) for w in range(num_windows)])
@@ -74,7 +76,7 @@ def test_infer_compute_testset_loss_stitches_all_windows(monkeypatch):
     rope = precompute_frequencies(8, 30)
     loss_map = infer.compute_testset_loss(DummyModel(), None, rope, Path("/fake"), 4)
     assert "song1" in loss_map
-    assert captured["probs_shape"] == (num_windows * 4, MIDI_EVENT_VOCCAB_SIZE)
+    assert captured["probs_shape"] == (num_windows * 4, PACKED_HEAD_DIM)
     assert captured["events_shape"] == (num_windows * 4, MIDI_EVENT_VOCCAB_SIZE)
 
 

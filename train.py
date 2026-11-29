@@ -24,6 +24,7 @@ from dataclasses import dataclass
 import einops
 
 from audio_to_midi_dataset import AudioToMidiDatasetLoader, visualize_sample, MODEL_AUDIO_LENGTH
+from labels import FRAME_SLICE, PACKED_HEAD_DIM
 from losses import (
     DEFAULT_FRAME_PRIOR,
     compute_transcription_loss,
@@ -67,7 +68,7 @@ def compute_loss(model_back_precision, state, audio, rope_freqs, expected_output
         model_forward, in_axes=(0, None, None, 0, None), out_axes=(0, None), axis_name="batch",
     )(audio, state, rope_freqs, batched_keys, True)
 
-    logits = logits.astype(dtype=jnp.float32)  # Calculate the actual losses with float32 precision
+    logits = jax.tree_util.tree_map(lambda x: x.astype(dtype=jnp.float32), logits)  # Calculate the actual losses with float32 precision
     expected_outputs = expected_outputs.astype(dtype=jnp.float32)
     loss = jax.vmap(compute_loss_from_output, in_axes=(0, 0))(logits, expected_outputs)
     return jnp.mean(loss), state
@@ -80,7 +81,8 @@ def compute_model_output_frames(batch_size, sample_rate: int, audio_duration: fl
         state,
         rope_freqs,
     )
-    num_model_output_frames = find_shape_output_logits.shape[1]  # Output 0 is the batch size
+    frame_logits = find_shape_output_logits.frame if hasattr(find_shape_output_logits, "frame") else find_shape_output_logits
+    num_model_output_frames = frame_logits.shape[1]  # Output 0 is the batch size
     return num_model_output_frames
 
 @lru_cache
@@ -125,10 +127,12 @@ def compute_testset_loss_individual(
         pretend_batch_midi_events = pretend_batch_midi_events.at[0, ...].set(midi_events.astype(MODEL_DTYPE))
 
         (logits, probs), _new_state = jax.vmap(inference_model, in_axes=(0, None, None), out_axes=(0, None), axis_name="batch")(pretend_batch_audio, state, rope_freqs)
-        logits = logits.astype(MODEL_DTYPE)
-        probs = probs.astype(MODEL_DTYPE)
+        logits = jax.tree_util.tree_map(lambda x: x.astype(MODEL_DTYPE), logits)
+        probs = jax.tree_util.tree_map(lambda x: x.astype(MODEL_DTYPE), probs)
         test_losses = jax.vmap(testset_loss_function)(logits, pretend_batch_midi_events)
-        return logits[0, ...], probs[0, ...], test_losses[0, ...]
+        packed_logits = logits.to_packed() if hasattr(logits, "to_packed") else logits
+        packed_probs = probs.to_packed() if hasattr(probs, "to_packed") else probs
+        return packed_logits[0, ...], packed_probs[0, ...], test_losses[0, ...]
 
     generate_visualizations = len(batches) < 30
 
@@ -830,19 +834,24 @@ def estimate_prior_from_dataset(
         )
         if midi_events.size == 0:
             return fallback
-        return estimate_class_prior(midi_events)
+        frame_targets = (
+            midi_events[..., FRAME_SLICE]
+            if midi_events.shape[-1] >= PACKED_HEAD_DIM
+            else midi_events
+        )
+        return estimate_class_prior(frame_targets)
     except Exception as exc:
         print(f"WARNING: Failed to estimate class prior from {dataset_path} ({exc}); using fallback {fallback}")
         return fallback
 
 
 def apply_output_prior_bias(model_ensemble, prior: float):
-    """Initialize decoder output linear bias from `prior` across the ensemble."""
+    """Initialize decoder frame-head bias from `prior` across the ensemble."""
     b0 = prior_to_bias(prior)
     return eqx.tree_at(
-        lambda m: m.decoder.decoder_pooling.bias,
+        lambda m: m.decoder.frame_head.bias,
         model_ensemble,
-        jnp.full_like(model_ensemble.decoder.decoder_pooling.bias, b0),
+        jnp.full_like(model_ensemble.decoder.frame_head.bias, b0),
     )
 
 

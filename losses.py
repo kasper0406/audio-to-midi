@@ -1,14 +1,61 @@
+from dataclasses import dataclass
 import math
-from typing import Optional
+from typing import Dict, Mapping, Optional, Tuple, Union
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
 from jaxtyping import Array
 
-# Documented default positive class prior for piano frame activity (~3.5 active keys / 88 ≈ 4%).
-# Gives initial logit bias b0 = -log((1 - pi) / pi) = -log(24) ≈ -3.178.
+from labels import (
+    FRAME_SLICE,
+    NUM_PEDAL_CHANNELS,
+    NUM_PIANO_KEYS,
+    OFFSET_SLICE,
+    ONSET_SLICE,
+    PACKED_HEAD_DIM,
+    PACKED_TARGET_DIM,
+    PEDAL_MASK_INDEX,
+    PEDAL_SLICE,
+    VELOCITY_SLICE,
+)
+
+# Documented default positive class priors for piano transcription heads.
+# b0 = -log((1 - pi) / pi):
+#   onset / offset: pi = 0.004 -> b0 ≈ -5.517
+#   frame:          pi = 0.040 -> b0 ≈ -3.178
+#   pedal onset/off: pi = 0.005 -> b0 ≈ -5.293
+#   pedal frame:    pi = 0.300 -> b0 ≈ -0.847
+DEFAULT_ONSET_PRIOR: float = 0.004
+DEFAULT_OFFSET_PRIOR: float = 0.004
 DEFAULT_FRAME_PRIOR: float = 0.04
+DEFAULT_PEDAL_ONSET_PRIOR: float = 0.005
+DEFAULT_PEDAL_OFFSET_PRIOR: float = 0.005
+DEFAULT_PEDAL_FRAME_PRIOR: float = 0.30
+
+# Explicit per-head loss weights applied to each per-element normalized head loss.
+# All BCE heads (onset, offset, frame, pedal) are normalized per (T * NUM_PIANO_KEYS) element
+# so each pedal channel receives the same per-element gradient weight as each key channel
+# (avoiding the 88/3 ≈ 29.3x over-weighting that occurs if pedal is averaged over 3 channels).
+# Velocity uses active-frame-masked MSE (zero when no notes are active).
+DEFAULT_LOSS_WEIGHTS: Dict[str, float] = {
+    "onset": 1.0,
+    "offset": 1.0,
+    "frame": 1.0,
+    "velocity": 1.0,
+    "pedal": 1.0,
+}
+
+
+@dataclass(frozen=True)
+class LossBreakdown:
+    total: Array
+    onset: Array
+    offset: Array
+    frame: Array
+    velocity: Array
+    pedal: Array
 
 
 def prior_to_bias(prior: float) -> float:
@@ -42,12 +89,117 @@ def estimate_class_prior(
     return float(np.clip(rate, eps, 1.0 - eps))
 
 
-def compute_transcription_loss(logits: Array, expected_output: Array) -> Array:
-    """Unified mean unweighted sigmoid BCE loss in float32.
+def unpack_packed_targets(
+    packed: Array,
+) -> Tuple[Array, Array, Array, Array, Array, Array]:
+    """Unpack `(..., T, 355|356)` target tensor into `(onset, offset, frame, velocity, pedal, pedal_mask)`."""
+    last_dim = packed.shape[-1]
+    if last_dim not in (PACKED_HEAD_DIM, PACKED_TARGET_DIM):
+        raise ValueError(
+            f"Expected packed targets with last dim {PACKED_HEAD_DIM} or {PACKED_TARGET_DIM}, got {packed.shape}"
+        )
+    onset = packed[..., ONSET_SLICE]
+    offset = packed[..., OFFSET_SLICE]
+    frame = packed[..., FRAME_SLICE]
+    velocity = packed[..., VELOCITY_SLICE]
+    pedal = packed[..., PEDAL_SLICE]
+    if last_dim == PACKED_TARGET_DIM:
+        pedal_mask = packed[..., PEDAL_MASK_INDEX : PEDAL_MASK_INDEX + 1]
+    else:
+        pedal_mask = jnp.ones(packed.shape[:-1] + (1,), dtype=packed.dtype)
+    return onset, offset, frame, velocity, pedal, pedal_mask
 
-    Normalizing by mean makes the loss independent of window length and frame rate.
-    Used identically across training, validation (train.py), and test evaluation (infer.py).
+
+def compute_factored_loss_breakdown(
+    logits,
+    expected_output,
+    *,
+    weights: Optional[Mapping[str, float]] = None,
+) -> LossBreakdown:
+    """Compute per-element normalized factored transcription loss across all 5 heads in float32.
+
+    Every BCE head is normalized over `(T * K)` (`K = NUM_PIANO_KEYS = 88`) so that each
+    output element across onset, offset, frame, and pedal receives equal per-element weight
+    under default weights `1.0` each (preventing the 3-channel pedal head from being weighted
+    ~29.3x per element relative to the 88-channel key heads):
+    - onset, offset: unweighted mean BCE over `(..., T, 88)` against Kong-style triangular targets
+    - frame: unweighted mean BCE over `(..., T, 88)` against binary active-key targets
+    - velocity: masked MSE on `sigmoid(velocity_logits)` strictly where notes are active (`frame > 0.5`)
+    - pedal: masked BCE over `[pedal_onset, pedal_offset, pedal_frame]` weighted by `pedal_mask`
+      and normalized by `(valid_frames * NUM_PIANO_KEYS)` (zero loss & gradient when unannotated)
     """
-    logits_f32 = logits.astype(jnp.float32)
-    targets_f32 = expected_output.astype(jnp.float32)
-    return jnp.mean(optax.losses.sigmoid_binary_cross_entropy(logits_f32, targets_f32))
+    w = DEFAULT_LOSS_WEIGHTS if weights is None else {**DEFAULT_LOSS_WEIGHTS, **weights}
+
+    # Unpack predictions (either TranscriptionHeads or packed array)
+    if hasattr(logits, "onset") and hasattr(logits, "frame"):
+        pred_onset = logits.onset.astype(jnp.float32)
+        pred_offset = logits.offset.astype(jnp.float32)
+        pred_frame = logits.frame.astype(jnp.float32)
+        pred_velocity = logits.velocity.astype(jnp.float32)
+        pred_pedal = logits.pedal.astype(jnp.float32)
+    else:
+        pred_onset, pred_offset, pred_frame, pred_velocity, pred_pedal, _ = unpack_packed_targets(
+            logits.astype(jnp.float32)
+        )
+
+    # Unpack targets (packed array, TranscriptionHeads, or (TranscriptionHeads, pedal_mask))
+    if isinstance(expected_output, tuple) and len(expected_output) == 2:
+        target_heads, pedal_mask = expected_output
+        tgt_onset = target_heads.onset.astype(jnp.float32)
+        tgt_offset = target_heads.offset.astype(jnp.float32)
+        tgt_frame = target_heads.frame.astype(jnp.float32)
+        tgt_velocity = target_heads.velocity.astype(jnp.float32)
+        tgt_pedal = target_heads.pedal.astype(jnp.float32)
+        pedal_mask = pedal_mask.astype(jnp.float32)
+    elif hasattr(expected_output, "onset") and hasattr(expected_output, "frame"):
+        tgt_onset = expected_output.onset.astype(jnp.float32)
+        tgt_offset = expected_output.offset.astype(jnp.float32)
+        tgt_frame = expected_output.frame.astype(jnp.float32)
+        tgt_velocity = expected_output.velocity.astype(jnp.float32)
+        tgt_pedal = expected_output.pedal.astype(jnp.float32)
+        pedal_mask = jnp.ones(tgt_pedal.shape[:-1] + (1,), dtype=jnp.float32)
+    else:
+        tgt_onset, tgt_offset, tgt_frame, tgt_velocity, tgt_pedal, pedal_mask = unpack_packed_targets(
+            expected_output.astype(jnp.float32)
+        )
+
+    loss_onset = jnp.mean(optax.losses.sigmoid_binary_cross_entropy(pred_onset, tgt_onset))
+    loss_offset = jnp.mean(optax.losses.sigmoid_binary_cross_entropy(pred_offset, tgt_offset))
+    loss_frame = jnp.mean(optax.losses.sigmoid_binary_cross_entropy(pred_frame, tgt_frame))
+
+    # Masked velocity regression strictly where notes are active
+    vel_pred = jax.nn.sigmoid(pred_velocity)
+    active_mask = (tgt_frame > 0.5).astype(jnp.float32)
+    vel_sq_err = jnp.square(vel_pred - tgt_velocity) * active_mask
+    loss_velocity = jnp.sum(vel_sq_err) / jnp.maximum(jnp.sum(active_mask), 1.0)
+
+    # Masked sustain-pedal BCE normalized per (T * K) element (K = NUM_PIANO_KEYS = 88), matching
+    # onset/offset/frame per-element scaling so 3 pedal channels are not over-weighted ~29.3x.
+    # Zero loss & zero gradient when dataset lacks pedal annotations (pedal_mask == 0).
+    pedal_bce = optax.losses.sigmoid_binary_cross_entropy(pred_pedal, tgt_pedal)
+    pedal_weight = jnp.broadcast_to(pedal_mask, pedal_bce.shape)
+    valid_pedal_frames = jnp.sum(pedal_mask)
+    loss_pedal = jnp.sum(pedal_bce * pedal_weight) / jnp.maximum(
+        valid_pedal_frames * NUM_PIANO_KEYS, 1.0
+    )
+
+    total = (
+        w["onset"] * loss_onset
+        + w["offset"] * loss_offset
+        + w["frame"] * loss_frame
+        + w["velocity"] * loss_velocity
+        + w["pedal"] * loss_pedal
+    )
+    return LossBreakdown(
+        total=total,
+        onset=loss_onset,
+        offset=loss_offset,
+        frame=loss_frame,
+        velocity=loss_velocity,
+        pedal=loss_pedal,
+    )
+
+
+def compute_transcription_loss(logits, expected_output) -> Array:
+    """Unified mean-normalized factored loss used identically for train, val, and test."""
+    return compute_factored_loss_breakdown(logits, expected_output).total
