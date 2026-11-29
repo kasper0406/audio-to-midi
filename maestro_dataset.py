@@ -1,0 +1,1593 @@
+"""MAESTRO v3.0.0 dataset loader, MIDI-to-label converter, and co-training mixer.
+
+Supports:
+- Loading MAESTRO v3.0.0 metadata from ``maestro-v3.0.0.csv`` or ``maestro-v3.0.0.json``
+  with split filtering (``train``, ``validation``, ``test``).
+- Reading WAV or FLAC audio files (resampling to the model's sample rate via
+  ``scipy.signal.resample_poly`` and applying per-piece stereo RMS normalization matching
+  ``load_maestro_audio(..., normalize=True)`` and ``evaluate.py::_normalize_stereo_rms``,
+  using the shared nominal ``0.05`` quiet cutoff — compared in ``float64`` in Python vs an
+  ``f32`` literal in Rust — and ``sqrt(1 / variance)`` unit-RMS scaling formula as
+  ``rust-plugins/src/python.rs::normalize_stereo_samples``).
+- Multi-track MIDI parsing via ``labels.parse_midi_file`` with tempo-map integration,
+  velocity-0 note-off handling, continuous MIDI velocities, and CC64 sustain pedal intervals.
+- Converting parsed MIDI notes and sustain pedal intervals into the repository's packed
+  ``(T, 356)`` factored target layout via ``labels.build_factored_targets`` (matching
+  ``rust-plugins/src/python.rs::convert_to_frame_events`` for SwiftMidiBouncer), with
+  ``pedal_mask = 1.0`` on all valid frames.
+- Co-training on MAESTRO + SwiftMidiBouncer with a configurable per-sample mixing ratio.
+"""
+
+from __future__ import annotations
+
+from collections import OrderedDict, defaultdict
+import csv
+from dataclasses import dataclass, field, replace
+import hashlib
+import json
+import math
+from pathlib import Path
+import threading
+from typing import Dict, Iterator, List, Optional, Sequence, Tuple
+
+import grain.python as grain
+import modelutil
+import numpy as np
+from scipy.signal import resample_poly
+import soundfile as sf
+
+from audio_to_midi_dataset import (
+    AudioToMidiDatasetLoader,
+    MIDI_EVENT_VOCCAB_SIZE,
+    MODEL_AUDIO_LENGTH,
+)
+from eval_metrics import NoteList, NUM_PIANO_KEYS, PIANO_MAX_MIDI, PIANO_MIN_MIDI
+from grain_loader import TransformSettings, create_dataset_loader, rebatch_chunks
+from labels import (
+    FRAME_OFFSET,
+    FRAME_SLICE,
+    OFFSET_SLICE,
+    ONSET_OFFSET,
+    ONSET_SLICE,
+    PACKED_HEAD_DIM,
+    PACKED_TARGET_DIM,
+    PEDAL_MASK_INDEX,
+    PEDAL_OFFSET,
+    PEDAL_SLICE,
+    VELOCITY_OFFSET,
+    VELOCITY_SLICE,
+    NoteEvent as LabelNoteEvent,
+    PedalEvent as LabelPedalEvent,
+    build_factored_targets,
+    normalize_velocity,
+    parse_midi_file as labels_parse_midi_file,
+)
+
+DEFAULT_MIDI_TEMPO_US = 500_000  # 120 BPM
+SUSTAIN_PEDAL_CC = 64
+SUSTAIN_PEDAL_THRESHOLD = 64
+DEFAULT_RMS_CHUNK_SAMPLES = 65_536
+
+
+@dataclass(frozen=True)
+class MaestroEntry:
+    """Single performance record from MAESTRO v3.0.0 metadata."""
+
+    canonical_composer: str
+    canonical_title: str
+    split: str
+    year: int
+    midi_path: Path
+    audio_path: Path
+    duration: float
+    entry_id: str
+
+
+@dataclass(frozen=True)
+class MidiNote:
+    """Single piano note event in absolute seconds."""
+
+    onset_sec: float
+    offset_sec: float
+    pitch: int  # MIDI pitch 21..108
+    velocity: int  # MIDI velocity 1..127
+
+
+@dataclass(frozen=True)
+class PedalEvent:
+    """Raw MIDI sustain pedal (CC64) event in absolute seconds."""
+
+    time_sec: float
+    value: int  # 0..127
+
+
+@dataclass
+class ParsedMidi:
+    """Parsed MIDI notes and sustain pedal (CC64) data backed by ``labels.parse_midi_file``."""
+
+    notes: List[MidiNote]
+    pedal_events: List[PedalEvent]
+    pedal_intervals: List[Tuple[float, float]]
+    duration_sec: float
+    label_notes: List[LabelNoteEvent] = field(default_factory=list)
+    label_pedals: List[LabelPedalEvent] = field(default_factory=list)
+    has_pedal: bool = True
+
+    def __post_init__(self) -> None:
+        if not self.label_notes and self.notes:
+            self.label_notes = [
+                LabelNoteEvent(
+                    onset_sec=n.onset_sec,
+                    offset_sec=n.offset_sec,
+                    key=n.pitch - PIANO_MIN_MIDI,
+                    velocity=normalize_velocity(n.velocity),
+                )
+                for n in self.notes
+                if PIANO_MIN_MIDI <= n.pitch <= PIANO_MAX_MIDI
+            ]
+        if not self.label_pedals and self.pedal_intervals:
+            self.label_pedals = [
+                LabelPedalEvent(onset_sec=start, offset_sec=end, value=1.0)
+                for start, end in self.pedal_intervals
+            ]
+
+    def sustain_extended_label_notes(self) -> List[LabelNoteEvent]:
+        """Extend ``labels.NoteEvent`` offsets while sustain pedal (CC64 >= 64) is held.
+
+        Follows the standard MAESTRO / Kong et al. convention: if a note ends while
+        the sustain pedal is depressed, its offset is extended until either the pedal
+        is released or the same pitch is struck again.
+        """
+        if not self.label_notes or not self.pedal_intervals:
+            return list(self.label_notes)
+
+        notes_by_key: Dict[int, List[LabelNoteEvent]] = defaultdict(list)
+        for n in self.label_notes:
+            notes_by_key[n.key].append(n)
+
+        extended: List[LabelNoteEvent] = []
+        for key, key_notes in notes_by_key.items():
+            key_notes.sort(key=lambda n: n.onset_sec)
+            for idx, note in enumerate(key_notes):
+                new_offset = note.offset_sec
+                for ped_start, ped_end in self.pedal_intervals:
+                    if ped_start <= note.offset_sec <= ped_end:
+                        new_offset = max(new_offset, ped_end)
+                        break
+                if idx + 1 < len(key_notes):
+                    next_onset = key_notes[idx + 1].onset_sec
+                    if new_offset > next_onset:
+                        new_offset = max(note.offset_sec, next_onset)
+                extended.append(
+                    LabelNoteEvent(
+                        onset_sec=note.onset_sec,
+                        offset_sec=new_offset,
+                        key=key,
+                        velocity=note.velocity,
+                    )
+                )
+
+        extended.sort(key=lambda n: (n.onset_sec, n.key, n.offset_sec))
+        return extended
+
+    def sustain_extended_notes(self) -> List[MidiNote]:
+        """Extend ``MidiNote`` offsets while sustain pedal (CC64 >= 64) is held."""
+        return [
+            MidiNote(
+                onset_sec=n.onset_sec,
+                offset_sec=n.offset_sec,
+                pitch=n.midi_key,
+                velocity=n.midi_velocity,
+            )
+            for n in self.sustain_extended_label_notes()
+        ]
+
+    def to_note_list(
+        self,
+        *,
+        apply_sustain: bool = False,
+        include_velocity: bool = True,
+        max_duration_sec: Optional[float] = None,
+    ) -> NoteList:
+        """Convert parsed MIDI notes to an ``eval_metrics.NoteList`` for ``mir_eval``."""
+        source_notes = self.sustain_extended_notes() if apply_sustain else self.notes
+        intervals: List[List[float]] = []
+        pitches: List[float] = []
+        velocities: List[float] = []
+
+        for n in source_notes:
+            onset = n.onset_sec
+            offset = n.offset_sec
+            if max_duration_sec is not None:
+                if onset >= max_duration_sec:
+                    continue
+                offset = min(offset, max_duration_sec)
+            if offset <= onset:
+                continue
+            intervals.append([onset, offset])
+            pitches.append(float(n.pitch))
+            if include_velocity:
+                velocities.append(float(n.velocity))
+
+        if not intervals:
+            return NoteList.empty(with_velocity=include_velocity)
+
+        return NoteList.from_midi_notes(
+            intervals=np.asarray(intervals, dtype=np.float64),
+            midi_pitches=np.asarray(pitches, dtype=np.float64),
+            velocities=np.asarray(velocities, dtype=np.float64) if include_velocity else None,
+        )
+
+    def to_frame_events(
+        self,
+        num_frames: int,
+        start_frame: int,
+        duration_per_frame: float,
+        *,
+        num_frames_with_backing_samples: Optional[int] = None,
+        apply_sustain: bool = False,
+    ) -> np.ndarray:
+        """Convert parsed notes and sustain pedal into packed ``(num_frames, 356)`` factored targets.
+
+        Delegates to ``labels.build_factored_targets`` so MAESTRO windows produce the exact same
+        packed layout as SwiftMidiBouncer:
+            ``[onset(88), offset(88), frame(88), velocity(88), pedal(3), pedal_mask(1)]``
+        with ``has_pedal=self.has_pedal`` (``True`` for MAESTRO MIDI files).
+        """
+        if duration_per_frame <= 0:
+            raise ValueError(f"duration_per_frame must be positive, got {duration_per_frame}")
+
+        source_notes = self.sustain_extended_label_notes() if apply_sustain else self.label_notes
+        return build_factored_targets(
+            source_notes,
+            num_frames=num_frames,
+            duration_per_frame=duration_per_frame,
+            pedals=self.label_pedals,
+            has_pedal=self.has_pedal,
+            window_start_sec=float(start_frame) * float(duration_per_frame),
+            valid_frames=num_frames_with_backing_samples,
+        )
+
+    def to_pedal_frames(
+        self,
+        num_frames: int,
+        start_frame: int,
+        duration_per_frame: float,
+        *,
+        num_frames_with_backing_samples: Optional[int] = None,
+        binary: bool = False,
+    ) -> np.ndarray:
+        """Rasterize sustain pedal (CC64) onto ``(num_frames,)`` float32 in ``[0, 1]``.
+
+        When ``binary=False`` (default), outputs normalized pedal values ``cc64 / 127.0``; when
+        ``binary=True``, outputs ``1.0`` where ``cc64 >= 64`` and ``0.0`` otherwise.
+        """
+        if duration_per_frame <= 0:
+            raise ValueError(f"duration_per_frame must be positive, got {duration_per_frame}")
+
+        backing_limit = (
+            num_frames if num_frames_with_backing_samples is None else int(num_frames_with_backing_samples)
+        )
+        active_limit = min(num_frames, backing_limit)
+        pedal = np.zeros((num_frames,), dtype=np.float32)
+        if active_limit <= 0 or not self.pedal_events:
+            return pedal
+
+        event_times = np.array([ev.time_sec for ev in self.pedal_events], dtype=np.float64)
+        event_vals = np.array([ev.value for ev in self.pedal_events], dtype=np.float32)
+
+        frame_times = (np.arange(active_limit, dtype=np.float64) + float(start_frame)) * duration_per_frame
+        # Latest CC64 event at or before each frame timestamp
+        indices = np.searchsorted(event_times, frame_times, side="right") - 1
+        valid = indices >= 0
+        if np.any(valid):
+            vals = event_vals[indices[valid]]
+            if binary:
+                pedal[:active_limit][valid] = (vals >= SUSTAIN_PEDAL_THRESHOLD).astype(np.float32)
+            else:
+                pedal[:active_limit][valid] = np.clip(vals / 127.0, 0.0, 1.0)
+        return pedal
+
+
+def parse_midi_file(
+    midi_path: Path | str,
+    *,
+    pedal_threshold: int = SUSTAIN_PEDAL_THRESHOLD,
+) -> ParsedMidi:
+    """Parse a MIDI file using ``labels.parse_midi_file`` for factored targets and evaluation.
+
+    Delegates MIDI track merging, tempo-map integration, velocity-0 note-off handling,
+    88-key range filtering (MIDI 21..108), and CC64 sustain pedal interval extraction
+    to ``labels.parse_midi_file`` so MAESTRO labels share the exact same parser as the
+    rest of the factored-head pipeline.
+    """
+    label_notes, label_pedals, has_pedal = labels_parse_midi_file(
+        midi_path, pedal_threshold=pedal_threshold
+    )
+
+    notes = [
+        MidiNote(
+            onset_sec=n.onset_sec,
+            offset_sec=n.offset_sec,
+            pitch=n.midi_key,
+            velocity=n.midi_velocity,
+        )
+        for n in label_notes
+    ]
+    pedal_intervals = [(p.onset_sec, p.offset_sec) for p in label_pedals]
+    pedal_events: List[PedalEvent] = []
+    for p in label_pedals:
+        down_val = int(min(max(int(math.floor(p.value * 127.0 + 0.5)), 0), 127))
+        pedal_events.append(PedalEvent(time_sec=p.onset_sec, value=down_val))
+        pedal_events.append(PedalEvent(time_sec=p.offset_sec, value=0))
+    pedal_events.sort(key=lambda ev: ev.time_sec)
+
+    end_times = [n.offset_sec for n in label_notes] + [p.offset_sec for p in label_pedals]
+    duration_sec = max(end_times) if end_times else 0.0
+
+    return ParsedMidi(
+        notes=notes,
+        pedal_events=pedal_events,
+        pedal_intervals=pedal_intervals,
+        duration_sec=duration_sec,
+        label_notes=label_notes,
+        label_pedals=label_pedals,
+        has_pedal=has_pedal,
+    )
+
+
+def _resolve_maestro_audio_path(maestro_dir: Path, rel_audio: str) -> Path:
+    """Resolve audio path, transparently supporting ``.wav`` and ``.flac``."""
+    candidate = maestro_dir / rel_audio
+    if candidate.exists():
+        return candidate
+    for alt_ext in (".flac", ".wav"):
+        alt = candidate.with_suffix(alt_ext)
+        if alt.exists():
+            return alt
+    return candidate
+
+
+def _resolve_maestro_midi_path(maestro_dir: Path, rel_midi: str) -> Path:
+    candidate = maestro_dir / rel_midi
+    if candidate.exists():
+        return candidate
+    for alt_ext in (".midi", ".mid"):
+        alt = candidate.with_suffix(alt_ext)
+        if alt.exists():
+            return alt
+    return candidate
+
+
+def find_maestro_metadata_file(maestro_dir: Path) -> Optional[Path]:
+    """Locate the MAESTRO v3.0.0 metadata CSV or JSON file inside ``maestro_dir``."""
+    root = Path(maestro_dir)
+    for name in ("maestro-v3.0.0.csv", "maestro-v3.0.0.json"):
+        candidate = root / name
+        if candidate.exists():
+            return candidate
+    for pattern in ("maestro*.csv", "maestro*.json"):
+        matches = sorted(root.glob(pattern))
+        if matches:
+            return matches[0]
+    return None
+
+
+def is_maestro_dir(dataset_dir: Path) -> bool:
+    """Return True if ``dataset_dir`` contains a MAESTRO metadata CSV or JSON file."""
+    return find_maestro_metadata_file(Path(dataset_dir)) is not None
+
+
+def _parse_maestro_json_rows(raw_data: object) -> List[Dict[str, object]]:
+    """Parse either MAESTRO's columnar-dict JSON or a list-of-dicts JSON."""
+    if isinstance(raw_data, list):
+        return [dict(row) for row in raw_data]
+    if isinstance(raw_data, dict):
+        # Official MAESTRO v3.0.0 JSON: {"split": {"0": "train", ...}, "midi_filename": {"0": ...}, ...}
+        keys = list(raw_data.keys())
+        if not keys or not isinstance(raw_data[keys[0]], dict):
+            raise ValueError("Unsupported MAESTRO JSON structure")
+        row_ids = sorted(raw_data[keys[0]].keys(), key=lambda x: int(x) if str(x).isdigit() else str(x))
+        rows: List[Dict[str, object]] = []
+        for rid in row_ids:
+            rows.append({col: raw_data[col][rid] for col in keys})
+        return rows
+    raise ValueError(f"Unsupported MAESTRO JSON root type: {type(raw_data)}")
+
+
+def load_maestro_metadata(
+    maestro_dir: Path,
+    split: Optional[str] = None,
+    metadata_file: Optional[Path] = None,
+) -> List[MaestroEntry]:
+    """Load MAESTRO v3.0.0 entries from metadata CSV or JSON, optionally filtered by split."""
+    root = Path(maestro_dir)
+    meta_path = Path(metadata_file) if metadata_file is not None else find_maestro_metadata_file(root)
+    if meta_path is None or not meta_path.exists():
+        raise FileNotFoundError(
+            f"MAESTRO metadata CSV/JSON not found in {root}. "
+            "Expected maestro-v3.0.0.csv or maestro-v3.0.0.json."
+        )
+
+    valid_splits = {"train", "validation", "test"}
+    if split is not None and split not in valid_splits:
+        raise ValueError(f"Invalid MAESTRO split {split!r}; expected one of {sorted(valid_splits)}")
+
+    if meta_path.suffix.lower() == ".json":
+        with open(meta_path, "r", encoding="utf-8") as fh:
+            raw_rows = _parse_maestro_json_rows(json.load(fh))
+    else:
+        with open(meta_path, "r", encoding="utf-8", newline="") as fh:
+            raw_rows = list(csv.DictReader(fh))
+
+    entries: List[MaestroEntry] = []
+    for row in raw_rows:
+        row_split = str(row["split"]).strip()
+        if split is not None and row_split != split:
+            continue
+        rel_midi = str(row["midi_filename"]).strip()
+        rel_audio = str(row["audio_filename"]).strip()
+        midi_path = _resolve_maestro_midi_path(root, rel_midi)
+        audio_path = _resolve_maestro_audio_path(root, rel_audio)
+        entry_id = str(Path(rel_midi).with_suffix(""))
+        entries.append(
+            MaestroEntry(
+                canonical_composer=str(row.get("canonical_composer", "")).strip(),
+                canonical_title=str(row.get("canonical_title", "")).strip(),
+                split=row_split,
+                year=int(row.get("year", 0)),
+                midi_path=midi_path,
+                audio_path=audio_path,
+                duration=float(row.get("duration", 0.0)),
+                entry_id=entry_id,
+            )
+        )
+
+    return entries
+
+
+def _normalize_stereo_rms(stereo: np.ndarray) -> np.ndarray:
+    """Apply unit-RMS stereo normalization matching ``evaluate.py::_normalize_stereo_rms``.
+
+    Uses the shared nominal ``0.05`` quiet cutoff (``max_abs <= 0.05`` in ``float64`` vs an
+    ``f32`` literal in Rust) and ``sqrt(1 / variance)`` scaling formula as
+    ``rust-plugins/src/python.rs::normalize_stereo_samples`` (in float64 accumulation and
+    float32 output, independent of the Rust/FFmpeg decode/downmix/f16-rounding pipeline).
+    """
+    if stereo.size == 0:
+        return stereo.astype(np.float32)
+    max_abs = float(np.max(np.abs(stereo)))
+    if max_abs <= 0.05 or not np.isfinite(max_abs):
+        return stereo.astype(np.float32)
+    variance = float(np.mean(stereo.astype(np.float64) ** 2))
+    if variance <= 0.0 or not np.isfinite(variance):
+        return stereo.astype(np.float32)
+    return (stereo.astype(np.float64) * math.sqrt(1.0 / variance)).astype(np.float32)
+
+
+def _apply_rms_scale(stereo: np.ndarray, scale: float) -> np.ndarray:
+    """Apply a scalar stereo RMS factor matching ``_normalize_stereo_rms`` and ``evaluate.py::_normalize_stereo_rms``."""
+    if stereo.size == 0 or not math.isfinite(scale) or scale == 1.0:
+        return stereo.astype(np.float32)
+    return (stereo.astype(np.float64) * float(scale)).astype(np.float32)
+
+
+def _frames_to_stereo(data: np.ndarray) -> np.ndarray:
+    """Convert soundfile ``(frames, channels)`` float32 array to ``(2, frames)`` stereo."""
+    if data.shape[1] == 1:
+        return np.stack([data[:, 0], data[:, 0]], axis=0)
+    if data.shape[1] >= 2:
+        return data[:, :2].T.copy()
+    return np.zeros((2, 0), dtype=np.float32)
+
+
+def _resampled_length(file_frames: int, file_sr: int, target_sample_rate: int) -> int:
+    """Exact output sample count of ``scipy.signal.resample_poly`` for ``file_frames`` input frames."""
+    if file_frames <= 0:
+        return 0
+    if int(file_sr) == int(target_sample_rate):
+        return int(file_frames)
+    gcd = math.gcd(int(file_sr), int(target_sample_rate))
+    up = int(target_sample_rate) // gcd
+    down = int(file_sr) // gcd
+    return (int(file_frames) * up + down - 1) // down
+
+
+@dataclass(frozen=True)
+class MaestroWindowSpec:
+    """Index entry identifying a single fixed-duration window within a MAESTRO performance."""
+
+    entry_idx: int
+    split_idx: int
+    start_sample: int
+    samples_to_copy: int
+    file_sr: int
+    file_frames: int
+    file_channels: int
+
+    @property
+    def is_mono(self) -> bool:
+        return self.file_channels == 1
+
+
+def _probe_audio_info(entry: MaestroEntry, target_sample_rate: int) -> Tuple[int, int, int, int]:
+    """Read audio header (without decoding) to obtain ``(file_sr, file_frames, channels, out_samples)``."""
+    try:
+        info = sf.info(str(entry.audio_path))
+        file_sr = int(info.samplerate)
+        file_frames = int(info.frames)
+        file_channels = int(info.channels)
+    except Exception:
+        file_sr = int(target_sample_rate)
+        file_frames = max(0, int(round(entry.duration * target_sample_rate)))
+        file_channels = 2
+    total_output_samples = _resampled_length(file_frames, file_sr, target_sample_rate)
+    return file_sr, file_frames, file_channels, total_output_samples
+
+
+def build_maestro_window_index(
+    entries: Sequence[MaestroEntry],
+    sample_rate: int = AudioToMidiDatasetLoader.SAMPLE_RATE,
+    audio_duration: float = MODEL_AUDIO_LENGTH,
+) -> List[MaestroWindowSpec]:
+    """Build a flat ``(piece, window_start)`` index from audio headers / metadata without decoding audio."""
+    samples_per_window = int(round(sample_rate * audio_duration))
+    if samples_per_window <= 0:
+        raise ValueError(f"samples_per_window must be positive, got {samples_per_window}")
+
+    windows: List[MaestroWindowSpec] = []
+    for entry_idx, entry in enumerate(entries):
+        file_sr, file_frames, file_channels, total_output_samples = _probe_audio_info(
+            entry, sample_rate
+        )
+        if total_output_samples <= 0:
+            continue
+        num_splits = int(math.ceil(total_output_samples / float(samples_per_window)))
+        for split_idx in range(num_splits):
+            start_sample = split_idx * samples_per_window
+            samples_to_copy = min(samples_per_window, total_output_samples - start_sample)
+            # Match Rust loader: skip trailing tail if <= half a window (unless it's the only window)
+            if num_splits > 1 and samples_to_copy <= samples_per_window // 2:
+                continue
+            windows.append(
+                MaestroWindowSpec(
+                    entry_idx=entry_idx,
+                    split_idx=split_idx,
+                    start_sample=start_sample,
+                    samples_to_copy=samples_to_copy,
+                    file_sr=file_sr,
+                    file_frames=file_frames,
+                    file_channels=file_channels,
+                )
+            )
+    return windows
+
+
+def load_maestro_audio(
+    audio_path: Path,
+    sample_rate: int,
+    *,
+    normalize: bool = True,
+) -> np.ndarray:
+    """Load a full MAESTRO WAV/FLAC file as stereo ``(2, N)`` float32 audio."""
+    data, file_sr = sf.read(str(audio_path), dtype="float32", always_2d=True)
+    stereo = _frames_to_stereo(data)
+
+    if file_sr != sample_rate and stereo.shape[1] > 0:
+        gcd = math.gcd(int(file_sr), int(sample_rate))
+        up = int(sample_rate) // gcd
+        down = int(file_sr) // gcd
+        left = resample_poly(stereo[0], up, down)
+        right = resample_poly(stereo[1], up, down)
+        stereo = np.stack([left, right], axis=0).astype(np.float32)
+
+    return _normalize_stereo_rms(stereo) if normalize else stereo.astype(np.float32)
+
+
+def _read_resampled_audio_slice(
+    fh: sf.SoundFile,
+    sr: int,
+    total_in_frames: int,
+    target_sample_rate: int,
+    start_sample: int,
+    num_samples: int,
+) -> np.ndarray:
+    """Seek and read ``[start_sample, start_sample + num_samples)`` at ``target_sample_rate``.
+
+    Because ``scipy.signal.resample_poly`` uses a finite-support FIR polyphase filter with
+    block period ``(down, up)``, aligning the read start to a multiple of ``down`` with a
+    margin exceeding the filter half-length guarantees that the returned segment matches the
+    corresponding slice of a full-piece decode and resample (within floating-point precision)
+    while keeping memory O(slice) instead of O(piece).
+    """
+    if num_samples <= 0 or total_in_frames <= 0:
+        return np.zeros((2, 0), dtype=np.float32)
+
+    target_sr = int(target_sample_rate)
+    if sr == target_sr:
+        read_start = min(max(0, int(start_sample)), total_in_frames)
+        frames_to_read = min(int(num_samples), total_in_frames - read_start)
+        if frames_to_read <= 0:
+            return np.zeros((2, 0), dtype=np.float32)
+        fh.seek(read_start)
+        data = fh.read(frames=frames_to_read, dtype="float32", always_2d=True)
+        return _frames_to_stereo(data)
+
+    gcd = math.gcd(sr, target_sr)
+    up = target_sr // gcd
+    down = sr // gcd
+    max_rate = max(up, down)
+    # resample_poly default Kaiser window has half_len = 10 * max(up, down) in the
+    # upsampled domain -> <= ceil(10 * max_rate / up) input samples on each side.
+    filter_half_in = math.ceil(10 * max_rate / up) + 2
+    margin_blocks = max(1, math.ceil(filter_half_in / down))
+
+    out_start = max(0, int(start_sample))
+    out_end = out_start + int(num_samples)
+    start_block = out_start // up
+    end_block = (out_end + up - 1) // up
+
+    read_start_block = max(0, start_block - margin_blocks)
+    read_start_in = read_start_block * down
+    read_end_in = min(total_in_frames, (end_block + margin_blocks) * down)
+    frames_to_read = max(0, read_end_in - read_start_in)
+    if frames_to_read <= 0:
+        return np.zeros((2, 0), dtype=np.float32)
+
+    fh.seek(read_start_in)
+    data = fh.read(frames=frames_to_read, dtype="float32", always_2d=True)
+    stereo = _frames_to_stereo(data)
+    if stereo.shape[1] == 0:
+        return np.zeros((2, 0), dtype=np.float32)
+
+    left = resample_poly(stereo[0], up, down)
+    right = resample_poly(stereo[1], up, down)
+    seg_out_offset = read_start_block * up
+    rel_start = out_start - seg_out_offset
+    rel_end = rel_start + int(num_samples)
+    return np.stack([left[rel_start:rel_end], right[rel_start:rel_end]], axis=0).astype(
+        np.float32
+    )
+
+
+def _compute_piece_rms_scale_from_fh(
+    fh: sf.SoundFile,
+    sr: int,
+    total_in_frames: int,
+    target_sample_rate: int,
+    *,
+    chunk_samples: Optional[int] = None,
+) -> float:
+    """Stream an open ``SoundFile`` in O(chunk) memory and return its stereo RMS scale factor."""
+    if total_in_frames <= 0:
+        return 1.0
+    target_sr = int(target_sample_rate)
+    total_output_samples = _resampled_length(total_in_frames, sr, target_sr)
+    if total_output_samples <= 0:
+        return 1.0
+
+    if chunk_samples is None:
+        effective_chunk = DEFAULT_RMS_CHUNK_SAMPLES
+        if total_output_samples > 1:
+            effective_chunk = min(effective_chunk, max(1, total_output_samples // 2))
+    else:
+        if int(chunk_samples) <= 0:
+            raise ValueError(f"chunk_samples must be positive, got {chunk_samples}")
+        effective_chunk = int(chunk_samples)
+
+    max_abs = 0.0
+    sum_sq = 0.0
+    total_elements = 0
+
+    if sr == target_sr:
+        fh.seek(0)
+        frames_read = 0
+        while frames_read < total_in_frames:
+            frames_to_read = min(effective_chunk, total_in_frames - frames_read)
+            data = fh.read(frames=frames_to_read, dtype="float32", always_2d=True)
+            if data.shape[0] == 0:
+                break
+            frames_read += int(data.shape[0])
+            chunk = _frames_to_stereo(data)
+            if chunk.size == 0:
+                continue
+            chunk_max = float(np.max(np.abs(chunk)))
+            if not math.isfinite(chunk_max):
+                return 1.0
+            if chunk_max > max_abs:
+                max_abs = chunk_max
+            chunk_sum_sq = float(np.sum(chunk.astype(np.float64) ** 2))
+            if not math.isfinite(chunk_sum_sq):
+                return 1.0
+            sum_sq += chunk_sum_sq
+            total_elements += int(chunk.size)
+    else:
+        for out_start in range(0, total_output_samples, effective_chunk):
+            chunk_len = min(effective_chunk, total_output_samples - out_start)
+            chunk = _read_resampled_audio_slice(
+                fh,
+                sr,
+                total_in_frames,
+                target_sr,
+                out_start,
+                chunk_len,
+            )
+            if chunk.shape[1] == 0:
+                break
+            chunk_max = float(np.max(np.abs(chunk)))
+            if not math.isfinite(chunk_max):
+                return 1.0
+            if chunk_max > max_abs:
+                max_abs = chunk_max
+            chunk_sum_sq = float(np.sum(chunk.astype(np.float64) ** 2))
+            if not math.isfinite(chunk_sum_sq):
+                return 1.0
+            sum_sq += chunk_sum_sq
+            total_elements += int(chunk.size)
+            if chunk.shape[1] < chunk_len:
+                break
+
+    if total_elements == 0 or max_abs <= 0.05 or not math.isfinite(max_abs):
+        return 1.0
+    variance = sum_sq / float(total_elements)
+    if variance <= 0.0 or not math.isfinite(variance):
+        return 1.0
+    return math.sqrt(1.0 / variance)
+
+
+def compute_maestro_piece_rms_scale(
+    audio_path: Path,
+    sample_rate: int,
+    *,
+    file_sr: Optional[int] = None,
+    file_frames: Optional[int] = None,
+    chunk_samples: Optional[int] = None,
+) -> float:
+    """Compute the whole-piece stereo RMS normalization scale factor in O(chunk) memory.
+
+    Streams the full piece in fixed-size chunks (using block-aligned ``scipy.signal.resample_poly``
+    when ``file_sr != sample_rate`` so energy above target Nyquist is filtered identically to
+    ``load_maestro_audio(..., normalize=True)``) and returns the scalar multiplier matching
+    ``load_maestro_audio(..., normalize=True)`` and ``evaluate.py::_normalize_stereo_rms``,
+    using the shared nominal ``0.05`` quiet cutoff (``float64`` comparison in Python vs ``f32``
+    literal in Rust) and ``sqrt(1 / variance)`` unit-RMS scaling formula as
+    ``rust-plugins/src/python.rs::normalize_stereo_samples``.
+
+    Because this scans the full stream, corrupt or truncated audio files that raise
+    ``sf.LibsndfileError`` are rejected consistently with ``load_maestro_audio(..., normalize=True)``.
+    """
+    with sf.SoundFile(str(audio_path)) as fh:
+        sr = int(fh.samplerate) if file_sr is None else int(file_sr)
+        fh_frames = int(fh.frames)
+        total_in_frames = fh_frames if file_frames is None else min(int(file_frames), fh_frames)
+        return _compute_piece_rms_scale_from_fh(
+            fh,
+            sr,
+            total_in_frames,
+            sample_rate,
+            chunk_samples=chunk_samples,
+        )
+
+
+def load_maestro_audio_window(
+    audio_path: Path,
+    sample_rate: int,
+    start_sample: int,
+    num_samples: int,
+    *,
+    file_sr: Optional[int] = None,
+    file_frames: Optional[int] = None,
+    normalize: bool = True,
+    rms_scale: Optional[float] = None,
+) -> np.ndarray:
+    """Seek and decode ONLY the needed window segment plus a polyphase resampler margin.
+
+    When ``normalize=True``, scales the window by the whole-piece stereo RMS factor
+    (``rms_scale`` if provided, otherwise computed by streaming the piece in O(chunk) memory),
+    matching ``load_maestro_audio(..., normalize=True)`` and ``evaluate.py::_normalize_stereo_rms``
+    (using the shared nominal ``0.05`` quiet cutoff — ``float64`` comparison in Python vs ``f32``
+    literal in Rust — and ``sqrt(1 / variance)`` unit-RMS formula as
+    ``rust-plugins/src/python.rs::normalize_stereo_samples``) while keeping memory
+    O(window + chunk). When ``rms_scale is None``, the whole-piece scan rejects corrupt or
+    truncated streams that raise ``sf.LibsndfileError`` consistently with
+    ``load_maestro_audio(..., normalize=True)``.
+    """
+    if num_samples <= 0:
+        return np.zeros((2, 0), dtype=np.float32)
+
+    with sf.SoundFile(str(audio_path)) as fh:
+        sr = int(fh.samplerate) if file_sr is None else int(file_sr)
+        fh_frames = int(fh.frames)
+        total_in_frames = fh_frames if file_frames is None else min(int(file_frames), fh_frames)
+        if total_in_frames <= 0:
+            return np.zeros((2, 0), dtype=np.float32)
+
+        segment = _read_resampled_audio_slice(
+            fh,
+            sr,
+            total_in_frames,
+            int(sample_rate),
+            start_sample,
+            num_samples,
+        )
+        if not normalize or segment.size == 0:
+            return segment.astype(np.float32)
+
+        scale = (
+            _compute_piece_rms_scale_from_fh(fh, sr, total_in_frames, int(sample_rate))
+            if rms_scale is None
+            else float(rms_scale)
+        )
+
+    return _apply_rms_scale(segment, scale)
+
+
+def load_maestro_window(
+    entry: MaestroEntry,
+    split_idx: int,
+    output_divisions: int,
+    sample_rate: int = AudioToMidiDatasetLoader.SAMPLE_RATE,
+    audio_duration: float = MODEL_AUDIO_LENGTH,
+    *,
+    parsed_midi: Optional[ParsedMidi] = None,
+    window_spec: Optional[MaestroWindowSpec] = None,
+    rms_scale: Optional[float] = None,
+    apply_sustain: bool = False,
+    include_pedal: bool = False,
+) -> Tuple[np.ndarray, ...]:
+    """Decode and slice a single fixed-duration training window from a MAESTRO performance.
+
+    Applies per-piece stereo RMS normalization (using ``rms_scale`` when supplied, or
+    streaming the piece once in O(chunk) memory otherwise) matching
+    ``load_maestro_audio(..., normalize=True)``.
+
+    Returns ``(events, audio)`` (or ``(events, audio, pedal)`` when ``include_pedal=True``):
+    - ``events``: ``(output_divisions, 356)`` float32 packed factored targets (including pedal & pedal_mask)
+    - ``audio``: ``(2, int(round(sample_rate * audio_duration)))`` float32
+    - ``pedal`` (optional): ``(output_divisions,)`` float32 in ``[0, 1]``
+    """
+    samples_per_window = int(round(sample_rate * audio_duration))
+    dpf = float(audio_duration) / float(output_divisions)
+
+    if window_spec is not None:
+        start_sample = window_spec.start_sample
+        samples_to_copy = window_spec.samples_to_copy
+        file_sr = window_spec.file_sr
+        file_frames = window_spec.file_frames
+    else:
+        file_sr, file_frames, _file_channels, total_output_samples = _probe_audio_info(
+            entry, sample_rate
+        )
+        start_sample = int(split_idx) * samples_per_window
+        samples_to_copy = max(0, min(samples_per_window, total_output_samples - start_sample))
+
+    valid_audio = load_maestro_audio_window(
+        entry.audio_path,
+        sample_rate,
+        start_sample,
+        samples_to_copy,
+        file_sr=file_sr,
+        file_frames=file_frames,
+        normalize=True,
+        rms_scale=rms_scale,
+    )
+    actual_copy = min(samples_per_window, valid_audio.shape[1])
+    window_audio = np.zeros((2, samples_per_window), dtype=np.float32)
+    if actual_copy > 0:
+        window_audio[:, :actual_copy] = valid_audio[:, :actual_copy]
+
+    parsed = parsed_midi if parsed_midi is not None else parse_midi_file(entry.midi_path)
+    start_frame = int(split_idx) * output_divisions
+    backing_frames = int(math.ceil((actual_copy / float(samples_per_window)) * output_divisions))
+    window_events = parsed.to_frame_events(
+        output_divisions,
+        start_frame,
+        dpf,
+        num_frames_with_backing_samples=backing_frames,
+        apply_sustain=apply_sustain,
+    )
+
+    if include_pedal:
+        window_pedal = parsed.to_pedal_frames(
+            output_divisions,
+            start_frame,
+            dpf,
+            num_frames_with_backing_samples=backing_frames,
+        )
+        return window_events, window_audio, window_pedal
+    return window_events, window_audio
+
+
+def load_maestro_entry_windows(
+    entry: MaestroEntry,
+    output_divisions: int,
+    sample_rate: int = AudioToMidiDatasetLoader.SAMPLE_RATE,
+    audio_duration: float = MODEL_AUDIO_LENGTH,
+    *,
+    apply_sustain: bool = False,
+    include_pedal: bool = False,
+) -> Tuple[np.ndarray, ...]:
+    """Load one MAESTRO performance in full and slice it into fixed-duration training windows.
+
+    Applies per-piece stereo RMS normalization matching ``load_maestro_window``,
+    ``load_maestro_audio(..., normalize=True)``, and ``evaluate.py::_normalize_stereo_rms``
+    (using the shared nominal ``0.05`` quiet cutoff — ``float64`` comparison in Python vs ``f32``
+    literal in Rust — and ``sqrt(1 / variance)`` unit-RMS formula as
+    ``rust-plugins/src/python.rs::normalize_stereo_samples``).
+    Slices into windows of ``int(round(sample_rate * audio_duration))`` samples (matching
+    ``build_maestro_window_index``), dropping a trailing partial window of at most half a
+    window when ``num_splits > 1`` while retaining a sole short window.
+    Returns ``(events, audio)`` (or ``(events, audio, pedal)`` when ``include_pedal=True``):
+    - ``events``: ``(num_windows, output_divisions, 356)`` float32 packed factored targets
+    - ``audio``: ``(num_windows, 2, int(round(sample_rate * audio_duration)))`` float32
+    - ``pedal`` (optional): ``(num_windows, output_divisions)`` float32 in ``[0, 1]``
+    """
+    stereo = load_maestro_audio(entry.audio_path, sample_rate, normalize=True)
+    parsed = parse_midi_file(entry.midi_path)
+
+    samples_per_window = int(round(sample_rate * audio_duration))
+    num_samples = stereo.shape[1]
+    dpf = float(audio_duration) / float(output_divisions)
+
+    if num_samples == 0:
+        empty_events = np.zeros((0, output_divisions, MIDI_EVENT_VOCCAB_SIZE), dtype=np.float32)
+        empty_audio = np.zeros((0, 2, samples_per_window), dtype=np.float32)
+        if include_pedal:
+            return empty_events, empty_audio, np.zeros((0, output_divisions), dtype=np.float32)
+        return empty_events, empty_audio
+
+    num_splits = int(math.ceil(num_samples / float(samples_per_window)))
+    audio_windows: List[np.ndarray] = []
+    event_windows: List[np.ndarray] = []
+    pedal_windows: List[np.ndarray] = []
+
+    for split_idx in range(num_splits):
+        start_sample = split_idx * samples_per_window
+        samples_to_copy = min(samples_per_window, num_samples - start_sample)
+        # Match Rust loader: skip trailing tail if <= half a window (unless it's the only window)
+        if num_splits > 1 and samples_to_copy <= samples_per_window // 2:
+            continue
+
+        window_audio = np.zeros((2, samples_per_window), dtype=np.float32)
+        window_audio[:, :samples_to_copy] = stereo[:, start_sample : start_sample + samples_to_copy]
+
+        start_frame = split_idx * output_divisions
+        backing_frames = int(math.ceil((samples_to_copy / float(samples_per_window)) * output_divisions))
+        window_events = parsed.to_frame_events(
+            output_divisions,
+            start_frame,
+            dpf,
+            num_frames_with_backing_samples=backing_frames,
+            apply_sustain=apply_sustain,
+        )
+
+        audio_windows.append(window_audio)
+        event_windows.append(window_events)
+        if include_pedal:
+            pedal_windows.append(
+                parsed.to_pedal_frames(
+                    output_divisions,
+                    start_frame,
+                    dpf,
+                    num_frames_with_backing_samples=backing_frames,
+                )
+            )
+
+    if not audio_windows:
+        empty_events = np.zeros((0, output_divisions, MIDI_EVENT_VOCCAB_SIZE), dtype=np.float32)
+        empty_audio = np.zeros((0, 2, samples_per_window), dtype=np.float32)
+        if include_pedal:
+            return empty_events, empty_audio, np.zeros((0, output_divisions), dtype=np.float32)
+        return empty_events, empty_audio
+
+    events_arr = np.stack(event_windows, axis=0)
+    audio_arr = np.stack(audio_windows, axis=0)
+    if include_pedal:
+        return events_arr, audio_arr, np.stack(pedal_windows, axis=0)
+    return events_arr, audio_arr
+
+
+def _apply_transformations_numpy(
+    events: np.ndarray,
+    audio: np.ndarray,
+    settings: TransformSettings,
+    is_mono: Sequence[bool],
+    allow_stereo_augment_on_mono: bool,
+    rng: Optional[np.random.Generator] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Pure-NumPy fallback matching ``rust-plugins/src/python.rs::transform_for_training_with_options``."""
+    if rng is None:
+        rng = np.random.default_rng(settings.seed) if settings.seed is not None else np.random.default_rng()
+    aug_audio = np.array(audio, dtype=np.float32, copy=True)
+    aug_events = np.array(events, dtype=np.float32, copy=True)
+    size = aug_audio.shape[0]
+    if size == 0:
+        return aug_events, aug_audio
+
+    num_samples = aug_audio.shape[2]
+    num_frames = aug_events.shape[1]
+    num_channels = aug_events.shape[2]
+    is_factored = num_channels >= PACKED_HEAD_DIM
+
+    # 1. Pan (only stereo-eligible items)
+    if settings.pan_probability > 0.0:
+        for idx in range(size):
+            if not allow_stereo_augment_on_mono and bool(is_mono[idx]):
+                continue
+            if float(rng.random()) >= settings.pan_probability:
+                continue
+            left = aug_audio[idx, 0]
+            right = aug_audio[idx, 1]
+            if np.all(np.abs(left) < 0.01) or np.all(np.abs(right) < 0.01):
+                continue
+            pan_factor = float(rng.uniform(0.0, 1.0))
+            aug_audio[idx, 0] = left * min(2.0 * (1.0 - pan_factor), 1.0)
+            aug_audio[idx, 1] = right * min(2.0 * pan_factor, 1.0)
+
+    # 2. Channel switch (only stereo-eligible items)
+    if settings.channel_switch_probability > 0.0:
+        for idx in range(size):
+            if not allow_stereo_augment_on_mono and bool(is_mono[idx]):
+                continue
+            if float(rng.random()) >= settings.channel_switch_probability:
+                continue
+            aug_audio[idx] = aug_audio[idx, ::-1].copy()
+
+    # 3. Random erasing (frame-aligned audio + label masking with re-attack onset labeling)
+    if settings.random_erasing_probability > 0.0 and num_samples > 0 and num_frames > 0:
+        min_frames = min(num_frames, max(1, int(math.ceil(0.01 * num_frames))))
+        max_frames = min(num_frames, max(min_frames, int(math.floor(0.10 * num_frames))))
+        for idx in range(size):
+            if float(rng.random()) >= settings.random_erasing_probability:
+                continue
+            erase_frames = min_frames if min_frames == max_frames else int(rng.integers(min_frames, max_frames + 1))
+            max_start = max(0, num_frames - erase_frames)
+            frame_start = 0 if max_start == 0 else int(rng.integers(0, max_start + 1))
+            frame_end = min(num_frames, frame_start + erase_frames)
+            audio_start = int(round((frame_start / float(num_frames)) * num_samples))
+            audio_end = min(num_samples, int(round((frame_end / float(num_frames)) * num_samples)))
+            aug_audio[idx, :, audio_start:audio_end] = 0.0
+            aug_events[idx, frame_start:frame_end, :] = 0.0
+            if frame_start < frame_end < num_frames and is_factored:
+                active_keys = aug_events[idx, frame_end, FRAME_SLICE] > 0.5
+                aug_events[idx, frame_end, ONSET_SLICE] = np.where(
+                    active_keys, 1.0, aug_events[idx, frame_end, ONSET_SLICE]
+                )
+                if aug_events[idx, frame_end, PEDAL_OFFSET + 2] > 0.5:
+                    aug_events[idx, frame_end, PEDAL_OFFSET] = 1.0
+
+    # 4. MixUp (snapshot originals, clamp lambda to [0.25, 0.75], preserve factored velocity & pedal_mask)
+    if size >= 2 and settings.mixup_probability > 0.0:
+        orig_audio = aug_audio.copy()
+        orig_events = aug_events.copy()
+        for a in range(size):
+            if float(rng.random()) >= settings.mixup_probability:
+                continue
+            b = int(rng.integers(0, size))
+            if b == a:
+                b = (a + 1) % size
+            lam = float(np.clip(rng.beta(2.0, 2.0), 0.25, 0.75))
+            aug_audio[a] = lam * orig_audio[a] + (1.0 - lam) * orig_audio[b]
+            if is_factored:
+                mixed = np.maximum(orig_events[a], orig_events[b])
+                active_a = orig_events[a, :, FRAME_SLICE] > 0.5
+                active_b = orig_events[b, :, FRAME_SLICE] > 0.5
+                vel_a = orig_events[a, :, VELOCITY_SLICE]
+                vel_b = orig_events[b, :, VELOCITY_SLICE]
+                mixed[:, VELOCITY_SLICE] = np.where(
+                    active_a & active_b,
+                    lam * vel_a + (1.0 - lam) * vel_b,
+                    np.where(active_a, vel_a, np.where(active_b, vel_b, 0.0)),
+                )
+                if num_channels > PEDAL_MASK_INDEX:
+                    mixed[:, PEDAL_MASK_INDEX] = np.minimum(
+                        orig_events[a, :, PEDAL_MASK_INDEX],
+                        orig_events[b, :, PEDAL_MASK_INDEX],
+                    )
+                aug_events[a] = mixed
+            else:
+                aug_events[a] = np.maximum(orig_events[a], orig_events[b])
+
+    # 5. Gain
+    if settings.gain_probability > 0.0:
+        for idx in range(size):
+            if float(rng.random()) >= settings.gain_probability:
+                continue
+            gain = float(np.clip(rng.normal(1.0, 0.25), 0.5, 1.5))
+            aug_audio[idx] *= gain
+
+    # 6. Noise
+    if settings.noise_probability > 0.0:
+        for idx in range(size):
+            if float(rng.random()) >= settings.noise_probability:
+                continue
+            sigma = float(rng.uniform(0.0, 0.25))
+            aug_audio[idx] += rng.normal(0.0, sigma, size=aug_audio[idx].shape).astype(np.float32)
+
+    # 7. Label smoothing (never smooth continuous velocity or pedal validity mask)
+    alpha = float(settings.label_smoothing_alpha)
+    if alpha > 0.0:
+        if is_factored:
+            for sl in (ONSET_SLICE, OFFSET_SLICE, FRAME_SLICE, PEDAL_SLICE):
+                aug_events[:, :, sl] = np.clip(aug_events[:, :, sl], alpha, 1.0 - alpha)
+        else:
+            aug_events = np.clip(aug_events, alpha, 1.0 - alpha)
+
+    return aug_events, aug_audio
+
+
+def apply_maestro_augmentations(
+    events: np.ndarray,
+    audio: np.ndarray,
+    transform_settings: TransformSettings,
+    *,
+    is_mono: Optional[Sequence[bool]] = None,
+    allow_stereo_augment_on_mono: bool = False,
+    sample_rate: int = AudioToMidiDatasetLoader.SAMPLE_RATE,
+    rng: Optional[np.random.Generator] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Apply the repository's training augmentation pipeline to a batch of MAESTRO windows.
+
+    Routes through the compiled Rust ``modelutil.transform_events_and_audio`` pipeline (identical
+    to SwiftMidiBouncer's ``transform_for_training``) when available, falling back to an equivalent
+    NumPy implementation if ``modelutil`` is stubbed.
+
+    By default (``allow_stereo_augment_on_mono=False``), stereo-dependent augmentations
+    (``pan_probability`` and ``channel_switch_probability``) are skipped for windows originating
+    from mono-duplicated audio.
+    """
+    out_events_dtype = events.dtype
+    out_audio_dtype = audio.dtype
+
+    audio_f32 = np.ascontiguousarray(audio, dtype=np.float32)
+    events_f32 = np.ascontiguousarray(events, dtype=np.float32)
+    batch_size = audio_f32.shape[0]
+    if batch_size == 0:
+        return events.copy(), audio.copy()
+
+    if is_mono is None:
+        mono_flags = [
+            bool(np.allclose(audio_f32[i, 0], audio_f32[i, 1], atol=1e-5))
+            for i in range(batch_size)
+        ]
+    else:
+        mono_flags = [bool(flag) for flag in is_mono]
+
+    if rng is None and transform_settings.seed is not None:
+        # The Rust pipeline derives its seeded stream from ``seed ^ hash(sample_names)``, and
+        # MAESTRO batches always carry the same placeholder names, so a fixed seed would replay
+        # identical augmentation draws on every batch. Fold a digest of the batch contents into
+        # the seed: still reproducible for a given batch, but distinct across batches.
+        digest = hashlib.blake2b(digest_size=8)
+        digest.update(audio_f32)
+        digest.update(events_f32)
+        batch_seed = (int(transform_settings.seed) ^ int.from_bytes(digest.digest(), "little")) & (
+            (1 << 64) - 1
+        )
+        transform_settings = replace(transform_settings, seed=batch_seed)
+
+    if rng is None and hasattr(modelutil, "transform_events_and_audio"):
+        aug_audio, aug_events = modelutil.transform_events_and_audio(
+            audio_f32,
+            events_f32,
+            transform_settings.to_modelutils(),
+            is_mono=mono_flags,
+            allow_stereo_augment_on_mono=allow_stereo_augment_on_mono,
+            sample_rate=int(sample_rate),
+        )
+    else:
+        aug_events, aug_audio = _apply_transformations_numpy(
+            events_f32,
+            audio_f32,
+            transform_settings,
+            is_mono=mono_flags,
+            allow_stereo_augment_on_mono=allow_stereo_augment_on_mono,
+            rng=rng,
+        )
+
+    return aug_events.astype(out_events_dtype), aug_audio.astype(out_audio_dtype)
+
+
+@dataclass(frozen=True)
+class _MaestroBatchTransform:
+    """Pickleable Grain batch transform applying ``TransformSettings`` to MAESTRO batches."""
+
+    transform_settings: TransformSettings
+    allow_stereo_augment_on_mono: bool = False
+    sample_rate: int = AudioToMidiDatasetLoader.SAMPLE_RATE
+
+    def __call__(
+        self, batch: Tuple[np.ndarray, np.ndarray, np.ndarray]
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        events_batch, audio_batch, is_mono_batch = batch
+        return apply_maestro_augmentations(
+            events_batch,
+            audio_batch,
+            self.transform_settings,
+            is_mono=list(np.asarray(is_mono_batch, dtype=bool)),
+            allow_stereo_augment_on_mono=self.allow_stereo_augment_on_mono,
+            sample_rate=self.sample_rate,
+        )
+
+
+class MaestroSource(grain.RandomAccessDataSource):
+    """Grain ``RandomAccessDataSource`` indexed by individual ``(piece, window_start)`` windows.
+
+    Each item decodes and resamples only a single fixed-duration window (plus a small polyphase
+    resampler margin) and normalizes it with the piece's stereo RMS scale factor (computed once
+    per piece by streaming in O(chunk) memory and cached per worker), so per-worker memory stays
+    O(window + chunk) rather than O(piece) and shuffling mixes windows from different pieces
+    inside every batch.
+    """
+
+    _MIDI_CACHE_MAXSIZE = 16
+
+    def __init__(
+        self,
+        maestro_dir: Path,
+        output_divisions: int,
+        sample_rate: int = AudioToMidiDatasetLoader.SAMPLE_RATE,
+        audio_duration: float = MODEL_AUDIO_LENGTH,
+        split: str = "train",
+        metadata_file: Optional[Path] = None,
+        apply_sustain: bool = False,
+        include_pedal: bool = False,
+        return_is_mono: bool = False,
+        seed: int = 0xBEEF,
+    ):
+        self.maestro_dir = Path(maestro_dir)
+        self.output_divisions = output_divisions
+        self.sample_rate = sample_rate
+        self.audio_duration = audio_duration
+        self.split = split
+        self.apply_sustain = apply_sustain
+        self.include_pedal = include_pedal
+        self.return_is_mono = return_is_mono
+        self.seed = seed
+
+        self.entries = load_maestro_metadata(
+            self.maestro_dir, split=split, metadata_file=metadata_file
+        )
+        self.windows = build_maestro_window_index(
+            self.entries,
+            sample_rate=self.sample_rate,
+            audio_duration=self.audio_duration,
+        )
+        self._midi_cache: "OrderedDict[int, ParsedMidi]" = OrderedDict()
+        self._midi_cache_lock = threading.Lock()
+        self._rms_scale_cache: Dict[int, float] = {}
+        self._rms_cache_lock = threading.Lock()
+        self._rms_entry_locks: Dict[int, threading.Lock] = {}
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state["_midi_cache"] = OrderedDict()
+        state["_rms_scale_cache"] = {}
+        state.pop("_midi_cache_lock", None)
+        state.pop("_rms_cache_lock", None)
+        state.pop("_rms_entry_locks", None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        if "_midi_cache" not in self.__dict__:
+            self._midi_cache = OrderedDict()
+        if "_rms_scale_cache" not in self.__dict__:
+            self._rms_scale_cache = {}
+        self._midi_cache_lock = threading.Lock()
+        self._rms_cache_lock = threading.Lock()
+        self._rms_entry_locks = {}
+
+    def _get_parsed_midi(self, entry_idx: int) -> ParsedMidi:
+        with self._midi_cache_lock:
+            cached = self._midi_cache.get(entry_idx)
+            if cached is not None:
+                self._midi_cache.move_to_end(entry_idx)
+                return cached
+        parsed = parse_midi_file(self.entries[entry_idx].midi_path)
+        with self._midi_cache_lock:
+            existing = self._midi_cache.get(entry_idx)
+            if existing is not None:
+                self._midi_cache.move_to_end(entry_idx)
+                return existing
+            self._midi_cache[entry_idx] = parsed
+            if len(self._midi_cache) > self._MIDI_CACHE_MAXSIZE:
+                self._midi_cache.popitem(last=False)
+        return parsed
+
+    def _get_piece_rms_scale(self, entry_idx: int, spec: MaestroWindowSpec) -> float:
+        with self._rms_cache_lock:
+            cached = self._rms_scale_cache.get(entry_idx)
+            if cached is not None:
+                return cached
+            entry_lock = self._rms_entry_locks.get(entry_idx)
+            if entry_lock is None:
+                entry_lock = threading.Lock()
+                self._rms_entry_locks[entry_idx] = entry_lock
+
+        with entry_lock:
+            with self._rms_cache_lock:
+                cached = self._rms_scale_cache.get(entry_idx)
+                if cached is not None:
+                    return cached
+            scale = compute_maestro_piece_rms_scale(
+                self.entries[entry_idx].audio_path,
+                self.sample_rate,
+                file_sr=spec.file_sr,
+                file_frames=spec.file_frames,
+            )
+            with self._rms_cache_lock:
+                self._rms_scale_cache[entry_idx] = scale
+                self._rms_entry_locks.pop(entry_idx, None)
+            return scale
+
+    def window_spec(self, idx: int) -> MaestroWindowSpec:
+        return self.windows[idx]
+
+    def __len__(self) -> int:
+        return len(self.windows)
+
+    def __getitem__(self, idx: int):
+        spec = self.windows[idx]
+        entry = self.entries[spec.entry_idx]
+        parsed = self._get_parsed_midi(spec.entry_idx)
+        rms_scale = self._get_piece_rms_scale(spec.entry_idx, spec)
+        result = load_maestro_window(
+            entry,
+            split_idx=spec.split_idx,
+            output_divisions=self.output_divisions,
+            sample_rate=self.sample_rate,
+            audio_duration=self.audio_duration,
+            parsed_midi=parsed,
+            window_spec=spec,
+            rms_scale=rms_scale,
+            apply_sustain=self.apply_sustain,
+            include_pedal=self.include_pedal,
+        )
+        if self.include_pedal:
+            events, audio, pedal = result
+            if self.return_is_mono:
+                return (
+                    events.astype(np.float16),
+                    audio.astype(np.float16),
+                    pedal.astype(np.float16),
+                    np.bool_(spec.is_mono),
+                )
+            return events.astype(np.float16), audio.astype(np.float16), pedal.astype(np.float16)
+        events, audio = result
+        if self.return_is_mono:
+            return events.astype(np.float16), audio.astype(np.float16), np.bool_(spec.is_mono)
+        return events.astype(np.float16), audio.astype(np.float16)
+
+
+def create_maestro_dataset_loader(
+    maestro_dir: Path,
+    batch_size: int,
+    num_workers: int,
+    num_epochs: int,
+    *,
+    split: str = "train",
+    sample_rate: int = AudioToMidiDatasetLoader.SAMPLE_RATE,
+    duration: float = MODEL_AUDIO_LENGTH,
+    output_divisions: int = 250,
+    transform_settings: Optional[TransformSettings] = None,
+    allow_stereo_augment_on_mono: bool = False,
+    seed: int = 42,
+    apply_sustain: bool = False,
+    drop_remainder: bool = True,
+    metadata_file: Optional[Path] = None,
+) -> Iterator[Tuple[np.ndarray, np.ndarray]]:
+    """Create a Grain-backed streaming iterator of window-shuffled ``(events, audio)`` MAESTRO batches."""
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be positive, got {batch_size}")
+
+    source = MaestroSource(
+        maestro_dir=maestro_dir,
+        output_divisions=output_divisions,
+        sample_rate=sample_rate,
+        audio_duration=duration,
+        split=split,
+        metadata_file=metadata_file,
+        apply_sustain=apply_sustain,
+        return_is_mono=(transform_settings is not None),
+    )
+    if len(source) == 0:
+        raise ValueError(f"No MAESTRO windows found in {maestro_dir} for split={split!r}")
+
+    dataset = (
+        grain.MapDataset.source(source)
+        .seed(seed)
+        .shuffle()
+        .repeat(num_epochs)
+        .batch(batch_size, drop_remainder=drop_remainder)
+    )
+    if transform_settings is not None:
+        dataset = dataset.map(
+            _MaestroBatchTransform(
+                transform_settings=transform_settings,
+                allow_stereo_augment_on_mono=allow_stereo_augment_on_mono,
+                sample_rate=sample_rate,
+            )
+        )
+
+    iter_dataset = dataset.to_iter_dataset(
+        grain.ReadOptions(num_threads=1, prefetch_buffer_size=4)
+    )
+    if num_workers > 0:
+        iter_dataset = iter_dataset.prefetch(
+            grain.MultiprocessingOptions(num_workers=num_workers)
+        )
+    return iter(iter_dataset)
+
+
+def _iter_single_windows(
+    chunk_iter: Iterator[Tuple[np.ndarray, np.ndarray]],
+) -> Iterator[Tuple[np.ndarray, np.ndarray]]:
+    """Unpack ``(W, ...)`` window chunks lazily into individual ``(events, audio)`` windows."""
+    for events_chunk, audio_chunk in chunk_iter:
+        if events_chunk.shape[0] != audio_chunk.shape[0]:
+            raise ValueError(
+                f"Mismatched window counts: events={events_chunk.shape[0]}, audio={audio_chunk.shape[0]}"
+            )
+        for i in range(events_chunk.shape[0]):
+            yield events_chunk[i], audio_chunk[i]
+
+
+def mix_batch_iterators(
+    bouncer_iter: Iterator[Tuple[np.ndarray, np.ndarray]],
+    maestro_iter: Iterator[Tuple[np.ndarray, np.ndarray]],
+    batch_size: int,
+    maestro_ratio: float = 0.5,
+    seed: int = 42,
+) -> Iterator[Tuple[np.ndarray, np.ndarray]]:
+    """Mix two ``(events, audio)`` streams per sample to match ``maestro_ratio`` in the long run.
+
+    Uses a per-sample weighted interleave with random initial phase (and per-batch shuffling),
+    avoiding per-batch rounding/clamping distortion so small or non-integer-multiple ratios
+    (e.g. ``maestro_ratio=0.05`` at ``batch_size=8``) converge cleanly to ``maestro_ratio``.
+    """
+    if not (0.0 <= maestro_ratio <= 1.0):
+        raise ValueError(f"maestro_ratio must be in [0.0, 1.0], got {maestro_ratio}")
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be positive, got {batch_size}")
+
+    if maestro_ratio == 0.0:
+        yield from rebatch_chunks(bouncer_iter, batch_size=batch_size, drop_remainder=True)
+        return
+    if maestro_ratio == 1.0:
+        yield from rebatch_chunks(maestro_iter, batch_size=batch_size, drop_remainder=True)
+        return
+
+    rng = np.random.default_rng(seed)
+    b_windows = _iter_single_windows(bouncer_iter)
+    m_windows = _iter_single_windows(maestro_iter)
+    acc = float(rng.random())
+
+    while True:
+        batch_events: List[np.ndarray] = []
+        batch_audio: List[np.ndarray] = []
+        try:
+            for _ in range(batch_size):
+                acc += maestro_ratio
+                if acc >= 1.0:
+                    acc -= 1.0
+                    ev, au = next(m_windows)
+                else:
+                    ev, au = next(b_windows)
+                batch_events.append(ev)
+                batch_audio.append(au)
+        except StopIteration:
+            return
+
+        events = np.stack(batch_events, axis=0)
+        audio = np.stack(batch_audio, axis=0)
+        if batch_size > 1:
+            perm = rng.permutation(batch_size)
+            events = events[perm]
+            audio = audio[perm]
+        yield events, audio
+
+
+def create_mixed_dataset_loader(
+    bouncer_dir: Optional[Path],
+    maestro_dir: Optional[Path],
+    batch_size: int,
+    num_workers: int,
+    num_epochs: int,
+    *,
+    maestro_ratio: float = 0.5,
+    maestro_split: str = "train",
+    sample_rate: int = AudioToMidiDatasetLoader.SAMPLE_RATE,
+    duration: float = MODEL_AUDIO_LENGTH,
+    output_divisions: int = 250,
+    transform_settings: Optional[TransformSettings] = None,
+    augment_maestro: bool = True,
+    allow_stereo_augment_on_mono: bool = False,
+    seed: int = 42,
+    mini_batch_size: int = 16,
+    apply_sustain: bool = False,
+) -> Iterator[Tuple[np.ndarray, np.ndarray]]:
+    """Create a training data loader mixing SwiftMidiBouncer and MAESTRO v3.0.0.
+
+    - If ``maestro_dir is None`` or ``maestro_ratio == 0.0``: loads SwiftMidiBouncer only.
+    - If ``bouncer_dir is None`` or ``maestro_ratio == 1.0``: loads MAESTRO v3 only.
+    - Otherwise mixes both sources per sample so the long-run fraction matches ``maestro_ratio``.
+    - When ``augment_maestro=True`` (default), MAESTRO windows pass through the same
+      ``transform_settings`` augmentation pipeline as SwiftMidiBouncer (skipping pan and
+      channel-switch on mono-duplicated audio unless ``allow_stereo_augment_on_mono=True``).
+    """
+    if not (0.0 <= maestro_ratio <= 1.0):
+        raise ValueError(f"maestro_ratio must be in [0.0, 1.0], got {maestro_ratio}")
+
+    maestro_transforms = transform_settings if augment_maestro else None
+
+    if maestro_dir is None or maestro_ratio == 0.0:
+        if bouncer_dir is None:
+            raise ValueError("At least one of bouncer_dir or maestro_dir must be provided")
+        return create_dataset_loader(
+            dataset_dir=bouncer_dir,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            num_epochs=num_epochs,
+            sample_rate=sample_rate,
+            duration=duration,
+            output_divisions=output_divisions,
+            transform_settings=transform_settings,
+            seed=seed,
+            mini_batch_size=mini_batch_size,
+        )
+
+    if bouncer_dir is None or maestro_ratio == 1.0:
+        return create_maestro_dataset_loader(
+            maestro_dir=maestro_dir,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            num_epochs=num_epochs,
+            split=maestro_split,
+            sample_rate=sample_rate,
+            duration=duration,
+            output_divisions=output_divisions,
+            transform_settings=maestro_transforms,
+            allow_stereo_augment_on_mono=allow_stereo_augment_on_mono,
+            seed=seed,
+            apply_sustain=apply_sustain,
+        )
+
+    bouncer_workers = max(0, num_workers // 2) if num_workers > 0 else 0
+    maestro_workers = max(0, num_workers - bouncer_workers) if num_workers > 0 else 0
+
+    bouncer_loader = create_dataset_loader(
+        dataset_dir=bouncer_dir,
+        batch_size=batch_size,
+        num_workers=bouncer_workers,
+        num_epochs=num_epochs,
+        sample_rate=sample_rate,
+        duration=duration,
+        output_divisions=output_divisions,
+        transform_settings=transform_settings,
+        seed=seed,
+        mini_batch_size=mini_batch_size,
+        drop_remainder=False,
+    )
+    maestro_loader = create_maestro_dataset_loader(
+        maestro_dir=maestro_dir,
+        batch_size=batch_size,
+        num_workers=maestro_workers,
+        num_epochs=num_epochs,
+        split=maestro_split,
+        sample_rate=sample_rate,
+        duration=duration,
+        output_divisions=output_divisions,
+        transform_settings=maestro_transforms,
+        allow_stereo_augment_on_mono=allow_stereo_augment_on_mono,
+        seed=seed + 1,
+        apply_sustain=apply_sustain,
+        drop_remainder=False,
+    )
+    return mix_batch_iterators(
+        bouncer_loader,
+        maestro_loader,
+        batch_size=batch_size,
+        maestro_ratio=maestro_ratio,
+        seed=seed + 2,
+    )

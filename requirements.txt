@@ -8,5 +8,7 @@ more-itertools
 einops
 mido
 mir_eval
+scipy
+soundfile
 tensorboardx
 grain

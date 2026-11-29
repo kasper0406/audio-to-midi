@@ -39,6 +39,7 @@ from eval_metrics import (
 )
 from infer import load_newest_checkpoint, stitch_output_probs
 from labels import PACKED_HEAD_DIM, decode_packed_probs
+from maestro_dataset import is_maestro_dir, load_maestro_metadata, parse_midi_file
 from model import model_config
 from rope import precompute_frequencies
 import modelutil
@@ -334,6 +335,56 @@ def evaluate_dataset(
     return summary, per_sample
 
 
+def evaluate_maestro_split(
+    model,
+    state,
+    maestro_dir: Path,
+    *,
+    split: str = "test",
+    overlap: float = 0.5,
+    include_velocity: bool = False,
+    apply_sustain: bool = True,
+    max_samples: Optional[int] = None,
+    onset_tolerance: float = DEFAULT_ONSET_TOLERANCE,
+    offset_ratio: float = DEFAULT_OFFSET_RATIO,
+    offset_min_tolerance: float = DEFAULT_OFFSET_MIN_TOLERANCE,
+    metadata_file: Optional[Path] = None,
+    predict_fn: Optional[Callable] = None,
+    extract_events_fn: Optional[Callable] = None,
+) -> Tuple[TranscriptionMetrics, Dict[str, TranscriptionMetrics]]:
+    """Evaluate a checkpoint over a MAESTRO v3.0.0 split (default: ``test``).
+
+    By default ``apply_sustain=True``, extending reference note offsets while the sustain pedal
+    (CC64 >= 64) is held, matching standard published MAESTRO evaluation (Onsets & Frames /
+    Kong et al.). Pass ``apply_sustain=False`` to evaluate against raw MIDI note-off offsets.
+    """
+    entries = load_maestro_metadata(maestro_dir, split=split, metadata_file=metadata_file)
+    if max_samples is not None:
+        entries = entries[:max_samples]
+
+    per_sample: Dict[str, TranscriptionMetrics] = {}
+    for entry in entries:
+        parsed = parse_midi_file(entry.midi_path)
+        ref_notes = parsed.to_note_list(apply_sustain=apply_sustain, include_velocity=True)
+        metrics = evaluate_sample(
+            model,
+            state,
+            entry.audio_path,
+            ref_notes,
+            overlap=overlap,
+            include_velocity=include_velocity,
+            onset_tolerance=onset_tolerance,
+            offset_ratio=offset_ratio,
+            offset_min_tolerance=offset_min_tolerance,
+            predict_fn=predict_fn,
+            extract_events_fn=extract_events_fn,
+        )
+        per_sample[entry.entry_id] = metrics
+
+    summary = aggregate_metrics(list(per_sample.values()))
+    return summary, per_sample
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     default_checkpoint = Path(__file__).resolve().parent / "audio_to_midi_checkpoints"
     parser = argparse.ArgumentParser(
@@ -342,7 +393,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "dataset_dir",
         type=Path,
-        help="Path to dataset directory containing audio files and CSV annotations.",
+        help="Path to dataset directory (SwiftMidiBouncer audio+CSV or MAESTRO v3.0.0).",
+    )
+    parser.add_argument(
+        "--dataset-format",
+        choices=("auto", "bouncer", "maestro"),
+        default="auto",
+        help="Dataset layout format (default: auto-detect MAESTRO metadata CSV/JSON).",
+    )
+    parser.add_argument(
+        "--split",
+        choices=("train", "validation", "test"),
+        default="test",
+        help="MAESTRO split to evaluate (default: test; ignored for SwiftMidiBouncer).",
+    )
+    parser.add_argument(
+        "--apply-sustain",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Extend MAESTRO reference note offsets using the sustain pedal (CC64 >= 64), "
+            "matching standard Onsets & Frames / Kong et al. evaluation "
+            "(default: enabled; pass --no-apply-sustain for raw MIDI note-off offsets)."
+        ),
     )
     parser.add_argument(
         "--checkpoint",
@@ -406,28 +479,61 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     jax.threefry_partitionable(True)
     model, state = load_newest_checkpoint(args.checkpoint)
 
-    summary, per_sample = evaluate_dataset(
-        model,
-        state,
-        args.dataset_dir,
-        overlap=args.overlap,
-        include_velocity=args.include_velocity,
-        max_samples=args.max_samples,
-        onset_tolerance=args.onset_tolerance,
-        offset_ratio=args.offset_ratio,
-        offset_min_tolerance=args.offset_min_tolerance,
+    use_maestro = args.dataset_format == "maestro" or (
+        args.dataset_format == "auto" and is_maestro_dir(args.dataset_dir)
     )
+    if use_maestro:
+        summary, per_sample = evaluate_maestro_split(
+            model,
+            state,
+            args.dataset_dir,
+            split=args.split,
+            overlap=args.overlap,
+            include_velocity=args.include_velocity,
+            apply_sustain=args.apply_sustain,
+            max_samples=args.max_samples,
+            onset_tolerance=args.onset_tolerance,
+            offset_ratio=args.offset_ratio,
+            offset_min_tolerance=args.offset_min_tolerance,
+        )
+    else:
+        summary, per_sample = evaluate_dataset(
+            model,
+            state,
+            args.dataset_dir,
+            overlap=args.overlap,
+            include_velocity=args.include_velocity,
+            max_samples=args.max_samples,
+            onset_tolerance=args.onset_tolerance,
+            offset_ratio=args.offset_ratio,
+            offset_min_tolerance=args.offset_min_tolerance,
+        )
 
     if args.individual:
         for name, metrics in per_sample.items():
             print(metrics.format_summary(prefix=f"[{name}]"))
 
-    print(f"Evaluated {len(per_sample)} sample(s) from {args.dataset_dir}")
+    if use_maestro:
+        offset_mode_desc = (
+            "sustain-extended (CC64 >= 64)" if args.apply_sustain else "raw note-off (sustain off)"
+        )
+        label = f"{args.dataset_dir} (MAESTRO split={args.split}, reference_offsets={offset_mode_desc})"
+    else:
+        label = str(args.dataset_dir)
+    print(f"Evaluated {len(per_sample)} sample(s) from {label}")
     print(summary.format_summary(prefix="Summary:"))
 
     if args.json_out is not None:
         payload = {
             "dataset_dir": str(args.dataset_dir),
+            "dataset_format": "maestro" if use_maestro else "bouncer",
+            "split": args.split if use_maestro else None,
+            "apply_sustain": bool(args.apply_sustain) if use_maestro else None,
+            "reference_offset_mode": (
+                ("sustain_extended" if args.apply_sustain else "raw_note_off")
+                if use_maestro
+                else "raw_csv"
+            ),
             "num_samples": len(per_sample),
             "summary": summary.to_dict(),
             "per_sample": {name: m.to_dict() for name, m in per_sample.items()},

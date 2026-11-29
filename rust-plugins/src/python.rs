@@ -10,12 +10,13 @@ use std::fmt;
 use std::str::EncodeUtf16;
 use std::env;
 
-use numpy::{ PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray2 };
+use ndarray::Array3;
+use numpy::{ PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray2, PyReadonlyArray3 };
 use numpy::IntoPyArray;
 use pyo3::prelude::*;
 use pyo3::wrap_pyfunction;
 use pyo3::types::{PyList, PyModule};
-use pyo3::exceptions::PyTypeError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 
 use tokio::fs::File;
 use tokio::io::AsyncReadExt;
@@ -566,6 +567,17 @@ fn audio_and_samples_to_python(py: Python, events_and_audio: EventsAndAudio) -> 
     ))
 }
 
+fn is_stereo_eligible(
+    idx: usize,
+    is_mono: Option<&[bool]>,
+    allow_stereo_augment_on_mono: bool,
+) -> bool {
+    if allow_stereo_augment_on_mono {
+        return true;
+    }
+    !is_mono.and_then(|flags| flags.get(idx).copied()).unwrap_or(false)
+}
+
 fn mixup_transformation(events_and_audio: &mut EventsAndAudio, mixup_probability: f64, rng: &mut impl Rng) {
     let size = events_and_audio.samples.len();
     if size < 2 || mixup_probability <= 0.0 {
@@ -630,11 +642,20 @@ fn mixup_transformation(events_and_audio: &mut EventsAndAudio, mixup_probability
     }
 }
 
-fn channel_switch_transformation(events_and_audio: &mut EventsAndAudio, channel_switch_probability: f64, rng: &mut impl Rng) {
+fn channel_switch_transformation(
+    events_and_audio: &mut EventsAndAudio,
+    channel_switch_probability: f64,
+    is_mono: Option<&[bool]>,
+    allow_stereo_augment_on_mono: bool,
+    rng: &mut impl Rng,
+) {
     if channel_switch_probability <= 0.0 {
         return;
     }
     for idx in 0..events_and_audio.samples.len() {
+        if !is_stereo_eligible(idx, is_mono, allow_stereo_augment_on_mono) {
+            continue;
+        }
         if rng.gen::<f64>() >= channel_switch_probability {
             continue;
         }
@@ -643,7 +664,13 @@ fn channel_switch_transformation(events_and_audio: &mut EventsAndAudio, channel_
     }
 }
 
-fn pan_transformation(events_and_audio: &mut EventsAndAudio, pan_probability: f64, rng: &mut impl Rng) {
+fn pan_transformation(
+    events_and_audio: &mut EventsAndAudio,
+    pan_probability: f64,
+    is_mono: Option<&[bool]>,
+    allow_stereo_augment_on_mono: bool,
+    rng: &mut impl Rng,
+) {
     if pan_probability <= 0.0 {
         return;
     }
@@ -652,6 +679,9 @@ fn pan_transformation(events_and_audio: &mut EventsAndAudio, pan_probability: f6
     let pan_range = Uniform::from(0.0f32..1.0f32);
 
     for idx in 0..events_and_audio.samples.len() {
+        if !is_stereo_eligible(idx, is_mono, allow_stereo_augment_on_mono) {
+            continue;
+        }
         if rng.gen::<f64>() >= pan_probability {
             continue;
         }
@@ -1539,13 +1569,27 @@ fn transform_for_training_with_rng(
     events_and_audio: &mut EventsAndAudio,
     sample_rate: u32,
     settings: &DatasetTransfromSettings,
+    is_mono: Option<&[bool]>,
+    allow_stereo_augment_on_mono: bool,
     rng: &mut impl Rng,
 ) {
     if events_and_audio.samples.is_empty() {
         return;
     }
-    pan_transformation(events_and_audio, settings.pan_probability, rng);
-    channel_switch_transformation(events_and_audio, settings.channel_switch_probability, rng);
+    pan_transformation(
+        events_and_audio,
+        settings.pan_probability,
+        is_mono,
+        allow_stereo_augment_on_mono,
+        rng,
+    );
+    channel_switch_transformation(
+        events_and_audio,
+        settings.channel_switch_probability,
+        is_mono,
+        allow_stereo_augment_on_mono,
+        rng,
+    );
     tuning_jitter_transformation(events_and_audio, settings.tuning_jitter_probability, 30.0, rng);
     reverb_transformation(events_and_audio, settings.reverb_probability, sample_rate, &settings.rir_dir, rng);
     eq_transformation(events_and_audio, settings.eq_probability, sample_rate, rng);
@@ -1556,10 +1600,12 @@ fn transform_for_training_with_rng(
     label_smoothing_transformation(events_and_audio, settings.label_smoothing_alpha);
 }
 
-fn transform_for_training(
+fn transform_for_training_with_options(
     events_and_audio: &mut EventsAndAudio,
     sample_rate: u32,
     settings: &DatasetTransfromSettings,
+    is_mono: Option<&[bool]>,
+    allow_stereo_augment_on_mono: bool,
 ) {
     if let Some(seed) = settings.seed {
         // Derive the stream from the batch's sample names too, so a fixed seed stays reproducible
@@ -1572,11 +1618,148 @@ fn transform_for_training(
         let digest = hasher.finalize();
         let names_hash = u64::from_le_bytes(digest[..8].try_into().unwrap());
         let mut rng = StdRng::seed_from_u64(seed ^ names_hash);
-        transform_for_training_with_rng(events_and_audio, sample_rate, settings, &mut rng);
+        transform_for_training_with_rng(
+            events_and_audio,
+            sample_rate,
+            settings,
+            is_mono,
+            allow_stereo_augment_on_mono,
+            &mut rng,
+        );
     } else {
         let mut rng = rand::thread_rng();
-        transform_for_training_with_rng(events_and_audio, sample_rate, settings, &mut rng);
+        transform_for_training_with_rng(
+            events_and_audio,
+            sample_rate,
+            settings,
+            is_mono,
+            allow_stereo_augment_on_mono,
+            &mut rng,
+        );
     }
+}
+
+fn transform_for_training(
+    events_and_audio: &mut EventsAndAudio,
+    sample_rate: u32,
+    settings: &DatasetTransfromSettings,
+) {
+    transform_for_training_with_options(events_and_audio, sample_rate, settings, None, true);
+}
+
+#[pyfunction]
+#[pyo3(signature = (audio, events, settings, is_mono=None, allow_stereo_augment_on_mono=false, sample_rate=16000))]
+fn transform_events_and_audio(
+    py: Python<'_>,
+    audio: PyReadonlyArray3<'_, f32>,
+    events: PyReadonlyArray3<'_, f32>,
+    settings: DatasetTransfromSettings,
+    is_mono: Option<Vec<bool>>,
+    allow_stereo_augment_on_mono: bool,
+    sample_rate: u32,
+) -> PyResult<(Py<PyArray3<f32>>, Py<PyArray3<f32>>)> {
+    let audio_view = audio.as_array();
+    let events_view = events.as_array();
+
+    let audio_shape = audio_view.shape();
+    let events_shape = events_view.shape();
+    let batch = audio_shape[0];
+    let channels = audio_shape[1];
+    let num_samples = audio_shape[2];
+    let num_frames = events_shape[1];
+    let vocab_size = events_shape[2];
+
+    if events_shape[0] != batch {
+        return Err(PyValueError::new_err(format!(
+            "Batch size mismatch: audio has {} items, events has {}",
+            batch, events_shape[0]
+        )));
+    }
+    if channels != 2 {
+        return Err(PyValueError::new_err(format!(
+            "Expected stereo audio with 2 channels, got {}",
+            channels
+        )));
+    }
+    if let Some(ref flags) = is_mono {
+        if flags.len() != batch {
+            return Err(PyValueError::new_err(format!(
+                "is_mono length {} does not match batch size {}",
+                flags.len(),
+                batch
+            )));
+        }
+    }
+
+    if batch == 0 {
+        let empty_audio = Array3::<f32>::zeros((0, 2, num_samples));
+        let empty_events = Array3::<f32>::zeros((0, num_frames, vocab_size));
+        return Ok((
+            empty_audio.into_pyarray(py).unbind(),
+            empty_events.into_pyarray(py).unbind(),
+        ));
+    }
+
+    let mut samples_vec = Vec::with_capacity(batch);
+    let mut events_vec = Vec::with_capacity(batch);
+    let mut names_vec = Vec::with_capacity(batch);
+    for b in 0..batch {
+        let mut left = Vec::with_capacity(num_samples);
+        let mut right = Vec::with_capacity(num_samples);
+        for s in 0..num_samples {
+            left.push(audio_view[[b, 0, s]]);
+            right.push(audio_view[[b, 1, s]]);
+        }
+        samples_vec.push((left, right));
+
+        let mut item_events = Vec::with_capacity(num_frames);
+        for f in 0..num_frames {
+            let mut frame = Vec::with_capacity(vocab_size);
+            for v in 0..vocab_size {
+                frame.push(events_view[[b, f, v]]);
+            }
+            item_events.push(frame);
+        }
+        events_vec.push(item_events);
+        names_vec.push(format!("sample_{}", b));
+    }
+
+    let mut events_and_audio = EventsAndAudio {
+        samples: samples_vec,
+        events: events_vec,
+        sample_names: names_vec,
+    };
+
+    let (audio_out, events_out) = py.allow_threads(move || {
+        transform_for_training_with_options(
+            &mut events_and_audio,
+            sample_rate,
+            &settings,
+            is_mono.as_deref(),
+            allow_stereo_augment_on_mono,
+        );
+        let mut audio_out = Array3::<f32>::zeros((batch, 2, num_samples));
+        let mut events_out = Array3::<f32>::zeros((batch, num_frames, vocab_size));
+        for b in 0..batch {
+            let (ref left, ref right) = events_and_audio.samples[b];
+            for s in 0..num_samples {
+                audio_out[[b, 0, s]] = left[s];
+                audio_out[[b, 1, s]] = right[s];
+            }
+            let item_events = &events_and_audio.events[b];
+            for f in 0..num_frames {
+                for v in 0..vocab_size {
+                    events_out[[b, f, v]] = item_events[f][v];
+                }
+            }
+        }
+        (audio_out, events_out)
+    });
+
+    Ok((
+        audio_out.into_pyarray(py).unbind(),
+        events_out.into_pyarray(py).unbind(),
+    ))
 }
 
 #[pyfunction]
@@ -1745,6 +1928,7 @@ fn modelutil(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(load_events_and_audio, m)?)?;
     m.add_function(wrap_pyfunction!(load_events_and_audio_with_transformations, m)?)?;
     m.add_function(wrap_pyfunction!(apply_augmentations, m)?)?;
+    m.add_function(wrap_pyfunction!(transform_events_and_audio, m)?)?;
     m.add_function(wrap_pyfunction!(stitch_probs, m)?)?;
     m.add_function(wrap_pyfunction!(extract_events, m)?)?;
     m.add_function(wrap_pyfunction!(extract_factored_events, m)?)?;
@@ -2115,6 +2299,34 @@ mod tests {
             assert_eq!(l.len(), 4000);
             assert_eq!(r.len(), 4000);
         }
+    }
+
+    #[test]
+    fn transform_for_training_skips_pan_and_channel_switch_on_mono_unless_enabled() {
+        let mut settings = zero_settings(Some(42));
+        settings.pan_probability = 1.0;
+        settings.channel_switch_probability = 1.0;
+
+        let make_batch = || EventsAndAudio {
+            samples: (0..16).map(|_| (vec![0.8; 16], vec![0.8; 16])).collect(),
+            events: (0..16).map(|_| vec![vec![0.0; NUM_EVENT_TYPES]; 4]).collect(),
+            sample_names: (0..16).map(|i| format!("m{}", i)).collect(),
+        };
+        let all_mono = vec![true; 16];
+
+        // Default (allow_stereo_augment_on_mono = false): mono samples must remain untouched
+        let mut batch_blocked = make_batch();
+        transform_for_training_with_options(&mut batch_blocked, 16000, &settings, Some(&all_mono), false);
+        assert!(
+            batch_blocked.samples.iter().all(|(l, r)| l.iter().all(|&x| (x - 0.8).abs() < 1e-6) && r.iter().all(|&x| (x - 0.8).abs() < 1e-6)),
+            "mono samples must not be panned or channel-switched when allow_stereo_augment_on_mono=false"
+        );
+
+        // Explicit opt-in (allow_stereo_augment_on_mono = true): panning runs on mono samples
+        let mut batch_allowed = make_batch();
+        transform_for_training_with_options(&mut batch_allowed, 16000, &settings, Some(&all_mono), true);
+        let any_panned = batch_allowed.samples.iter().any(|(l, r)| (l[0] - r[0]).abs() > 1e-4);
+        assert!(any_panned, "expected pan to run on mono samples when allow_stereo_augment_on_mono=true");
     }
 
     #[test]

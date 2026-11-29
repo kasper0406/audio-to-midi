@@ -35,6 +35,7 @@ from losses import (
 from model import OutputSequenceGenerator, model_config, get_model_metadata, SelfAttention
 from infer import detailed_event_loss, change_fp_precision, make_sharded_restore_target
 from grain_loader import TransformSettings, AudioToMidiSource, create_dataset_loader
+from maestro_dataset import create_mixed_dataset_loader
 from rope import precompute_frequencies, RopeFreqs
 
 from metrics import (
@@ -935,7 +936,30 @@ def main():
         "--dataset-dir",
         type=Path,
         default=Path(os.environ.get("AUDIO_TO_MIDI_DATASET_DIR", current_directory / "dataset")),
-        help="Path to the training dataset directory (or set AUDIO_TO_MIDI_DATASET_DIR).",
+        help="Path to the SwiftMidiBouncer training dataset directory (or set AUDIO_TO_MIDI_DATASET_DIR).",
+    )
+    parser.add_argument(
+        "--maestro-dir",
+        type=Path,
+        default=Path(os.environ["MAESTRO_DATASET_DIR"]) if os.environ.get("MAESTRO_DATASET_DIR") else None,
+        help="Optional path to a MAESTRO v3.0.0 directory for co-training (or set MAESTRO_DATASET_DIR).",
+    )
+    parser.add_argument(
+        "--maestro-ratio",
+        type=float,
+        default=0.5,
+        help="Long-run fraction of training windows drawn from MAESTRO when --maestro-dir is set (default: 0.5).",
+    )
+    parser.add_argument(
+        "--maestro-augment",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Apply the training augmentation pipeline to MAESTRO windows (default: enabled; pass --no-maestro-augment to disable).",
+    )
+    parser.add_argument(
+        "--allow-stereo-augment-on-mono",
+        action="store_true",
+        help="Allow pan and channel-switch augmentations on mono-duplicated MAESTRO audio (default: disabled).",
     )
     parser.add_argument(
         "--validation-dir",
@@ -1119,16 +1143,33 @@ def main():
     opt_state_ensemble = make_opt_states(audio_to_midi_ensemble)
 
     print("Setting up dataset loader...")
-    dataset_loader = create_dataset_loader(
-        dataset_dir=dataset_dir,
-        batch_size=batch_size,
-        num_workers=dataset_num_workers,
-        num_epochs=100000,
-        sample_rate=sample_rate,
-        duration=audio_duration,
-        output_divisions=num_model_output_frames,
-        transform_settings=transform_settings,
-    )
+    if args.maestro_dir is not None:
+        bouncer_dir = dataset_dir if args.maestro_ratio < 1.0 else None
+        dataset_loader = create_mixed_dataset_loader(
+            bouncer_dir=bouncer_dir,
+            maestro_dir=args.maestro_dir,
+            batch_size=batch_size,
+            num_workers=dataset_num_workers,
+            num_epochs=100000,
+            maestro_ratio=args.maestro_ratio,
+            sample_rate=sample_rate,
+            duration=audio_duration,
+            output_divisions=num_model_output_frames,
+            transform_settings=transform_settings,
+            augment_maestro=args.maestro_augment,
+            allow_stereo_augment_on_mono=args.allow_stereo_augment_on_mono,
+        )
+    else:
+        dataset_loader = create_dataset_loader(
+            dataset_dir=dataset_dir,
+            batch_size=batch_size,
+            num_workers=dataset_num_workers,
+            num_epochs=100000,
+            sample_rate=sample_rate,
+            duration=audio_duration,
+            output_divisions=num_model_output_frames,
+            transform_settings=transform_settings,
+        )
     dataset_loader_iter = iter(dataset_loader)
 
     print("Starting training...")
