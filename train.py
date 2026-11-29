@@ -35,7 +35,17 @@ from infer import detailed_event_loss, change_fp_precision, make_sharded_restore
 from grain_loader import TransformSettings, AudioToMidiSource, create_dataset_loader
 from rope import precompute_frequencies, RopeFreqs
 
-from metrics import configure_tensorboard
+from metrics import (
+    DomainMetrics,
+    MonitoringConfig,
+    MonitoringState,
+    TrainingMetricsLogger,
+    compute_alert_flags,
+    compute_and_record_diag,
+    compute_drift_metrics,
+    configure_tensorboard,
+    update_eval_history_and_compute_slopes,
+)
 from tensorboardX import SummaryWriter
 
 MODEL_DTYPE = jnp.float32
@@ -184,6 +194,7 @@ def compute_testset_loss(
     key: jax.random.PRNGKey,
     sharding,
     batch_size: int = 32,
+    return_detailed: bool = False,
 ):
     per_sample_map = compute_testset_loss_individual(
         model_ensemble,
@@ -199,6 +210,8 @@ def compute_testset_loss(
     test_loss = np.zeros_like(list(per_sample_map.values())[0]["loss"])
     hit_rate = np.zeros_like(list(per_sample_map.values())[0]["hit_rate"])
     eventized_diff = np.zeros_like(list(per_sample_map.values())[0]["eventized_diff"])
+    phantom_note_diff = np.zeros_like(list(per_sample_map.values())[0]["phantom_note_diff"])
+    missed_note_diff = np.zeros_like(list(per_sample_map.values())[0]["missed_note_diff"])
     visualizations = []
 
     count = 0
@@ -206,9 +219,20 @@ def compute_testset_loss(
         test_loss += losses["loss"]
         hit_rate += losses["hit_rate"]
         eventized_diff += losses["eventized_diff"]
+        phantom_note_diff += losses["phantom_note_diff"]
+        missed_note_diff += losses["missed_note_diff"]
         visualizations += losses["visualizations"]
         count += 1
 
+    if return_detailed:
+        return (
+            (test_loss / count),
+            (hit_rate / count),
+            (eventized_diff / count),
+            (phantom_note_diff / count),
+            (missed_note_diff / count),
+            visualizations,
+        )
     return (test_loss / count), (hit_rate / count), (eventized_diff / count), visualizations
 
 def train(
@@ -250,6 +274,10 @@ def train(
     def make_loss_sum(models):
         return jnp.array(0.0, dtype=jnp.float32)
     loss_sum = make_loss_sum(model_ensemble)
+
+    logger = TrainingMetricsLogger(summary_writer)
+    monitoring_config = MonitoringConfig()
+    monitoring_state = MonitoringState.create()
 
     testset_hitrates = {}
     for name in testset_dirs.keys():
@@ -385,13 +413,33 @@ def train(
 
             print(f"Step {step}/{num_steps}, Loss: {averaged_loss}, LR = {learning_rate}")
 
-            # Pick the average loss of the best model in the ensemble
-            summary_writer.add_scalar("train/loss", float(jnp.min(averaged_loss)), step)
-            summary_writer.add_scalar("train/learning_rate", learning_rate, step)
-            summary_writer.flush()
-
             model_ensemble = jax.tree.unflatten(treedef_model, flat_model)
-            loss_sum = make_loss_sum(model_ensemble) 
+            state_ensemble = jax.tree.unflatten(treedef_state, flat_state)
+
+            # Pos/neg loss diagnostic on a small slice of the current batch (inference-only, no effect on training)
+            try:
+                diag_metrics = compute_and_record_diag(
+                    step=step,
+                    model_ensemble=model_ensemble,
+                    state_ensemble=state_ensemble,
+                    audio=audio,
+                    events=events,
+                    rope_freqs=rope_freqs,
+                    monitoring_state=monitoring_state,
+                    config=monitoring_config,
+                    forward_dtype=FORWARD_DTYPE,
+                )
+                logger.log_diag(step, diag_metrics)
+            except Exception as e:
+                print(f"  Diagnostic failed: {e}")
+
+            # Pick the average loss of the best model in the ensemble
+            train_loss = float(jnp.min(averaged_loss))
+            logger.log_train_step(step, train_loss, float(learning_rate))
+            monitoring_state.train_loss_history.append(train_loss)
+            logger.flush()
+
+            loss_sum = make_loss_sum(model_ensemble)
 
         if step % testset_loss_every == 0:
             model_ensemble = jax.tree.unflatten(treedef_model, flat_model)
@@ -399,9 +447,10 @@ def train(
 
             print("Evaluating test losses...")
             testset_losses = []
+            per_domain_metrics: dict[str, DomainMetrics] = {}
             for (name, testset_dir) in testset_dirs.items():
                 eval_key, key = jax.random.split(key, num=2)
-                testset_loss, hit_rate, eventized_diff, visualizations = compute_testset_loss(
+                eval_result = compute_testset_loss(
                     model_ensemble,
                     state_ensemble,
                     rope_freqs,
@@ -409,15 +458,53 @@ def train(
                     num_model_output_frames,
                     eval_key,
                     batch_sharding,
+                    return_detailed=True,
                 )
-                # testset_hitrates[name] = float(hit_rate)
-                print(f"Test loss {name}: {testset_loss}, hit_rate = {hit_rate}, eventized_diff = {eventized_diff}")
+                if len(eval_result) == 6:
+                    testset_loss, hit_rate, eventized_diff, phantom_note_diff, missed_note_diff, visualizations = eval_result
+                else:
+                    testset_loss, hit_rate, eventized_diff, visualizations = eval_result
+                    phantom_note_diff = np.zeros_like(testset_loss)
+                    missed_note_diff = np.zeros_like(testset_loss)
+
+                print(
+                    f"Test loss {name}: {testset_loss}, hit_rate = {hit_rate}, eventized_diff = {eventized_diff}, "
+                    f"phantom_note_diff = {phantom_note_diff}, missed_note_diff = {missed_note_diff}"
+                )
                 testset_losses.append(testset_loss)
 
-                summary_writer.add_scalar(f"train/test-loss-{name}", testset_loss[0], step)
-                for i, visualization in enumerate(visualizations):
-                    summary_writer.add_figure(f"train/test-loss-{name}-{i}", visualization, step)
-            summary_writer.flush()
+                domain_metrics = DomainMetrics(
+                    loss=float(np.mean(testset_loss)),
+                    hit_rate=float(np.mean(hit_rate)),
+                    eventized_diff=float(np.mean(eventized_diff)),
+                    phantom_note_diff=float(np.mean(phantom_note_diff)),
+                    missed_note_diff=float(np.mean(missed_note_diff)),
+                )
+                per_domain_metrics[name] = domain_metrics
+                logger.log_domain_metrics(step, name, domain_metrics, legacy_test_loss=float(testset_loss[0]))
+                logger.log_eval_visualizations(step, name, visualizations)
+
+            if per_domain_metrics:
+                generated_vs_real_loss_ratio, generated_vs_yamaha_hit_rate_delta = compute_drift_metrics(
+                    per_domain_metrics, monitoring_config
+                )
+                logger.log_drift(step, generated_vs_real_loss_ratio, generated_vs_yamaha_hit_rate_delta)
+                trend_slopes = update_eval_history_and_compute_slopes(
+                    monitoring_state,
+                    step,
+                    per_domain_metrics,
+                    generated_vs_real_loss_ratio,
+                    monitoring_config,
+                )
+                if trend_slopes is not None:
+                    logger.log_eval_trends(step, trend_slopes[0], trend_slopes[1], trend_slopes[2])
+                alert_flags, warning_messages = compute_alert_flags(
+                    monitoring_state, per_domain_metrics, monitoring_config
+                )
+                for warning_message in warning_messages:
+                    print(warning_message)
+                logger.log_alerts(step, alert_flags)
+            logger.flush()
 
             # Recombine
             # TODO(knielsen): Refactor this! 
