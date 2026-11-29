@@ -45,8 +45,6 @@ def main():
         "num_transformer_layers": 4,
         "num_transformer_heads": 4,
         "attention_size": 64,
-        "compressed_attention_q_size": 64,
-        "compressed_attention_kv_size": 64,
         "transformer_dropout_rate": 0.1,
         "transformer_hidden_expansion": 2.0,
 

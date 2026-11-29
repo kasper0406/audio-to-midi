@@ -13,7 +13,7 @@ import jax.numpy as jnp
 import optax
 
 from infer import change_fp_precision
-from model import OutputSequenceGenerator, dot_product_attention, model_config
+from model import OutputSequenceGenerator, model_config
 from rope import precompute_frequencies
 import train as train_module
 
@@ -26,8 +26,6 @@ def _tiny_model_config():
         num_transformer_layers=1,
         num_transformer_heads=2,
         attention_size=8,
-        compressed_attention_q_size=8,
-        compressed_attention_kv_size=8,
         transformer_dropout_rate=0.0,
         sdd_rate=0.0,
     )
@@ -72,10 +70,11 @@ def test_bf16_dtype_constants():
 def test_bf16_forward_preserves_dynamic_range_and_fp32_softmax():
     """BF16 dynamic range + FP32 softmax must handle magnitudes that overflow FP16."""
     # Magnitudes around 1e5 overflow fp16 (max ~65504) but stay finite in bf16 (~3.4e38)
-    q = jnp.full((8, 8), 1e5, dtype=jnp.bfloat16)
-    k = jnp.full((8, 8), 1.0, dtype=jnp.bfloat16)
-    v = jnp.ones((8, 8), dtype=jnp.bfloat16)
-    attn = dot_product_attention(q, k, v)
+    # (seq, heads, head_dim), the layout SelfAttention passes to jax.nn.dot_product_attention
+    q = jnp.full((8, 1, 8), 1e5, dtype=jnp.bfloat16)
+    k = jnp.full((8, 1, 8), 1.0, dtype=jnp.bfloat16)
+    v = jnp.ones((8, 1, 8), dtype=jnp.bfloat16)
+    attn = jax.nn.dot_product_attention(q, k, v, is_causal=False)
     assert attn.dtype == jnp.bfloat16
     assert jnp.all(jnp.isfinite(attn))
 
