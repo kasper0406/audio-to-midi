@@ -467,3 +467,131 @@ def test_validation_loop_reports_mir_eval_and_hit_rate(monkeypatch):
     assert logged_scalars["val/val/frame_f1"] == pytest.approx(1.0)
     assert logged_scalars["val/val/hit_rate"] == pytest.approx(1.0)
 
+
+def test_evaluate_decode_threshold_cli_wiring_validation_and_json_report(tmp_path, monkeypatch):
+    """evaluate.py CLI decode threshold flags validate inputs, affect decoding, and appear in JSON."""
+    from labels import DecodeConfig, FRAME_SLICE, OFFSET_SLICE, ONSET_SLICE, PACKED_HEAD_DIM, VELOCITY_SLICE
+
+    # 1. Defaults and validation
+    default_args = evaluate_module.parse_args([str(tmp_path)])
+    assert default_args.onset_threshold is None
+    assert default_args.offset_threshold is None
+    assert default_args.frame_threshold is None
+    default_cfg = evaluate_module.build_decode_config(default_args)
+    assert default_cfg == DecodeConfig(onset_threshold=0.3, offset_threshold=0.3, frame_threshold=0.3)
+
+    for bad_argv in (
+        [str(tmp_path), "--onset-threshold", "0.0"],
+        [str(tmp_path), "--onset-threshold", "1.0"],
+        [str(tmp_path), "--onset-threshold", "-0.1"],
+        [str(tmp_path), "--offset-threshold", "1.2"],
+        [str(tmp_path), "--frame-threshold", "nan"],
+        [str(tmp_path), "--frame-threshold", "inf"],
+    ):
+        with pytest.raises(SystemExit):
+            evaluate_module.parse_args(bad_argv)
+
+    # 2. Synthetic dataset with a single note whose predicted onset peak is 0.50 and frame prob is 0.55
+    sr = 16000
+    t = np.linspace(0.0, 2.0, sr * 2, endpoint=False, dtype=np.float32)
+    wave = 0.2 * np.sin(2.0 * np.pi * 440.0 * t)
+    sf.write(str(tmp_path / "clip_thresh.wav"), np.stack([wave, wave], axis=1), sr)
+    (tmp_path / "clip_thresh.csv").write_text(
+        "time,duration,key,velocity\n0.20,0.60,69,0.7\n",
+        encoding="utf-8",
+    )
+
+    dpf = 0.02
+    key_idx = 69 - 21
+
+    def fake_predict_and_stitch(model, state, windows, window_duration, overlap=0.5):
+        num_frames = int(round(window_duration / dpf))
+        probs = np.zeros((num_frames, PACKED_HEAD_DIM), dtype=np.float32)
+        # Onset peak at frame 10 (0.20s) with confidence 0.50; offset peak at frame 40 (0.80s) with 0.50
+        probs[10, ONSET_SLICE.start + key_idx] = 0.50
+        probs[40, OFFSET_SLICE.start + key_idx] = 0.50
+        probs[10:40, FRAME_SLICE.start + key_idx] = 0.55
+        probs[10:40, VELOCITY_SLICE.start + key_idx] = 0.70
+        return probs[None, ...], probs, dpf
+
+    # Direct evaluate_dataset wiring: low threshold detects note, high threshold rejects it
+    summary_low, _ = evaluate_module.evaluate_dataset(
+        model=None,
+        state=None,
+        dataset_dir=tmp_path,
+        decode_config=DecodeConfig(onset_threshold=0.40, offset_threshold=0.40, frame_threshold=0.40),
+        predict_fn=fake_predict_and_stitch,
+    )
+    assert summary_low.note_onset_f1 == pytest.approx(1.0)
+    assert summary_low.note_onset_offset_f1 == pytest.approx(1.0)
+
+    summary_high, _ = evaluate_module.evaluate_dataset(
+        model=None,
+        state=None,
+        dataset_dir=tmp_path,
+        decode_config=DecodeConfig(onset_threshold=0.70, offset_threshold=0.40, frame_threshold=0.40),
+        predict_fn=fake_predict_and_stitch,
+    )
+    assert summary_high.note_onset_f1 == pytest.approx(0.0)
+
+    # 3. CLI main() end-to-end with default thresholds and custom thresholds written to JSON
+    monkeypatch.setattr(evaluate_module, "load_newest_checkpoint", lambda p: (None, None))
+    monkeypatch.setattr(evaluate_module, "predict_and_stitch", fake_predict_and_stitch)
+
+    json_default = tmp_path / "report_default.json"
+    evaluate_module.main([
+        str(tmp_path),
+        "--checkpoint", str(tmp_path),
+        "--json-out", str(json_default),
+    ])
+    report_default = json.loads(json_default.read_text(encoding="utf-8"))
+    assert report_default["decode_config"] == {
+        "onset_threshold": pytest.approx(0.3),
+        "offset_threshold": pytest.approx(0.3),
+        "frame_threshold": pytest.approx(0.3),
+    }
+    assert report_default["summary"]["note_onset_f1"] == pytest.approx(1.0)
+
+    json_strict = tmp_path / "report_strict.json"
+    evaluate_module.main([
+        str(tmp_path),
+        "--checkpoint", str(tmp_path),
+        "--onset-threshold", "0.75",
+        "--offset-threshold", "0.45",
+        "--frame-threshold", "0.50",
+        "--json-out", str(json_strict),
+    ])
+    report_strict = json.loads(json_strict.read_text(encoding="utf-8"))
+    assert report_strict["decode_config"] == {
+        "onset_threshold": pytest.approx(0.75),
+        "offset_threshold": pytest.approx(0.45),
+        "frame_threshold": pytest.approx(0.50),
+    }
+    assert report_strict["summary"]["note_onset_f1"] == pytest.approx(0.0)
+
+    # 4. Direct evaluate_sample / evaluate_dataset callers reject invalid DecodeConfig values
+    for bad_cfg in (
+        DecodeConfig(onset_threshold=float("nan")),
+        DecodeConfig(offset_threshold=0.0),
+        DecodeConfig(frame_threshold=1.0),
+        DecodeConfig(onset_threshold=float("inf")),
+        DecodeConfig(pedal_frame_threshold=-0.2),
+    ):
+        with pytest.raises(ValueError):
+            evaluate_module.evaluate_sample(
+                model=None,
+                state=None,
+                audio_path=tmp_path / "clip_thresh.wav",
+                ref_notes=NoteList.empty(),
+                decode_config=bad_cfg,
+                predict_fn=fake_predict_and_stitch,
+            )
+        with pytest.raises(ValueError):
+            evaluate_module.evaluate_dataset(
+                model=None,
+                state=None,
+                dataset_dir=tmp_path,
+                decode_config=bad_cfg,
+                predict_fn=fake_predict_and_stitch,
+            )
+

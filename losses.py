@@ -46,6 +46,96 @@ DEFAULT_LOSS_WEIGHTS: Dict[str, float] = {
     "velocity": 1.0,
     "pedal": 1.0,
 }
+LOSS_HEAD_NAMES: Tuple[str, ...] = tuple(DEFAULT_LOSS_WEIGHTS.keys())
+
+
+def _is_bool_like(value) -> bool:
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    dtype = getattr(value, "dtype", None)
+    return dtype is not None and (dtype == np.bool_ or dtype == jnp.bool_)
+
+
+_FLOAT32_MAX: float = float(np.finfo(np.float32).max)
+
+
+def validate_loss_weights(weights: Optional[Mapping[str, float]]) -> Dict[str, float]:
+    """Validate and normalize per-head loss weights into a complete dict of Python floats.
+
+    Ensures all keys are valid head names in ``DEFAULT_LOSS_WEIGHTS``, all values are
+    finite in float32 and ``>= 0.0`` (rejecting booleans and float32 overflow), and at
+    least one head weight remains strictly ``> 0.0`` in float32.
+    """
+    if weights is None:
+        return dict(DEFAULT_LOSS_WEIGHTS)
+
+    unknown = set(weights.keys()) - set(DEFAULT_LOSS_WEIGHTS.keys())
+    if unknown:
+        raise ValueError(
+            f"Unknown loss weight head(s): {sorted(unknown)}. "
+            f"Valid heads are {list(LOSS_HEAD_NAMES)}."
+        )
+
+    resolved: Dict[str, float] = dict(DEFAULT_LOSS_WEIGHTS)
+    for name, raw_value in weights.items():
+        if _is_bool_like(raw_value):
+            raise ValueError(
+                f"Loss weight for '{name}' must be a finite float >= 0.0, got bool {raw_value!r}"
+            )
+        value = float(raw_value)
+        if not math.isfinite(value) or value < 0.0 or value > _FLOAT32_MAX:
+            raise ValueError(
+                f"Loss weight for '{name}' must be finite in float32 and >= 0.0, got {raw_value}"
+            )
+        if not np.isfinite(np.float32(value)):
+            raise ValueError(
+                f"Loss weight for '{name}' overflows float32: {raw_value}"
+            )
+        resolved[name] = value
+
+    if not any(float(np.float32(v)) > 0.0 for v in resolved.values()):
+        raise ValueError("At least one head loss weight must be > 0.0 in float32")
+
+    return resolved
+
+
+def _resolve_loss_weights(
+    weights: Optional[Mapping[str, Union[float, Array]]],
+) -> Mapping[str, Union[float, Array]]:
+    """Resolve weights for loss computation, supporting JAX traced scalar weights under jit/grad."""
+    if weights is None:
+        return DEFAULT_LOSS_WEIGHTS
+
+    unknown = set(weights.keys()) - set(DEFAULT_LOSS_WEIGHTS.keys())
+    if unknown:
+        raise ValueError(
+            f"Unknown loss weight head(s): {sorted(unknown)}. "
+            f"Valid heads are {list(LOSS_HEAD_NAMES)}."
+        )
+
+    if not any(isinstance(v, jax.core.Tracer) for v in weights.values()):
+        return validate_loss_weights(weights)
+
+    resolved: Dict[str, Union[float, Array]] = dict(DEFAULT_LOSS_WEIGHTS)
+    for name, raw_value in weights.items():
+        if isinstance(raw_value, jax.core.Tracer):
+            if _is_bool_like(raw_value):
+                raise ValueError(
+                    f"Loss weight for '{name}' must be numeric and >= 0.0, got bool tracer"
+                )
+            resolved[name] = jnp.asarray(raw_value, dtype=jnp.float32)
+        else:
+            if _is_bool_like(raw_value):
+                raise ValueError(
+                    f"Loss weight for '{name}' must be a finite float >= 0.0, got bool {raw_value!r}"
+                )
+            value = float(raw_value)
+            if not math.isfinite(value) or value < 0.0 or value > _FLOAT32_MAX:
+                raise ValueError(
+                    f"Loss weight for '{name}' must be finite in float32 and >= 0.0, got {raw_value}"
+                )
+            resolved[name] = value
+    return resolved
 
 
 @dataclass(frozen=True)
@@ -128,7 +218,7 @@ def compute_factored_loss_breakdown(
     - pedal: masked BCE over `[pedal_onset, pedal_offset, pedal_frame]` weighted by `pedal_mask`
       and normalized by `(valid_frames * NUM_PIANO_KEYS)` (zero loss & gradient when unannotated)
     """
-    w = DEFAULT_LOSS_WEIGHTS if weights is None else {**DEFAULT_LOSS_WEIGHTS, **weights}
+    w = _resolve_loss_weights(weights)
 
     # Unpack predictions (either TranscriptionHeads or packed array)
     if hasattr(logits, "onset") and hasattr(logits, "frame"):
@@ -200,6 +290,11 @@ def compute_factored_loss_breakdown(
     )
 
 
-def compute_transcription_loss(logits, expected_output) -> Array:
+def compute_transcription_loss(
+    logits,
+    expected_output,
+    *,
+    weights: Optional[Mapping[str, float]] = None,
+) -> Array:
     """Unified mean-normalized factored loss used identically for train, val, and test."""
-    return compute_factored_loss_breakdown(logits, expected_output).total
+    return compute_factored_loss_breakdown(logits, expected_output, weights=weights).total

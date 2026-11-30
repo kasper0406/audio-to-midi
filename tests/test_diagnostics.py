@@ -60,6 +60,10 @@ def test_training_metrics_logger_writes_all_tags():
     logger = TrainingMetricsLogger(writer)
 
     logger.log_train_step(10, 0.5, 1e-4)
+    logger.log_head_losses(
+        10,
+        {"onset": 0.11, "offset": 0.12, "frame": 0.13, "velocity": 0.14, "pedal": 0.05},
+    )
     logger.log_diag(10, DiagMetrics(0.8, 0.2, 0.04, 0.6, 0.1, 0.5, 4.0))
     logger.log_domain_metrics(10, "validation_set", DomainMetrics(1.2, 0.85, 12.0, 3.0, 4.0))
     logger.log_eval_visualizations(10, "validation_set", ["fig0"])
@@ -71,6 +75,11 @@ def test_training_metrics_logger_writes_all_tags():
     expected_scalar_tags = {
         "train/loss",
         "train/learning_rate",
+        "train/loss_onset",
+        "train/loss_offset",
+        "train/loss_frame",
+        "train/loss_velocity",
+        "train/loss_pedal",
         "diag/pos_loss",
         "diag/neg_loss",
         "diag/pos_frac",
@@ -273,10 +282,15 @@ def test_train_logs_diagnostics_without_changing_training_behaviour(monkeypatch)
         key=jax.random.PRNGKey(5),
     )
 
-    # Confirm diagnostics, domain metrics, drift, trends, and alerts were all logged
+    # Confirm diagnostics, per-head losses, domain metrics, drift, trends, and alerts were all logged
     for tag in (
         "train/loss",
         "train/learning_rate",
+        "train/loss_onset",
+        "train/loss_offset",
+        "train/loss_frame",
+        "train/loss_velocity",
+        "train/loss_pedal",
         "diag/pos_loss",
         "diag/neg_loss",
         "diag/separation_gap",
@@ -317,3 +331,163 @@ def test_train_logs_diagnostics_without_changing_training_behaviour(monkeypatch)
     leaves_2 = jax.tree_util.tree_leaves(eqx.filter(trained_quiet, eqx.is_inexact_array))
     for a, b in zip(leaves_1, leaves_2):
         assert jnp.array_equal(a, b)
+
+
+def test_train_logs_per_head_losses_for_multi_ensemble_and_legacy_stub(capsys):
+    """Per-head loss logging works for multi-member ensembles and legacy raw (T, 90) model stubs."""
+    cfg = dict(model_config)
+    cfg.update(
+        dims=[4],
+        depths=[1],
+        num_transformer_layers=1,
+        num_transformer_heads=2,
+        attention_size=8,
+        transformer_dropout_rate=0.0,
+        sdd_rate=0.0,
+    )
+    rope = precompute_frequencies(cfg["attention_size"], 300)
+    tx = optax.adamw(learning_rate=1e-3)
+    mesh = jax.experimental.mesh_utils.create_device_mesh((len(jax.devices()),))
+
+    @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
+    def make_ens(k):
+        return eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, k)
+
+    m_ens, s_ens = make_ens(jax.random.split(jax.random.PRNGKey(42), 2))
+    o_ens = eqx.filter_vmap(lambda x: tx.init(eqx.filter(x, eqx.is_inexact_array)))(m_ens)
+
+    from labels import PACKED_TARGET_DIM
+
+    events = jnp.zeros((2, 20, PACKED_TARGET_DIM), dtype=jnp.float32).at[:, 2, 176 + 39].set(1.0)
+    audio = jax.random.normal(jax.random.PRNGKey(43), (2, 2, 100), dtype=jnp.float32)
+
+    writer = _RecordingWriter()
+    ret_m, ret_s, ret_o = train_module.train(
+        summary_writer=writer,
+        model_ensemble=m_ens,
+        state_ensemble=s_ens,
+        tx=tx,
+        data_loader=[(events, audio), (events, audio)],
+        opt_state_ensemble=o_ens,
+        checkpoint_manager=_DummyCheckpointManager(),
+        learning_rate_schedule=lambda step: 1e-3,
+        device_mesh=mesh,
+        num_model_output_frames=20,
+        rope_freqs=rope,
+        testset_dirs={},
+        minibatch_size=1,
+        num_steps=2,
+        print_every=2,
+        testset_loss_every=100,
+        key=jax.random.PRNGKey(44),
+        loss_weights={"onset": 3.0, "offset": 1.0, "frame": 2.0, "velocity": 0.5, "pedal": 1.0},
+    )
+    assert ret_m is not None and ret_s is not None and ret_o is not None
+    for head in ("onset", "offset", "frame", "velocity", "pedal"):
+        tag = f"train/loss_{head}"
+        assert tag in writer.scalars
+        step_logged, val = writer.scalars[tag][0]
+        assert step_logged == 2
+        assert np.isfinite(val)
+    weighted_sum = (
+        3.0 * writer.scalars["train/loss_onset"][0][1]
+        + 1.0 * writer.scalars["train/loss_offset"][0][1]
+        + 2.0 * writer.scalars["train/loss_frame"][0][1]
+        + 0.5 * writer.scalars["train/loss_velocity"][0][1]
+        + 1.0 * writer.scalars["train/loss_pedal"][0][1]
+    )
+    assert writer.scalars["train/loss"][0][1] == pytest.approx(weighted_sum, rel=1e-4)
+
+    stdout = capsys.readouterr().out
+    assert "onset=" in stdout and "offset=" in stdout and "frame=" in stdout and "vel=" in stdout and "pedal=" in stdout
+
+    # Legacy non-factored test stub returning raw (T, 90) tensor
+    class LegacyRawModel(eqx.Module):
+        bias: jax.Array
+
+        def __call__(self, x, state, rope_freqs, key=None, enable_dropout=False):
+            logits = jnp.broadcast_to(self.bias[None, :], (10, 90)) + jnp.mean(x) * 0.0
+            return (logits, jax.nn.sigmoid(logits)), state
+
+    legacy_ens = eqx.filter_vmap(lambda b: LegacyRawModel(bias=b))(jnp.zeros((1, 90), dtype=jnp.float32))
+    legacy_state = jnp.zeros((1,), dtype=jnp.float32)
+    legacy_opt = eqx.filter_vmap(lambda x: tx.init(eqx.filter(x, eqx.is_inexact_array)))(legacy_ens)
+    legacy_events = jnp.zeros((2, 10, 90), dtype=jnp.float32)
+    legacy_audio = jnp.zeros((2, 2, 100), dtype=jnp.float32)
+
+    writer_legacy = _RecordingWriter()
+    train_module.train(
+        summary_writer=writer_legacy,
+        model_ensemble=legacy_ens,
+        state_ensemble=legacy_state,
+        tx=tx,
+        data_loader=[(legacy_events, legacy_audio)],
+        opt_state_ensemble=legacy_opt,
+        checkpoint_manager=_DummyCheckpointManager(),
+        learning_rate_schedule=lambda step: 1e-3,
+        device_mesh=mesh,
+        num_model_output_frames=10,
+        rope_freqs=rope,
+        testset_dirs={},
+        minibatch_size=1,
+        num_steps=1,
+        print_every=1,
+        testset_loss_every=100,
+        key=jax.random.PRNGKey(45),
+    )
+    assert writer_legacy.scalars["train/loss_frame"][0][1] == pytest.approx(np.log(2.0), abs=1e-4)
+    assert writer_legacy.scalars["train/loss"][0][1] == pytest.approx(np.log(2.0), abs=1e-4)
+
+    # Custom frame weight scales legacy loss while keeping raw train/loss_frame unweighted
+    legacy_ens_w = eqx.filter_vmap(lambda b: LegacyRawModel(bias=b))(jnp.zeros((1, 90), dtype=jnp.float32))
+    legacy_state_w = jnp.zeros((1,), dtype=jnp.float32)
+    legacy_opt_w = eqx.filter_vmap(lambda x: tx.init(eqx.filter(x, eqx.is_inexact_array)))(legacy_ens_w)
+    writer_legacy_w = _RecordingWriter()
+    train_module.train(
+        summary_writer=writer_legacy_w,
+        model_ensemble=legacy_ens_w,
+        state_ensemble=legacy_state_w,
+        tx=tx,
+        data_loader=[(legacy_events, legacy_audio)],
+        opt_state_ensemble=legacy_opt_w,
+        checkpoint_manager=_DummyCheckpointManager(),
+        learning_rate_schedule=lambda step: 1e-3,
+        device_mesh=mesh,
+        num_model_output_frames=10,
+        rope_freqs=rope,
+        testset_dirs={},
+        minibatch_size=1,
+        num_steps=1,
+        print_every=1,
+        testset_loss_every=100,
+        key=jax.random.PRNGKey(46),
+        loss_weights={"frame": 3.0},
+    )
+    assert writer_legacy_w.scalars["train/loss_frame"][0][1] == pytest.approx(np.log(2.0), abs=1e-4)
+    assert writer_legacy_w.scalars["train/loss"][0][1] == pytest.approx(3.0 * np.log(2.0), abs=1e-4)
+
+    # Custom weights with frame=0.0 on a legacy non-factored model must raise ValueError
+    legacy_ens_zero = eqx.filter_vmap(lambda b: LegacyRawModel(bias=b))(jnp.zeros((1, 90), dtype=jnp.float32))
+    legacy_state_zero = jnp.zeros((1,), dtype=jnp.float32)
+    legacy_opt_zero = eqx.filter_vmap(lambda x: tx.init(eqx.filter(x, eqx.is_inexact_array)))(legacy_ens_zero)
+    with pytest.raises(ValueError, match="frame"):
+        train_module.train(
+            summary_writer=_RecordingWriter(),
+            model_ensemble=legacy_ens_zero,
+            state_ensemble=legacy_state_zero,
+            tx=tx,
+            data_loader=[(legacy_events, legacy_audio)],
+            opt_state_ensemble=legacy_opt_zero,
+            checkpoint_manager=_DummyCheckpointManager(),
+            learning_rate_schedule=lambda step: 1e-3,
+            device_mesh=mesh,
+            num_model_output_frames=10,
+            rope_freqs=rope,
+            testset_dirs={},
+            minibatch_size=1,
+            num_steps=1,
+            print_every=1,
+            testset_loss_every=100,
+            key=jax.random.PRNGKey(47),
+            loss_weights={"onset": 2.0, "frame": 0.0},
+        )

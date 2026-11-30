@@ -1,11 +1,11 @@
 from functools import partial, lru_cache
 from pathlib import Path
-from typing import Optional, Callable
+from typing import Callable, Dict, Mapping, Optional
 import argparse
+import math
 import os
 import time
 import sys
-from typing import Dict
 
 import equinox as eqx
 import jax
@@ -25,12 +25,16 @@ import einops
 
 from audio_to_midi_dataset import AudioToMidiDatasetLoader, visualize_sample, MODEL_AUDIO_LENGTH
 from eval_metrics import aggregate_metrics, load_notes_from_csv
-from labels import FRAME_SLICE, PACKED_HEAD_DIM
+from labels import FRAME_SLICE, PACKED_HEAD_DIM, PACKED_TARGET_DIM
 from losses import (
     DEFAULT_FRAME_PRIOR,
+    DEFAULT_LOSS_WEIGHTS,
+    LOSS_HEAD_NAMES,
+    compute_factored_loss_breakdown,
     compute_transcription_loss,
     estimate_class_prior,
     prior_to_bias,
+    validate_loss_weights,
 )
 from model import OutputSequenceGenerator, model_config, get_model_metadata, SelfAttention
 from stems import DEFAULT_DFT_LR_SCALE, VALID_STEMS, is_dft_frontend_path
@@ -60,6 +64,7 @@ BACKWARD_DTYPE = jnp.bfloat16
 def compute_loss_from_output(logits, expected_output):
     return compute_transcription_loss(logits, expected_output)
 
+
 @eqx.filter_jit(donate="all-except-first")
 @eqx.filter_value_and_grad(has_aux=True)
 def compute_loss(model_back_precision, state, audio, rope_freqs, expected_outputs, key):
@@ -75,6 +80,88 @@ def compute_loss(model_back_precision, state, audio, rope_freqs, expected_output
     expected_outputs = expected_outputs.astype(dtype=jnp.float32)
     loss = jax.vmap(compute_loss_from_output, in_axes=(0, 0))(logits, expected_outputs)
     return jnp.mean(loss), state
+
+
+def make_loss_fn(loss_weights: Optional[Mapping[str, float]] = None):
+    """Build a JIT-compiled `value_and_grad(has_aux=True)` training loss with static head weights.
+
+    Returns `(total_loss, (new_state, head_losses_dict)), grads` where `head_losses_dict`
+    contains the raw unweighted per-head losses (`onset`, `offset`, `frame`, `velocity`, `pedal`).
+    """
+    is_custom_weights = loss_weights is not None
+    resolved_weights = validate_loss_weights(loss_weights)
+    # Keep weights as a static closure of Python floats so JAX JIT compiles without tracing them.
+    static_weights = tuple((head, float(resolved_weights[head])) for head in LOSS_HEAD_NAMES)
+    weights_dict = dict(static_weights)
+
+    def _per_sample_loss_and_heads(logits, expected_output):
+        is_factored = (
+            (hasattr(logits, "onset") and hasattr(logits, "frame"))
+            or (
+                hasattr(logits, "shape")
+                and len(logits.shape) > 0
+                and logits.shape[-1] in (PACKED_HEAD_DIM, PACKED_TARGET_DIM)
+            )
+        )
+        if is_factored:
+            breakdown = compute_factored_loss_breakdown(
+                logits, expected_output, weights=weights_dict
+            )
+            head_losses = {
+                "onset": breakdown.onset,
+                "offset": breakdown.offset,
+                "frame": breakdown.frame,
+                "velocity": breakdown.velocity,
+                "pedal": breakdown.pedal,
+            }
+            return breakdown.total, head_losses
+
+        # Fallback for legacy non-factored test stubs returning a raw (T, C) tensor
+        frame_weight = weights_dict["frame"]
+        if is_custom_weights and float(np.float32(frame_weight)) <= 0.0:
+            raise ValueError(
+                "Legacy non-factored models only expose a frame head; "
+                "custom loss_weights cannot set frame weight to 0.0."
+            )
+        bce = jnp.mean(
+            optax.losses.sigmoid_binary_cross_entropy(
+                logits.astype(jnp.float32),
+                expected_output.astype(jnp.float32),
+            )
+        )
+        zero = jnp.array(0.0, dtype=jnp.float32)
+        head_losses = {
+            "onset": zero,
+            "offset": zero,
+            "frame": bce,
+            "velocity": zero,
+            "pedal": zero,
+        }
+        return frame_weight * bce, head_losses
+
+    @eqx.filter_jit(donate="all-except-first")
+    @eqx.filter_value_and_grad(has_aux=True)
+    def _compute_loss(model_back_precision, state, audio, rope_freqs, expected_outputs, key):
+        batch_size = audio.shape[0]
+        batched_keys = jax.random.split(key, num=batch_size)
+        model_forward = change_fp_precision(model_back_precision, dtype=FORWARD_DTYPE)
+        audio = audio.astype(dtype=FORWARD_DTYPE)
+        (logits, probs), state = jax.vmap(
+            model_forward, in_axes=(0, None, None, 0, None), out_axes=(0, None), axis_name="batch",
+        )(audio, state, rope_freqs, batched_keys, True)
+
+        logits = jax.tree_util.tree_map(lambda x: x.astype(dtype=jnp.float32), logits)  # Calculate the actual losses with float32 precision
+        expected_outputs = expected_outputs.astype(dtype=jnp.float32)
+        losses, head_losses = jax.vmap(_per_sample_loss_and_heads, in_axes=(0, 0))(
+            logits, expected_outputs
+        )
+        mean_head_losses = {k: jnp.mean(v) for k, v in head_losses.items()}
+        return jnp.mean(losses), (state, mean_head_losses)
+
+    return _compute_loss
+
+
+_DEFAULT_STEP_LOSS_FN = make_loss_fn()
 
 @eqx.filter_vmap(in_axes=(None, None, None, eqx.if_array(0), eqx.if_array(0), None))
 def compute_model_output_frames(batch_size, sample_rate: int, audio_duration: float, model, state, rope_freqs: RopeFreqs):
@@ -108,13 +195,15 @@ def compute_testset_loss_individual(
     key: jax.random.PRNGKey,
     sharding,
     batch_size: int = 32,
+    loss_weights: Optional[Mapping[str, float]] = None,
 ):
+    resolved_loss_weights = None if loss_weights is None else validate_loss_weights(loss_weights)
     batches = load_test_set(testset_dir, num_model_output_frames, sharding, batch_size=batch_size)
     print("Loaded test set")
 
     @eqx.filter_jit(donate="all-except-first")
     def testset_loss_function(logits, expected_output):
-        return compute_transcription_loss(logits, expected_output)
+        return compute_transcription_loss(logits, expected_output, weights=resolved_loss_weights)
 
     @eqx.filter_jit
     @eqx.filter_vmap(
@@ -217,6 +306,7 @@ def compute_testset_loss(
     sharding,
     batch_size: int = 32,
     return_detailed: bool = False,
+    loss_weights: Optional[Mapping[str, float]] = None,
 ):
     per_sample_map = compute_testset_loss_individual(
         model_ensemble,
@@ -227,6 +317,7 @@ def compute_testset_loss(
         key,
         sharding,
         batch_size,
+        loss_weights=loss_weights,
     )
 
     first_entry = list(per_sample_map.values())[0]
@@ -281,8 +372,11 @@ def train(
     print_every: int = 1000,
     testset_loss_every: int = 1000,
     key: Optional[jax.random.PRNGKey] = None,
+    loss_weights: Optional[Mapping[str, float]] = None,
 ):
     start_time = time.time()
+    resolved_loss_weights = validate_loss_weights(loss_weights)
+    step_compute_loss = _DEFAULT_STEP_LOSS_FN if loss_weights is None else make_loss_fn(resolved_loss_weights)
 
     start_step = (
         checkpoint_manager.latest_step() + 1
@@ -301,7 +395,14 @@ def train(
     @eqx.filter_vmap
     def make_loss_sum(models):
         return jnp.array(0.0, dtype=jnp.float32)
+
+    @eqx.filter_vmap
+    def make_head_loss_sum(models):
+        return {name: jnp.array(0.0, dtype=jnp.float32) for name in LOSS_HEAD_NAMES}
+
     loss_sum = make_loss_sum(model_ensemble)
+    head_loss_sums = make_head_loss_sum(model_ensemble)
+    loss_count = 0
 
     logger = TrainingMetricsLogger(summary_writer)
     monitoring_config = MonitoringConfig()
@@ -319,7 +420,15 @@ def train(
     @eqx.filter_vmap(
         # TODO: Handle vmap'ed keys
         in_axes=(None, eqx.if_array(0), eqx.if_array(0), eqx.if_array(0), None, None, None),
-        out_axes=(eqx.if_array(0), eqx.if_array(0), eqx.if_array(0), eqx.if_array(0), None, eqx.if_array(0)),
+        out_axes=(
+            eqx.if_array(0),
+            eqx.if_array(0),
+            eqx.if_array(0),
+            eqx.if_array(0),
+            eqx.if_array(0),
+            None,
+            eqx.if_array(0),
+        ),
     )
     def compute_training_step(
         tx: optax.GradientTransformation,
@@ -341,7 +450,7 @@ def train(
                 (audio_minibatch, expected_outputs_minibatch), batch_sharding
             )
 
-            (minibatch_loss, update_state), minibatch_grads = compute_loss(
+            (minibatch_loss, (update_state, minibatch_head_losses)), minibatch_grads = step_compute_loss(
                 model_backward_dtype,
                 state,
                 audio=audio_minibatch,
@@ -356,7 +465,7 @@ def train(
                 accumulated_grads,
             )
 
-            return (accumulated_grads, update_state), minibatch_loss
+            return (accumulated_grads, update_state), (minibatch_loss, minibatch_head_losses)
 
         # Keep the accumulated grads in the same precision as the fp32 master weights
         zero_grads = jax.tree_util.tree_map(
@@ -367,12 +476,13 @@ def train(
         expected_outputs_minibatches = einops.rearrange(expected_outputs, "(b m) ... -> b m ...", m=minibatch_size)
         minibatch_steps = audio_minibatches.shape[0]
         minibatch_keys = jax.random.split(key, num=minibatch_steps)
-        (accumulated_grads, update_state), losses = jax.lax.scan(
+        (accumulated_grads, update_state), (losses, scanned_head_losses) = jax.lax.scan(
             minibatch_scan_body,
             (zero_grads, state),
             (audio_minibatches, expected_outputs_minibatches, minibatch_keys)
         )
         loss = jnp.mean(losses)
+        head_losses = jax.tree_util.tree_map(jnp.mean, scanned_head_losses)
 
         grads = jax.tree_util.tree_map(lambda g: g / jnp.float32(minibatch_steps), accumulated_grads)
         grads_valid = jnp.isfinite(loss) & jnp.all(jnp.array(
@@ -398,14 +508,22 @@ def train(
         update_flat_opt_state = jax.tree_util.tree_leaves(update_opt_state)
         update_update_state = jax.tree_util.tree_leaves(update_state)
 
-        return loss, update_flat_model, update_update_state, update_flat_opt_state, new_key, grads_valid
+        return (
+            loss,
+            head_losses,
+            update_flat_model,
+            update_update_state,
+            update_flat_opt_state,
+            new_key,
+            grads_valid,
+        )
 
     for step, batch in zip(range(start_step, num_steps + 1), data_loader):
         key, noise_key = jax.random.split(key, 2)
 
         # print(f"Executing step {step}")
         events, audio = batch
-        loss, flat_model, flat_state, flat_opt_state, key, grads_valid = compute_training_step(
+        loss, head_losses, flat_model, flat_state, flat_opt_state, key, grads_valid = compute_training_step(
             tx,
             flat_model,
             flat_state,
@@ -433,13 +551,29 @@ def train(
             )
 
         loss_sum = loss_sum + loss
+        head_loss_sums = jax.tree_util.tree_map(lambda a, b: a + b, head_loss_sums, head_losses)
+        loss_count += 1
 
         if step % print_every == 0 and step != 0:
             learning_rate = learning_rate_schedule(step)
 
-            averaged_loss = loss_sum / print_every
+            denom = max(loss_count, 1)
+            averaged_loss = loss_sum / denom
+            averaged_head_losses_ensemble = jax.tree_util.tree_map(lambda x: x / denom, head_loss_sums)
+            best_member_idx = int(jnp.argmin(averaged_loss))
+            averaged_head_losses = {
+                name: float(averaged_head_losses_ensemble[name][best_member_idx])
+                for name in LOSS_HEAD_NAMES
+            }
 
-            print(f"Step {step}/{num_steps}, Loss: {averaged_loss}, LR = {learning_rate}")
+            print(
+                f"Step {step}/{num_steps}, Loss: {averaged_loss}, LR = {learning_rate} | "
+                f"onset={averaged_head_losses['onset']:.4f}, "
+                f"offset={averaged_head_losses['offset']:.4f}, "
+                f"frame={averaged_head_losses['frame']:.4f}, "
+                f"vel={averaged_head_losses['velocity']:.4f}, "
+                f"pedal={averaged_head_losses['pedal']:.4f}"
+            )
 
             model_ensemble = jax.tree.unflatten(treedef_model, flat_model)
             state_ensemble = jax.tree.unflatten(treedef_state, flat_state)
@@ -462,12 +596,15 @@ def train(
                 print(f"  Diagnostic failed: {e}")
 
             # Pick the average loss of the best model in the ensemble
-            train_loss = float(jnp.min(averaged_loss))
+            train_loss = float(averaged_loss[best_member_idx])
             logger.log_train_step(step, train_loss, float(learning_rate))
+            logger.log_head_losses(step, averaged_head_losses)
             monitoring_state.train_loss_history.append(train_loss)
             logger.flush()
 
             loss_sum = make_loss_sum(model_ensemble)
+            head_loss_sums = make_head_loss_sum(model_ensemble)
+            loss_count = 0
 
         if step % testset_loss_every == 0:
             model_ensemble = jax.tree.unflatten(treedef_model, flat_model)
@@ -487,6 +624,7 @@ def train(
                     eval_key,
                     batch_sharding,
                     return_detailed=True,
+                    loss_weights=resolved_loss_weights,
                 )
                 if isinstance(eval_result, dict):
                     testset_loss = eval_result["loss"]
@@ -1105,6 +1243,36 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         default=model_config["stem"],
         help=f"Audio front-end stem architecture (default: {model_config['stem']}).",
     )
+    parser.add_argument(
+        "--onset-weight",
+        type=float,
+        default=DEFAULT_LOSS_WEIGHTS["onset"],
+        help=f"Loss weight for the onset head (default: {DEFAULT_LOSS_WEIGHTS['onset']}).",
+    )
+    parser.add_argument(
+        "--offset-weight",
+        type=float,
+        default=DEFAULT_LOSS_WEIGHTS["offset"],
+        help=f"Loss weight for the offset head (default: {DEFAULT_LOSS_WEIGHTS['offset']}).",
+    )
+    parser.add_argument(
+        "--frame-weight",
+        type=float,
+        default=DEFAULT_LOSS_WEIGHTS["frame"],
+        help=f"Loss weight for the frame head (default: {DEFAULT_LOSS_WEIGHTS['frame']}).",
+    )
+    parser.add_argument(
+        "--velocity-weight",
+        type=float,
+        default=DEFAULT_LOSS_WEIGHTS["velocity"],
+        help=f"Loss weight for the velocity head (default: {DEFAULT_LOSS_WEIGHTS['velocity']}).",
+    )
+    parser.add_argument(
+        "--pedal-weight",
+        type=float,
+        default=DEFAULT_LOSS_WEIGHTS["pedal"],
+        help=f"Loss weight for the pedal head (default: {DEFAULT_LOSS_WEIGHTS['pedal']}).",
+    )
     return parser
 
 
@@ -1129,6 +1297,18 @@ def parse_args(
         parser.error("--num-workers must be >= 0")
     if not (0.0 <= args.maestro_ratio <= 1.0):
         parser.error("--maestro-ratio must be in [0.0, 1.0]")
+
+    head_weights = {
+        "onset": args.onset_weight,
+        "offset": args.offset_weight,
+        "frame": args.frame_weight,
+        "velocity": args.velocity_weight,
+        "pedal": args.pedal_weight,
+    }
+    try:
+        validate_loss_weights(head_weights)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     explicit_args = getattr(args, "_explicit_args", set())
     if "warmup_steps" in explicit_args:
@@ -1203,6 +1383,14 @@ def main():
 
     print(f"Running on {num_devices} devices with an effective batch size of {batch_size} with mini-batches {minibatch_size}")
 
+    loss_weights = validate_loss_weights({
+        "onset": args.onset_weight,
+        "offset": args.offset_weight,
+        "frame": args.frame_weight,
+        "velocity": args.velocity_weight,
+        "pedal": args.pedal_weight,
+    })
+
     summary_writer = configure_tensorboard()
     h_params = {
         k: (str(v) if isinstance(v, (list, tuple)) or v is None else v)
@@ -1211,6 +1399,8 @@ def main():
     h_params["train/batch_size"] = batch_size
     h_params["train/total_steps"] = num_steps
     h_params["train/warmup_steps"] = warmup_steps
+    for head_name in LOSS_HEAD_NAMES:
+        h_params[f"train/weight_{head_name}"] = float(loss_weights[head_name])
     summary_writer.add_hparams(h_params, {})
 
     rope_freqs = precompute_frequencies(active_config["attention_size"], 512)
@@ -1330,7 +1520,7 @@ def main():
         )
     dataset_loader_iter = iter(dataset_loader)
 
-    print("Starting training...")
+    print(f"Starting training with loss weights: {loss_weights}")
     audio_to_midi_ensemble, model_states, opt_state = train(
         summary_writer,
         audio_to_midi_ensemble,
@@ -1349,6 +1539,7 @@ def main():
         key=training_key,
         testset_loss_every=args.testset_loss_every,
         minibatch_size=minibatch_size,
+        loss_weights=loss_weights,
     )
 
     checkpoint_manager.wait_until_finished()
