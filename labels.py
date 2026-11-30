@@ -192,6 +192,8 @@ def pedal_value_is_sustained(value: float) -> bool:
 def sustain_extend_notes(
     notes: Sequence[NoteEvent],
     pedals: Sequence[PedalEvent],
+    *,
+    include_out_of_range: bool = False,
 ) -> List[NoteEvent]:
     """Extend note offsets while sustain pedal (CC64 >= 64) is held.
 
@@ -199,7 +201,8 @@ def sustain_extend_notes(
     `common::sustain_extend_notes()`: if a note ends while a sustain pedal interval
     (`floor(value * 127 + 0.5) >= 64`) is held (`ped_start <= note.offset_sec <= ped_end`),
     extend its offset to `ped_end`, capped by the next onset of the same pitch without
-    shortening below the note's original offset.
+    shortening below the note's original offset. Enable `include_out_of_range`
+    when auditing sounding intervals outside the piano label range.
     """
     if not notes:
         return []
@@ -218,7 +221,7 @@ def sustain_extend_notes(
     notes_by_key: dict[int, List[NoteEvent]] = {}
     out_of_range: List[NoteEvent] = []
     for note in notes:
-        if 0 <= note.key < NUM_PIANO_KEYS:
+        if include_out_of_range or 0 <= note.key < NUM_PIANO_KEYS:
             notes_by_key.setdefault(note.key, []).append(note)
         else:
             out_of_range.append(note)
@@ -958,8 +961,13 @@ def parse_midi_file(
     midi_path: Path | str,
     *,
     pedal_threshold: int = 64,
+    include_out_of_range: bool = False,
 ) -> Tuple[List[NoteEvent], List[PedalEvent], bool]:
-    """Parse note events (with continuous velocity) and CC64 sustain pedal intervals from a MIDI file."""
+    """Parse timed notes and CC64 intervals.
+
+    With `include_out_of_range`, keep all pitches using the same key offset
+    (MIDI pitch minus 21), so callers can audit pitches outside the piano range.
+    """
     import mido
 
     midi = mido.MidiFile(str(midi_path))
@@ -973,7 +981,7 @@ def parse_midi_file(
     for msg in midi:
         now += msg.time
         if msg.type == "note_on" and msg.velocity > 0:
-            if MIDI_KEY_MIN <= msg.note <= MIDI_KEY_MAX:
+            if include_out_of_range or MIDI_KEY_MIN <= msg.note <= MIDI_KEY_MAX:
                 if msg.note in active_notes:
                     prev_start, prev_vel = active_notes.pop(msg.note)
                     notes.append(
