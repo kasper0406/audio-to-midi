@@ -1808,6 +1808,7 @@ def create_mixed_dataset_loader(
             transform_settings=transform_settings,
             seed=seed,
             mini_batch_size=mini_batch_size,
+            apply_sustain=apply_sustain,
         )
 
     if bouncer_dir is None or maestro_ratio == 1.0:
@@ -1843,6 +1844,7 @@ def create_mixed_dataset_loader(
         seed=seed,
         mini_batch_size=mini_batch_size,
         drop_remainder=False,
+        apply_sustain=apply_sustain,
     )
     maestro_loader = create_maestro_dataset_loader(
         maestro_dir=maestro_dir,

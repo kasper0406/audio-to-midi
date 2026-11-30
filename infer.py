@@ -1,4 +1,5 @@
 from pathlib import Path
+import json
 import math
 from typing import List, Optional, Sequence, Tuple
 
@@ -126,6 +127,19 @@ def stitch_output_probs(
     return modelutil.stitch_probs(stacked, overlap, duration_per_frame)
 
 
+def get_model_attention_size(model, default: int | None = None) -> int:
+    """Resolve the RoPE per-head attention dimension from a loaded model instance."""
+    transformer = getattr(model, "transformer", None)
+    layers = getattr(transformer, "layers", None)
+    attn = getattr(layers, "attention_block", None)
+    head_dim = getattr(attn, "head_dim", None)
+    if head_dim is not None:
+        return int(head_dim)
+    if default is not None:
+        return int(default)
+    return int(model_config["attention_size"])
+
+
 def predict_and_stitch(
     model,
     state,
@@ -136,7 +150,7 @@ def predict_and_stitch(
     valid_samples: Optional[int] = None,
     sample_rate: Optional[int] = None,
 ):
-    rope_freqs = precompute_frequencies(model_config["attention_size"], 512)
+    rope_freqs = precompute_frequencies(get_model_attention_size(model), 512)
     # samples = samples.astype(np.float16)
     _logits, probs = jax.vmap(model.predict, in_axes=(None, 0, None))(state, samples, rope_freqs)
     packed_probs = probs.to_packed() if hasattr(probs, "to_packed") else probs
@@ -349,33 +363,109 @@ def plot_prob_dist(quantity: str, dist: Float[Array, "len"]):
         title=f"Probability distribution for {quantity}",
     )
 
+def checkpoint_has_item(checkpoint_path: Path, step: int, item_name: str) -> bool:
+    """Return True if the Orbax checkpoint at ``step`` contains ``item_name``."""
+    step_dir = Path(checkpoint_path) / str(step)
+    meta_file = step_dir / "_CHECKPOINT_METADATA"
+    if meta_file.is_file():
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            item_handlers = meta.get("item_handlers")
+            if isinstance(item_handlers, dict):
+                return item_name in item_handlers
+        except Exception:
+            pass
+    return (step_dir / item_name).exists()
+
+
+def infer_checkpoint_ensemble_size(
+    checkpoint_path: Path,
+    step: int,
+    item_name: str = "params",
+) -> int:
+    """Infer the leading ensemble dimension from an Orbax checkpoint's saved parameter metadata."""
+    step_dir = Path(checkpoint_path) / str(step)
+    candidate_items = [item_name]
+    if item_name != "params":
+        candidate_items.append("params")
+
+    handler = ocp.StandardCheckpointHandler()
+    for name in candidate_items:
+        item_dir = step_dir / name
+        if not item_dir.exists():
+            continue
+        try:
+            tree_meta = handler.metadata(item_dir)
+            tree = getattr(tree_meta, "tree", tree_meta)
+            for leaf in jax.tree_util.tree_leaves(tree):
+                shape = getattr(leaf, "shape", None)
+                if shape is not None and len(shape) >= 1:
+                    size = int(shape[0])
+                    if size >= 1:
+                        return size
+        except Exception:
+            continue
+    return 1
+
+
 def resolve_checkpoint_model_config(ckpt_metadata) -> dict:
     """Return the model config a checkpoint was saved with (its `"model"` metadata entry).
 
-    Checkpoints written before the `stem` option existed were all raw-ConvNeXt
-    models, so a saved config without a `"stem"` key resolves to `stem="raw"`
-    rather than the current `"dft"` default.
+    Checkpoints written before the `stem` or `conditioned_heads` options existed were
+    raw-ConvNeXt models with independent linear heads, so a saved config missing those
+    keys resolves to `stem="raw"` and `conditioned_heads=False` rather than the current
+    defaults so legacy checkpoints load bit-identically. When metadata has no `"model"`
+    dict at all, `conditioned_heads` also defaults to `False`.
     """
     ckpt_metadata = getattr(ckpt_metadata, "custom_metadata", ckpt_metadata)
     saved = ckpt_metadata.get("model") if isinstance(ckpt_metadata, dict) else None
     if not isinstance(saved, dict):
-        return dict(model_config)
-    return {**model_config, "stem": "raw", **saved}
+        return {**model_config, "conditioned_heads": False}
+    return {**model_config, "stem": "raw", "conditioned_heads": False, **saved}
 
 
 def load_newest_checkpoint(
     checkpoint_path: Path,
-    ensemble_size: int = 1,
+    ensemble_size: int | None = None,
     ensemble_select: int | None = 0,
     model_replication=True,
     config: dict | None = None,
+    use_ema: bool = False,
 ):
     num_devices = len(jax.devices())
 
-    checkpoint_manager = ocp.CheckpointManager(checkpoint_path, item_names=('params', 'state'))
+    item_names = ("params", "state", "ema_params", "ema_state") if use_ema else ("params", "state")
+    checkpoint_manager = ocp.CheckpointManager(checkpoint_path, item_names=item_names)
     step_to_restore = checkpoint_manager.latest_step()
     if step_to_restore is None:
         raise FileNotFoundError("There is no checkpoint to load! Inference will be useless")
+
+    if use_ema and not checkpoint_has_item(checkpoint_path, step_to_restore, "ema_params"):
+        raise ValueError(
+            f"Checkpoint at {checkpoint_path} (step {step_to_restore}) does not contain "
+            "EMA weights ('ema_params'); re-run without --use-ema to load raw params."
+        )
+
+    if ensemble_size is None:
+        ensemble_size = infer_checkpoint_ensemble_size(
+            checkpoint_path,
+            step_to_restore,
+            item_name="ema_params" if use_ema else "params",
+        )
+    else:
+        if isinstance(ensemble_size, bool) or not isinstance(ensemble_size, (int, np.integer)) or int(ensemble_size) < 1:
+            raise ValueError(f"ensemble_size must be a positive integer, got {ensemble_size!r}")
+        ensemble_size = int(ensemble_size)
+
+    if ensemble_select is not None:
+        if isinstance(ensemble_select, bool) or not isinstance(ensemble_select, (int, np.integer)):
+            raise ValueError(f"ensemble_select must be an integer or None, got {ensemble_select!r}")
+        ensemble_select = int(ensemble_select)
+        if not (0 <= ensemble_select < ensemble_size):
+            raise IndexError(
+                f"ensemble_select={ensemble_select} is out of range for checkpoint with "
+                f"ensemble_size={ensemble_size} (valid range: 0..{ensemble_size - 1})."
+            )
 
     ckpt_metadata = checkpoint_manager.metadata()
     # orbax >= 0.11 returns a RootMetadata wrapping the dict passed at save time
@@ -397,7 +487,8 @@ def load_newest_checkpoint(
     ensemble_keys = jax.random.split(key, ensemble_size)
     audio_to_midi, state = make_ensemble(ensemble_keys)
 
-    print(f"Restoring saved model at step {step_to_restore}")
+    weight_source = "EMA ('ema_params')" if use_ema else "raw ('params')"
+    print(f"Restoring saved model at step {step_to_restore} using {weight_source}")
     model_params, static_model = eqx.partition(audio_to_midi, eqx.is_inexact_array)
 
     if model_replication:
@@ -405,18 +496,31 @@ def load_newest_checkpoint(
     else:
         restore_mesh = Mesh(mesh_utils.create_device_mesh((1,), devices=[jax.devices()[0]]), axis_names=("_",))
     restore_sharding = NamedSharding(restore_mesh, PartitionSpec())
-    model_params_restore = make_sharded_restore_target(model_params, restore_sharding)
-    state_restore = make_sharded_restore_target(state, restore_sharding)
-
-    restored_map = checkpoint_manager.restore(
-        step_to_restore,
-        args=ocp.args.Composite(
-            params=ocp.args.StandardRestore(model_params_restore),
-            state=ocp.args.StandardRestore(state_restore),
-        ),
-    )
-    print(f"Read model parameters...")
-    model_params = restored_map["params"]
+    if use_ema:
+        ema_target = change_fp_precision(model_params, dtype=jnp.float32)
+        model_params_restore = make_sharded_restore_target(ema_target, restore_sharding)
+        state_restore = make_sharded_restore_target(state, restore_sharding)
+        restored_map = checkpoint_manager.restore(
+            step_to_restore,
+            args=ocp.args.Composite(
+                ema_params=ocp.args.StandardRestore(model_params_restore),
+                state=ocp.args.StandardRestore(state_restore),
+            ),
+        )
+        print(f"Read EMA model parameters...")
+        model_params = restored_map["ema_params"]
+    else:
+        model_params_restore = make_sharded_restore_target(model_params, restore_sharding)
+        state_restore = make_sharded_restore_target(state, restore_sharding)
+        restored_map = checkpoint_manager.restore(
+            step_to_restore,
+            args=ocp.args.Composite(
+                params=ocp.args.StandardRestore(model_params_restore),
+                state=ocp.args.StandardRestore(state_restore),
+            ),
+        )
+        print(f"Read model parameters...")
+        model_params = restored_map["params"]
     state = restored_map["state"]
 
     # Select the ensemble member to use
@@ -447,12 +551,20 @@ def load_newest_checkpoint(
     return audio_to_midi, state
 
 
-def load_test_set(testset_dir: Path, num_model_output_frames: int):
+def load_test_set(testset_dir: Path, num_model_output_frames: int, apply_sustain: bool = True):
     sample_names = AudioToMidiDatasetLoader.load_sample_names(testset_dir)
 
     batches = []
     for sample_name in sample_names:
-        midi_events, audio, _sample_names = AudioToMidiDatasetLoader.load_samples(testset_dir, num_model_output_frames, [sample_name], AudioToMidiDatasetLoader.SAMPLE_RATE, MODEL_AUDIO_LENGTH, skip_cache=True)
+        midi_events, audio, _sample_names = AudioToMidiDatasetLoader.load_samples(
+            testset_dir,
+            num_model_output_frames,
+            [sample_name],
+            AudioToMidiDatasetLoader.SAMPLE_RATE,
+            MODEL_AUDIO_LENGTH,
+            skip_cache=True,
+            apply_sustain=apply_sustain,
+        )
         batches.append((sample_name, audio, midi_events))
     return batches
 
@@ -462,8 +574,12 @@ def compute_testset_loss(
     rope_freqs: RopeFreqs,
     testset_dir: Path,
     num_model_output_frames: int,
+    apply_sustain: bool = True,
 ):
-    batches = load_test_set(testset_dir, num_model_output_frames)
+    if apply_sustain:
+        batches = load_test_set(testset_dir, num_model_output_frames)
+    else:
+        batches = load_test_set(testset_dir, num_model_output_frames, apply_sustain=False)
     print("Loaded test set")
 
     @eqx.filter_jit(donate="all-except-first")
@@ -510,7 +626,12 @@ def compute_testset_loss(
         csv_path = Path(testset_dir) / f"{sample_name}.csv"
         if csv_path.exists():
             max_dur = stitched_events.shape[0] * duration_per_frame
-            ref_notes = load_notes_from_csv(csv_path, include_velocity=True, max_duration_sec=max_dur)
+            ref_notes = load_notes_from_csv(
+                csv_path,
+                include_velocity=True,
+                max_duration_sec=max_dur,
+                apply_sustain=apply_sustain,
+            )
 
         detailed_loss = detailed_event_loss(
             stitched_probs,
@@ -529,29 +650,38 @@ def compute_testset_loss(
     return loss_map
 
 
-def main():
-    # Create an argument parser
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Process audio file to generate MIDI data.")
-
-    # Add an argument for the input file
     default_checkpoint = Path(__file__).resolve().parent / "audio_to_midi_checkpoints"
     parser.add_argument("input_file", help="Path to the input audio file.")
     parser.add_argument("--midi", help="Path to the output MIDI file.", default=None)
     parser.add_argument("--checkpoint", help="Path to the model checkpoints directory.", type=Path, default=default_checkpoint)
+    parser.add_argument(
+        "--use-ema",
+        action="store_true",
+        default=False,
+        help="Load FP32 EMA weights ('ema_params') from the checkpoint instead of raw params.",
+    )
     parser.add_argument("--validation", action="store_true", help="Instruct the CLI to expect a directory and calculate the validation loss", default=None)
+    return parser
 
-    # Parse the command-line arguments
-    args = parser.parse_args()
+
+def main(argv: Optional[Sequence[str]] = None):
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
 
     # Access the input file path from the parsed arguments
     input_file = args.input_file
 
-    model, state = load_newest_checkpoint(args.checkpoint)
+    if args.use_ema:
+        model, state = load_newest_checkpoint(args.checkpoint, use_ema=True)
+    else:
+        model, state = load_newest_checkpoint(args.checkpoint)
 
     if args.validation:
         # Calculate and report the validation loss for the directory
         print(f"Calculating validation loss for {input_file}")
-        rope_freqs = precompute_frequencies(model_config["attention_size"], 512)
+        rope_freqs = precompute_frequencies(get_model_attention_size(model), 512)
         window_size = int(MODEL_AUDIO_LENGTH * AudioToMidiDatasetLoader.SAMPLE_RATE)
         pred_probs = model.predict(state, jnp.zeros((2, window_size), jnp.float32), rope_freqs)[1]
         num_model_output_frames = pred_probs.frame.shape[0] if hasattr(pred_probs, "frame") else pred_probs.shape[0]

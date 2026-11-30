@@ -182,6 +182,74 @@ def normalize_velocity(raw_velocity: float) -> float:
     return min(max(val, 0.0), 1.0)
 
 
+def pedal_value_is_sustained(value: float) -> bool:
+    """Return True if a normalized pedal value in [0, 1] quantizes to MIDI CC64 >= 64."""
+    val = float(value)
+    return math.isfinite(val) and int(math.floor(val * 127.0 + 0.5)) >= SUSTAIN_PEDAL_CC
+
+
+def sustain_extend_notes(
+    notes: Sequence[NoteEvent],
+    pedals: Sequence[PedalEvent],
+) -> List[NoteEvent]:
+    """Extend note offsets while sustain pedal (CC64 >= 64) is held.
+
+    Matches `maestro_dataset.py::ParsedMidi.sustain_extended_label_notes()` and Rust
+    `common::sustain_extend_notes()`: if a note ends while a sustain pedal interval
+    (`floor(value * 127 + 0.5) >= 64`) is held (`ped_start <= note.offset_sec <= ped_end`),
+    extend its offset to `ped_end`, capped by the next onset of the same pitch without
+    shortening below the note's original offset.
+    """
+    if not notes:
+        return []
+
+    pedal_intervals = sorted(
+        (float(p.onset_sec), float(p.offset_sec))
+        for p in pedals
+        if pedal_value_is_sustained(p.value)
+        and math.isfinite(p.onset_sec)
+        and math.isfinite(p.offset_sec)
+        and p.offset_sec >= p.onset_sec
+    )
+    if not pedal_intervals:
+        return sorted(notes, key=lambda n: (n.onset_sec, n.key, n.offset_sec))
+
+    notes_by_key: dict[int, List[NoteEvent]] = {}
+    out_of_range: List[NoteEvent] = []
+    for note in notes:
+        if 0 <= note.key < NUM_PIANO_KEYS:
+            notes_by_key.setdefault(note.key, []).append(note)
+        else:
+            out_of_range.append(note)
+
+    extended: List[NoteEvent] = []
+    for key, key_notes in notes_by_key.items():
+        key_notes.sort(key=lambda n: n.onset_sec)
+        for idx, note in enumerate(key_notes):
+            new_offset = note.offset_sec
+            for ped_start, ped_end in pedal_intervals:
+                if ped_start <= note.offset_sec <= ped_end:
+                    if ped_end > new_offset:
+                        new_offset = ped_end
+                    break
+            if idx + 1 < len(key_notes):
+                next_onset = key_notes[idx + 1].onset_sec
+                if new_offset > next_onset:
+                    new_offset = max(note.offset_sec, next_onset)
+            extended.append(
+                NoteEvent(
+                    onset_sec=note.onset_sec,
+                    offset_sec=new_offset,
+                    key=key,
+                    velocity=note.velocity,
+                )
+            )
+
+    extended.extend(out_of_range)
+    extended.sort(key=lambda n: (n.onset_sec, n.key, n.offset_sec))
+    return extended
+
+
 def _round_half_up(x: float) -> int:
     """Deterministic rounding matching Rust `(x + 0.5).floor() as i32`."""
     return int(math.floor(x + 0.5))

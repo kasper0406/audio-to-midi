@@ -1,4 +1,6 @@
+import argparse
 from pathlib import Path
+from typing import Optional, Sequence
 
 import equinox as eqx
 import jax
@@ -8,7 +10,7 @@ from jax._src.interpreters import mlir as jax_mlir
 from jax.export import export
 import matplotlib.pyplot as plt
 
-from infer import load_newest_checkpoint
+from infer import change_fp_precision, get_model_attention_size, load_newest_checkpoint
 from model import model_config
 from rope import precompute_frequencies
 
@@ -35,15 +37,18 @@ def export_model_to_stablehlo(
     input_sample_count = int(duration * sample_rate)
     example_samples = jnp.zeros((2, input_sample_count), dtype=dtype)
 
+    export_model = change_fp_precision(model, dtype)
+    export_state = change_fp_precision(state, dtype)
+
     if attention_size is None:
-        attention_size = model_config["attention_size"]
+        attention_size = get_model_attention_size(export_model)
     rope_freqs = precompute_frequencies(attention_size, max_pos)
 
     @jax.jit
     def infer_fn(samples):
         _logits, probs = eqxi.finalise_fn(
-            lambda st, x, rf: model.predict(st, x, rf, unroll_transformer=unroll_transformer)
-        )(state, samples, rope_freqs)
+            lambda st, x, rf: export_model.predict(st, x, rf, unroll_transformer=unroll_transformer)
+        )(export_state, samples, rope_freqs)
         return probs
 
     # Target portable CPU/XLA StableHLO so dot_product_attention lowers to standard
@@ -140,23 +145,67 @@ def plot_output(output):
     return fig
 
 
-if __name__ == "__main__":
+def build_arg_parser() -> argparse.ArgumentParser:
+    default_checkpoint = Path(__file__).resolve().parent / "audio_to_midi_checkpoints"
+    parser = argparse.ArgumentParser(description="Export an audio-to-midi checkpoint to CoreML.")
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=default_checkpoint,
+        help="Path to the model checkpoint directory.",
+    )
+    parser.add_argument(
+        "--use-ema",
+        action="store_true",
+        default=False,
+        help="Load FP32 EMA weights ('ema_params') from the checkpoint instead of raw params.",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path("Audio2Midi.mlpackage"),
+        help="Output path for the exported CoreML .mlpackage (default: Audio2Midi.mlpackage).",
+    )
+    parser.add_argument(
+        "--no-plot",
+        action="store_true",
+        default=False,
+        help="Skip matplotlib visualization windows after export.",
+    )
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    args = build_arg_parser().parse_args(argv)
     jax.config.update('jax_default_prng_impl', 'unsafe_rbg')
 
-    current_directory = Path(__file__).resolve().parent
-    checkpoint_path = current_directory / "audio_to_midi_checkpoints"
+    export_dtype = jnp.float16
     model, state = load_newest_checkpoint(
-        checkpoint_path,
-        model_replication=False  # Disable model sharding as it is not supported by coremlutils
+        args.checkpoint,
+        model_replication=False,  # Disable model sharding as it is not supported by coremlutils
+        use_ema=args.use_ema,
     )
-    
-    test_samples = np.zeros((2, int(DURATION * SAMPLE_RATE)), dtype=np.float16)
-    rope_freqs = precompute_frequencies(model_config["attention_size"], 512)
+    model = change_fp_precision(model, export_dtype)
+    state = change_fp_precision(state, export_dtype)
+
+    attention_size = get_model_attention_size(model)
+    sample_rate = int(getattr(getattr(model, "dft_stem", None), "sample_rate", SAMPLE_RATE))
+    test_samples = np.zeros((2, int(DURATION * sample_rate)), dtype=np.float16)
+    rope_freqs = precompute_frequencies(attention_size, 512)
     logits, probs = model.predict(state, test_samples, rope_freqs)
-    plot_output(probs.frame)
+    if not args.no_plot:
+        plot_output(probs.frame)
 
     print("Exporting the model itself...")
-    cml_model = export_model_to_coreml(model, state)
+    cml_model = export_model_to_coreml(
+        model,
+        state,
+        sample_rate=sample_rate,
+        duration=DURATION,
+        attention_size=attention_size,
+        dtype=export_dtype,
+        save_path=args.output,
+    )
 
     print("Done exporting model!")
 
@@ -166,5 +215,10 @@ if __name__ == "__main__":
     prediction = cml_model.predict({
         "samples": test_samples,
     })
-    plot_output(prediction["frame"])
-    plt.show(block = True)
+    if not args.no_plot:
+        plot_output(prediction["frame"])
+        plt.show(block=True)
+
+
+if __name__ == "__main__":
+    main()

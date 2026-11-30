@@ -1,6 +1,6 @@
 from functools import partial, lru_cache
 from pathlib import Path
-from typing import Callable, Dict, Mapping, Optional
+from typing import Callable, Dict, Mapping, Optional, Sequence
 import argparse
 import math
 import os
@@ -41,7 +41,14 @@ from losses import (
 )
 from model import OutputSequenceGenerator, model_config, get_model_metadata, SelfAttention
 from stems import DEFAULT_DFT_LR_SCALE, VALID_STEMS, is_dft_frontend_path
-from infer import detailed_event_loss, change_fp_precision, make_sharded_restore_target
+from infer import (
+    change_fp_precision,
+    checkpoint_has_item,
+    detailed_event_loss,
+    infer_checkpoint_ensemble_size,
+    make_sharded_restore_target,
+    resolve_checkpoint_model_config,
+)
 from grain_loader import TransformSettings, AudioToMidiSource, create_dataset_loader
 from maestro_dataset import create_mixed_dataset_loader
 from rope import precompute_frequencies, RopeFreqs
@@ -66,6 +73,210 @@ BACKWARD_DTYPE = jnp.bfloat16
 VALID_AUG_PRESETS = ("mild", "clean", "legacy")
 DEFAULT_AUG_PRESET = "mild"
 DEFAULT_LR_MIN_RATIO = 0.05
+DEFAULT_EMA_DECAY = 0.999
+
+
+def validate_ema_decay(ema_decay: float) -> float:
+    """Validate EMA decay in [0.0, 1.0); 0.0 disables EMA."""
+    if isinstance(ema_decay, bool):
+        raise ValueError(f"ema_decay must be a float in [0.0, 1.0), got bool {ema_decay!r}")
+    val = float(ema_decay)
+    if not math.isfinite(val) or not (0.0 <= val < 1.0):
+        raise ValueError(f"ema_decay must be finite and in [0.0, 1.0), got {ema_decay}")
+    return val
+
+
+def init_ema_params(model_or_params):
+    """Extract trainable inexact leaves and cast all floating leaves strictly to a fresh FP32 copy.
+
+    Using ``copy=True`` ensures EMA buffers never alias ``params`` buffers under JAX
+    ``donate="all-except-first"`` JIT execution when ``params`` are already FP32.
+    """
+    params = eqx.filter(model_or_params, eqx.is_inexact_array)
+    return jax.tree_util.tree_map(
+        lambda x: jnp.array(x, dtype=jnp.float32, copy=True) if eqx.is_inexact_array(x) else x,
+        params,
+    )
+
+
+def compute_ema_effective_decay(ema_decay: float, ema_step) -> Array:
+    """Warmup-adjusted EMA decay: ``min(ema_decay, (1 + ema_step) / (10 + ema_step))`` in FP32."""
+    step_f32 = jnp.asarray(ema_step, dtype=jnp.float32)
+    warmup_decay = (jnp.float32(1.0) + step_f32) / (jnp.float32(10.0) + step_f32)
+    return jnp.minimum(jnp.float32(ema_decay), warmup_decay)
+
+
+def update_ema_params(ema_params, new_params, ema_decay: float, ema_step):
+    """Update FP32 EMA weights from ``new_params`` and increment ``ema_step``.
+
+    All arithmetic and returned leaves are strictly ``jnp.float32`` so small updates
+    never stall under BF16 precision.
+    """
+    decay = compute_ema_effective_decay(ema_decay, ema_step)
+    one_minus_decay = jnp.float32(1.0) - decay
+
+    def _update_leaf(ema_leaf, param_leaf):
+        if not eqx.is_inexact_array(ema_leaf):
+            return ema_leaf
+        ema_f32 = ema_leaf.astype(jnp.float32)
+        param_f32 = param_leaf.astype(jnp.float32)
+        return ema_f32 + one_minus_decay * (param_f32 - ema_f32)
+
+    next_ema_params = jax.tree_util.tree_map(_update_leaf, ema_params, new_params)
+    next_ema_step = jnp.asarray(ema_step, dtype=jnp.int32) + jnp.int32(1)
+    return next_ema_params, next_ema_step
+
+
+def _ensemble_size_from_tree(tree) -> int:
+    for leaf in jax.tree_util.tree_leaves(tree):
+        if eqx.is_inexact_array(leaf) and leaf.ndim >= 1:
+            return int(leaf.shape[0])
+    return 1
+
+
+def reset_ema_for_members(
+    ema_params_ensemble,
+    ema_step_ensemble,
+    model_ensemble,
+    replaced_indices: Sequence[int],
+):
+    """Reset FP32 EMA weights and warmup counters (`ema_step = 0`) for replaced ensemble members."""
+    indices = [int(i) for i in replaced_indices]
+    if not indices:
+        return ema_params_ensemble, ema_step_ensemble
+    replacement_params = eqx.filter(model_ensemble, eqx.is_inexact_array)
+    idx_arr = jnp.asarray(indices, dtype=jnp.int32)
+
+    def _reset_leaf(ema_leaf, param_leaf):
+        if not eqx.is_inexact_array(ema_leaf):
+            return ema_leaf
+        updated = jnp.array(ema_leaf, dtype=jnp.float32, copy=True)
+        return updated.at[idx_arr, ...].set(param_leaf[idx_arr, ...].astype(jnp.float32))
+
+    new_ema_params = jax.tree_util.tree_map(_reset_leaf, ema_params_ensemble, replacement_params)
+    new_ema_step = jnp.array(ema_step_ensemble, dtype=jnp.int32, copy=True).at[idx_arr].set(jnp.int32(0))
+    return new_ema_params, new_ema_step
+
+
+def resolve_training_model_config(
+    checkpoint_path: Path,
+    *,
+    stem: str,
+    conditioned_heads: bool,
+    explicit_args: Sequence[str] | set[str] = (),
+) -> tuple[dict, int | None]:
+    """Resolve the model config before constructing the model, honoring any existing checkpoint.
+
+    If ``checkpoint_path`` already contains a saved checkpoint, its saved model metadata
+    (with legacy defaults ``stem="raw"`` and ``conditioned_heads=False`` when absent) is
+    resolved first so legacy checkpoints instantiate a compatible architecture cleanly.
+    If the caller explicitly passed a conflicting ``--stem`` or ``--[no-]conditioned-heads``
+    CLI flag, raises ``ValueError`` with a clear explanation.
+    """
+    explicit = set(explicit_args)
+    ckpt_dir = Path(checkpoint_path)
+    step_to_restore = None
+    ckpt_metadata = None
+    if ckpt_dir.exists():
+        probe_mgr = ocp.CheckpointManager(
+            ckpt_dir,
+            options=ocp.CheckpointManagerOptions(read_only=True),
+        )
+        step_to_restore = probe_mgr.latest_step()
+        if step_to_restore is not None:
+            ckpt_metadata = probe_mgr.metadata()
+
+    if step_to_restore is None:
+        active_config = dict(model_config)
+        active_config["stem"] = stem
+        active_config["conditioned_heads"] = bool(conditioned_heads)
+        return active_config, None
+
+    resolved = resolve_checkpoint_model_config(ckpt_metadata)
+    if "stem" in explicit and stem != resolved["stem"]:
+        raise ValueError(
+            f"Cannot resume checkpoint at {ckpt_dir} (step {step_to_restore}) with "
+            f"--stem={stem!r}: checkpoint was saved with stem={resolved['stem']!r}."
+        )
+    if "conditioned_heads" in explicit and bool(conditioned_heads) != bool(resolved["conditioned_heads"]):
+        raise ValueError(
+            f"Cannot resume checkpoint at {ckpt_dir} (step {step_to_restore}) with "
+            f"conditioned_heads={bool(conditioned_heads)}: checkpoint was saved with "
+            f"conditioned_heads={bool(resolved['conditioned_heads'])}."
+        )
+    return resolved, step_to_restore
+
+
+def restore_training_checkpoint(
+    checkpoint_manager: ocp.CheckpointManager,
+    checkpoint_path: Path,
+    step_to_restore: int,
+    audio_to_midi_ensemble,
+    model_states,
+    sharding: NamedSharding,
+    *,
+    ema_decay: float = 0.0,
+):
+    """Restore model params, state, and optional FP32 EMA state from an Orbax checkpoint.
+
+    100% backward-compatible with legacy ``('params', 'state')``-only checkpoints: when
+    ``ema_decay > 0.0`` and the checkpoint does not contain ``ema_params``, EMA weights are
+    initialized in FP32 from the restored ``params`` with ``ema_step = 0``.
+    """
+    ema_decay = validate_ema_decay(ema_decay)
+    use_ema = ema_decay > 0.0
+    ensemble_size = _ensemble_size_from_tree(audio_to_midi_ensemble)
+
+    filtered_model, static_model = eqx.partition(audio_to_midi_ensemble, eqx.is_inexact_array)
+    filtered_model_restore = make_sharded_restore_target(filtered_model, sharding)
+    model_states_restore = make_sharded_restore_target(model_states, sharding)
+
+    has_ema_params = use_ema and checkpoint_has_item(checkpoint_path, step_to_restore, "ema_params")
+    has_ema_state = has_ema_params and checkpoint_has_item(checkpoint_path, step_to_restore, "ema_state")
+
+    restore_args = {
+        "params": ocp.args.StandardRestore(filtered_model_restore),
+        "state": ocp.args.StandardRestore(model_states_restore),
+    }
+    if has_ema_params:
+        ema_target = init_ema_params(filtered_model)
+        restore_args["ema_params"] = ocp.args.StandardRestore(
+            make_sharded_restore_target(ema_target, sharding)
+        )
+    if has_ema_state:
+        restore_args["ema_state"] = ocp.args.JsonRestore()
+
+    restored_map = checkpoint_manager.restore(
+        step_to_restore,
+        args=ocp.args.Composite(**restore_args),
+    )
+    restored_model = eqx.combine(restored_map["params"], static_model)
+    restored_states = restored_map["state"]
+
+    if not use_ema:
+        return restored_model, restored_states, None, None
+
+    if has_ema_params:
+        ema_params_ensemble = init_ema_params(restored_map["ema_params"])
+        ema_step_list = None
+        if has_ema_state and isinstance(restored_map["ema_state"], dict):
+            raw_steps = restored_map["ema_state"].get("ema_step")
+            if isinstance(raw_steps, list) and len(raw_steps) == ensemble_size:
+                ema_step_list = [int(s) for s in raw_steps]
+            elif isinstance(raw_steps, (int, float)):
+                ema_step_list = [int(raw_steps)] * ensemble_size
+        if ema_step_list is None:
+            ema_step_list = [int(step_to_restore)] * ensemble_size
+        ema_step_ensemble = jnp.asarray(ema_step_list, dtype=jnp.int32)
+    else:
+        print(
+            f"Checkpoint at step {step_to_restore} has no 'ema_params'; "
+            "initializing FP32 EMA weights from restored params."
+        )
+        ema_params_ensemble = init_ema_params(restored_model)
+        ema_step_ensemble = jnp.zeros((ensemble_size,), dtype=jnp.int32)
+
+    return restored_model, restored_states, ema_params_ensemble, ema_step_ensemble
 
 
 def build_transform_settings(
@@ -274,13 +485,27 @@ def compute_model_output_frames(batch_size, sample_rate: int, audio_duration: fl
     return num_model_output_frames
 
 @lru_cache
-def load_test_set(testset_dir: Path, num_model_output_frames: int, sharding, batch_size: int):
+def load_test_set(
+    testset_dir: Path,
+    num_model_output_frames: int,
+    sharding,
+    batch_size: int,
+    apply_sustain: bool = True,
+):
     sample_names = AudioToMidiDatasetLoader.load_sample_names(testset_dir)
 
     batches = []
     for sample_name in sample_names:
         # print(f"Loading {sample_name}")
-        midi_events, audio, _sample_names = AudioToMidiDatasetLoader.load_samples(testset_dir, num_model_output_frames, [sample_name], AudioToMidiDatasetLoader.SAMPLE_RATE, MODEL_AUDIO_LENGTH, skip_cache=True)
+        midi_events, audio, _sample_names = AudioToMidiDatasetLoader.load_samples(
+            testset_dir,
+            num_model_output_frames,
+            [sample_name],
+            AudioToMidiDatasetLoader.SAMPLE_RATE,
+            MODEL_AUDIO_LENGTH,
+            skip_cache=True,
+            apply_sustain=apply_sustain,
+        )
         batches.append((sample_name, audio, midi_events))
     return batches
 
@@ -295,10 +520,20 @@ def compute_testset_loss_individual(
     batch_size: int = 32,
     loss_weights: Optional[Mapping[str, float]] = None,
     velocity_mask_mode: str = DEFAULT_VELOCITY_MASK_MODE,
+    apply_sustain: bool = True,
 ):
     resolved_loss_weights = None if loss_weights is None else validate_loss_weights(loss_weights)
     resolved_vel_mode = validate_velocity_mask_mode(velocity_mask_mode)
-    batches = load_test_set(testset_dir, num_model_output_frames, sharding, batch_size=batch_size)
+    if apply_sustain:
+        batches = load_test_set(testset_dir, num_model_output_frames, sharding, batch_size=batch_size)
+    else:
+        batches = load_test_set(
+            testset_dir,
+            num_model_output_frames,
+            sharding,
+            batch_size=batch_size,
+            apply_sustain=False,
+        )
     print("Loaded test set")
 
     @eqx.filter_jit(donate="all-except-first")
@@ -369,7 +604,12 @@ def compute_testset_loss_individual(
             ref_notes = None
             if csv_path.exists():
                 max_dur = stitched_events.shape[0] * duration_per_frame
-                ref_notes = load_notes_from_csv(csv_path, include_velocity=True, max_duration_sec=max_dur)
+                ref_notes = load_notes_from_csv(
+                    csv_path,
+                    include_velocity=True,
+                    max_duration_sec=max_dur,
+                    apply_sustain=apply_sustain,
+                )
 
             detailed_loss = detailed_event_loss(
                 stitched_probs,
@@ -413,6 +653,7 @@ def compute_testset_loss(
     return_detailed: bool = False,
     loss_weights: Optional[Mapping[str, float]] = None,
     velocity_mask_mode: str = DEFAULT_VELOCITY_MASK_MODE,
+    apply_sustain: bool = True,
 ):
     per_sample_map = compute_testset_loss_individual(
         model_ensemble,
@@ -425,6 +666,7 @@ def compute_testset_loss(
         batch_size,
         loss_weights=loss_weights,
         velocity_mask_mode=velocity_mask_mode,
+        apply_sustain=apply_sustain,
     )
 
     first_entry = list(per_sample_map.values())[0]
@@ -481,10 +723,16 @@ def train(
     key: Optional[jax.random.PRNGKey] = None,
     loss_weights: Optional[Mapping[str, float]] = None,
     velocity_mask_mode: str = DEFAULT_VELOCITY_MASK_MODE,
+    ema_decay: float = 0.0,
+    ema_params_ensemble=None,
+    ema_step_ensemble=None,
+    apply_sustain: bool = True,
 ):
     start_time = time.time()
     resolved_loss_weights = validate_loss_weights(loss_weights)
     resolved_vel_mode = validate_velocity_mask_mode(velocity_mask_mode)
+    ema_decay = validate_ema_decay(ema_decay)
+    use_ema = ema_decay > 0.0
     step_compute_loss = (
         _DEFAULT_STEP_LOSS_FN
         if loss_weights is None and resolved_vel_mode == DEFAULT_VELOCITY_MASK_MODE
@@ -513,9 +761,10 @@ def train(
     def make_head_loss_sum(models):
         return {name: jnp.array(0.0, dtype=jnp.float32) for name in LOSS_HEAD_NAMES}
 
+    ensemble_size = _ensemble_size_from_tree(model_ensemble)
     loss_sum = make_loss_sum(model_ensemble)
     head_loss_sums = make_head_loss_sum(model_ensemble)
-    loss_count = 0
+    loss_counts = jnp.zeros((ensemble_size,), dtype=jnp.int32)
 
     logger = TrainingMetricsLogger(summary_writer)
     monitoring_config = MonitoringConfig()
@@ -525,6 +774,21 @@ def train(
     for name in testset_dirs.keys():
         testset_hitrates[name] = sys.float_info.max
 
+    if use_ema:
+        ema_params_ensemble = (
+            init_ema_params(model_ensemble)
+            if ema_params_ensemble is None
+            else init_ema_params(ema_params_ensemble)
+        )
+        if ema_step_ensemble is None:
+            ema_step_ensemble = jnp.zeros((ensemble_size,), dtype=jnp.int32)
+        else:
+            ema_step_ensemble = jnp.asarray(ema_step_ensemble, dtype=jnp.int32).reshape((ensemble_size,))
+        flat_ema_params, treedef_ema_params = jax.tree_util.tree_flatten(ema_params_ensemble)
+    else:
+        flat_ema_params, treedef_ema_params = [], None
+        ema_step_ensemble = jnp.zeros((ensemble_size,), dtype=jnp.int32)
+
     flat_model, treedef_model = jax.tree_util.tree_flatten(model_ensemble)
     flat_state, treedef_state = jax.tree_util.tree_flatten(state_ensemble)
     flat_opt_state, treedef_opt_state = jax.tree_util.tree_flatten(opt_state_ensemble)
@@ -532,8 +796,20 @@ def train(
     @eqx.filter_jit(donate="all-except-first")
     @eqx.filter_vmap(
         # TODO: Handle vmap'ed keys
-        in_axes=(None, eqx.if_array(0), eqx.if_array(0), eqx.if_array(0), None, None, None),
+        in_axes=(
+            None,
+            eqx.if_array(0),
+            eqx.if_array(0),
+            eqx.if_array(0),
+            eqx.if_array(0),
+            eqx.if_array(0),
+            None,
+            None,
+            None,
+        ),
         out_axes=(
+            eqx.if_array(0),
+            eqx.if_array(0),
             eqx.if_array(0),
             eqx.if_array(0),
             eqx.if_array(0),
@@ -545,11 +821,23 @@ def train(
     )
     def compute_training_step(
         tx: optax.GradientTransformation,
-        flat_model, flat_state, flat_opt_state, audio, expected_outputs, key,
+        flat_model,
+        flat_state,
+        flat_opt_state,
+        flat_ema_params,
+        ema_step,
+        audio,
+        expected_outputs,
+        key,
     ):
         model = jax.tree_util.tree_unflatten(treedef_model, flat_model)
         state = jax.tree_util.tree_unflatten(treedef_state, flat_state)
         opt_state = jax.tree_util.tree_unflatten(treedef_opt_state, flat_opt_state)
+        ema_params = (
+            jax.tree_util.tree_unflatten(treedef_ema_params, flat_ema_params)
+            if use_ema
+            else None
+        )
 
         model_backward_dtype = change_fp_precision(model, dtype=BACKWARD_DTYPE)
         key, new_key = jax.random.split(key)
@@ -607,12 +895,18 @@ def train(
         def apply_step(_):
             updates, next_opt_state = tx.update(grads, opt_state, params)
             next_params = eqx.apply_updates(params, updates)
-            return next_params, update_state, next_opt_state
+            if use_ema:
+                next_ema_params, next_ema_step = update_ema_params(
+                    ema_params, next_params, ema_decay, ema_step
+                )
+            else:
+                next_ema_params, next_ema_step = ema_params, ema_step
+            return next_params, update_state, next_opt_state, next_ema_params, next_ema_step
 
         def skip_step(_):
-            return params, state, opt_state
+            return params, state, opt_state, ema_params, ema_step
 
-        update_params, update_state, update_opt_state = jax.lax.cond(
+        update_params, update_state, update_opt_state, update_ema_params_tree, update_ema_step = jax.lax.cond(
             grads_valid, apply_step, skip_step, operand=None
         )
         update_model = eqx.combine(update_params, static_model)
@@ -620,6 +914,7 @@ def train(
         update_flat_model = jax.tree_util.tree_leaves(update_model)
         update_flat_opt_state = jax.tree_util.tree_leaves(update_opt_state)
         update_update_state = jax.tree_util.tree_leaves(update_state)
+        update_flat_ema_params = jax.tree_util.tree_leaves(update_ema_params_tree) if use_ema else []
 
         return (
             loss,
@@ -627,6 +922,8 @@ def train(
             update_flat_model,
             update_update_state,
             update_flat_opt_state,
+            update_flat_ema_params,
+            update_ema_step,
             new_key,
             grads_valid,
         )
@@ -636,44 +933,83 @@ def train(
 
         # print(f"Executing step {step}")
         events, audio = batch
-        loss, head_losses, flat_model, flat_state, flat_opt_state, key, grads_valid = compute_training_step(
+        (
+            loss,
+            head_losses,
+            flat_model,
+            flat_state,
+            flat_opt_state,
+            flat_ema_params,
+            ema_step_ensemble,
+            key,
+            grads_valid,
+        ) = compute_training_step(
             tx,
             flat_model,
             flat_state,
             flat_opt_state,
+            flat_ema_params,
+            ema_step_ensemble,
             audio,
             events,
             key,
         )
         # print(f"Finished executing step {step}")
 
-        if not np.all(grads_valid) or not np.all(np.isfinite(loss)):
+        valid_mask = np.asarray(grads_valid, dtype=bool).reshape(-1) & np.isfinite(np.asarray(loss)).reshape(-1)
+        if not np.any(valid_mask):
             print(f"Encountered non-finite loss or gradients at step {step}, loss = {loss}. Skipping step.")
             continue
+        if not np.all(valid_mask):
+            skipped_members = [int(i) for i in np.flatnonzero(~valid_mask)]
+            print(
+                f"Encountered non-finite loss or gradients at step {step} for ensemble member(s) "
+                f"{skipped_members} (loss = {loss}); skipped update for those member(s) only."
+            )
 
         if checkpoint_manager.should_save(step):
             model_ensemble = jax.tree.unflatten(treedef_model, flat_model)
             state_ensemble = jax.tree.unflatten(treedef_state, flat_state)
             filtered_model = eqx.filter(model_ensemble, eqx.is_inexact_array)
+            save_items = {
+                "params": ocp.args.StandardSave(filtered_model),
+                "state": ocp.args.StandardSave(state_ensemble),
+            }
+            if use_ema:
+                ema_params_to_save = jax.tree.unflatten(treedef_ema_params, flat_ema_params)
+                save_items["ema_params"] = ocp.args.StandardSave(ema_params_to_save)
+                save_items["ema_state"] = ocp.args.JsonSave(
+                    {
+                        "ema_decay": float(ema_decay),
+                        "ema_step": [int(x) for x in np.asarray(ema_step_ensemble).reshape(-1)],
+                    }
+                )
             checkpoint_manager.save(
                 step,
-                args=ocp.args.Composite(
-                    params=ocp.args.StandardSave(filtered_model),
-                    state=ocp.args.StandardSave(state_ensemble),
-                ),
+                args=ocp.args.Composite(**save_items),
             )
 
-        loss_sum = loss_sum + loss
-        head_loss_sums = jax.tree_util.tree_map(lambda a, b: a + b, head_loss_sums, head_losses)
-        loss_count += 1
+        valid_mask_jnp = jnp.asarray(valid_mask, dtype=jnp.bool_)
+        loss_sum = loss_sum + jnp.where(valid_mask_jnp, loss, jnp.zeros_like(loss))
+        head_loss_sums = jax.tree_util.tree_map(
+            lambda a, b: a + jnp.where(valid_mask_jnp, b, jnp.zeros_like(b)),
+            head_loss_sums,
+            head_losses,
+        )
+        loss_counts = loss_counts + valid_mask_jnp.astype(jnp.int32)
 
         if step % print_every == 0 and step != 0:
             learning_rate = learning_rate_schedule(step)
 
-            denom = max(loss_count, 1)
+            denom = jnp.maximum(loss_counts, jnp.int32(1)).astype(jnp.float32)
             averaged_loss = loss_sum / denom
             averaged_head_losses_ensemble = jax.tree_util.tree_map(lambda x: x / denom, head_loss_sums)
-            best_member_idx = int(jnp.argmin(averaged_loss))
+            has_valid = loss_counts > 0
+            best_member_idx = (
+                int(jnp.argmin(jnp.where(has_valid, averaged_loss, jnp.inf)))
+                if bool(jnp.any(has_valid))
+                else 0
+            )
             averaged_head_losses = {
                 name: float(averaged_head_losses_ensemble[name][best_member_idx])
                 for name in LOSS_HEAD_NAMES
@@ -717,7 +1053,7 @@ def train(
 
             loss_sum = make_loss_sum(model_ensemble)
             head_loss_sums = make_head_loss_sum(model_ensemble)
-            loss_count = 0
+            loss_counts = jnp.zeros((ensemble_size,), dtype=jnp.int32)
 
         if step % testset_loss_every == 0:
             model_ensemble = jax.tree.unflatten(treedef_model, flat_model)
@@ -739,6 +1075,7 @@ def train(
                     return_detailed=True,
                     loss_weights=resolved_loss_weights,
                     velocity_mask_mode=resolved_vel_mode,
+                    apply_sustain=apply_sustain,
                 )
                 if isinstance(eval_result, dict):
                     testset_loss = eval_result["loss"]
@@ -828,8 +1165,18 @@ def train(
                 recombination_key, key = jax.random.split(key, num=2)
                 ensemble_testset_losses = np.mean(np.stack(testset_losses), axis=0)
                 print(f"Ensemble scores: {ensemble_testset_losses}")
+                replaced_indices = get_recombination_replaced_indices(ensemble_testset_losses)
                 model_ensemble = evolve_model_ensemble(model_ensemble, ensemble_testset_losses, recombination_key)
                 flat_model, treedef_model = jax.tree_util.tree_flatten(model_ensemble)
+                if use_ema and replaced_indices:
+                    ema_params_ensemble = jax.tree.unflatten(treedef_ema_params, flat_ema_params)
+                    ema_params_ensemble, ema_step_ensemble = reset_ema_for_members(
+                        ema_params_ensemble,
+                        ema_step_ensemble,
+                        model_ensemble,
+                        replaced_indices,
+                    )
+                    flat_ema_params, treedef_ema_params = jax.tree_util.tree_flatten(ema_params_ensemble)
 
     model_ensemble = jax.tree.unflatten(treedef_model, flat_model)
     state_ensemble = jax.tree.unflatten(treedef_state, flat_state)
@@ -862,6 +1209,16 @@ def create_learning_rate_schedule(
 def score_by_checkpoint_metrics(metrics):
     mean_score = float(np.mean(np.array(list(metrics.values()))))
     return mean_score
+
+def get_recombination_replaced_indices(ensemble_scores) -> list[int]:
+    """Return the losing ensemble member indices replaced by ``evolve_model_ensemble``."""
+    sorted_indices = [int(i) for i in np.argsort(ensemble_scores)]
+    winner_indices = sorted_indices[0:(len(sorted_indices) // 2)]
+    result_indices = sorted_indices[(len(sorted_indices) // 2):]
+    if len(winner_indices) < 2:
+        return []
+    return result_indices
+
 
 def evolve_model_ensemble(model_ensemble, ensemble_scores, key: jax.random.PRNGKey):
     """
@@ -1173,6 +1530,7 @@ def estimate_prior_from_dataset(
     num_model_output_frames: int,
     max_samples: int = 32,
     fallback: float = DEFAULT_FRAME_PRIOR,
+    apply_sustain: bool = True,
 ) -> float:
     """Estimate positive class prior pi from up to `max_samples` training samples.
 
@@ -1189,14 +1547,25 @@ def estimate_prior_from_dataset(
         if not sample_names:
             return fallback
         subset = list(sample_names[:max_samples])
-        midi_events, _audio, _names = AudioToMidiDatasetLoader.load_samples(
-            dataset_path,
-            int(num_model_output_frames),
-            subset,
-            AudioToMidiDatasetLoader.SAMPLE_RATE,
-            MODEL_AUDIO_LENGTH,
-            skip_cache=True,
-        )
+        if apply_sustain:
+            midi_events, _audio, _names = AudioToMidiDatasetLoader.load_samples(
+                dataset_path,
+                int(num_model_output_frames),
+                subset,
+                AudioToMidiDatasetLoader.SAMPLE_RATE,
+                MODEL_AUDIO_LENGTH,
+                skip_cache=True,
+            )
+        else:
+            midi_events, _audio, _names = AudioToMidiDatasetLoader.load_samples(
+                dataset_path,
+                int(num_model_output_frames),
+                subset,
+                AudioToMidiDatasetLoader.SAMPLE_RATE,
+                MODEL_AUDIO_LENGTH,
+                skip_cache=True,
+                apply_sustain=False,
+            )
         if midi_events.size == 0:
             return fallback
         frame_targets = (
@@ -1238,10 +1607,22 @@ def configure_jax_compilation_cache(cache_dir: Optional[Path | str]) -> Optional
 
 
 class _TrackExplicitInt(argparse.Action):
-    """Store an integer option and record that it was explicitly supplied on the CLI."""
+    """Store an option and record that it was explicitly supplied on the CLI."""
 
     def __call__(self, parser, namespace, values, option_string=None):
         setattr(namespace, self.dest, values)
+        explicit = getattr(namespace, "_explicit_args", None)
+        if explicit is None:
+            explicit = set()
+            setattr(namespace, "_explicit_args", explicit)
+        explicit.add(self.dest)
+
+
+class _TrackExplicitBooleanOptionalAction(argparse.BooleanOptionalAction):
+    """BooleanOptionalAction that also records explicit CLI presence in ``_explicit_args``."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        super().__call__(parser, namespace, values, option_string=option_string)
         explicit = getattr(namespace, "_explicit_args", None)
         if explicit is None:
             explicit = set()
@@ -1288,9 +1669,11 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
     )
     parser.add_argument(
         "--maestro-apply-sustain",
+        "--apply-sustain",
+        dest="maestro_apply_sustain",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Extend MAESTRO note frame/offset targets while sustain pedal CC64 >= 64 is held (default: enabled; pass --no-maestro-apply-sustain for raw note-off targets).",
+        help="Extend note frame/offset targets while sustain pedal CC64 >= 64 is held for both MAESTRO and CSV/bouncer datasets (default: enabled; pass --no-apply-sustain or --no-maestro-apply-sustain for raw note-off targets).",
     )
     parser.add_argument(
         "--maestro-rms-cache",
@@ -1383,7 +1766,26 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         "--stem",
         choices=VALID_STEMS,
         default=model_config["stem"],
+        action=_TrackExplicitInt,
         help=f"Audio front-end stem architecture (default: {model_config['stem']}).",
+    )
+    parser.add_argument(
+        "--conditioned-heads",
+        action=_TrackExplicitBooleanOptionalAction,
+        default=bool(model_config["conditioned_heads"]),
+        help=(
+            "Enable ANE-friendly onset/pedal-conditioned frame, offset, and velocity decoder heads "
+            "(default: enabled; pass --no-conditioned-heads for independent linear heads)."
+        ),
+    )
+    parser.add_argument(
+        "--ema-decay",
+        type=float,
+        default=DEFAULT_EMA_DECAY,
+        help=(
+            f"FP32 exponential moving average decay in [0.0, 1.0) updated after each non-skipped step "
+            f"(default: {DEFAULT_EMA_DECAY}; 0.0 disables EMA)."
+        ),
     )
     parser.add_argument(
         "--onset-weight",
@@ -1508,6 +1910,10 @@ def parse_args(
         manifest_path = Path(args.distractor_dir) / "manifest.json"
         if not manifest_path.is_file():
             parser.error(f"Distractor manifest not found: {manifest_path}")
+    try:
+        args.ema_decay = validate_ema_decay(args.ema_decay)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     head_weights = {
         "onset": args.onset_weight,
@@ -1540,8 +1946,19 @@ def main():
     if cache_dir is not None:
         print(f"Using JAX persistent compilation cache at {cache_dir}")
 
-    active_config = dict(model_config)
-    active_config["stem"] = args.stem
+    checkpoint_path = args.checkpoint_dir
+    active_config, existing_step = resolve_training_model_config(
+        checkpoint_path,
+        stem=args.stem,
+        conditioned_heads=bool(args.conditioned_heads),
+        explicit_args=getattr(args, "_explicit_args", set()),
+    )
+    if existing_step is not None:
+        print(
+            f"Found existing checkpoint at {checkpoint_path} (step {existing_step}); "
+            f"using resolved architecture stem={active_config['stem']}, "
+            f"conditioned_heads={active_config['conditioned_heads']}"
+        )
 
     dataset_dir = args.dataset_dir
     testset_dirs = {}
@@ -1564,13 +1981,17 @@ def main():
     # effectively freezing the early CNN. kn/local-attention also uses 1.0.
     layer_lr_decay = 1.0
     weight_decay = 0.005
-    model_init_keys = jnp.stack([
-        jax.random.key(1),
-        # jax.random.key(2),
-        # jax.random.key(3),
-        # jax.random.key(4),
-        # jax.random.key(5),
-    ])
+    if existing_step is not None:
+        saved_ensemble_size = infer_checkpoint_ensemble_size(checkpoint_path, existing_step, item_name="params")
+        model_init_keys = jnp.stack([jax.random.key(i + 1) for i in range(saved_ensemble_size)])
+    else:
+        model_init_keys = jnp.stack([
+            jax.random.key(1),
+            # jax.random.key(2),
+            # jax.random.key(3),
+            # jax.random.key(4),
+            # jax.random.key(5),
+        ])
 
     transform_settings = build_transform_settings(
         args.aug_preset,
@@ -1614,6 +2035,8 @@ def main():
         transform_settings.distractor_negative_probability
     )
     h_params["train/distractor_dir"] = str(transform_settings.distractor_dir or "")
+    h_params["train/ema_decay"] = float(args.ema_decay)
+    h_params["train/apply_sustain"] = bool(args.maestro_apply_sustain)
     for head_name in LOSS_HEAD_NAMES:
         h_params[f"train/weight_{head_name}"] = float(loss_weights[head_name])
     summary_writer.add_hparams(h_params, {})
@@ -1631,17 +2054,21 @@ def main():
     audio_to_midi_ensemble = change_fp_precision(audio_to_midi_ensemble, dtype=MODEL_DTYPE)
     print(audio_to_midi_ensemble)
 
-    checkpoint_path = args.checkpoint_dir
     checkpoint_options = ocp.CheckpointManagerOptions(
         max_to_keep=checkpoints_to_keep,
         save_interval_steps=checkpoint_every,
         best_mode='max',
         # best_fn=score_by_checkpoint_metrics,
     )
+    checkpoint_item_names = (
+        ('params', 'state', 'ema_params', 'ema_state')
+        if args.ema_decay > 0.0
+        else ('params', 'state')
+    )
     checkpoint_manager = ocp.CheckpointManager(
         checkpoint_path,
         options=checkpoint_options,
-        item_names=('params', 'state'),
+        item_names=checkpoint_item_names,
         metadata=get_model_metadata(active_config),
     )
 
@@ -1657,25 +2084,30 @@ def main():
 
     # Load latest model
     step_to_restore = checkpoint_manager.latest_step()
+    ema_params_ensemble = None
+    ema_step_ensemble = None
     if step_to_restore is not None:
         current_metadata = get_model_metadata(active_config)
-        if current_metadata != checkpoint_manager.metadata():
-            print(f"WARNING: The loaded model has metadata {checkpoint_manager.metadata()}")
+        saved_metadata = getattr(checkpoint_manager.metadata(), "custom_metadata", checkpoint_manager.metadata())
+        if current_metadata != saved_metadata:
+            print(f"WARNING: The loaded model has metadata {saved_metadata}")
             print(f"Current configuration is {current_metadata}")
 
         print(f"Restoring saved model at step {step_to_restore}")
-        filtered_model, static_model = eqx.partition(audio_to_midi_ensemble, eqx.is_inexact_array)
-        filtered_model_restore = make_sharded_restore_target(filtered_model, replicate_everywhere)
-        model_states_restore = make_sharded_restore_target(model_states, replicate_everywhere)
-        restored_map = checkpoint_manager.restore(
+        (
+            audio_to_midi_ensemble,
+            model_states,
+            ema_params_ensemble,
+            ema_step_ensemble,
+        ) = restore_training_checkpoint(
+            checkpoint_manager,
+            checkpoint_path,
             step_to_restore,
-            args=ocp.args.Composite(
-                params=ocp.args.StandardRestore(filtered_model_restore),
-                state=ocp.args.StandardRestore(model_states_restore),
-            ),
+            audio_to_midi_ensemble,
+            model_states,
+            replicate_everywhere,
+            ema_decay=args.ema_decay,
         )
-        audio_to_midi_ensemble = eqx.combine(restored_map["params"], static_model)
-        model_states = restored_map["state"]
     else:
         num_frames_scalar = int(np.asarray(num_model_output_frames).reshape(-1)[0])
         estimated_prior = estimate_prior_from_dataset(
@@ -1683,15 +2115,23 @@ def main():
             num_frames_scalar,
             max_samples=args.prior_sample_count,
             fallback=model_config.get("output_frame_prior", DEFAULT_FRAME_PRIOR),
+            apply_sustain=args.maestro_apply_sustain,
         )
         print(f"Initializing output bias from class prior pi={estimated_prior:.5f} (b0={prior_to_bias(estimated_prior):.3f})")
         audio_to_midi_ensemble = apply_output_prior_bias(audio_to_midi_ensemble, estimated_prior)
+        if args.ema_decay > 0.0:
+            ema_params_ensemble = init_ema_params(audio_to_midi_ensemble)
+            ema_step_ensemble = jnp.zeros((_ensemble_size_from_tree(audio_to_midi_ensemble),), dtype=jnp.int32)
 
     # TODO(knielsen): Refactor to a function?
     model_params, static_model = eqx.partition(audio_to_midi_ensemble, eqx.is_inexact_array)
     model_params = jax.device_put(model_params, replicate_everywhere)
     audio_to_midi_ensemble = eqx.combine(model_params, static_model)
     model_states = jax.device_put(model_states, replicate_everywhere)
+    if ema_params_ensemble is not None:
+        ema_params_ensemble = jax.device_put(ema_params_ensemble, replicate_everywhere)
+    if ema_step_ensemble is not None:
+        ema_step_ensemble = jax.device_put(ema_step_ensemble, replicate_everywhere)
 
     print("Setting up optimizers...")
     tx, base_learning_rate_schedule = setup_optimizers(
@@ -1740,13 +2180,16 @@ def main():
             duration=audio_duration,
             output_divisions=num_model_output_frames,
             transform_settings=transform_settings,
+            apply_sustain=args.maestro_apply_sustain,
         )
     dataset_loader_iter = iter(dataset_loader)
 
     print(
         f"Starting training with loss weights: {loss_weights}, "
         f"velocity_mask_mode={args.velocity_mask_mode}, aug_preset={args.aug_preset}, "
-        f"label_smoothing={transform_settings.label_smoothing_alpha}, lr_min_ratio={args.lr_min_ratio}"
+        f"label_smoothing={transform_settings.label_smoothing_alpha}, lr_min_ratio={args.lr_min_ratio}, "
+        f"ema_decay={args.ema_decay}, conditioned_heads={active_config['conditioned_heads']}, "
+        f"apply_sustain={args.maestro_apply_sustain}"
     )
     audio_to_midi_ensemble, model_states, opt_state = train(
         summary_writer,
@@ -1768,6 +2211,10 @@ def main():
         minibatch_size=minibatch_size,
         loss_weights=loss_weights,
         velocity_mask_mode=args.velocity_mask_mode,
+        ema_decay=args.ema_decay,
+        ema_params_ensemble=ema_params_ensemble,
+        ema_step_ensemble=ema_step_ensemble,
+        apply_sustain=args.maestro_apply_sustain,
     )
 
     checkpoint_manager.wait_until_finished()
