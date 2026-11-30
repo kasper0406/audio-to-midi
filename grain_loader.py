@@ -131,6 +131,7 @@ class AudioToMidiSource(grain.RandomAccessDataSource):
     mini_batch_size: int
     output_divisions: int
     transform_settings: Optional[TransformSettings]
+    apply_sustain: bool
 
     def __init__(
             self,
@@ -139,7 +140,8 @@ class AudioToMidiSource(grain.RandomAccessDataSource):
             sample_rate: int,
             audio_duration: float,
             transform_settings: Optional[TransformSettings] = None,
-            mini_batch_size: int = 32
+            mini_batch_size: int = 32,
+            apply_sustain: bool = True,
     ):
         self.dataset_dir = dataset_dir
         self.sample_rate = sample_rate
@@ -147,6 +149,7 @@ class AudioToMidiSource(grain.RandomAccessDataSource):
         self.mini_batch_size = mini_batch_size
         self.output_divisions = output_divisions
         self.transform_settings = transform_settings
+        self.apply_sustain = bool(apply_sustain)
 
         # Do a deterministic permutation of the sample names
         rng = np.random.default_rng(0xBEEF)
@@ -161,10 +164,25 @@ class AudioToMidiSource(grain.RandomAccessDataSource):
 
         if self.transform_settings:
             # print(f"Loading idx {idx} with transformations")
-            midi_events, audio, sample_names = AudioToMidiDatasetLoader.load_samples_with_transformations(self.dataset_dir, self.output_divisions, samples_to_load, self.sample_rate, self.audio_duration, self.transform_settings.to_modelutils())
+            midi_events, audio, sample_names = AudioToMidiDatasetLoader.load_samples_with_transformations(
+                self.dataset_dir,
+                self.output_divisions,
+                samples_to_load,
+                self.sample_rate,
+                self.audio_duration,
+                self.transform_settings.to_modelutils(),
+                apply_sustain=self.apply_sustain,
+            )
         else:
             # print(f"Loading idx {idx} without transformations")
-            midi_events, audio, sample_names = AudioToMidiDatasetLoader.load_samples(self.dataset_dir, self.output_divisions, samples_to_load, self.sample_rate, self.audio_duration)
+            midi_events, audio, sample_names = AudioToMidiDatasetLoader.load_samples(
+                self.dataset_dir,
+                self.output_divisions,
+                samples_to_load,
+                self.sample_rate,
+                self.audio_duration,
+                apply_sustain=self.apply_sustain,
+            )
 
         # print(f"Audio for idx {idx} was loaded...")
 
@@ -237,6 +255,7 @@ def create_dataset_loader(
     seed: int = 42,
     mini_batch_size: int = 16,
     drop_remainder: bool = True,
+    apply_sustain: bool = True,
 ) -> Iterator[Tuple[np.ndarray, np.ndarray]]:
     source = AudioToMidiSource(
         dataset_dir,
@@ -245,6 +264,7 @@ def create_dataset_loader(
         audio_duration=duration,
         transform_settings=transform_settings,
         mini_batch_size=mini_batch_size,
+        apply_sustain=apply_sustain,
     )
     dataset = (
         grain.MapDataset.source(source)

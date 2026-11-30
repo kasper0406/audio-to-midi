@@ -12,6 +12,9 @@ pub const NUM_PIANO_KEYS: usize = 88;
 pub const MIDI_KEY_MIN: u32 = 21;
 pub const MIDI_KEY_MAX: u32 = 108;
 pub const SUSTAIN_PEDAL_CC: i32 = 64;
+/// Normalized [0, 1] threshold corresponding to MIDI CC64 >= 64
+/// (with 1e-3 MIDI-unit tolerance for CSV decimal rounding of 64/127 ≈ 0.503937).
+pub const SUSTAIN_PEDAL_NORM_THRESHOLD: f32 = (64.0 - 1e-3) / 127.0;
 
 /// Sustain pedal channels: [pedal_onset, pedal_offset, pedal_frame].
 pub const NUM_PEDAL_CHANNELS: usize = 3;
@@ -61,6 +64,103 @@ pub struct ParsedTrackEvents {
     pub pedals: Vec<PedalEvent>,
     /// True when the CSV/MIDI source carried pedal annotations (even if 0 pedal events occurred).
     pub has_pedal: bool,
+}
+
+impl ParsedTrackEvents {
+    /// Return notes with offsets extended while sustain pedal (CC64 >= 64) is held.
+    pub fn sustain_extended_notes(&self) -> Vec<NoteEvent> {
+        sustain_extend_notes(&self.notes, &self.pedals)
+    }
+}
+
+/// Extend note offsets while sustain pedal (CC64 >= 64) is held.
+///
+/// Matches `maestro_dataset.py::ParsedMidi.sustain_extended_label_notes()`:
+/// if a note ends while a sustain pedal interval (`value >= 64/127`) is depressed
+/// (`ped_start <= note.offset_sec <= ped_end`), its offset is extended to `ped_end`,
+/// capped by the next onset of the same pitch (never shortened below the original offset).
+pub fn sustain_extend_notes(notes: &[NoteEvent], pedals: &[PedalEvent]) -> Vec<NoteEvent> {
+    if notes.is_empty() {
+        return Vec::new();
+    }
+
+    let mut pedal_intervals: Vec<(f32, f32)> = pedals
+        .iter()
+        .filter(|p| {
+            p.value.is_finite()
+                && p.value >= SUSTAIN_PEDAL_NORM_THRESHOLD
+                && p.onset_sec.is_finite()
+                && p.offset_sec.is_finite()
+                && p.offset_sec >= p.onset_sec
+        })
+        .map(|p| (p.onset_sec, p.offset_sec))
+        .collect();
+
+    if pedal_intervals.is_empty() {
+        let mut out = notes.to_vec();
+        out.sort_by(|a, b| {
+            a.onset_sec
+                .total_cmp(&b.onset_sec)
+                .then_with(|| a.key.cmp(&b.key))
+                .then_with(|| a.offset_sec.total_cmp(&b.offset_sec))
+        });
+        return out;
+    }
+
+    pedal_intervals.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+
+    let mut notes_by_key: [Vec<&NoteEvent>; NUM_PIANO_KEYS] =
+        std::array::from_fn(|_| Vec::new());
+    let mut out_of_range: Vec<NoteEvent> = Vec::new();
+    for note in notes {
+        let k = note.key as usize;
+        if k < NUM_PIANO_KEYS {
+            notes_by_key[k].push(note);
+        } else {
+            out_of_range.push(note.clone());
+        }
+    }
+
+    let mut extended: Vec<NoteEvent> = Vec::with_capacity(notes.len());
+    for key_notes in &mut notes_by_key {
+        if key_notes.is_empty() {
+            continue;
+        }
+        key_notes.sort_by(|a, b| a.onset_sec.total_cmp(&b.onset_sec));
+        for idx in 0..key_notes.len() {
+            let note = key_notes[idx];
+            let mut new_offset = note.offset_sec;
+            for &(ped_start, ped_end) in &pedal_intervals {
+                if ped_start <= note.offset_sec && note.offset_sec <= ped_end {
+                    if ped_end > new_offset {
+                        new_offset = ped_end;
+                    }
+                    break;
+                }
+            }
+            if idx + 1 < key_notes.len() {
+                let next_onset = key_notes[idx + 1].onset_sec;
+                if new_offset > next_onset {
+                    new_offset = note.offset_sec.max(next_onset);
+                }
+            }
+            extended.push(NoteEvent {
+                onset_sec: note.onset_sec,
+                offset_sec: new_offset,
+                key: note.key,
+                velocity: note.velocity,
+            });
+        }
+    }
+    extended.extend(out_of_range);
+
+    extended.sort_by(|a, b| {
+        a.onset_sec
+            .total_cmp(&b.onset_sec)
+            .then_with(|| a.key.cmp(&b.key))
+            .then_with(|| a.offset_sec.total_cmp(&b.offset_sec))
+    });
+    extended
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1522,5 +1622,61 @@ mod tests {
         let expected_v0 = ((0.2 * 0.3 + 0.9 * 0.8 + 0.9 * 0.8) / (0.2 + 0.9 + 0.9)) as f32;
         assert!((dec.notes[0].velocity_norm - expected_v0).abs() < 1e-5);
         assert!((dec.notes[1].offset_time_frames - 42.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sustain_extend_notes_matches_maestro_semantics_across_edge_cases() {
+        // 1. Notes released while pedal is down, re-articulated same pitch, overlapping same pitch,
+        //    pedal held past last note, note released outside pedal, and sub-threshold CC64 < 64.
+        let notes = vec![
+            // Key 39 (C4): released during pedal 1 -> capped by re-articulated C4 at 1.00
+            NoteEvent { onset_sec: 0.20, offset_sec: 0.50, key: 39, velocity: 0.70 },
+            // Key 39 (C4): re-articulated during pedal 1 -> extended to pedal 1 release (1.80)
+            NoteEvent { onset_sec: 1.00, offset_sec: 1.20, key: 39, velocity: 0.80 },
+            // Key 43 (E4): ends BEFORE pedal 1 starts -> untouched (0.15)
+            NoteEvent { onset_sec: 0.05, offset_sec: 0.15, key: 43, velocity: 0.60 },
+            // Key 43 (E4): ends DURING pedal 1 -> extended past last note to 1.80
+            NoteEvent { onset_sec: 0.40, offset_sec: 0.70, key: 43, velocity: 0.65 },
+            // Key 48 (A4): overlapping notes on same key during pedal 2 -> never shortened below original offset
+            NoteEvent { onset_sec: 2.10, offset_sec: 2.60, key: 48, velocity: 0.50 },
+            NoteEvent { onset_sec: 2.40, offset_sec: 2.50, key: 48, velocity: 0.90 },
+            // Key 50 (B4): ends during sub-threshold pedal 3 (CC64 = 63 < 64) -> untouched
+            NoteEvent { onset_sec: 4.10, offset_sec: 4.30, key: 50, velocity: 0.75 },
+            // Key 52 (C#5): ends during exact-threshold pedal 4 (CC64 = 64 -> 0.503937) -> extended to 6.00
+            NoteEvent { onset_sec: 5.10, offset_sec: 5.30, key: 52, velocity: 0.85 },
+        ];
+        let pedals = vec![
+            PedalEvent { onset_sec: 0.18, offset_sec: 1.80, value: 1.0 },
+            PedalEvent { onset_sec: 2.00, offset_sec: 3.50, value: 0.795275591 }, // CC64=101
+            PedalEvent { onset_sec: 4.00, offset_sec: 4.80, value: 63.0 / 127.0 }, // CC64=63 (< 64)
+            PedalEvent { onset_sec: 5.00, offset_sec: 6.00, value: 0.503937 }, // CC64=64 (6-dec CSV)
+        ];
+
+        let ext = sustain_extend_notes(&notes, &pedals);
+        assert_eq!(ext.len(), notes.len());
+
+        let find_note = |onset: f32, key: u8| -> &NoteEvent {
+            ext.iter()
+                .find(|n| (n.onset_sec - onset).abs() < 1e-6 && n.key == key)
+                .unwrap()
+        };
+
+        assert!((find_note(0.20, 39).offset_sec - 1.00).abs() < 1e-6); // capped at next C4 onset
+        assert!((find_note(1.00, 39).offset_sec - 1.80).abs() < 1e-6); // extended to pedal 1 release
+        assert!((find_note(0.05, 43).offset_sec - 0.15).abs() < 1e-6); // outside pedal -> unchanged
+        assert!((find_note(0.40, 43).offset_sec - 1.80).abs() < 1e-6); // extended to pedal 1 release
+        assert!((find_note(2.10, 48).offset_sec - 2.60).abs() < 1e-6); // overlap: max(2.60, 2.40) = 2.60
+        assert!((find_note(2.40, 48).offset_sec - 3.50).abs() < 1e-6); // pedal held past last note
+        assert!((find_note(4.10, 50).offset_sec - 4.30).abs() < 1e-6); // sub-threshold CC64 < 64 ignored
+        assert!((find_note(5.10, 52).offset_sec - 6.00).abs() < 1e-6); // exact CC64 == 64 extends
+    }
+
+    #[test]
+    fn sustain_extend_notes_handles_missing_pedal_csv() {
+        let csv_str = "time,duration,key,velocity\n0.20,0.30,60,0.80\n0.60,0.20,60,0.50\n";
+        let parsed = parse_events_csv_str(csv_str, None);
+        assert!(!parsed.has_pedal);
+        let ext = parsed.sustain_extended_notes();
+        assert_eq!(ext, parsed.notes);
     }
 }

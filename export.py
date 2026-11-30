@@ -1,4 +1,6 @@
+import argparse
 from pathlib import Path
+from typing import Optional, Sequence
 
 import equinox as eqx
 import jax
@@ -140,23 +142,54 @@ def plot_output(output):
     return fig
 
 
-if __name__ == "__main__":
+def build_arg_parser() -> argparse.ArgumentParser:
+    default_checkpoint = Path(__file__).resolve().parent / "audio_to_midi_checkpoints"
+    parser = argparse.ArgumentParser(description="Export an audio-to-midi checkpoint to CoreML.")
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=default_checkpoint,
+        help="Path to the model checkpoint directory.",
+    )
+    parser.add_argument(
+        "--use-ema",
+        action="store_true",
+        default=False,
+        help="Load FP32 EMA weights ('ema_params') from the checkpoint instead of raw params.",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path("Audio2Midi.mlpackage"),
+        help="Output path for the exported CoreML .mlpackage (default: Audio2Midi.mlpackage).",
+    )
+    parser.add_argument(
+        "--no-plot",
+        action="store_true",
+        default=False,
+        help="Skip matplotlib visualization windows after export.",
+    )
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    args = build_arg_parser().parse_args(argv)
     jax.config.update('jax_default_prng_impl', 'unsafe_rbg')
 
-    current_directory = Path(__file__).resolve().parent
-    checkpoint_path = current_directory / "audio_to_midi_checkpoints"
     model, state = load_newest_checkpoint(
-        checkpoint_path,
-        model_replication=False  # Disable model sharding as it is not supported by coremlutils
+        args.checkpoint,
+        model_replication=False,  # Disable model sharding as it is not supported by coremlutils
+        use_ema=args.use_ema,
     )
-    
+
     test_samples = np.zeros((2, int(DURATION * SAMPLE_RATE)), dtype=np.float16)
     rope_freqs = precompute_frequencies(model_config["attention_size"], 512)
     logits, probs = model.predict(state, test_samples, rope_freqs)
-    plot_output(probs.frame)
+    if not args.no_plot:
+        plot_output(probs.frame)
 
     print("Exporting the model itself...")
-    cml_model = export_model_to_coreml(model, state)
+    cml_model = export_model_to_coreml(model, state, save_path=args.output)
 
     print("Done exporting model!")
 
@@ -166,5 +199,10 @@ if __name__ == "__main__":
     prediction = cml_model.predict({
         "samples": test_samples,
     })
-    plot_output(prediction["frame"])
-    plt.show(block = True)
+    if not args.no_plot:
+        plot_output(prediction["frame"])
+        plt.show(block=True)
+
+
+if __name__ == "__main__":
+    main()

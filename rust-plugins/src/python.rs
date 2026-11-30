@@ -430,8 +430,10 @@ async fn resolve_audio_samples(sample_file: &str) -> String {
     panic!("Audio not found for sample: {}", sample_file);
 }
 
-fn convert_to_frame_events(
-    parsed: &ParsedTrackEvents,
+fn convert_notes_and_pedals_to_frame_events(
+    notes: &[NoteEvent],
+    pedals: &[crate::common::PedalEvent],
+    has_pedal: bool,
     model_output_size: i32,
     start_frame: i32,
     num_frames_with_backing_samples: i32,
@@ -442,14 +444,32 @@ fn convert_to_frame_events(
     let window_start_sec = (start_frame as f64) * duration_per_frame;
     let window_end_sec = ((start_frame as i64 + valid_frames as i64) as f64) * duration_per_frame;
     build_factored_frame_targets_with_bounds(
-        &parsed.notes,
-        &parsed.pedals,
-        parsed.has_pedal,
+        notes,
+        pedals,
+        has_pedal,
         num_frames,
         window_start_sec,
         window_end_sec,
         duration_per_frame,
         valid_frames,
+    )
+}
+
+fn convert_to_frame_events(
+    parsed: &ParsedTrackEvents,
+    model_output_size: i32,
+    start_frame: i32,
+    num_frames_with_backing_samples: i32,
+    duration_per_frame: f64,
+) -> Vec<Vec<f32>> {
+    convert_notes_and_pedals_to_frame_events(
+        &parsed.notes,
+        &parsed.pedals,
+        parsed.has_pedal,
+        model_output_size,
+        start_frame,
+        num_frames_with_backing_samples,
+        duration_per_frame,
     )
 }
 
@@ -459,7 +479,14 @@ struct EventsAndAudio {
     sample_names: Vec<String>,
 }
 
-async fn load_events_and_audio_rust(sample_files: &[String], sample_rate: u32, model_duration: f32, num_model_outputs: i32, skip_cache: bool) -> EventsAndAudio {
+async fn load_events_and_audio_rust(
+    sample_files: &[String],
+    sample_rate: u32,
+    model_duration: f32,
+    num_model_outputs: i32,
+    skip_cache: bool,
+    apply_sustain: bool,
+) -> EventsAndAudio {
     let duration_per_frame = model_duration as f64 / num_model_outputs as f64;
 
     let mut audio_futures = vec![];
@@ -496,6 +523,15 @@ async fn load_events_and_audio_rust(sample_files: &[String], sample_rate: u32, m
             .zip(audio_samples.iter())
             .zip(sample_files.iter())
         .map(|((events, samples), sample_file_name)| {
+            // Apply sustain extension once across the full piece before slicing into windows,
+            // matching `maestro_dataset.py::ParsedMidi.sustain_extended_label_notes()`.
+            let extended_notes = if apply_sustain {
+                Some(events.sustain_extended_notes())
+            } else {
+                None
+            };
+            let active_notes = extended_notes.as_deref().unwrap_or(&events.notes);
+
             // events and samples may be too big for the model to handle. We will split them out
             let (left_samples, right_samples) = samples;
             let num_samples = left_samples.len().min(right_samples.len());
@@ -512,8 +548,10 @@ async fn load_events_and_audio_rust(sample_files: &[String], sample_rate: u32, m
                 let num_frames_with_backing_samples = ((samples_to_copy as f32 / samples_per_model_call as f32) * (num_model_outputs as f32)).ceil() as i32;
                 debug!["Copying {} samples starting at {} for split {}", samples_to_copy, start_sample, split];
 
-                let frame_events = convert_to_frame_events(
-                    events,
+                let frame_events = convert_notes_and_pedals_to_frame_events(
+                    active_notes,
+                    &events.pedals,
+                    events.has_pedal,
                     num_model_outputs,
                     start_frame,
                     num_frames_with_backing_samples,
@@ -2239,13 +2277,32 @@ fn transform_events_and_audio(
 }
 
 #[pyfunction]
-fn load_events_and_audio_with_transformations(py: Python, dataset_dir: String, sample_names: &Bound<'_, PyList>, sample_rate: u32, model_duration: f32, num_model_outputs: i32, settings: DatasetTransfromSettings, skip_cache: bool) -> PyResult<(Py<PyList>, Py<PyList>, Py<PyList>)> {
+#[pyo3(signature = (dataset_dir, sample_names, sample_rate, model_duration, num_model_outputs, settings, skip_cache, apply_sustain=true))]
+fn load_events_and_audio_with_transformations(
+    py: Python,
+    dataset_dir: String,
+    sample_names: &Bound<'_, PyList>,
+    sample_rate: u32,
+    model_duration: f32,
+    num_model_outputs: i32,
+    settings: DatasetTransfromSettings,
+    skip_cache: bool,
+    apply_sustain: bool,
+) -> PyResult<(Py<PyList>, Py<PyList>, Py<PyList>)> {
     settings.validate()?;
     let sample_files = get_sample_files(py, dataset_dir, sample_names)?;
 
     let events_and_audio = py.allow_threads(move || -> Result<EventsAndAudio, String> {
         TOKIO_RUNTIME.block_on(async {
-            let mut events_and_audio = load_events_and_audio_rust(&sample_files, sample_rate, model_duration, num_model_outputs, skip_cache).await;
+            let mut events_and_audio = load_events_and_audio_rust(
+                &sample_files,
+                sample_rate,
+                model_duration,
+                num_model_outputs,
+                skip_cache,
+                apply_sustain,
+            )
+            .await;
             try_transform_for_training_with_options(&mut events_and_audio, sample_rate, &settings, None, true)?;
             Ok(events_and_audio)
         })
@@ -2300,16 +2357,76 @@ fn apply_augmentations(
 }
 
 #[pyfunction]
-fn load_events_and_audio(py: Python, dataset_dir: String, sample_names: &Bound<'_, PyList>, sample_rate: u32, model_duration: f32, num_model_outputs: i32, skip_cache: bool) -> PyResult<(Py<PyList>, Py<PyList>, Py<PyList>)> {
+#[pyo3(signature = (dataset_dir, sample_names, sample_rate, model_duration, num_model_outputs, skip_cache, apply_sustain=true))]
+fn load_events_and_audio(
+    py: Python,
+    dataset_dir: String,
+    sample_names: &Bound<'_, PyList>,
+    sample_rate: u32,
+    model_duration: f32,
+    num_model_outputs: i32,
+    skip_cache: bool,
+    apply_sustain: bool,
+) -> PyResult<(Py<PyList>, Py<PyList>, Py<PyList>)> {
     let sample_files = get_sample_files(py, dataset_dir, sample_names)?;
 
     let events_and_audio = py.allow_threads(move || {
         TOKIO_RUNTIME.block_on(async {
-            load_events_and_audio_rust(&sample_files, sample_rate, model_duration, num_model_outputs, skip_cache).await
+            load_events_and_audio_rust(
+                &sample_files,
+                sample_rate,
+                model_duration,
+                num_model_outputs,
+                skip_cache,
+                apply_sustain,
+            )
+            .await
         })
     });
 
     audio_and_samples_to_python(py, events_and_audio)
+}
+
+#[pyfunction]
+#[pyo3(signature = (csv_contents, num_frames, window_start_sec, duration_per_frame, pedal_csv_contents=None, valid_frames=None, apply_sustain=true))]
+fn build_csv_frame_targets(
+    py: Python<'_>,
+    csv_contents: &str,
+    num_frames: usize,
+    window_start_sec: f64,
+    duration_per_frame: f64,
+    pedal_csv_contents: Option<&str>,
+    valid_frames: Option<usize>,
+    apply_sustain: bool,
+) -> PyResult<Py<PyArray2<f32>>> {
+    if !duration_per_frame.is_finite() || duration_per_frame <= 0.0 {
+        return Err(PyValueError::new_err(format!(
+            "duration_per_frame must be finite and positive, got {duration_per_frame}"
+        )));
+    }
+    if !window_start_sec.is_finite() {
+        return Err(PyValueError::new_err(format!(
+            "window_start_sec must be finite, got {window_start_sec}"
+        )));
+    }
+    let parsed = parse_events_csv_str(csv_contents, pedal_csv_contents);
+    let extended_notes = if apply_sustain {
+        Some(parsed.sustain_extended_notes())
+    } else {
+        None
+    };
+    let active_notes = extended_notes.as_deref().unwrap_or(&parsed.notes);
+    let valid = valid_frames.unwrap_or(num_frames).min(num_frames);
+    let targets = crate::common::build_factored_frame_targets(
+        active_notes,
+        &parsed.pedals,
+        parsed.has_pedal,
+        num_frames,
+        window_start_sec,
+        duration_per_frame,
+        valid,
+    );
+    Ok(PyArray2::from_vec2(py, &targets)?.unbind())
 }
 
 fn parse_nonneg_usize_opt(val: Option<i64>, name: &str) -> PyResult<Option<usize>> {
@@ -2628,6 +2745,7 @@ fn modelutil(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(load_full_audio, m)?)?;
     m.add_function(wrap_pyfunction!(load_events_and_audio, m)?)?;
     m.add_function(wrap_pyfunction!(load_events_and_audio_with_transformations, m)?)?;
+    m.add_function(wrap_pyfunction!(build_csv_frame_targets, m)?)?;
     m.add_function(wrap_pyfunction!(apply_augmentations, m)?)?;
     m.add_function(wrap_pyfunction!(transform_events_and_audio, m)?)?;
     m.add_function(wrap_pyfunction!(stitch_probs, m)?)?;

@@ -80,6 +80,7 @@ model_config = {
     "transformer_hidden_expansion": 2.0,
 
     "sdd_rate": 0.1,
+    "conditioned_heads": True,
     "num_piano_keys": NUM_PIANO_KEYS,
     "num_pedal_channels": NUM_PEDAL_CHANNELS,
     "output_onset_prior": DEFAULT_ONSET_PRIOR,
@@ -230,6 +231,16 @@ def _linear_with_bias(
     return eqx.tree_at(lambda layer: layer.bias, linear, bias_values.astype(linear.bias.dtype))
 
 
+def _apply_head_linear(features: Array, head: eqx.nn.Linear) -> Array:
+    """Apply a linear head as `x @ W.T + b` rather than `jax.vmap(linear)`.
+
+    `vmap` lowers to `transpose(dot_general(W, x))`, and Core ML (macOS 26.6, CPU/ANE)
+    drops the broadcast bias when several such matmul->transpose->add chains share
+    one input, as these heads do. Numerically identical in JAX.
+    """
+    return features @ jnp.transpose(head.weight) + head.bias
+
+
 class Decoder(eqx.Module):
     onset_head: eqx.nn.Linear
     offset_head: eqx.nn.Linear
@@ -293,22 +304,143 @@ class Decoder(eqx.Module):
     ) -> Tuple[TranscriptionHeads, TranscriptionHeads]:
         output = jax.vmap(self.norm)(x.astype(jnp.float32)).astype(x.dtype)
 
-        # Apply the heads as `x @ W.T + b` rather than `jax.vmap(linear)`: vmap lowers
-        # to `transpose(dot_general(W, x))`, and Core ML (macOS 26.6, CPU/ANE) drops
-        # the broadcast bias when several such matmul->transpose->add chains share
-        # one input, as these five heads do. Numerically identical in JAX.
-        def apply_head(head: eqx.nn.Linear) -> Array:
-            return output @ jnp.transpose(head.weight) + head.bias
-
         logits = TranscriptionHeads(
-            onset=apply_head(self.onset_head),
-            offset=apply_head(self.offset_head),
-            frame=apply_head(self.frame_head),
-            velocity=apply_head(self.velocity_head),
-            pedal=apply_head(self.pedal_head),
+            onset=_apply_head_linear(output, self.onset_head),
+            offset=_apply_head_linear(output, self.offset_head),
+            frame=_apply_head_linear(output, self.frame_head),
+            velocity=_apply_head_linear(output, self.velocity_head),
+            pedal=_apply_head_linear(output, self.pedal_head),
         )
         probs = jax.tree_util.tree_map(jax.nn.sigmoid, logits)
 
+        return logits, probs
+
+
+class ConditionedDecoder(eqx.Module):
+    """ANE-friendly onset/pedal-conditioned decoder for frame, offset, and velocity heads.
+
+    Computes `onset` and `pedal` logits from the normalized Transformer hidden state `h`,
+    concatenates `[h, stop_gradient(sigmoid(onset)), stop_gradient(sigmoid(pedal))]`,
+    applies a static kernel_size=3 1D conv + LayerNorm + GELU + LayerScale (1e-2) residual
+    block to produce `h_cond`, and predicts `frame`, `offset`, and `velocity` from `h_cond`.
+    All output heads use explicit `x @ W.T + b` lowering for Core ML compatibility.
+    """
+
+    onset_head: eqx.nn.Linear
+    offset_head: eqx.nn.Linear
+    frame_head: eqx.nn.Linear
+    velocity_head: eqx.nn.Linear
+    pedal_head: eqx.nn.Linear
+    norm: eqx.nn.LayerNorm
+    cond_conv: eqx.nn.Conv1d
+    cond_norm: eqx.nn.LayerNorm
+    cond_gamma: Array
+
+    def __init__(
+        self,
+        dim: int,
+        onset_prior: float = DEFAULT_ONSET_PRIOR,
+        offset_prior: float = DEFAULT_OFFSET_PRIOR,
+        frame_prior: float = DEFAULT_FRAME_PRIOR,
+        pedal_onset_prior: float = DEFAULT_PEDAL_ONSET_PRIOR,
+        pedal_offset_prior: float = DEFAULT_PEDAL_OFFSET_PRIOR,
+        pedal_frame_prior: float = DEFAULT_PEDAL_FRAME_PRIOR,
+        key: Optional[jax.random.PRNGKey] = None,
+    ):
+        onset_key, offset_key, frame_key, velocity_key, pedal_key, cond_conv_key = _split_key(key, 6)
+
+        self.onset_head = _linear_with_bias(
+            dim,
+            NUM_PIANO_KEYS,
+            jnp.full((NUM_PIANO_KEYS,), prior_to_bias(onset_prior), dtype=jnp.float32),
+            onset_key,
+        )
+        self.offset_head = _linear_with_bias(
+            dim,
+            NUM_PIANO_KEYS,
+            jnp.full((NUM_PIANO_KEYS,), prior_to_bias(offset_prior), dtype=jnp.float32),
+            offset_key,
+        )
+        self.frame_head = _linear_with_bias(
+            dim,
+            NUM_PIANO_KEYS,
+            jnp.full((NUM_PIANO_KEYS,), prior_to_bias(frame_prior), dtype=jnp.float32),
+            frame_key,
+        )
+        self.velocity_head = _linear_with_bias(
+            dim,
+            NUM_PIANO_KEYS,
+            jnp.zeros((NUM_PIANO_KEYS,), dtype=jnp.float32),
+            velocity_key,
+        )
+        pedal_biases = jnp.array(
+            [
+                prior_to_bias(pedal_onset_prior),
+                prior_to_bias(pedal_offset_prior),
+                prior_to_bias(pedal_frame_prior),
+            ],
+            dtype=jnp.float32,
+        )
+        self.pedal_head = _linear_with_bias(dim, NUM_PEDAL_CHANNELS, pedal_biases, pedal_key)
+        self.norm = eqx.nn.LayerNorm(dim)
+
+        cond_in_channels = dim + NUM_PIANO_KEYS + NUM_PEDAL_CHANNELS
+        self.cond_conv = eqx.nn.Conv1d(
+            in_channels=cond_in_channels,
+            out_channels=dim,
+            kernel_size=3,
+            padding=1,
+            key=cond_conv_key,
+        )
+        self.cond_norm = eqx.nn.LayerNorm(dim)
+        self.cond_gamma = jnp.ones((dim,), dtype=jnp.float32) * 1e-2
+
+    def __call__(
+        self,
+        x,
+        key: Optional[jax.random.PRNGKey] = None,
+    ) -> Tuple[TranscriptionHeads, TranscriptionHeads]:
+        h = jax.vmap(self.norm)(x.astype(jnp.float32)).astype(x.dtype)
+
+        onset_logits = _apply_head_linear(h, self.onset_head)
+        pedal_logits = _apply_head_linear(h, self.pedal_head)
+        onset_probs = jax.nn.sigmoid(onset_logits)
+        pedal_probs = jax.nn.sigmoid(pedal_logits)
+
+        # Detach predicted onset/pedal probabilities (Onsets & Frames best practice) so dense
+        # frame/offset/velocity gradients do not distort calibrated sparse onset/pedal heads,
+        # while the shared trunk `h` continues to receive full joint gradients from all 5 heads.
+        cond_in = jnp.concatenate(
+            [
+                h,
+                jax.lax.stop_gradient(onset_probs).astype(h.dtype),
+                jax.lax.stop_gradient(pedal_probs).astype(h.dtype),
+            ],
+            axis=-1,
+        )
+        refined = jnp.transpose(self.cond_conv(jnp.transpose(cond_in, (1, 0))), (1, 0))
+        refined = jax.vmap(self.cond_norm)(refined.astype(jnp.float32)).astype(refined.dtype)
+        refined = jax.nn.gelu(refined)
+        h_cond = h + self.cond_gamma.astype(h.dtype) * refined
+
+        offset_logits = _apply_head_linear(h_cond, self.offset_head)
+        frame_logits = _apply_head_linear(h_cond, self.frame_head)
+        velocity_logits = _apply_head_linear(h_cond, self.velocity_head)
+
+        logits = TranscriptionHeads(
+            onset=onset_logits,
+            offset=offset_logits,
+            frame=frame_logits,
+            velocity=velocity_logits,
+            pedal=pedal_logits,
+        )
+        probs = TranscriptionHeads(
+            onset=onset_probs,
+            offset=jax.nn.sigmoid(offset_logits),
+            frame=jax.nn.sigmoid(frame_logits),
+            velocity=jax.nn.sigmoid(velocity_logits),
+            pedal=pedal_probs,
+        )
         return logits, probs
 
 class FeedForwardBlock(eqx.Module):
@@ -583,13 +715,14 @@ class TransformerStack(eqx.Module):
 class OutputSequenceGenerator(eqx.Module):
     stem_type: str = eqx.field(static=True)
     dft_lr_scale: float = eqx.field(static=True)
+    conditioned_heads: bool = eqx.field(static=True)
     layers: list[eqx.nn.Sequential]
     norm: Optional[eqx.nn.LayerNorm]
     transformer_projection: Optional[eqx.nn.Linear]
     dft_stem: Optional[DFTStem | MultiResDFTStem]
     hybrid_fusion: Optional[eqx.nn.Linear]
     transformer: TransformerStack
-    decoder: Decoder
+    decoder: Decoder | ConditionedDecoder
 
     def __init__(
         self,
@@ -599,6 +732,7 @@ class OutputSequenceGenerator(eqx.Module):
         dft_cfg = resolve_dft_config(conf)
         self.stem_type = dft_cfg["stem"]
         self.dft_lr_scale = dft_cfg["dft_lr_scale"]
+        self.conditioned_heads = bool(conf.get("conditioned_heads", False))
 
         if self.stem_type == "raw":
             # Preserve exact PR #47 PRNG key stream so `raw` baseline is bit-for-bit identical
@@ -728,7 +862,8 @@ class OutputSequenceGenerator(eqx.Module):
             key=transformer_key,
         )
 
-        self.decoder = Decoder(
+        decoder_cls = ConditionedDecoder if self.conditioned_heads else Decoder
+        self.decoder = decoder_cls(
             transformer_hidden_dim,
             onset_prior=conf.get("output_onset_prior", DEFAULT_ONSET_PRIOR),
             offset_prior=conf.get("output_offset_prior", DEFAULT_OFFSET_PRIOR),

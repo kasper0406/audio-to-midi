@@ -411,13 +411,29 @@ def test_python_vs_rust_build_factored_targets_444_channel_parity(tmp_path):
     model_duration = 5.0
     dpf = model_duration / num_frames
 
-    _rust_audio, rust_events, rust_names = modelutil.load_events_and_audio(
+    from maestro_dataset import ParsedMidi
+
+    _rust_audio, rust_events_raw, rust_names = modelutil.load_events_and_audio(
+        str(tmp_path), ["parity"], sr, model_duration, num_frames, True, apply_sustain=False
+    )
+    assert len(rust_events_raw) == 2
+
+    _rust_audio_s, rust_events_sustain, _ = modelutil.load_events_and_audio(
         str(tmp_path), ["parity"], sr, model_duration, num_frames, True
     )
-    assert len(rust_events) == 2
+    assert len(rust_events_sustain) == 2
 
     notes, pedals, has_pedal = parse_events_csv(csv_path)
     assert has_pedal is True
+    sustain_notes = ParsedMidi(
+        notes=[],
+        pedal_events=[],
+        pedal_intervals=[(p.onset_sec, p.offset_sec) for p in pedals],
+        duration_sec=dur_total,
+        label_notes=notes,
+        label_pedals=pedals,
+        has_pedal=has_pedal,
+    ).sustain_extended_label_notes()
 
     # Window 0: [0.0, 5.0), valid_frames = 250
     py_win0 = build_factored_targets(
@@ -440,11 +456,36 @@ def test_python_vs_rust_build_factored_targets_444_channel_parity(tmp_path):
         valid_frames=175,
     )
 
-    for win_idx, (rust_ev, py_ev) in enumerate(zip(rust_events, [py_win0, py_win1])):
+    for win_idx, (rust_ev, py_ev) in enumerate(zip(rust_events_raw, [py_win0, py_win1])):
         assert rust_ev.shape == (num_frames, PACKED_TARGET_DIM)
         assert py_ev.shape == (num_frames, PACKED_TARGET_DIM)
-        np.testing.assert_allclose(rust_ev, py_ev, atol=1e-5, err_msg=f"window {win_idx} mismatch")
+        np.testing.assert_allclose(rust_ev, py_ev, atol=1e-5, err_msg=f"raw window {win_idx} mismatch")
         # Exact bit-for-bit equality on discrete masks & frame roll
+        np.testing.assert_array_equal(rust_ev[:, FRAME_SLICE], py_ev[:, FRAME_SLICE])
+        np.testing.assert_array_equal(rust_ev[:, PEDAL_MASK_INDEX], py_ev[:, PEDAL_MASK_INDEX])
+        np.testing.assert_array_equal(rust_ev[:, VELOCITY_MASK_SLICE], py_ev[:, VELOCITY_MASK_SLICE])
+
+    # Default apply_sustain=True must match ParsedMidi.sustain_extended_label_notes() across all 444 channels
+    py_sustain_win0 = build_factored_targets(
+        sustain_notes,
+        num_frames=num_frames,
+        duration_per_frame=dpf,
+        pedals=pedals,
+        has_pedal=has_pedal,
+        window_start_sec=0.0,
+        valid_frames=250,
+    )
+    py_sustain_win1 = build_factored_targets(
+        sustain_notes,
+        num_frames=num_frames,
+        duration_per_frame=dpf,
+        pedals=pedals,
+        has_pedal=has_pedal,
+        window_start_sec=5.0,
+        valid_frames=175,
+    )
+    for win_idx, (rust_ev, py_ev) in enumerate(zip(rust_events_sustain, [py_sustain_win0, py_sustain_win1])):
+        np.testing.assert_allclose(rust_ev, py_ev, atol=1e-5, err_msg=f"sustain window {win_idx} mismatch")
         np.testing.assert_array_equal(rust_ev[:, FRAME_SLICE], py_ev[:, FRAME_SLICE])
         np.testing.assert_array_equal(rust_ev[:, PEDAL_MASK_INDEX], py_ev[:, PEDAL_MASK_INDEX])
         np.testing.assert_array_equal(rust_ev[:, VELOCITY_MASK_SLICE], py_ev[:, VELOCITY_MASK_SLICE])

@@ -133,11 +133,13 @@ class AudioToMidiDatasetLoader:
         num_workers: int = 1,
         epochs: int = 1,
         transform_settings: Optional[modelutil.DatasetTransfromSettings] = None,
+        apply_sustain: bool = True,
     ):
         self.num_model_output_frames = num_model_output_frames
         self.dataset_dir = dataset_dir
         self.batch_size = batch_size
         self.prefetch_count = prefetch_count
+        self.apply_sustain = bool(apply_sustain)
         self.queue = deque([], prefetch_count + 1)
         self.sample_load_lock = Lock()
         self._stop_event = threading.Event()
@@ -182,14 +184,37 @@ class AudioToMidiDatasetLoader:
                 time.sleep(1.0)
 
     @classmethod
-    def load_samples(cls, dataset_dir: Path, num_model_output_frames: int, samples: List[str], sample_rate: int, audio_duration: float, skip_cache: bool = False):
-        audio_samples, midi_events, sample_names = modelutil.load_events_and_audio(
-            str(dataset_dir),
-            samples,
-            sample_rate,
-            audio_duration,
-            num_model_output_frames,
-            skip_cache)
+    def load_samples(
+        cls,
+        dataset_dir: Path,
+        num_model_output_frames: int,
+        samples: List[str],
+        sample_rate: int,
+        audio_duration: float,
+        skip_cache: bool = False,
+        apply_sustain: bool = True,
+    ):
+        try:
+            audio_samples, midi_events, sample_names = modelutil.load_events_and_audio(
+                str(dataset_dir),
+                samples,
+                sample_rate,
+                audio_duration,
+                num_model_output_frames,
+                skip_cache,
+                apply_sustain=apply_sustain,
+            )
+        except TypeError:
+            if not apply_sustain:
+                raise
+            audio_samples, midi_events, sample_names = modelutil.load_events_and_audio(
+                str(dataset_dir),
+                samples,
+                sample_rate,
+                audio_duration,
+                num_model_output_frames,
+                skip_cache,
+            )
         if len(audio_samples) == 0:
             audio_samples = np.zeros((0, 2, int(sample_rate * audio_duration)), dtype=np.float32)
             midi_events = np.zeros((0, num_model_output_frames, MIDI_EVENT_VOCCAB_SIZE), dtype=np.float32)
@@ -200,15 +225,40 @@ class AudioToMidiDatasetLoader:
         return midi_events, audio_samples, sample_names
     
     @classmethod
-    def load_samples_with_transformations(cls, dataset_dir: Path, num_model_output_frames: int, samples: List[str], sample_rate: int, audio_duration: float, transform_settings: modelutil.DatasetTransfromSettings, skip_cache: bool = False):
-        audio_samples, midi_events, sample_names = modelutil.load_events_and_audio_with_transformations(
-            str(dataset_dir),
-            samples,
-            sample_rate,
-            audio_duration,
-            num_model_output_frames,
-            transform_settings,
-            skip_cache)
+    def load_samples_with_transformations(
+        cls,
+        dataset_dir: Path,
+        num_model_output_frames: int,
+        samples: List[str],
+        sample_rate: int,
+        audio_duration: float,
+        transform_settings: modelutil.DatasetTransfromSettings,
+        skip_cache: bool = False,
+        apply_sustain: bool = True,
+    ):
+        try:
+            audio_samples, midi_events, sample_names = modelutil.load_events_and_audio_with_transformations(
+                str(dataset_dir),
+                samples,
+                sample_rate,
+                audio_duration,
+                num_model_output_frames,
+                transform_settings,
+                skip_cache,
+                apply_sustain=apply_sustain,
+            )
+        except TypeError:
+            if not apply_sustain:
+                raise
+            audio_samples, midi_events, sample_names = modelutil.load_events_and_audio_with_transformations(
+                str(dataset_dir),
+                samples,
+                sample_rate,
+                audio_duration,
+                num_model_output_frames,
+                transform_settings,
+                skip_cache,
+            )
         if len(audio_samples) == 0:
             audio_samples = np.zeros((0, 2, int(sample_rate * audio_duration)), dtype=np.float32)
             midi_events = np.zeros((0, num_model_output_frames, MIDI_EVENT_VOCCAB_SIZE), dtype=np.float32)
@@ -266,9 +316,9 @@ class AudioToMidiDatasetLoader:
             # print(f"Loading {len(samples_to_load)} samples")
             # print(f"Actual samplpes: {samples_to_load}")
             if transform_settings is not None:
-                midi_events, audio, sample_names = self.load_samples_with_transformations(self.dataset_dir, self.num_model_output_frames, samples_to_load, AudioToMidiDatasetLoader.SAMPLE_RATE, MODEL_AUDIO_LENGTH, transform_settings)
+                midi_events, audio, sample_names = self.load_samples_with_transformations(self.dataset_dir, self.num_model_output_frames, samples_to_load, AudioToMidiDatasetLoader.SAMPLE_RATE, MODEL_AUDIO_LENGTH, transform_settings, apply_sustain=self.apply_sustain)
             else:
-                midi_events, audio, sample_names = self.load_samples(self.dataset_dir, self.num_model_output_frames, samples_to_load, AudioToMidiDatasetLoader.SAMPLE_RATE, MODEL_AUDIO_LENGTH)
+                midi_events, audio, sample_names = self.load_samples(self.dataset_dir, self.num_model_output_frames, samples_to_load, AudioToMidiDatasetLoader.SAMPLE_RATE, MODEL_AUDIO_LENGTH, apply_sustain=self.apply_sustain)
 
             audio_batch = np.concatenate([ audio_batch, audio ])
             event_batch = np.concatenate([ event_batch, midi_events ])
