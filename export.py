@@ -10,7 +10,7 @@ from jax._src.interpreters import mlir as jax_mlir
 from jax.export import export
 import matplotlib.pyplot as plt
 
-from infer import load_newest_checkpoint
+from infer import change_fp_precision, get_model_attention_size, load_newest_checkpoint
 from model import model_config
 from rope import precompute_frequencies
 
@@ -37,15 +37,18 @@ def export_model_to_stablehlo(
     input_sample_count = int(duration * sample_rate)
     example_samples = jnp.zeros((2, input_sample_count), dtype=dtype)
 
+    export_model = change_fp_precision(model, dtype)
+    export_state = change_fp_precision(state, dtype)
+
     if attention_size is None:
-        attention_size = model_config["attention_size"]
+        attention_size = get_model_attention_size(export_model)
     rope_freqs = precompute_frequencies(attention_size, max_pos)
 
     @jax.jit
     def infer_fn(samples):
         _logits, probs = eqxi.finalise_fn(
-            lambda st, x, rf: model.predict(st, x, rf, unroll_transformer=unroll_transformer)
-        )(state, samples, rope_freqs)
+            lambda st, x, rf: export_model.predict(st, x, rf, unroll_transformer=unroll_transformer)
+        )(export_state, samples, rope_freqs)
         return probs
 
     # Target portable CPU/XLA StableHLO so dot_product_attention lowers to standard
@@ -176,20 +179,33 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     args = build_arg_parser().parse_args(argv)
     jax.config.update('jax_default_prng_impl', 'unsafe_rbg')
 
+    export_dtype = jnp.float16
     model, state = load_newest_checkpoint(
         args.checkpoint,
         model_replication=False,  # Disable model sharding as it is not supported by coremlutils
         use_ema=args.use_ema,
     )
+    model = change_fp_precision(model, export_dtype)
+    state = change_fp_precision(state, export_dtype)
 
-    test_samples = np.zeros((2, int(DURATION * SAMPLE_RATE)), dtype=np.float16)
-    rope_freqs = precompute_frequencies(model_config["attention_size"], 512)
+    attention_size = get_model_attention_size(model)
+    sample_rate = int(getattr(getattr(model, "dft_stem", None), "sample_rate", SAMPLE_RATE))
+    test_samples = np.zeros((2, int(DURATION * sample_rate)), dtype=np.float16)
+    rope_freqs = precompute_frequencies(attention_size, 512)
     logits, probs = model.predict(state, test_samples, rope_freqs)
     if not args.no_plot:
         plot_output(probs.frame)
 
     print("Exporting the model itself...")
-    cml_model = export_model_to_coreml(model, state, save_path=args.output)
+    cml_model = export_model_to_coreml(
+        model,
+        state,
+        sample_rate=sample_rate,
+        duration=DURATION,
+        attention_size=attention_size,
+        dtype=export_dtype,
+        save_path=args.output,
+    )
 
     print("Done exporting model!")
 

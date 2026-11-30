@@ -538,7 +538,7 @@ def test_maestro_grain_loader_and_cotraining_mixer(tmp_path, monkeypatch):
         classmethod(lambda cls, d: [f"bouncer_{i}" for i in range(4)]),
     )
 
-    def fake_bouncer_load(dataset_dir, samples, sr, dur, num_frames, skip_cache):
+    def fake_bouncer_load(dataset_dir, samples, sr, dur, num_frames, skip_cache, apply_sustain=True):
         slen = int(round(sr * dur))
         return (
             [np.full((2, slen), 7.0, dtype=np.float32) for _ in samples],

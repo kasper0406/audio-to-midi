@@ -1,6 +1,6 @@
 from functools import partial, lru_cache
 from pathlib import Path
-from typing import Callable, Dict, Mapping, Optional
+from typing import Callable, Dict, Mapping, Optional, Sequence
 import argparse
 import math
 import os
@@ -45,7 +45,9 @@ from infer import (
     change_fp_precision,
     checkpoint_has_item,
     detailed_event_loss,
+    infer_checkpoint_ensemble_size,
     make_sharded_restore_target,
+    resolve_checkpoint_model_config,
 )
 from grain_loader import TransformSettings, AudioToMidiSource, create_dataset_loader
 from maestro_dataset import create_mixed_dataset_loader
@@ -130,6 +132,79 @@ def _ensemble_size_from_tree(tree) -> int:
         if eqx.is_inexact_array(leaf) and leaf.ndim >= 1:
             return int(leaf.shape[0])
     return 1
+
+
+def reset_ema_for_members(
+    ema_params_ensemble,
+    ema_step_ensemble,
+    model_ensemble,
+    replaced_indices: Sequence[int],
+):
+    """Reset FP32 EMA weights and warmup counters (`ema_step = 0`) for replaced ensemble members."""
+    indices = [int(i) for i in replaced_indices]
+    if not indices:
+        return ema_params_ensemble, ema_step_ensemble
+    replacement_params = eqx.filter(model_ensemble, eqx.is_inexact_array)
+    idx_arr = jnp.asarray(indices, dtype=jnp.int32)
+
+    def _reset_leaf(ema_leaf, param_leaf):
+        if not eqx.is_inexact_array(ema_leaf):
+            return ema_leaf
+        updated = jnp.array(ema_leaf, dtype=jnp.float32, copy=True)
+        return updated.at[idx_arr, ...].set(param_leaf[idx_arr, ...].astype(jnp.float32))
+
+    new_ema_params = jax.tree_util.tree_map(_reset_leaf, ema_params_ensemble, replacement_params)
+    new_ema_step = jnp.array(ema_step_ensemble, dtype=jnp.int32, copy=True).at[idx_arr].set(jnp.int32(0))
+    return new_ema_params, new_ema_step
+
+
+def resolve_training_model_config(
+    checkpoint_path: Path,
+    *,
+    stem: str,
+    conditioned_heads: bool,
+    explicit_args: Sequence[str] | set[str] = (),
+) -> tuple[dict, int | None]:
+    """Resolve the model config before constructing the model, honoring any existing checkpoint.
+
+    If ``checkpoint_path`` already contains a saved checkpoint, its saved model metadata
+    (with legacy defaults ``stem="raw"`` and ``conditioned_heads=False`` when absent) is
+    resolved first so legacy checkpoints instantiate a compatible architecture cleanly.
+    If the caller explicitly passed a conflicting ``--stem`` or ``--[no-]conditioned-heads``
+    CLI flag, raises ``ValueError`` with a clear explanation.
+    """
+    explicit = set(explicit_args)
+    ckpt_dir = Path(checkpoint_path)
+    step_to_restore = None
+    ckpt_metadata = None
+    if ckpt_dir.exists():
+        probe_mgr = ocp.CheckpointManager(
+            ckpt_dir,
+            options=ocp.CheckpointManagerOptions(read_only=True),
+        )
+        step_to_restore = probe_mgr.latest_step()
+        if step_to_restore is not None:
+            ckpt_metadata = probe_mgr.metadata()
+
+    if step_to_restore is None:
+        active_config = dict(model_config)
+        active_config["stem"] = stem
+        active_config["conditioned_heads"] = bool(conditioned_heads)
+        return active_config, None
+
+    resolved = resolve_checkpoint_model_config(ckpt_metadata)
+    if "stem" in explicit and stem != resolved["stem"]:
+        raise ValueError(
+            f"Cannot resume checkpoint at {ckpt_dir} (step {step_to_restore}) with "
+            f"--stem={stem!r}: checkpoint was saved with stem={resolved['stem']!r}."
+        )
+    if "conditioned_heads" in explicit and bool(conditioned_heads) != bool(resolved["conditioned_heads"]):
+        raise ValueError(
+            f"Cannot resume checkpoint at {ckpt_dir} (step {step_to_restore}) with "
+            f"conditioned_heads={bool(conditioned_heads)}: checkpoint was saved with "
+            f"conditioned_heads={bool(resolved['conditioned_heads'])}."
+        )
+    return resolved, step_to_restore
 
 
 def restore_training_checkpoint(
@@ -410,13 +485,27 @@ def compute_model_output_frames(batch_size, sample_rate: int, audio_duration: fl
     return num_model_output_frames
 
 @lru_cache
-def load_test_set(testset_dir: Path, num_model_output_frames: int, sharding, batch_size: int):
+def load_test_set(
+    testset_dir: Path,
+    num_model_output_frames: int,
+    sharding,
+    batch_size: int,
+    apply_sustain: bool = True,
+):
     sample_names = AudioToMidiDatasetLoader.load_sample_names(testset_dir)
 
     batches = []
     for sample_name in sample_names:
         # print(f"Loading {sample_name}")
-        midi_events, audio, _sample_names = AudioToMidiDatasetLoader.load_samples(testset_dir, num_model_output_frames, [sample_name], AudioToMidiDatasetLoader.SAMPLE_RATE, MODEL_AUDIO_LENGTH, skip_cache=True)
+        midi_events, audio, _sample_names = AudioToMidiDatasetLoader.load_samples(
+            testset_dir,
+            num_model_output_frames,
+            [sample_name],
+            AudioToMidiDatasetLoader.SAMPLE_RATE,
+            MODEL_AUDIO_LENGTH,
+            skip_cache=True,
+            apply_sustain=apply_sustain,
+        )
         batches.append((sample_name, audio, midi_events))
     return batches
 
@@ -431,10 +520,20 @@ def compute_testset_loss_individual(
     batch_size: int = 32,
     loss_weights: Optional[Mapping[str, float]] = None,
     velocity_mask_mode: str = DEFAULT_VELOCITY_MASK_MODE,
+    apply_sustain: bool = True,
 ):
     resolved_loss_weights = None if loss_weights is None else validate_loss_weights(loss_weights)
     resolved_vel_mode = validate_velocity_mask_mode(velocity_mask_mode)
-    batches = load_test_set(testset_dir, num_model_output_frames, sharding, batch_size=batch_size)
+    if apply_sustain:
+        batches = load_test_set(testset_dir, num_model_output_frames, sharding, batch_size=batch_size)
+    else:
+        batches = load_test_set(
+            testset_dir,
+            num_model_output_frames,
+            sharding,
+            batch_size=batch_size,
+            apply_sustain=False,
+        )
     print("Loaded test set")
 
     @eqx.filter_jit(donate="all-except-first")
@@ -505,7 +604,12 @@ def compute_testset_loss_individual(
             ref_notes = None
             if csv_path.exists():
                 max_dur = stitched_events.shape[0] * duration_per_frame
-                ref_notes = load_notes_from_csv(csv_path, include_velocity=True, max_duration_sec=max_dur)
+                ref_notes = load_notes_from_csv(
+                    csv_path,
+                    include_velocity=True,
+                    max_duration_sec=max_dur,
+                    apply_sustain=apply_sustain,
+                )
 
             detailed_loss = detailed_event_loss(
                 stitched_probs,
@@ -549,6 +653,7 @@ def compute_testset_loss(
     return_detailed: bool = False,
     loss_weights: Optional[Mapping[str, float]] = None,
     velocity_mask_mode: str = DEFAULT_VELOCITY_MASK_MODE,
+    apply_sustain: bool = True,
 ):
     per_sample_map = compute_testset_loss_individual(
         model_ensemble,
@@ -561,6 +666,7 @@ def compute_testset_loss(
         batch_size,
         loss_weights=loss_weights,
         velocity_mask_mode=velocity_mask_mode,
+        apply_sustain=apply_sustain,
     )
 
     first_entry = list(per_sample_map.values())[0]
@@ -620,6 +726,7 @@ def train(
     ema_decay: float = 0.0,
     ema_params_ensemble=None,
     ema_step_ensemble=None,
+    apply_sustain: bool = True,
 ):
     start_time = time.time()
     resolved_loss_weights = validate_loss_weights(loss_weights)
@@ -654,9 +761,10 @@ def train(
     def make_head_loss_sum(models):
         return {name: jnp.array(0.0, dtype=jnp.float32) for name in LOSS_HEAD_NAMES}
 
+    ensemble_size = _ensemble_size_from_tree(model_ensemble)
     loss_sum = make_loss_sum(model_ensemble)
     head_loss_sums = make_head_loss_sum(model_ensemble)
-    loss_count = 0
+    loss_counts = jnp.zeros((ensemble_size,), dtype=jnp.int32)
 
     logger = TrainingMetricsLogger(summary_writer)
     monitoring_config = MonitoringConfig()
@@ -666,7 +774,6 @@ def train(
     for name in testset_dirs.keys():
         testset_hitrates[name] = sys.float_info.max
 
-    ensemble_size = _ensemble_size_from_tree(model_ensemble)
     if use_ema:
         ema_params_ensemble = (
             init_ema_params(model_ensemble)
@@ -849,9 +956,16 @@ def train(
         )
         # print(f"Finished executing step {step}")
 
-        if not np.all(grads_valid) or not np.all(np.isfinite(loss)):
+        valid_mask = np.asarray(grads_valid, dtype=bool).reshape(-1) & np.isfinite(np.asarray(loss)).reshape(-1)
+        if not np.any(valid_mask):
             print(f"Encountered non-finite loss or gradients at step {step}, loss = {loss}. Skipping step.")
             continue
+        if not np.all(valid_mask):
+            skipped_members = [int(i) for i in np.flatnonzero(~valid_mask)]
+            print(
+                f"Encountered non-finite loss or gradients at step {step} for ensemble member(s) "
+                f"{skipped_members} (loss = {loss}); skipped update for those member(s) only."
+            )
 
         if checkpoint_manager.should_save(step):
             model_ensemble = jax.tree.unflatten(treedef_model, flat_model)
@@ -875,17 +989,27 @@ def train(
                 args=ocp.args.Composite(**save_items),
             )
 
-        loss_sum = loss_sum + loss
-        head_loss_sums = jax.tree_util.tree_map(lambda a, b: a + b, head_loss_sums, head_losses)
-        loss_count += 1
+        valid_mask_jnp = jnp.asarray(valid_mask, dtype=jnp.bool_)
+        loss_sum = loss_sum + jnp.where(valid_mask_jnp, loss, jnp.zeros_like(loss))
+        head_loss_sums = jax.tree_util.tree_map(
+            lambda a, b: a + jnp.where(valid_mask_jnp, b, jnp.zeros_like(b)),
+            head_loss_sums,
+            head_losses,
+        )
+        loss_counts = loss_counts + valid_mask_jnp.astype(jnp.int32)
 
         if step % print_every == 0 and step != 0:
             learning_rate = learning_rate_schedule(step)
 
-            denom = max(loss_count, 1)
+            denom = jnp.maximum(loss_counts, jnp.int32(1)).astype(jnp.float32)
             averaged_loss = loss_sum / denom
             averaged_head_losses_ensemble = jax.tree_util.tree_map(lambda x: x / denom, head_loss_sums)
-            best_member_idx = int(jnp.argmin(averaged_loss))
+            has_valid = loss_counts > 0
+            best_member_idx = (
+                int(jnp.argmin(jnp.where(has_valid, averaged_loss, jnp.inf)))
+                if bool(jnp.any(has_valid))
+                else 0
+            )
             averaged_head_losses = {
                 name: float(averaged_head_losses_ensemble[name][best_member_idx])
                 for name in LOSS_HEAD_NAMES
@@ -929,7 +1053,7 @@ def train(
 
             loss_sum = make_loss_sum(model_ensemble)
             head_loss_sums = make_head_loss_sum(model_ensemble)
-            loss_count = 0
+            loss_counts = jnp.zeros((ensemble_size,), dtype=jnp.int32)
 
         if step % testset_loss_every == 0:
             model_ensemble = jax.tree.unflatten(treedef_model, flat_model)
@@ -951,6 +1075,7 @@ def train(
                     return_detailed=True,
                     loss_weights=resolved_loss_weights,
                     velocity_mask_mode=resolved_vel_mode,
+                    apply_sustain=apply_sustain,
                 )
                 if isinstance(eval_result, dict):
                     testset_loss = eval_result["loss"]
@@ -1040,8 +1165,18 @@ def train(
                 recombination_key, key = jax.random.split(key, num=2)
                 ensemble_testset_losses = np.mean(np.stack(testset_losses), axis=0)
                 print(f"Ensemble scores: {ensemble_testset_losses}")
+                replaced_indices = get_recombination_replaced_indices(ensemble_testset_losses)
                 model_ensemble = evolve_model_ensemble(model_ensemble, ensemble_testset_losses, recombination_key)
                 flat_model, treedef_model = jax.tree_util.tree_flatten(model_ensemble)
+                if use_ema and replaced_indices:
+                    ema_params_ensemble = jax.tree.unflatten(treedef_ema_params, flat_ema_params)
+                    ema_params_ensemble, ema_step_ensemble = reset_ema_for_members(
+                        ema_params_ensemble,
+                        ema_step_ensemble,
+                        model_ensemble,
+                        replaced_indices,
+                    )
+                    flat_ema_params, treedef_ema_params = jax.tree_util.tree_flatten(ema_params_ensemble)
 
     model_ensemble = jax.tree.unflatten(treedef_model, flat_model)
     state_ensemble = jax.tree.unflatten(treedef_state, flat_state)
@@ -1074,6 +1209,16 @@ def create_learning_rate_schedule(
 def score_by_checkpoint_metrics(metrics):
     mean_score = float(np.mean(np.array(list(metrics.values()))))
     return mean_score
+
+def get_recombination_replaced_indices(ensemble_scores) -> list[int]:
+    """Return the losing ensemble member indices replaced by ``evolve_model_ensemble``."""
+    sorted_indices = [int(i) for i in np.argsort(ensemble_scores)]
+    winner_indices = sorted_indices[0:(len(sorted_indices) // 2)]
+    result_indices = sorted_indices[(len(sorted_indices) // 2):]
+    if len(winner_indices) < 2:
+        return []
+    return result_indices
+
 
 def evolve_model_ensemble(model_ensemble, ensemble_scores, key: jax.random.PRNGKey):
     """
@@ -1462,10 +1607,22 @@ def configure_jax_compilation_cache(cache_dir: Optional[Path | str]) -> Optional
 
 
 class _TrackExplicitInt(argparse.Action):
-    """Store an integer option and record that it was explicitly supplied on the CLI."""
+    """Store an option and record that it was explicitly supplied on the CLI."""
 
     def __call__(self, parser, namespace, values, option_string=None):
         setattr(namespace, self.dest, values)
+        explicit = getattr(namespace, "_explicit_args", None)
+        if explicit is None:
+            explicit = set()
+            setattr(namespace, "_explicit_args", explicit)
+        explicit.add(self.dest)
+
+
+class _TrackExplicitBooleanOptionalAction(argparse.BooleanOptionalAction):
+    """BooleanOptionalAction that also records explicit CLI presence in ``_explicit_args``."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        super().__call__(parser, namespace, values, option_string=option_string)
         explicit = getattr(namespace, "_explicit_args", None)
         if explicit is None:
             explicit = set()
@@ -1609,11 +1766,12 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         "--stem",
         choices=VALID_STEMS,
         default=model_config["stem"],
+        action=_TrackExplicitInt,
         help=f"Audio front-end stem architecture (default: {model_config['stem']}).",
     )
     parser.add_argument(
         "--conditioned-heads",
-        action=argparse.BooleanOptionalAction,
+        action=_TrackExplicitBooleanOptionalAction,
         default=bool(model_config["conditioned_heads"]),
         help=(
             "Enable ANE-friendly onset/pedal-conditioned frame, offset, and velocity decoder heads "
@@ -1788,9 +1946,19 @@ def main():
     if cache_dir is not None:
         print(f"Using JAX persistent compilation cache at {cache_dir}")
 
-    active_config = dict(model_config)
-    active_config["stem"] = args.stem
-    active_config["conditioned_heads"] = bool(args.conditioned_heads)
+    checkpoint_path = args.checkpoint_dir
+    active_config, existing_step = resolve_training_model_config(
+        checkpoint_path,
+        stem=args.stem,
+        conditioned_heads=bool(args.conditioned_heads),
+        explicit_args=getattr(args, "_explicit_args", set()),
+    )
+    if existing_step is not None:
+        print(
+            f"Found existing checkpoint at {checkpoint_path} (step {existing_step}); "
+            f"using resolved architecture stem={active_config['stem']}, "
+            f"conditioned_heads={active_config['conditioned_heads']}"
+        )
 
     dataset_dir = args.dataset_dir
     testset_dirs = {}
@@ -1813,13 +1981,17 @@ def main():
     # effectively freezing the early CNN. kn/local-attention also uses 1.0.
     layer_lr_decay = 1.0
     weight_decay = 0.005
-    model_init_keys = jnp.stack([
-        jax.random.key(1),
-        # jax.random.key(2),
-        # jax.random.key(3),
-        # jax.random.key(4),
-        # jax.random.key(5),
-    ])
+    if existing_step is not None:
+        saved_ensemble_size = infer_checkpoint_ensemble_size(checkpoint_path, existing_step, item_name="params")
+        model_init_keys = jnp.stack([jax.random.key(i + 1) for i in range(saved_ensemble_size)])
+    else:
+        model_init_keys = jnp.stack([
+            jax.random.key(1),
+            # jax.random.key(2),
+            # jax.random.key(3),
+            # jax.random.key(4),
+            # jax.random.key(5),
+        ])
 
     transform_settings = build_transform_settings(
         args.aug_preset,
@@ -1882,7 +2054,6 @@ def main():
     audio_to_midi_ensemble = change_fp_precision(audio_to_midi_ensemble, dtype=MODEL_DTYPE)
     print(audio_to_midi_ensemble)
 
-    checkpoint_path = args.checkpoint_dir
     checkpoint_options = ocp.CheckpointManagerOptions(
         max_to_keep=checkpoints_to_keep,
         save_interval_steps=checkpoint_every,
@@ -1917,8 +2088,9 @@ def main():
     ema_step_ensemble = None
     if step_to_restore is not None:
         current_metadata = get_model_metadata(active_config)
-        if current_metadata != checkpoint_manager.metadata():
-            print(f"WARNING: The loaded model has metadata {checkpoint_manager.metadata()}")
+        saved_metadata = getattr(checkpoint_manager.metadata(), "custom_metadata", checkpoint_manager.metadata())
+        if current_metadata != saved_metadata:
+            print(f"WARNING: The loaded model has metadata {saved_metadata}")
             print(f"Current configuration is {current_metadata}")
 
         print(f"Restoring saved model at step {step_to_restore}")
@@ -2042,6 +2214,7 @@ def main():
         ema_decay=args.ema_decay,
         ema_params_ensemble=ema_params_ensemble,
         ema_step_ensemble=ema_step_ensemble,
+        apply_sustain=args.maestro_apply_sustain,
     )
 
     checkpoint_manager.wait_until_finished()

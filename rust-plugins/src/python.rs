@@ -15,7 +15,7 @@ use std::fmt;
 use std::str::EncodeUtf16;
 use std::env;
 
-use ndarray::Array3;
+use ndarray::{Array2, Array3};
 use numpy::{ PyArray, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray2, PyReadonlyArray3, PyUntypedArrayMethods };
 use numpy::IntoPyArray;
 use pyo3::prelude::*;
@@ -482,12 +482,12 @@ struct EventsAndAudio {
 async fn load_events_and_audio_rust(
     sample_files: &[String],
     sample_rate: u32,
-    model_duration: f32,
+    model_duration: f64,
     num_model_outputs: i32,
     skip_cache: bool,
     apply_sustain: bool,
 ) -> EventsAndAudio {
-    let duration_per_frame = model_duration as f64 / num_model_outputs as f64;
+    let duration_per_frame = model_duration / num_model_outputs as f64;
 
     let mut audio_futures = vec![];
     let mut event_futures = vec![];
@@ -535,8 +535,8 @@ async fn load_events_and_audio_rust(
             // events and samples may be too big for the model to handle. We will split them out
             let (left_samples, right_samples) = samples;
             let num_samples = left_samples.len().min(right_samples.len());
-            let samples_per_model_call = (sample_rate as f32 * model_duration) as usize;
-            let num_splits = ((num_samples as f32) / samples_per_model_call as f32).ceil() as usize;
+            let samples_per_model_call = (sample_rate as f64 * model_duration) as usize;
+            let num_splits = ((num_samples as f64) / samples_per_model_call as f64).ceil() as usize;
 
             let mut sample_splits = vec![];
             let mut event_splits = vec![];
@@ -2283,7 +2283,7 @@ fn load_events_and_audio_with_transformations(
     dataset_dir: String,
     sample_names: &Bound<'_, PyList>,
     sample_rate: u32,
-    model_duration: f32,
+    model_duration: f64,
     num_model_outputs: i32,
     settings: DatasetTransfromSettings,
     skip_cache: bool,
@@ -2363,7 +2363,7 @@ fn load_events_and_audio(
     dataset_dir: String,
     sample_names: &Bound<'_, PyList>,
     sample_rate: u32,
-    model_duration: f32,
+    model_duration: f64,
     num_model_outputs: i32,
     skip_cache: bool,
     apply_sustain: bool,
@@ -2408,6 +2408,9 @@ fn build_csv_frame_targets(
         return Err(PyValueError::new_err(format!(
             "window_start_sec must be finite, got {window_start_sec}"
         )));
+    }
+    if num_frames == 0 {
+        return Ok(Array2::<f32>::zeros((0, PACKED_TARGET_DIM)).into_pyarray(py).unbind());
     }
     let parsed = parse_events_csv_str(csv_contents, pedal_csv_contents);
     let extended_notes = if apply_sustain {
@@ -2708,8 +2711,8 @@ fn to_frame_events(py: Python, py_events: Py<PyList>, frame_count: usize) -> PyR
                 if let Ok((attack_frame, key, duration_frame, velocity)) = event.extract::<(u32, u32, u32, u32)>() {
                     if (key as usize) < NUM_PIANO_KEYS {
                         notes.push(NoteEvent {
-                            onset_sec: attack_frame as f32,
-                            offset_sec: (attack_frame + duration_frame.max(1)) as f32,
+                            onset_sec: attack_frame as f64,
+                            offset_sec: (attack_frame + duration_frame.max(1)) as f64,
                             key: key as u8,
                             velocity: normalize_velocity(velocity as f32),
                         });

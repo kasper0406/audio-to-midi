@@ -38,7 +38,7 @@ from eval_metrics import (
     load_notes_from_csv,
     notes_to_frame_roll,
 )
-from infer import compute_stitch_layout, load_newest_checkpoint, stitch_output_probs
+from infer import compute_stitch_layout, get_model_attention_size, load_newest_checkpoint, stitch_output_probs
 from labels import (
     DecodeConfig,
     DecodedTranscription,
@@ -85,7 +85,7 @@ def predict_and_stitch(
     """
     if windows.shape[0] == 0:
         raise ValueError("Expected at least one audio window")
-    rope_freqs = precompute_frequencies(model_config["attention_size"], 512)
+    rope_freqs = precompute_frequencies(get_model_attention_size(model), 512)
     chunk_size = max(1, min(int(batch_size), windows.shape[0]))
     chunks = []
     for start in range(0, windows.shape[0], chunk_size):
@@ -552,6 +552,7 @@ def evaluate_dataset(
     *,
     overlap: float = 0.5,
     include_velocity: bool = False,
+    apply_sustain: bool = True,
     max_samples: Optional[int] = None,
     onset_tolerance: float = DEFAULT_ONSET_TOLERANCE,
     offset_ratio: float = DEFAULT_OFFSET_RATIO,
@@ -561,7 +562,12 @@ def evaluate_dataset(
     predict_fn: Optional[Callable] = None,
     extract_events_fn: Optional[Callable] = None,
 ) -> Tuple[TranscriptionMetrics, Dict[str, TranscriptionMetrics]]:
-    """Evaluate a checkpoint over a SwiftMidiBouncer-layout dataset directory."""
+    """Evaluate a checkpoint over a SwiftMidiBouncer-layout dataset directory.
+
+    By default ``apply_sustain=True``, extending reference note offsets using inline pedal
+    rows or companion ``.pedal.csv`` sidecars when present (a no-op on pedal-free 4-column
+    CSVs), matching Rust training targets and MAESTRO evaluation.
+    """
     if decode_config is not None:
         _validate_decode_config(decode_config)
     _validate_decoder(decoder)
@@ -571,7 +577,7 @@ def evaluate_dataset(
 
     per_sample: Dict[str, TranscriptionMetrics] = {}
     for sample_name, audio_path, csv_path in samples:
-        ref_notes = load_notes_from_csv(csv_path, include_velocity=True)
+        ref_notes = load_notes_from_csv(csv_path, include_velocity=True, apply_sustain=apply_sustain)
         metrics = evaluate_sample(
             model,
             state,
@@ -677,9 +683,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help=(
-            "Extend MAESTRO reference note offsets using the sustain pedal (CC64 >= 64), "
-            "matching standard Onsets & Frames / Kong et al. evaluation "
-            "(default: enabled; pass --no-apply-sustain for raw MIDI note-off offsets)."
+            "Extend reference note offsets using the sustain pedal (CC64 >= 64) for both "
+            "MAESTRO and CSV/bouncer datasets (when pedal annotations exist), matching standard "
+            "Onsets & Frames / Kong et al. evaluation "
+            "(default: enabled; pass --no-apply-sustain for raw note-off offsets)."
         ),
     )
     parser.add_argument(
@@ -888,6 +895,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             args.dataset_dir,
             overlap=args.overlap,
             include_velocity=args.include_velocity,
+            apply_sustain=args.apply_sustain,
             max_samples=args.max_samples,
             onset_tolerance=args.onset_tolerance,
             offset_ratio=args.offset_ratio,
@@ -900,13 +908,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         for name, metrics in per_sample.items():
             print(metrics.format_summary(prefix=f"[{name}]"))
 
+    offset_mode_desc = (
+        "sustain-extended (CC64 >= 64)" if args.apply_sustain else "raw note-off (sustain off)"
+    )
     if use_maestro:
-        offset_mode_desc = (
-            "sustain-extended (CC64 >= 64)" if args.apply_sustain else "raw note-off (sustain off)"
-        )
         label = f"{args.dataset_dir} (MAESTRO split={args.split}, reference_offsets={offset_mode_desc})"
     else:
-        label = str(args.dataset_dir)
+        label = f"{args.dataset_dir} (reference_offsets={offset_mode_desc})"
     print(f"Evaluated {len(per_sample)} sample(s) from {label}")
     print(summary.format_summary(prefix="Summary:"))
 
@@ -915,12 +923,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             "dataset_dir": str(args.dataset_dir),
             "dataset_format": "maestro" if use_maestro else "bouncer",
             "split": args.split if use_maestro else None,
-            "apply_sustain": bool(args.apply_sustain) if use_maestro else None,
-            "reference_offset_mode": (
-                ("sustain_extended" if args.apply_sustain else "raw_note_off")
-                if use_maestro
-                else "raw_csv"
-            ),
+            "apply_sustain": bool(args.apply_sustain),
+            "reference_offset_mode": "sustain_extended" if args.apply_sustain else "raw_note_off",
             "decoder": args.decoder,
             "use_ema": bool(args.use_ema),
             "decode_config": {

@@ -267,13 +267,50 @@ def load_notes_from_csv(
     *,
     include_velocity: bool = True,
     max_duration_sec: Optional[float] = None,
+    apply_sustain: bool = False,
 ) -> NoteList:
     """Load ground-truth note events from a SwiftMidiBouncer ``.csv`` annotation file.
 
     Matches the parsing semantics of ``rust-plugins/src/python.rs::get_events_from_file``:
     ignores ``%``-prefixed comment lines, skips the header row, reads
-    ``(time, duration, key, velocity)``, and keeps 88-key piano pitches (MIDI 21..108).
+    ``(time, duration, key, velocity[, event_type])``, and keeps 88-key piano pitches
+    (MIDI 21..108). When ``apply_sustain=True``, also loads inline pedal rows or a
+    companion ``<stem>.pedal.csv`` and extends note offsets while CC64 >= 64 is held,
+    matching Rust frame target generation and MAESTRO sustain evaluation.
     """
+    if apply_sustain:
+        from labels import parse_events_csv, sustain_extend_notes
+
+        parsed_notes, parsed_pedals, _has_pedal = parse_events_csv(csv_path)
+        valid_notes = [n for n in parsed_notes if n.offset_sec > n.onset_sec]
+        extended_notes = sustain_extend_notes(valid_notes, parsed_pedals)
+
+        intervals: List[List[float]] = []
+        midi_pitches: List[float] = []
+        velocities: List[float] = []
+        for note in extended_notes:
+            onset = float(note.onset_sec)
+            offset = float(note.offset_sec)
+            if max_duration_sec is not None:
+                if onset >= max_duration_sec:
+                    continue
+                offset = min(offset, max_duration_sec)
+            if offset <= onset:
+                continue
+            intervals.append([onset, offset])
+            midi_pitches.append(float(note.midi_key))
+            if include_velocity:
+                velocities.append(float(np.clip(float(note.velocity) * 127.0, 0.0, 127.0)))
+
+        if not intervals:
+            return NoteList.empty(with_velocity=include_velocity)
+
+        order = np.argsort([iv[0] for iv in intervals], kind="stable")
+        intervals_arr = np.asarray(intervals, dtype=np.float64)[order]
+        pitches_arr = np.asarray(midi_pitches, dtype=np.float64)[order]
+        vels_arr = np.asarray(velocities, dtype=np.float64)[order] if include_velocity else None
+        return NoteList.from_midi_notes(intervals_arr, pitches_arr, vels_arr)
+
     intervals: List[List[float]] = []
     midi_pitches: List[float] = []
     velocities: List[float] = []

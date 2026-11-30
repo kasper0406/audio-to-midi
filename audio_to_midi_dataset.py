@@ -183,6 +183,11 @@ class AudioToMidiDatasetLoader:
                 print("WARNING: No elements in queue, should not really happen much...")
                 time.sleep(1.0)
 
+    @staticmethod
+    def _is_unsupported_apply_sustain_error(exc: TypeError) -> bool:
+        msg = str(exc)
+        return "apply_sustain" in msg or "unexpected keyword argument" in msg
+
     @classmethod
     def load_samples(
         cls,
@@ -204,9 +209,14 @@ class AudioToMidiDatasetLoader:
                 skip_cache,
                 apply_sustain=apply_sustain,
             )
-        except TypeError:
-            if not apply_sustain:
+        except TypeError as exc:
+            if not cls._is_unsupported_apply_sustain_error(exc):
                 raise
+            if apply_sustain:
+                raise RuntimeError(
+                    "Installed 'modelutil' extension does not support 'apply_sustain=True'. "
+                    "Rebuild the Rust extension (e.g. via maturin) or pass apply_sustain=False / --no-apply-sustain."
+                ) from exc
             audio_samples, midi_events, sample_names = modelutil.load_events_and_audio(
                 str(dataset_dir),
                 samples,
@@ -247,9 +257,14 @@ class AudioToMidiDatasetLoader:
                 skip_cache,
                 apply_sustain=apply_sustain,
             )
-        except TypeError:
-            if not apply_sustain:
+        except TypeError as exc:
+            if not cls._is_unsupported_apply_sustain_error(exc):
                 raise
+            if apply_sustain:
+                raise RuntimeError(
+                    "Installed 'modelutil' extension does not support 'apply_sustain=True'. "
+                    "Rebuild the Rust extension (e.g. via maturin) or pass apply_sustain=False / --no-apply-sustain."
+                ) from exc
             audio_samples, midi_events, sample_names = modelutil.load_events_and_audio_with_transformations(
                 str(dataset_dir),
                 samples,

@@ -780,3 +780,735 @@ def test_grain_loader_and_train_cli_apply_sustain_plumbing(tmp_path):
     assert train_module.parse_args(["--no-apply-sustain"]).maestro_apply_sustain is False
     assert train_module.parse_args(["--no-maestro-apply-sustain"]).maestro_apply_sustain is False
     assert train_module.parse_args(["--apply-sustain"]).maestro_apply_sustain is True
+
+
+# =============================================================================
+# 4. Codex Review Regression Tests (All 4 P1s + All 5 P2s)
+# =============================================================================
+
+
+def test_p1_1_legacy_checkpoint_resume_and_missing_metadata_dict(tmp_path):
+    """P1-1: Missing 'model' metadata defaults to conditioned_heads=False, and train.py resolves
+    checkpoint architecture before constructing the model (raising clearly on explicit conflicts)."""
+    # 1. resolve_checkpoint_model_config with no 'model' dict at all -> conditioned_heads=False
+    for meta in (None, {}, {"other_key": 123}, {"model": None}):
+        resolved = infer_module.resolve_checkpoint_model_config(meta)
+        assert resolved["conditioned_heads"] is False
+
+    # 2. Save a legacy checkpoint with NO 'model' metadata dict (simulating oldest checkpoints)
+    legacy_cfg = _small_config(stem="raw", conditioned_heads=False)
+
+    @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
+    def make_legacy_ens(k):
+        return eqx.nn.make_with_state(OutputSequenceGenerator)(legacy_cfg, k)
+
+    ens, st = make_legacy_ens(jnp.stack([jax.random.PRNGKey(501)]))
+    assert isinstance(ens.decoder, Decoder)
+
+    ckpt_no_meta_dir = tmp_path / "oldest_legacy_ckpt"
+    mgr_no_meta = ocp.CheckpointManager(ckpt_no_meta_dir, item_names=("params", "state"), metadata={})
+    mgr_no_meta.save(
+        5,
+        args=ocp.args.Composite(
+            params=ocp.args.StandardSave(eqx.filter(ens, eqx.is_inexact_array)),
+            state=ocp.args.StandardSave(st),
+        ),
+    )
+    mgr_no_meta.wait_until_finished()
+
+    # Passing config=None uses resolve_checkpoint_model_config({}) -> conditioned_heads=False.
+    # Use a legacy checkpoint whose metadata has custom dims/depths but lacks conditioned_heads
+    # to test full default CLI resume through train.resolve_training_model_config + restore.
+    legacy_meta_model = dict(legacy_cfg)
+    legacy_meta_model.pop("conditioned_heads", None)
+    legacy_meta_model.pop("stem", None)
+    ckpt_legacy_dir = tmp_path / "legacy_resume_ckpt"
+    mgr_legacy = ocp.CheckpointManager(
+        ckpt_legacy_dir,
+        item_names=("params", "state"),
+        metadata={"model": legacy_meta_model},
+    )
+    mgr_legacy.save(
+        7,
+        args=ocp.args.Composite(
+            params=ocp.args.StandardSave(eqx.filter(ens, eqx.is_inexact_array)),
+            state=ocp.args.StandardSave(st),
+        ),
+    )
+    mgr_legacy.wait_until_finished()
+
+    # Default CLI args (conditioned_heads=True by default, NOT explicitly passed)
+    default_args = train_module.parse_args(["--checkpoint-dir", str(ckpt_legacy_dir)])
+    assert default_args.conditioned_heads is True
+    assert "conditioned_heads" not in getattr(default_args, "_explicit_args", set())
+
+    active_cfg, existing_step = train_module.resolve_training_model_config(
+        default_args.checkpoint_dir,
+        stem=default_args.stem,
+        conditioned_heads=bool(default_args.conditioned_heads),
+        explicit_args=getattr(default_args, "_explicit_args", set()),
+    )
+    assert existing_step == 7
+    assert active_cfg["stem"] == "raw"
+    assert active_cfg["conditioned_heads"] is False
+
+    # Construct model from resolved active_cfg and restore cleanly via Orbax (no cond_conv error!)
+    @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
+    def make_from_resolved(k):
+        return eqx.nn.make_with_state(OutputSequenceGenerator)(active_cfg, k)
+
+    fresh_ens, fresh_st = make_from_resolved(jnp.stack([jax.random.PRNGKey(999)]))
+    assert isinstance(fresh_ens.decoder, Decoder)
+    resume_mgr = ocp.CheckpointManager(
+        ckpt_legacy_dir,
+        item_names=("params", "state", "ema_params", "ema_state"),
+        metadata=get_model_metadata(active_cfg),
+    )
+    mesh = Mesh(mesh_utils.create_device_mesh((len(jax.devices()),)), axis_names=("_",))
+    sharding = NamedSharding(mesh, PartitionSpec())
+    restored_m, _, ema_p, ema_s = train_module.restore_training_checkpoint(
+        resume_mgr,
+        ckpt_legacy_dir,
+        existing_step,
+        fresh_ens,
+        fresh_st,
+        sharding,
+        ema_decay=0.999,
+    )
+    assert isinstance(restored_m.decoder, Decoder)
+    assert int(ema_s[0]) == 0
+    for orig, rest in zip(
+        jax.tree_util.tree_leaves(eqx.filter(ens, eqx.is_inexact_array)),
+        jax.tree_util.tree_leaves(eqx.filter(restored_m, eqx.is_inexact_array)),
+    ):
+        np.testing.assert_array_equal(np.asarray(orig), np.asarray(rest))
+
+    # Explicit conflicting CLI flags must raise ValueError cleanly!
+    conflict_cond_args = train_module.parse_args(
+        ["--checkpoint-dir", str(ckpt_legacy_dir), "--conditioned-heads"]
+    )
+    with pytest.raises(ValueError, match="conditioned_heads"):
+        train_module.resolve_training_model_config(
+            conflict_cond_args.checkpoint_dir,
+            stem=conflict_cond_args.stem,
+            conditioned_heads=bool(conflict_cond_args.conditioned_heads),
+            explicit_args=getattr(conflict_cond_args, "_explicit_args", set()),
+        )
+
+    conflict_stem_args = train_module.parse_args(
+        ["--checkpoint-dir", str(ckpt_legacy_dir), "--stem", "dft"]
+    )
+    with pytest.raises(ValueError, match="stem"):
+        train_module.resolve_training_model_config(
+            conflict_stem_args.checkpoint_dir,
+            stem=conflict_stem_args.stem,
+            conditioned_heads=bool(conflict_stem_args.conditioned_heads),
+            explicit_args=getattr(conflict_stem_args, "_explicit_args", set()),
+        )
+
+    # Matching explicit flag is allowed
+    ok_args = train_module.parse_args(
+        ["--checkpoint-dir", str(ckpt_legacy_dir), "--no-conditioned-heads", "--stem", "raw"]
+    )
+    ok_cfg, ok_step = train_module.resolve_training_model_config(
+        ok_args.checkpoint_dir,
+        stem=ok_args.stem,
+        conditioned_heads=bool(ok_args.conditioned_heads),
+        explicit_args=getattr(ok_args, "_explicit_args", set()),
+    )
+    assert ok_step == 7
+    assert ok_cfg["conditioned_heads"] is False
+
+
+def test_p1_2_multi_member_ema_loading_and_index_validation(tmp_path):
+    """P1-2: load_newest_checkpoint infers ensemble_size automatically for raw & --use-ema and
+    validates 0 <= ensemble_select < ensemble_size instead of clamping out-of-range indices."""
+    cfg = _small_config(conditioned_heads=True)
+
+    @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
+    def make_ens(k):
+        return eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, k)
+
+    ens, st = make_ens(jnp.stack([jax.random.PRNGKey(601), jax.random.PRNGKey(602)]))
+    raw_params = eqx.filter(ens, eqx.is_inexact_array)
+    ema_params = jax.tree_util.tree_map(
+        lambda x: (x.astype(jnp.float32) + 0.25) if eqx.is_inexact_array(x) else x,
+        raw_params,
+    )
+
+    ckpt_dir = tmp_path / "multi_member_ema_ckpt"
+    mgr = ocp.CheckpointManager(
+        ckpt_dir,
+        item_names=("params", "state", "ema_params", "ema_state"),
+        metadata=get_model_metadata(cfg),
+    )
+    mgr.save(
+        4,
+        args=ocp.args.Composite(
+            params=ocp.args.StandardSave(raw_params),
+            state=ocp.args.StandardSave(st),
+            ema_params=ocp.args.StandardSave(ema_params),
+            ema_state=ocp.args.JsonSave({"ema_decay": 0.999, "ema_step": [4, 4]}),
+        ),
+    )
+    mgr.wait_until_finished()
+
+    # Default call (no ensemble_size specified!) works for both raw and --use-ema on 2-member checkpoints
+    m0_ema, _ = infer_module.load_newest_checkpoint(ckpt_dir, model_replication=False, use_ema=True)
+    m1_ema, _ = infer_module.load_newest_checkpoint(
+        ckpt_dir, ensemble_select=1, model_replication=False, use_ema=True
+    )
+    m1_raw, _ = infer_module.load_newest_checkpoint(
+        ckpt_dir, ensemble_select=1, model_replication=False, use_ema=False
+    )
+    ens_ema, _ = infer_module.load_newest_checkpoint(
+        ckpt_dir, ensemble_select=None, model_replication=False, use_ema=True
+    )
+
+    for ema_orig, loaded0, loaded1, raw_orig, loaded1_raw, loaded_all in zip(
+        jax.tree_util.tree_leaves(ema_params),
+        jax.tree_util.tree_leaves(eqx.filter(m0_ema, eqx.is_inexact_array)),
+        jax.tree_util.tree_leaves(eqx.filter(m1_ema, eqx.is_inexact_array)),
+        jax.tree_util.tree_leaves(raw_params),
+        jax.tree_util.tree_leaves(eqx.filter(m1_raw, eqx.is_inexact_array)),
+        jax.tree_util.tree_leaves(eqx.filter(ens_ema, eqx.is_inexact_array)),
+    ):
+        np.testing.assert_array_equal(np.asarray(loaded0), np.asarray(ema_orig[0]))
+        np.testing.assert_array_equal(np.asarray(loaded1), np.asarray(ema_orig[1]))
+        np.testing.assert_array_equal(np.asarray(loaded1_raw), np.asarray(raw_orig[1]))
+        np.testing.assert_array_equal(np.asarray(loaded_all), np.asarray(ema_orig))
+
+    # Out-of-range member indices must raise IndexError (never silently clamp like JAX indexing!)
+    for bad_idx in (13, 2, -1):
+        with pytest.raises(IndexError, match="out of range"):
+            infer_module.load_newest_checkpoint(
+                ckpt_dir, ensemble_select=bad_idx, model_replication=False, use_ema=True
+            )
+        with pytest.raises(IndexError, match="out of range"):
+            infer_module.load_newest_checkpoint(
+                ckpt_dir, ensemble_select=bad_idx, model_replication=False, use_ema=False
+            )
+
+    with pytest.raises(ValueError, match="ensemble_select"):
+        infer_module.load_newest_checkpoint(
+            ckpt_dir, ensemble_select=True, model_replication=False, use_ema=True
+        )
+
+
+def test_p1_3_export_raw_stem_fp16_and_non_default_head_size(tmp_path, monkeypatch):
+    """P1-3: export.py casts FP32 loaded weights to match FP16 audio (raw & EMA) and resolves RoPE
+    head size from the loaded checkpoint rather than global model_config defaults."""
+    # Non-default attention_size=16 (global model_config default is 64) and raw stem
+    raw_cfg = _small_config(
+        stem="raw",
+        conditioned_heads=True,
+        dims=[4, 8, 8, 8, 8, 8],  # 6 stages -> stride 5 * 2^5 = 160 -> 500 frames @ 5s 16kHz (<= 512)
+        depths=[1, 1, 1, 1, 1, 1],
+        num_transformer_layers=1,
+        num_transformer_heads=2,
+        attention_size=16,
+    )
+    assert raw_cfg["attention_size"] != model_config["attention_size"]
+
+    @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
+    def make_ens(k):
+        return eqx.nn.make_with_state(OutputSequenceGenerator)(raw_cfg, k)
+
+    ens, st = make_ens(jnp.stack([jax.random.PRNGKey(701)]))
+    raw_params = eqx.filter(ens, eqx.is_inexact_array)
+    ema_params = train_module.init_ema_params(ens)
+
+    ckpt_dir = tmp_path / "raw_export_ckpt"
+    mgr = ocp.CheckpointManager(
+        ckpt_dir,
+        item_names=("params", "state", "ema_params", "ema_state"),
+        metadata=get_model_metadata(raw_cfg),
+    )
+    mgr.save(
+        1,
+        args=ocp.args.Composite(
+            params=ocp.args.StandardSave(raw_params),
+            state=ocp.args.StandardSave(st),
+            ema_params=ocp.args.StandardSave(ema_params),
+            ema_state=ocp.args.JsonSave({"ema_decay": 0.999, "ema_step": [1]}),
+        ),
+    )
+    mgr.wait_until_finished()
+
+    # 1. Direct helper test: FP32 model straight from load_newest_checkpoint (raw AND EMA) exports in FP16
+    #    WITHOUT caller casting or manually passing attention_size!
+    for use_ema in (False, True):
+        loaded_m, loaded_s = infer_module.load_newest_checkpoint(
+            ckpt_dir, model_replication=False, use_ema=use_ema
+        )
+        assert infer_module.get_model_attention_size(loaded_m) == 16
+        jax_exported, hlo_module = export_model_to_stablehlo(
+            loaded_m,
+            loaded_s,
+            sample_rate=1600,
+            duration=1.0,  # 1600 / 160 = 10 frames
+            max_pos=64,
+            dtype=jnp.float16,
+            unroll_transformer=True,
+        )
+        assert hlo_module is not None
+        x_f16 = jnp.zeros((2, 1600), dtype=jnp.float16)
+        out_probs = jax_exported.call(x_f16)
+        assert out_probs.frame.shape == (10, NUM_PIANO_KEYS)
+        assert jnp.all(jnp.isfinite(out_probs.frame))
+
+    # 2. Full export.py CLI main() path (monkeypatching export_model_to_coreml on Linux to run StableHLO export)
+    captured = {}
+
+    class _FakeCoreMLModel:
+        input_description = "samples"
+
+        def __init__(self, jax_exported):
+            self._jax_exported = jax_exported
+
+        def predict(self, feed):
+            probs = self._jax_exported.call(jnp.asarray(feed["samples"], dtype=jnp.float16))
+            return {name: np.asarray(getattr(probs, name)) for name in COREML_OUTPUT_NAMES}
+
+    def fake_export_coreml(model, state, **kwargs):
+        captured["kwargs"] = kwargs
+        # Use a shorter duration to keep CPU StableHLO trace fast while exercising full CLI wiring
+        je, _hlo = export_model_to_stablehlo(
+            model,
+            state,
+            sample_rate=kwargs.get("sample_rate", export_module.SAMPLE_RATE),
+            duration=0.1,  # 1600 samples -> 10 frames
+            attention_size=kwargs.get("attention_size"),
+            dtype=kwargs.get("dtype", jnp.float16),
+        )
+        return _FakeCoreMLModel(je)
+
+    # Temporarily shorten DURATION for fast CPU predict() check in export.main()
+    monkeypatch.setattr(export_module, "DURATION", 0.1)
+    monkeypatch.setattr(export_module, "export_model_to_coreml", fake_export_coreml)
+
+    out_pkg = tmp_path / "out.mlpackage"
+    export_module.main(["--checkpoint", str(ckpt_dir), "--use-ema", "--no-plot", "--output", str(out_pkg)])
+    assert captured["kwargs"]["attention_size"] == 16
+    assert captured["kwargs"]["dtype"] == jnp.float16
+    assert captured["kwargs"]["save_path"] == out_pkg
+
+
+def test_p1_4_and_p2_5_rust_sustain_boundaries_f64_precision_and_zero_frames(tmp_path):
+    """P1-4 & P2-5: Rust matches Python CC64 quantization (0.5 -> 64), f64 timestamps (0.70+0.10 vs 0.80,
+    0.01/0.02 -> frame 1), and returns shape (0, 444) when num_frames == 0."""
+    modelutil = _require_modelutil()
+    from labels import sustain_extend_notes
+
+    # P2-5: Zero-frame target shape must be (0, PACKED_TARGET_DIM) = (0, 444), matching labels.py
+    zero_rust = modelutil.build_csv_frame_targets("", 0, 0.0, 0.02)
+    zero_py = build_factored_targets([], 0, 0.02)
+    assert zero_rust.shape == (0, PACKED_TARGET_DIM) == zero_py.shape
+    assert zero_rust.dtype == np.float32
+
+    # P1-4 Case 1: Normalized pedal value 0.5 -> floor(0.5 * 127 + 0.5) = 64 >= 64 -> IS sustained!
+    # Also test 0.49999999 -> floor = 63 < 64 -> NOT sustained!
+    # P1-4 Case 2: 0.70 + 0.10 in f64 is 0.7999999999999999 < 0.80 -> NOT extended by pedal at 0.80!
+    # P1-4 Case 3: Attack at 0.01s with hop 0.02s -> exact 0.5 -> rounds half-up to frame 1 (NOT frame 0)!
+    note_csv = (
+        "time,duration,key,velocity\n"
+        "2.10,0.30,60,0.80\n"  # C4 ends 2.40 inside 0.5 pedal [2.00..3.00] -> extended to 3.00 (frame 150)
+        "1.10,0.30,62,0.80\n"  # D4 ends 1.40 inside 0.49999999 pedal [1.00..2.00] -> NOT extended (frame 70)
+        "0.70,0.10,64,0.80\n"  # E4 ends 0.70+0.10 < 0.80 -> NOT extended by pedal [0.80..1.00]
+        "0.01,0.04,65,0.80\n"  # F4 starts at 0.01s -> 0.01/0.02 = 0.5 -> frame 1!
+    )
+    pedal_csv = (
+        "time,duration,value\n"
+        "0.80,0.20,1.0\n"
+        "1.00,1.00,0.49999999\n"
+        "2.00,1.00,0.5\n"
+    )
+    csv_path = tmp_path / "edge.csv"
+    ped_path = tmp_path / "edge.pedal.csv"
+    csv_path.write_text(note_csv, encoding="utf-8")
+    ped_path.write_text(pedal_csv, encoding="utf-8")
+
+    notes, pedals, has_pedal = parse_events_csv(csv_path, ped_path)
+    py_ext = sustain_extend_notes(notes, pedals)
+    dpf = 0.02
+    num_frames = 170
+
+    py_targets = build_factored_targets(
+        py_ext, num_frames=num_frames, duration_per_frame=dpf, pedals=pedals, has_pedal=has_pedal
+    )
+    rust_targets = modelutil.build_csv_frame_targets(
+        note_csv, num_frames, 0.0, dpf, pedal_csv_contents=pedal_csv, apply_sustain=True
+    )
+
+    np.testing.assert_allclose(rust_targets, py_targets, atol=1e-6)
+    np.testing.assert_array_equal(rust_targets[:, FRAME_SLICE], py_targets[:, FRAME_SLICE])
+    np.testing.assert_array_equal(rust_targets[:, VELOCITY_MASK_SLICE], py_targets[:, VELOCITY_MASK_SLICE])
+
+    # Spot-check each Codex-reproduced boundary directly:
+    c4, d4, e4, f4 = 60 - 21, 62 - 21, 64 - 21, 65 - 21
+    # C4 extended to frame 150 (3.00s), active at frame 149 (not cut off at raw frame 120)
+    assert rust_targets[149, FRAME_OFFSET + c4] == 1.0
+    assert rust_targets[150, OFFSET_OFFSET + c4] == pytest.approx(1.0, abs=1e-6)
+    # D4 NOT extended past frame 70 (1.40s)
+    assert rust_targets[75, FRAME_OFFSET + d4] == 0.0
+    # E4 NOT extended past 0.80s (frame 40) by pedal starting at 0.80s
+    assert rust_targets[45, FRAME_OFFSET + e4] == 0.0
+    # F4 onset at 0.01s lands at frame 1, not frame 0
+    assert rust_targets[0, FRAME_OFFSET + f4] == 0.0
+    assert rust_targets[1, FRAME_OFFSET + f4] == 1.0
+    assert rust_targets[0, 356 + f4] == 0.0
+    assert rust_targets[1, 356 + f4] == 1.0
+
+
+def test_p2_1_ensemble_recombination_resets_ema_for_replaced_members(tmp_path, monkeypatch):
+    """P2-1: When ensemble recombination replaces losing members, their EMA weights reset to FP32
+    copies of the replacement weights and their ema_step resets to 0, while winners keep EMA history."""
+    cfg = _small_config(conditioned_heads=True)
+    rope = precompute_frequencies(cfg["attention_size"], 64)
+
+    @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
+    def make_ens(k):
+        return eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, k)
+
+    keys = jnp.stack([jax.random.PRNGKey(800 + i) for i in range(4)])
+    model_ens, state_ens = make_ens(keys)
+    model_ens = infer_module.change_fp_precision(model_ens, jnp.float32)
+
+    tx = optax.sgd(0.05)
+    opt_state_ens = eqx.filter_vmap(lambda m: tx.init(eqx.filter(m, eqx.is_inexact_array)))(model_ens)
+
+    audio = jax.random.normal(jax.random.PRNGKey(810), (2, 2, 100), dtype=jnp.float32)
+    events = jnp.zeros((2, 10, PACKED_TARGET_DIM), dtype=jnp.float32)
+    events = events.at[:, 2, 10].set(1.0)
+    events = events.at[:, 2:5, FRAME_OFFSET + 10].set(1.0)
+    events = events.at[:, :, PEDAL_MASK_INDEX].set(1.0)
+
+    # Winners = [0, 1], replaced losers = [2, 3]
+    def fake_testset_loss(*args, **kwargs):
+        return {
+            "loss": np.array([0.1, 0.2, 5.0, 6.0], dtype=np.float32),
+            "hit_rate": np.array([0.9, 0.8, 0.1, 0.1], dtype=np.float32),
+            "eventized_diff": np.zeros(4, dtype=np.float32),
+            "phantom_note_diff": np.zeros(4, dtype=np.float32),
+            "missed_note_diff": np.zeros(4, dtype=np.float32),
+            "visualizations": [],
+            "mir_eval": [],
+        }
+
+    sentinel = 3.25
+
+    def fake_evolve(m, scores, k):
+        replaced = train_module.get_recombination_replaced_indices(scores)
+        assert replaced == [2, 3]
+
+        def _replace_losers(leaf):
+            if not eqx.is_inexact_array(leaf):
+                return leaf
+            return leaf.at[jnp.array(replaced)].set(jnp.asarray(sentinel, dtype=leaf.dtype))
+
+        return jax.tree_util.tree_map(_replace_losers, m)
+
+    monkeypatch.setattr(train_module, "compute_testset_loss", fake_testset_loss)
+    monkeypatch.setattr(train_module, "evolve_model_ensemble", fake_evolve)
+
+    ckpt_dir = tmp_path / "recombine_ema_ckpt"
+    ckpt_mgr = ocp.CheckpointManager(
+        ckpt_dir,
+        options=ocp.CheckpointManagerOptions(max_to_keep=5, save_interval_steps=1),
+        item_names=("params", "state", "ema_params", "ema_state"),
+        metadata=get_model_metadata(cfg),
+    )
+    device_mesh = mesh_utils.create_device_mesh((len(jax.devices()),))
+    mesh = Mesh(device_mesh, axis_names=("_",))
+    sharding = NamedSharding(mesh, PartitionSpec())
+
+    # Step 1: all 4 advance -> ema_step=[1,1,1,1]; then recombination replaces [2,3] -> ema reset to sentinel & ema_step=[1,1,0,0]
+    # Step 2: all 4 advance -> saved at step 2 with ema_step=[2,2,1,1] and losers' EMA near sentinel (not old random init!)
+    train_module.train(
+        summary_writer=_NoopWriter(),
+        model_ensemble=model_ens,
+        state_ensemble=state_ens,
+        tx=tx,
+        data_loader=[(events, audio), (events, audio)],
+        opt_state_ensemble=opt_state_ens,
+        checkpoint_manager=ckpt_mgr,
+        learning_rate_schedule=lambda s: 0.05,
+        device_mesh=device_mesh,
+        num_model_output_frames=10,
+        rope_freqs=rope,
+        testset_dirs={"val": tmp_path},
+        minibatch_size=1,
+        num_steps=2,
+        print_every=100,
+        testset_loss_every=1,
+        key=jax.random.PRNGKey(811),
+        ema_decay=0.999,
+    )
+    ckpt_mgr.wait_until_finished()
+
+    fresh_m, fresh_s = make_ens(jnp.stack([jax.random.PRNGKey(900 + i) for i in range(4)]))
+    rest_m, _, rest_ema, rest_ema_step = train_module.restore_training_checkpoint(
+        ckpt_mgr, ckpt_dir, 2, fresh_m, fresh_s, sharding, ema_decay=0.999
+    )
+    # Winners had 2 EMA updates (steps 1 and 2); replaced losers reset to 0 after step 1, then 1 update on step 2!
+    assert list(np.asarray(rest_ema_step)) == [2, 2, 1, 1]
+    # Losers' EMA weights should track the replacement sentinel (~3.25), far from winners' small init weights
+    ema_bias = np.asarray(rest_ema.decoder.onset_head.bias)
+    assert np.all(np.abs(ema_bias[2] - sentinel) < 0.25)
+    assert np.all(np.abs(ema_bias[3] - sentinel) < 0.25)
+    assert np.all(np.abs(ema_bias[0] - sentinel) > 1.0)
+
+
+def test_p2_2_partial_invalid_ensemble_step_policy(tmp_path):
+    """P2-2: When only a subset of ensemble members have non-finite grads, valid members update,
+    invalid members stay untouched, scheduled checkpointing still saves, and NaN never poisons host stats."""
+    cfg = _small_config(conditioned_heads=True)
+    rope = precompute_frequencies(cfg["attention_size"], 64)
+
+    @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
+    def make_ens(k):
+        return eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, k)
+
+    model_ens, state_ens = make_ens(jnp.stack([jax.random.PRNGKey(821), jax.random.PRNGKey(822)]))
+    model_ens = infer_module.change_fp_precision(model_ens, jnp.float32)
+
+    # Corrupt ONLY member 1's decoder onset bias with NaN so member 0 is valid and member 1 is invalid
+    model_ens = eqx.tree_at(
+        lambda m: m.decoder.onset_head.bias,
+        model_ens,
+        model_ens.decoder.onset_head.bias.at[1, 0].set(jnp.nan),
+    )
+
+    tx = optax.sgd(0.05)
+    opt_state_ens = eqx.filter_vmap(lambda m: tx.init(eqx.filter(m, eqx.is_inexact_array)))(model_ens)
+
+    audio = jax.random.normal(jax.random.PRNGKey(823), (2, 2, 100), dtype=jnp.float32)
+    events = jnp.zeros((2, 10, PACKED_TARGET_DIM), dtype=jnp.float32)
+    events = events.at[:, 2, 10].set(1.0)
+    events = events.at[:, 2:5, FRAME_OFFSET + 10].set(1.0)
+    events = events.at[:, :, PEDAL_MASK_INDEX].set(1.0)
+
+    init_frame_bias = np.array(model_ens.decoder.frame_head.bias, copy=True)
+
+    ckpt_dir = tmp_path / "partial_valid_ckpt"
+    ckpt_mgr = ocp.CheckpointManager(
+        ckpt_dir,
+        options=ocp.CheckpointManagerOptions(max_to_keep=5, save_interval_steps=1),
+        item_names=("params", "state", "ema_params", "ema_state"),
+        metadata=get_model_metadata(cfg),
+    )
+    device_mesh = mesh_utils.create_device_mesh((len(jax.devices()),))
+    mesh = Mesh(device_mesh, axis_names=("_",))
+    sharding = NamedSharding(mesh, PartitionSpec())
+
+    logged_scalars = []
+
+    class _RecordingWriter(_NoopWriter):
+        def add_scalar(self, tag, val, step):
+            logged_scalars.append((tag, float(val), step))
+
+    trained_m, _, _ = train_module.train(
+        summary_writer=_RecordingWriter(),
+        model_ensemble=model_ens,
+        state_ensemble=state_ens,
+        tx=tx,
+        data_loader=[(events, audio)],
+        opt_state_ensemble=opt_state_ens,
+        checkpoint_manager=ckpt_mgr,
+        learning_rate_schedule=lambda s: 0.05,
+        device_mesh=device_mesh,
+        num_model_output_frames=10,
+        rope_freqs=rope,
+        testset_dirs={},
+        minibatch_size=1,
+        num_steps=1,
+        print_every=1,
+        testset_loss_every=100,
+        key=jax.random.PRNGKey(824),
+        ema_decay=0.999,
+    )
+    ckpt_mgr.wait_until_finished()
+
+    # Scheduled save MUST happen because member 0 progressed!
+    assert ckpt_mgr.all_steps() == [1]
+
+    # Member 0 updated; member 1 stayed completely untouched on its untouched leaves
+    final_frame_bias = np.asarray(trained_m.decoder.frame_head.bias)
+    assert np.max(np.abs(final_frame_bias[0] - init_frame_bias[0])) > 1e-6
+    np.testing.assert_array_equal(final_frame_bias[1], init_frame_bias[1])
+
+    # Saved EMA step must be [1, 0]
+    fresh_m, fresh_s = make_ens(jnp.stack([jax.random.PRNGKey(901), jax.random.PRNGKey(902)]))
+    _, _, _, rest_ema_step = train_module.restore_training_checkpoint(
+        ckpt_mgr, ckpt_dir, 1, fresh_m, fresh_s, sharding, ema_decay=0.999
+    )
+    assert list(np.asarray(rest_ema_step)) == [1, 0]
+
+    # Host logged train loss must be finite (member 1's NaN must not poison loss_sum / best_member_idx)
+    train_loss_logs = [v for tag, v, _ in logged_scalars if "loss" in tag.lower()]
+    assert train_loss_logs and all(np.isfinite(v) for v in train_loss_logs)
+
+
+def test_p2_3_csv_validation_and_eval_sustain_consistency(tmp_path):
+    """P2-3: train.py validation and evaluate.py apply sustain consistently to both CSV frame
+    targets and CSV note-metric reference notes."""
+    _require_modelutil()
+    from eval_metrics import load_notes_from_csv
+    from labels import NoteEvent
+
+    sr = 16000
+    dur = 5.0
+    t = np.arange(int(sr * dur), dtype=np.float32) / float(sr)
+    wave = 0.25 * np.sin(2.0 * np.pi * 440.0 * t)
+    sf.write(str(tmp_path / "val_clip.wav"), np.stack([wave, wave], axis=1), sr)
+    (tmp_path / "val_clip.csv").write_text(
+        "time,duration,key,velocity,event_type\n"
+        "0.40,0.40,60,0.80,note\n",  # raw: 0.40..0.80
+        encoding="utf-8",
+    )
+    (tmp_path / "val_clip.pedal.csv").write_text(
+        "time,duration,value\n"
+        "0.30,1.70,1.0\n",  # sustain extends 0.80 -> 2.00!
+        encoding="utf-8",
+    )
+
+    # 1. load_notes_from_csv honors apply_sustain=True vs False
+    notes_raw = load_notes_from_csv(tmp_path / "val_clip.csv", apply_sustain=False)
+    notes_sus = load_notes_from_csv(tmp_path / "val_clip.csv", apply_sustain=True)
+    np.testing.assert_allclose(notes_raw.intervals[0], [0.40, 0.80], atol=1e-6)
+    np.testing.assert_allclose(notes_sus.intervals[0], [0.40, 2.00], atol=1e-6)
+
+    # 2. train.load_test_set honors apply_sustain=True vs False
+    c4 = 60 - 21
+    train_module.load_test_set.cache_clear()
+    b_sus = train_module.load_test_set(tmp_path, 250, None, 1, apply_sustain=True)
+    b_raw = train_module.load_test_set(tmp_path, 250, None, 1, apply_sustain=False)
+    assert float(b_sus[0][2][0, 80, FRAME_OFFSET + c4]) == 1.0
+    assert float(b_raw[0][2][0, 80, FRAME_OFFSET + c4]) == 0.0
+
+    # 3. evaluate.evaluate_dataset honors apply_sustain=True vs False on CSV + .pedal.csv
+    dpf = 0.02
+    sustain_probs = build_factored_targets(
+        [NoteEvent(onset_sec=0.40, offset_sec=2.00, key=c4, velocity=0.80)],
+        num_frames=250,
+        duration_per_frame=dpf,
+    )
+    raw_probs = build_factored_targets(
+        [NoteEvent(onset_sec=0.40, offset_sec=0.80, key=c4, velocity=0.80)],
+        num_frames=250,
+        duration_per_frame=dpf,
+    )
+
+    def _pred_sustain(model, state, windows, window_duration, overlap=0.5, **kw):
+        return sustain_probs[None, ...], sustain_probs, dpf
+
+    def _pred_raw(model, state, windows, window_duration, overlap=0.5, **kw):
+        return raw_probs[None, ...], raw_probs, dpf
+
+    sum_sus_match, _ = evaluate_module.evaluate_dataset(
+        None, None, tmp_path, apply_sustain=True, predict_fn=_pred_sustain
+    )
+    sum_sus_mismatch, _ = evaluate_module.evaluate_dataset(
+        None, None, tmp_path, apply_sustain=False, predict_fn=_pred_sustain
+    )
+    sum_raw_match, _ = evaluate_module.evaluate_dataset(
+        None, None, tmp_path, apply_sustain=False, predict_fn=_pred_raw
+    )
+    assert sum_sus_match.note_onset_offset_f1 == pytest.approx(1.0)
+    assert sum_sus_mismatch.note_onset_offset_f1 == pytest.approx(0.0)
+    assert sum_raw_match.note_onset_offset_f1 == pytest.approx(1.0)
+
+    # 4. train.compute_testset_loss threads apply_sustain consistently to BOTH frame targets and CSV ref_notes
+    class _StubModel(eqx.Module):
+        probs: jax.Array
+
+        def __call__(self, audio, state, rope_freqs):
+            p_f32 = self.probs.astype(jnp.float32)
+            p_clip = jnp.clip(p_f32, 1e-3, 1.0 - 1e-3)
+            logits = jnp.log(p_clip / (1.0 - p_clip)).astype(audio.dtype)
+            return (logits, p_f32.astype(audio.dtype)), state
+
+    stub_sus = eqx.filter_vmap(lambda x: _StubModel(x))(jnp.asarray(sustain_probs[:, :PACKED_HEAD_DIM])[None, ...])
+    stub_raw = eqx.filter_vmap(lambda x: _StubModel(x))(jnp.asarray(raw_probs[:, :PACKED_HEAD_DIM])[None, ...])
+    rope = precompute_frequencies(8, 32)
+    key = jax.random.PRNGKey(830)
+
+    res_sus_on = train_module.compute_testset_loss(
+        stub_sus, None, rope, tmp_path, 250, key, sharding=None, apply_sustain=True
+    )
+    res_sus_off = train_module.compute_testset_loss(
+        stub_sus, None, rope, tmp_path, 250, key, sharding=None, apply_sustain=False
+    )
+    res_raw_off = train_module.compute_testset_loss(
+        stub_raw, None, rope, tmp_path, 250, key, sharding=None, apply_sustain=False
+    )
+    # Matching conventions achieve lower loss AND 1.0 onset+offset F1; mismatched gets 0.0 onset+offset F1!
+    assert res_sus_on["mir_eval"][0].note_onset_offset_f1 == pytest.approx(1.0)
+    assert res_sus_off["mir_eval"][0].note_onset_offset_f1 == pytest.approx(0.0)
+    assert res_raw_off["mir_eval"][0].note_onset_offset_f1 == pytest.approx(1.0)
+    assert float(res_sus_on["loss"][0]) < float(res_sus_off["loss"][0])
+
+
+def test_p2_4_stale_modelutil_fallback_direction(monkeypatch, tmp_path):
+    """P2-4: Against a stale modelutil lacking apply_sustain, apply_sustain=True raises RuntimeError
+    (never silently returns raw labels), while apply_sustain=False falls back cleanly."""
+    import audio_to_midi_dataset as dataset_module
+
+    calls = []
+
+    def legacy_load(dataset_dir, samples, sample_rate, audio_duration, num_frames, skip_cache):
+        calls.append(("load", samples))
+        return (
+            [np.zeros((2, int(sample_rate * audio_duration)), dtype=np.float32)],
+            [np.zeros((num_frames, PACKED_TARGET_DIM), dtype=np.float32)],
+            list(samples),
+        )
+
+    def legacy_load_tx(
+        dataset_dir, samples, sample_rate, audio_duration, num_frames, transform_settings, skip_cache
+    ):
+        calls.append(("load_tx", samples))
+        return (
+            [np.zeros((2, int(sample_rate * audio_duration)), dtype=np.float32)],
+            [np.zeros((num_frames, PACKED_TARGET_DIM), dtype=np.float32)],
+            list(samples),
+        )
+
+    fake_mod = types.SimpleNamespace(
+        load_events_and_audio=legacy_load,
+        load_events_and_audio_with_transformations=legacy_load_tx,
+    )
+    monkeypatch.setattr(dataset_module, "modelutil", fake_mod)
+
+    # apply_sustain=True must fail loudly with RuntimeError (never silently return non-sustained labels)
+    with pytest.raises(RuntimeError, match="apply_sustain"):
+        dataset_module.AudioToMidiDatasetLoader.load_samples(
+            tmp_path, 10, ["s1"], 16000, 1.0, apply_sustain=True
+        )
+    with pytest.raises(RuntimeError, match="apply_sustain"):
+        dataset_module.AudioToMidiDatasetLoader.load_samples_with_transformations(
+            tmp_path, 10, ["s1"], 16000, 1.0, object(), apply_sustain=True
+        )
+    assert calls == []
+
+    # apply_sustain=False falls back cleanly to legacy positional signature
+    ev1, au1, names1 = dataset_module.AudioToMidiDatasetLoader.load_samples(
+        tmp_path, 10, ["s1"], 16000, 1.0, apply_sustain=False
+    )
+    ev2, au2, names2 = dataset_module.AudioToMidiDatasetLoader.load_samples_with_transformations(
+        tmp_path, 10, ["s1"], 16000, 1.0, object(), apply_sustain=False
+    )
+    assert ev1.shape == (1, 10, PACKED_TARGET_DIM)
+    assert ev2.shape == (1, 10, PACKED_TARGET_DIM)
+    assert names1 == ["s1"] and names2 == ["s1"]
+    assert calls == [("load", ["s1"]), ("load_tx", ["s1"])]
+
+    # Unrelated TypeError must propagate unchanged
+    def broken_load(*args, **kwargs):
+        raise TypeError("unrelated internal type bug")
+
+    monkeypatch.setattr(fake_mod, "load_events_and_audio", broken_load)
+    with pytest.raises(TypeError, match="unrelated internal type bug"):
+        dataset_module.AudioToMidiDatasetLoader.load_samples(
+            tmp_path, 10, ["s1"], 16000, 1.0, apply_sustain=False
+        )

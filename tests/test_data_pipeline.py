@@ -23,7 +23,7 @@ def _install_fake_dataset(monkeypatch, file_windows: dict[str, int], sample_rate
 
     monkeypatch.setattr(AudioToMidiDatasetLoader, "load_sample_names", classmethod(lambda cls, d: list(names)))
 
-    def fake_load_events_and_audio(dataset_dir, samples, sr, dur, num_frames, skip_cache):
+    def fake_load_events_and_audio(dataset_dir, samples, sr, dur, num_frames, skip_cache, apply_sustain=True):
         audio_list = []
         event_list = []
         name_list = []
