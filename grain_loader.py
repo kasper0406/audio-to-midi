@@ -107,13 +107,11 @@ class TransformSettings:
             reverb_max_wet=self.reverb_max_wet,
             reverb_max_rt60=self.reverb_max_rt60,
         )
-        # Forward distractor kwargs only when configured so older compiled modelutil
-        # extensions continue to work seamlessly when distractors are disabled.
+        # Forward distractor kwargs only when distractor mixing is enabled so older compiled
+        # modelutil extensions continue to work seamlessly even if distractor_dir is set with p=0.
         if (
-            self.distractor_dir is not None
-            or self.distractor_probability > 0.0
+            self.distractor_probability > 0.0
             or self.distractor_negative_probability > 0.0
-            or self.distractor_split != "train"
         ):
             kwargs.update(
                 distractor_dir=None if self.distractor_dir is None else str(self.distractor_dir),

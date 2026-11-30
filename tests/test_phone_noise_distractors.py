@@ -1105,3 +1105,125 @@ def test_p2_rust_wav_and_flac_mono_zero_db_parity(tmp_path):
     )
     # Mono WAV and mono FLAC have identical decoded samples -> identical RMS-matched negative output
     assert np.allclose(a_wav, a_flac, atol=1e-4)
+
+
+def test_v2_review_fixes_shared_loader_snr_keys_active_silence_symlink_and_disabled_dir(
+    tmp_path, monkeypatch
+):
+    # 1. Disabled-mode to_modelutils() stays compatible with legacy constructor even when distractor_dir is set
+    import grain_loader
+
+    def legacy_ctor(
+        pan_probability=0.0,
+        channel_switch_probability=0.0,
+        random_erasing_probability=0.0,
+        mixup_probability=0.0,
+        gain_probability=0.0,
+        noise_probability=0.0,
+        label_smoothing_alpha=0.0,
+        tuning_jitter_probability=0.0,
+        reverb_probability=0.0,
+        eq_probability=0.0,
+        rir_dir=None,
+        seed=None,
+        gain_max_db=3.0,
+        eq_max_db=3.0,
+        reverb_min_wet=0.10,
+        reverb_max_wet=0.35,
+        reverb_max_rt60=0.60,
+    ):
+        return "legacy_ok_with_dir"
+
+    monkeypatch.setattr(grain_loader.modelutil, "DatasetTransfromSettings", legacy_ctor)
+    ts_dir_zero = TransformSettings(
+        distractor_dir=str(tmp_path),
+        distractor_probability=0.0,
+        distractor_negative_probability=0.0,
+    )
+    assert ts_dir_zero.to_modelutils() == "legacy_ok_with_dir"
+
+    # 2. Distinct close SNRs keep distinct keys; duplicate SNRs are rejected
+    vals, keys = eval_phone_noise._validate_snr_levels([15.000001, 15.000002])
+    assert len(set(keys)) == 2
+    assert vals == [15.000001, 15.000002]
+    with pytest.raises(ValueError, match="Duplicate"):
+        eval_phone_noise._validate_snr_levels([15.0, 15.0])
+
+    # 3. Burst over pure silence inside an otherwise active piano piece skips cleanly (no bogus 20 dB)
+    sr = 16000
+    piano = np.zeros((2, sr * 2), dtype=np.float32)
+    piano[:, :sr] = 0.4  # active first half, silent second half
+    overlay = np.zeros((2, sr * 2), dtype=np.float32)
+    overlay[:, sr:] = 0.2
+    active_mask = np.zeros(sr * 2, dtype=bool)
+    active_mask[sr:] = True
+    mixed, realized = eval_phone_noise.scale_and_mix_overlay_at_snr(
+        piano, overlay, active_mask, snr_db=20.0
+    )
+    assert mixed is None and realized is None
+
+    # 4. prepare_distractor_corpus rejects pre-existing escaping manifest.json symlink
+    out_dir = tmp_path / "out_sym"
+    out_dir.mkdir()
+    outside_manifest = tmp_path / "outside_manifest.json"
+    outside_manifest.write_text("{}", encoding="utf-8")
+    os.symlink(outside_manifest, out_dir / "manifest.json")
+    with pytest.raises(ValueError, match="symlink|outside output_dir"):
+        prepare_distractor_corpus.prepare_corpus(
+            out_dir,
+            sample_rate=16000,
+            include_synthetic=True,
+            synthetic_groups_per_category=3,
+            synthetic_clips_per_group=1,
+            synthetic_duration_s=0.5,
+        )
+
+    # 5. eval_phone_noise loads each MAESTRO piece ONCE via _load_full_audio_fallback for clean + noisy
+    maestro_dir = tmp_path / "m_shared"
+    (maestro_dir / "2018").mkdir(parents=True)
+    dur = 2.0
+    t = np.arange(int(sr * dur), dtype=np.float32) / float(sr)
+    sig = 0.35 * np.sin(2.0 * np.pi * 440.0 * t)
+    sf.write(str(maestro_dir / "2018/p.wav"), np.stack([sig, sig], axis=1), sr, subtype="PCM_16")
+    _write_test_midi(maestro_dir / "2018/p.midi", [(0.2, 1.5, 60, 84)])
+    with (maestro_dir / "maestro-v3.0.0.csv").open("w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(
+            fh,
+            fieldnames=["canonical_composer", "canonical_title", "split", "year", "midi_filename", "audio_filename", "duration"],
+        )
+        w.writeheader()
+        w.writerow({"canonical_composer": "C", "canonical_title": "P", "split": "validation", "year": "2018", "midi_filename": "2018/p.midi", "audio_filename": "2018/p.wav", "duration": str(dur)})
+
+    dist_dir = _write_mini_distractor_bank(
+        tmp_path / "d_shared",
+        sample_rate=sr,
+        entries_spec=[{"category": "room_hum", "mode": "continuous", "split": "val", "duration_s": 2.0}],
+    )
+    load_calls = {"count": 0}
+    orig_loader = eval_phone_noise._load_full_audio_fallback
+
+    def counting_loader(path, sample_rate):
+        load_calls["count"] += 1
+        return orig_loader(path, sample_rate)
+
+    monkeypatch.setattr(eval_phone_noise, "_load_full_audio_fallback", counting_loader)
+
+    def dummy_pred(_m, _s, windows, win_dur, overlap=0.0, valid_samples=None, sample_rate=None):
+        dpf = win_dur / 250.0
+        n_frames = max(1, int(math.floor((valid_samples or 1) / (dpf * (sample_rate or sr)) + 0.5)))
+        notes = [NoteEvent(onset_sec=0.2, offset_sec=1.5, key=60 - 21, velocity=0.7)]
+        stitched = build_factored_targets(notes, num_frames=n_frames, duration_per_frame=dpf, has_pedal=True)[
+            :, :PACKED_HEAD_DIM
+        ]
+        return np.zeros((windows.shape[0], 250, PACKED_HEAD_DIM), dtype=np.float32), stitched, dpf
+
+    eval_phone_noise.run_phone_noise_benchmark(
+        None,
+        None,
+        maestro_dir=maestro_dir,
+        distractor_dir=dist_dir,
+        snr_db_levels=[20.0, 10.0],
+        sample_rate=sr,
+        predict_fn=dummy_pred,
+    )
+    assert load_calls["count"] == 1, f"Expected 1 unified piece load for clean+noisy, got {load_calls['count']}"

@@ -55,7 +55,7 @@ from evaluate import (
 )
 from infer import load_newest_checkpoint
 from labels import DecodeConfig, VALID_VELOCITY_READOUTS, validate_decode_config
-from maestro_dataset import load_maestro_audio, load_maestro_metadata, parse_midi_file
+from maestro_dataset import load_maestro_metadata, parse_midi_file
 
 PIANO_RMS_FLOOR = 1e-5
 DISTRACTOR_SILENCE_FLOOR = 1e-7
@@ -65,18 +65,34 @@ DEFAULT_DISTRACTOR_CACHE_BYTES = 256 * 1024 * 1024  # 256 MiB LRU cap
 BURST_MODES = frozenset(("transient", "burst", "multi_burst", "multiburst", "clicks"))
 
 
-def _validate_snr_levels(snr_db_levels: Sequence[float]) -> List[float]:
+def _format_snr_key(snr_db: float) -> str:
+    """Format an SNR value cleanly without collapsing distinct floats (e.g. 15.000001 vs 15.000002)."""
+    if snr_db == float(int(snr_db)):
+        return str(int(snr_db))
+    return f"{snr_db:.12g}"
+
+
+def _validate_snr_levels(snr_db_levels: Sequence[float]) -> Tuple[List[float], List[str]]:
     if not snr_db_levels:
         raise ValueError("snr_db_levels must be non-empty")
     validated: List[float] = []
+    keys: List[str] = []
+    seen_keys: set[str] = set()
     for raw in snr_db_levels:
         v = float(raw)
         if not math.isfinite(v) or not (MIN_CLI_SNR_DB <= v <= MAX_CLI_SNR_DB):
             raise ValueError(
                 f"SNR value {raw!r} must be finite and in [{MIN_CLI_SNR_DB}, {MAX_CLI_SNR_DB}] dB"
             )
+        key = _format_snr_key(v)
+        if key in seen_keys:
+            raise ValueError(
+                f"Duplicate or colliding SNR level {raw!r} (key={key!r}) in snr_db_levels"
+            )
+        seen_keys.add(key)
         validated.append(v)
-    return validated
+        keys.append(key)
+    return validated, keys
 
 
 def _resolve_confined_manifest_path(resolved_root: Path, rel: str) -> Path:
@@ -317,15 +333,13 @@ def scale_and_mix_overlay_at_snr(
     if not math.isfinite(d_rms) or d_rms < DISTRACTOR_SILENCE_FLOOR:
         return None, None
 
-    # Measure unfloored piano RMS on the active interval; fallback to whole-recording only for scaling
-    # if a short burst landed on a musical rest, but reject near-silent piano recordings cleanly.
+    # Measure true unfloored active-interval piano RMS; skip cleanly if active interval is silent
+    # so a burst landing over total silence never reports a bogus target SNR.
     p_rms_active = _mono_downmix_rms(piano_raw, active_mask)
-    p_rms_full = _mono_downmix_rms(piano_raw)
-    if not math.isfinite(p_rms_full) or p_rms_full < PIANO_RMS_FLOOR:
+    if not math.isfinite(p_rms_active) or p_rms_active < PIANO_RMS_FLOOR:
         return None, None
-    ref_p_rms = p_rms_active if (math.isfinite(p_rms_active) and p_rms_active >= PIANO_RMS_FLOOR) else p_rms_full
 
-    scale = (ref_p_rms / d_rms) * (10.0 ** (-float(snr_db) / 20.0))
+    scale = (p_rms_active / d_rms) * (10.0 ** (-float(snr_db) / 20.0))
     if not math.isfinite(scale) or scale <= 0.0:
         return None, None
 
@@ -334,13 +348,13 @@ def scale_and_mix_overlay_at_snr(
     if not np.all(np.isfinite(mixed)):
         return None, None
 
-    # Measure realized SNR from the actual float32 audio sent to inference
+    # Measure realized SNR strictly from the actual float32 delta against unfloored active piano RMS
     actual_delta = mixed - piano_f32
     actual_noise_rms = _mono_downmix_rms(actual_delta, active_mask)
     if not math.isfinite(actual_noise_rms) or actual_noise_rms <= 0.0:
         return None, None
 
-    realized_snr = float(20.0 * math.log10(ref_p_rms / actual_noise_rms))
+    realized_snr = float(20.0 * math.log10(p_rms_active / actual_noise_rms))
     if not math.isfinite(realized_snr):
         return None, None
     return mixed, realized_snr
@@ -431,7 +445,7 @@ def run_phone_noise_benchmark(
     )
     if decoder not in VALID_DECODERS:
         raise ValueError(f"decoder must be one of {VALID_DECODERS}, got {decoder!r}")
-    validated_snrs = _validate_snr_levels(snr_db_levels)
+    validated_snrs, snr_keys = _validate_snr_levels(snr_db_levels)
 
     resolved_dist_split = (
         distractor_split
@@ -467,7 +481,6 @@ def run_phone_noise_benchmark(
     # -----------------------------------------------------------------------
     clean_per_piece: Dict[str, TranscriptionMetrics] = {}
 
-    snr_keys = [f"{s:g}" for s in validated_snrs]
     # Accumulators keyed by (snr_key, category) -> list of (entry_id, noisy_metrics, realized_snr)
     cat_trials: Dict[Tuple[str, str], List[Tuple[str, TranscriptionMetrics, float]]] = {
         (sk, cat): [] for sk in snr_keys for cat in active_categories
@@ -480,12 +493,14 @@ def run_phone_noise_benchmark(
         parsed = parse_midi_file(entry.midi_path)
         ref_notes = parsed.to_note_list(apply_sustain=apply_sustain, include_velocity=True)
 
-        # Part 1: Clean MAESTRO gate using evaluate.py's exact audio loader seam
-        clean_audio = _load_full_audio_fallback(entry.audio_path, sample_rate)
+        # Load the piece ONCE via evaluate.py's exact audio loader seam and reuse THAT EXACT
+        # waveform for both the clean gate and every noisy overlay so clean-vs-noisy deltas
+        # never reflect decoder/resampler discrepancies.
+        piece_audio = _load_full_audio_fallback(entry.audio_path, sample_rate)
         clean_metrics = evaluate_audio_array(
             model,
             state,
-            clean_audio,
+            piece_audio,
             ref_notes,
             sample_rate=sample_rate,
             window_duration=window_duration,
@@ -500,11 +515,7 @@ def run_phone_noise_benchmark(
             normalize_audio=False,
         )
         clean_per_piece[entry.entry_id] = clean_metrics
-        del clean_audio
 
-        # Part 2: Load raw unnormalized piano once for this piece, render 1 stimulus per category,
-        # and reuse that exact overlay across all SNR levels before releasing the piece waveform.
-        piano_raw = load_maestro_audio(entry.audio_path, sample_rate, normalize=False)
         for cat in active_categories:
             cat_clips = entries_by_cat[cat]
             # Seed strictly from (seed, "noise_grid", cat, entry_id) — independent of SNR!
@@ -516,7 +527,7 @@ def run_phone_noise_benchmark(
             ]
             dist_raw = get_distractor_audio(clip_entry)
             overlay, active_mask = render_recording_overlay(
-                piano_raw.shape[1],
+                piece_audio.shape[1],
                 dist_raw,
                 mode=str(clip_entry.get("mode", "continuous")),
                 sample_rate=sample_rate,
@@ -524,20 +535,20 @@ def run_phone_noise_benchmark(
             )
 
             for snr_db, snr_key in zip(validated_snrs, snr_keys):
-                mixed_raw, realized_snr = scale_and_mix_overlay_at_snr(
-                    piano_raw,
+                mixed_audio, realized_snr = scale_and_mix_overlay_at_snr(
+                    piece_audio,
                     overlay,
                     active_mask,
                     snr_db=snr_db,
                 )
-                if mixed_raw is None or realized_snr is None:
+                if mixed_audio is None or realized_snr is None:
                     cat_skipped[(snr_key, cat)] += 1
                     continue
 
                 noisy_metrics = evaluate_audio_array(
                     model,
                     state,
-                    mixed_raw,
+                    mixed_audio,
                     ref_notes,
                     sample_rate=sample_rate,
                     window_duration=window_duration,
@@ -553,7 +564,7 @@ def run_phone_noise_benchmark(
                 )
                 cat_trials[(snr_key, cat)].append((entry.entry_id, noisy_metrics, realized_snr))
             del overlay, active_mask
-        del piano_raw
+        del piece_audio
 
     clean_summary = aggregate_metrics(list(clean_per_piece.values()))
 

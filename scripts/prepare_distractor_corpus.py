@@ -872,9 +872,14 @@ def prepare_corpus(
         validate_category_name(cat)
         candidates.extend(discover_extra_dir_candidates(cat, Path(path)))
     if piano_emulator_bin is not None:
+        emulator_raw_dir = (resolved_output_dir / "_emulator_raw").resolve()
+        if not emulator_raw_dir.is_relative_to(resolved_output_dir):
+            raise ValueError(
+                f"Refusing to write emulator output outside output_dir: {emulator_raw_dir}"
+            )
         candidates.extend(
             maybe_bounce_piano_emulator(
-                Path(piano_emulator_bin), output_dir / "_emulator_raw", sample_rate
+                Path(piano_emulator_bin), emulator_raw_dir, sample_rate
             )
         )
 
@@ -1041,6 +1046,10 @@ def prepare_corpus(
     }
 
     manifest_path = resolved_output_dir / "manifest.json"
+    if manifest_path.is_symlink() or not manifest_path.resolve().is_relative_to(resolved_output_dir):
+        raise ValueError(
+            f"Refusing to write manifest.json through symlink or outside output_dir: {manifest_path}"
+        )
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return manifest
 

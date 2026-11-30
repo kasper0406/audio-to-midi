@@ -235,9 +235,21 @@ impl<'a> JsonParser<'a> {
         if self.pos + 4 > self.bytes.len() {
             return Err("Truncated \\uXXXX escape in JSON string".to_string());
         }
-        let hex_str = &self.input[self.pos..self.pos + 4];
-        let val = u16::from_str_radix(hex_str, 16)
-            .map_err(|_| format!("Invalid hex digits in \\u{}", hex_str))?;
+        let mut val: u16 = 0;
+        for &b in &self.bytes[self.pos..self.pos + 4] {
+            let digit = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => {
+                    return Err(format!(
+                        "Invalid hex byte 0x{:02X} in \\uXXXX escape at position {}",
+                        b, self.pos
+                    ));
+                }
+            };
+            val = (val << 4) | digit;
+        }
         self.pos += 4;
         Ok(val)
     }
@@ -627,6 +639,19 @@ pub(crate) fn read_plain_wav(path: &Path, target_sample_rate: u32) -> Result<Cli
 
     let max_samples_mono = MAX_DECODED_CLIP_BYTES / std::mem::size_of::<f32>();
     let max_samples_stereo = MAX_DECODED_CLIP_BYTES / (2 * std::mem::size_of::<f32>());
+    let input_cap_frames = if num_channels == 2 {
+        max_samples_stereo
+    } else {
+        max_samples_mono
+    };
+    if num_frames > input_cap_frames {
+        return Err(format!(
+            "WAV file '{}' frame count {} exceeds decoded memory cap {} frames",
+            path.display(),
+            num_frames,
+            input_cap_frames
+        ));
+    }
 
     if num_channels == 1 {
         let mut mono = Vec::with_capacity(num_frames);
@@ -725,7 +750,7 @@ fn read_audio_via_ffmpeg(path: &Path, target_sample_rate: u32) -> Result<ClipAud
         .arg("f32le")
         .arg("pipe:1")
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("Failed to invoke ffmpeg for '{}': {}", path.display(), e))?;
 
@@ -753,15 +778,10 @@ fn read_audio_via_ffmpeg(path: &Path, target_sample_rate: u32) -> Result<ClipAud
         .wait()
         .map_err(|e| format!("Failed waiting on ffmpeg for '{}': {}", path.display(), e))?;
     if !status.success() {
-        let mut stderr_buf = String::new();
-        if let Some(mut stderr) = child.stderr.take() {
-            let _ = stderr.read_to_string(&mut stderr_buf);
-        }
         return Err(format!(
-            "ffmpeg failed decoding '{}' (status {:?}): {}",
+            "ffmpeg failed decoding '{}' (status {:?})",
             path.display(),
-            status.code(),
-            stderr_buf.trim()
+            status.code()
         ));
     }
 
@@ -2159,6 +2179,45 @@ mod tests {
             "mono WAV and mono FLAC must decode at exact 0 dB parity (no -3 dB pan); max_diff={}",
             max_diff
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn json_parser_rejects_malformed_unicode_escape_before_multibyte_utf8_without_panic() {
+        // Malformed \u followed immediately by a 4-byte emoji + ASCII must return Err, never panic
+        let malformed = "\"\\u\u{1F3B9}ab\"";
+        assert!(JsonParser::new(malformed).parse().is_err());
+        let malformed_mid = "\"\\u12\u{00E9}\"";
+        assert!(JsonParser::new(malformed_mid).parse().is_err());
+    }
+
+    #[test]
+    fn plain_wav_rejects_oversized_frame_count_before_allocation() {
+        let tmp_dir = std::env::temp_dir().join(format!("a2m_wav_cap_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let wav_path = tmp_dir.join("huge_8bit.wav");
+        // 8-bit mono PCM with 17M frames (~17 MB on disk, < 128 MiB file cap,
+        // but 17M * 4 bytes = 68 MiB decoded f32 > 64 MiB decoded cap)
+        let num_frames: u32 = (MAX_DECODED_CLIP_BYTES / std::mem::size_of::<f32>() + 1024) as u32;
+        let mut wav = Vec::with_capacity(44 + num_frames as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36u32 + num_frames).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&8u16.to_le_bytes()); // 8-bit
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&num_frames.to_le_bytes());
+        wav.resize(44 + num_frames as usize, 128u8);
+        std::fs::write(&wav_path, &wav).unwrap();
+
+        let err = read_plain_wav(&wav_path, 16000).unwrap_err();
+        assert!(err.contains("exceeds decoded memory cap"), "unexpected err: {}", err);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
