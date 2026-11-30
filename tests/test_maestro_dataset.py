@@ -2012,6 +2012,8 @@ def test_train_configure_worker_rayon_threads(monkeypatch):
 
     monkeypatch.delenv("RAYON_NUM_THREADS", raising=False)
     monkeypatch.setattr(os, "cpu_count", lambda: 32)
+    if hasattr(os, "sched_getaffinity"):
+        monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: set(range(32)))
     assert train_module.configure_worker_rayon_threads(0) is None
     assert "RAYON_NUM_THREADS" not in os.environ
 

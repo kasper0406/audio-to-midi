@@ -258,6 +258,13 @@ def _cached_dft_kernels_np(n_fft: int, periodic: bool = True) -> np.ndarray:
     return kernels
 
 
+@lru_cache(maxsize=32)
+def _cached_hann_window_np(n_fft: int, periodic: bool = True) -> np.ndarray:
+    window = hann_window(n_fft, periodic=periodic).astype(np.float32)
+    window.setflags(write=False)
+    return window
+
+
 def hz_to_mel(freq_hz: np.ndarray | float) -> np.ndarray | float:
     return 2595.0 * np.log10(1.0 + np.asarray(freq_hz, dtype=np.float64) / 700.0)
 
@@ -418,16 +425,21 @@ def stft_frame_padding(num_samples: int, n_fft: int, hop_length: int) -> Tuple[i
 
 
 class STFTConv1d(eqx.Module):
-    """In-graph Hann-windowed STFT computed via a strided 1D convolution.
+    """In-graph Hann-windowed STFT with fast ``jnp.fft.rfft`` training path and Conv1d export path.
 
-    Computes `(real, imag)` via `jax.lax.conv_general_dilated`, magnitude
-    `sqrt(real^2 + imag^2 + eps)`, and `log1p(log_scale * mag)` in float32
-    to prevent float16 overflow on squared DFT magnitudes.
+    When ``trainable=False`` and ``use_fft=True`` (default), computes the exact same
+    Hann-windowed STFT via ``jnp.fft.rfft`` in O(N log N) time. When ``trainable=True``
+    or ``use_fft=False`` (set explicitly during CoreML/StableHLO export in ``export.py``),
+    computes ``(real, imag)`` via ``jax.lax.conv_general_dilated`` so export lowers cleanly
+    through standard convolutions with zero FFT ops.
 
-    When `trainable=False` (default), DFT kernels are fetched as compile-time
-    constants (`stablehlo.constant` on export) and excluded from trainable
+    Magnitude ``sqrt(real^2 + imag^2 + eps)`` and ``log1p(log_scale * mag)`` are always
+    computed in float32 to prevent float16 overflow on squared DFT magnitudes.
+
+    When ``trainable=False`` (default), DFT kernels are fetched as compile-time
+    constants (``stablehlo.constant`` on export) and excluded from trainable
     PyTree leaves (immune to weight decay and optimizer state allocation).
-    When `trainable=True`, `kernel` is a trainable JAX array initialized to the
+    When ``trainable=True``, ``kernel`` is a trainable JAX array initialized to the
     exact Hann-windowed cos/sin basis.
     """
 
@@ -438,6 +450,7 @@ class STFTConv1d(eqx.Module):
     periodic: bool = eqx.field(static=True)
     trainable: bool = eqx.field(static=True)
     eps: float = eqx.field(static=True)
+    use_fft: bool = eqx.field(static=True)
 
     def __init__(
         self,
@@ -448,6 +461,7 @@ class STFTConv1d(eqx.Module):
         periodic: bool = True,
         trainable: bool = False,
         eps: float = STFT_MAG_EPS,
+        use_fft: bool = True,
     ):
         if n_fft < 2 or n_fft % 2 != 0:
             raise ValueError(f"n_fft must be an even integer >= 2, got {n_fft}")
@@ -459,6 +473,7 @@ class STFTConv1d(eqx.Module):
         self.periodic = bool(periodic)
         self.trainable = bool(trainable)
         self.eps = float(eps)
+        self.use_fft = bool(use_fft)
         if self.trainable:
             self.kernel = jnp.asarray(build_dft_kernels(self.n_fft, periodic=self.periodic), dtype=jnp.float32)
         else:
@@ -477,8 +492,7 @@ class STFTConv1d(eqx.Module):
             return self.kernel.astype(jnp.float32)
         return jnp.asarray(_cached_dft_kernels_np(self.n_fft, self.periodic), dtype=jnp.float32)
 
-    def stft(self, waveform_1d: Float[Array, "num_samples"]) -> Tuple[Array, Array]:
-        """Compute `(real, imag)` of shape `(T, n_freqs)` in float32 for a 1D waveform."""
+    def _stft_conv1d(self, waveform_1d: Float[Array, "num_samples"]) -> Tuple[Array, Array]:
         num_samples = waveform_1d.shape[-1]
         _num_frames, raw_end, pad_left, pad_right = stft_frame_padding(
             num_samples, self.n_fft, self.hop_length
@@ -495,14 +509,51 @@ class STFTConv1d(eqx.Module):
         re, im = jnp.split(y, 2, axis=0)
         return jnp.transpose(re, (1, 0)), jnp.transpose(im, (1, 0))
 
-    def magnitude(self, waveform_1d: Float[Array, "num_samples"]) -> Array:
+    def _stft_rfft(self, waveform_1d: Float[Array, "num_samples"]) -> Tuple[Array, Array]:
+        num_samples = waveform_1d.shape[-1]
+        num_frames, raw_end, pad_left, pad_right = stft_frame_padding(
+            num_samples, self.n_fft, self.hop_length
+        )
+        x = waveform_1d[:raw_end].astype(jnp.float32)
+        padded = jnp.pad(x, (pad_left, pad_right), mode="constant")
+        frame_starts = jnp.arange(num_frames, dtype=jnp.int32) * self.hop_length
+        frames = jax.vmap(
+            lambda s: jax.lax.dynamic_slice(padded, (s,), (self.n_fft,))
+        )(frame_starts)  # (T, n_fft)
+        window = jnp.asarray(_cached_hann_window_np(self.n_fft, self.periodic), dtype=jnp.float32)
+        spec = jnp.fft.rfft(frames * window[None, :], axis=-1)
+        return jnp.real(spec).astype(jnp.float32), jnp.imag(spec).astype(jnp.float32)
+
+    def stft(
+        self,
+        waveform_1d: Float[Array, "num_samples"],
+        *,
+        use_fft: Optional[bool] = None,
+    ) -> Tuple[Array, Array]:
+        """Compute `(real, imag)` of shape `(T, n_freqs)` in float32 for a 1D waveform."""
+        effective_use_fft = self.use_fft if use_fft is None else bool(use_fft)
+        if effective_use_fft and not self.trainable:
+            return self._stft_rfft(waveform_1d)
+        return self._stft_conv1d(waveform_1d)
+
+    def magnitude(
+        self,
+        waveform_1d: Float[Array, "num_samples"],
+        *,
+        use_fft: Optional[bool] = None,
+    ) -> Array:
         """Compute STFT magnitude `sqrt(re^2 + im^2 + eps)` of shape `(T, n_freqs)`."""
-        re, im = self.stft(waveform_1d)
+        re, im = self.stft(waveform_1d, use_fft=use_fft)
         return jnp.sqrt(re * re + im * im + jnp.asarray(self.eps, dtype=jnp.float32))
 
-    def __call__(self, waveform_1d: Float[Array, "num_samples"]) -> Array:
+    def __call__(
+        self,
+        waveform_1d: Float[Array, "num_samples"],
+        *,
+        use_fft: Optional[bool] = None,
+    ) -> Array:
         """Compute log-compressed STFT magnitude `log1p(log_scale * mag)` of shape `(T, n_freqs)`."""
-        mag = self.magnitude(waveform_1d)
+        mag = self.magnitude(waveform_1d, use_fft=use_fft)
         return jnp.log1p(jnp.asarray(self.log_scale, dtype=jnp.float32) * mag)
 
 
@@ -765,6 +816,7 @@ class DFTStem(eqx.Module):
         log_scale: float = DEFAULT_LOG_SCALE,
         mono: bool = True,
         trainable_frontend: bool = False,
+        use_fft: bool = True,
         backbone_channels: Sequence[int] = DEFAULT_BACKBONE_CHANNELS,
         out_dim: int = 256,
         sdd_rate: float = 0.0,
@@ -777,6 +829,7 @@ class DFTStem(eqx.Module):
             hop_length=hop_length,
             log_scale=log_scale,
             trainable=self.trainable_frontend,
+            use_fft=use_fft,
         )
         self.freq_proj = LogFreqProjection(
             sample_rate=sample_rate,
@@ -801,11 +854,16 @@ class DFTStem(eqx.Module):
     def num_buffer_elements(self) -> int:
         return self.stft.num_buffer_elements + self.freq_proj.num_buffer_elements
 
-    def extract_spectrogram(self, samples: Float[Array, "channels num_samples"]) -> Array:
+    def extract_spectrogram(
+        self,
+        samples: Float[Array, "channels num_samples"],
+        *,
+        use_fft: Optional[bool] = None,
+    ) -> Array:
         """Compute `(C_audio, T, n_bins)` log-frequency spectrogram in float32."""
         audio = _prepare_audio_channels(samples, self.mono)
         # Apply STFT + log-freq projection identically across each audio channel
-        return jax.vmap(lambda ch: self.freq_proj(self.stft(ch)))(audio)
+        return jax.vmap(lambda ch: self.freq_proj(self.stft(ch, use_fft=use_fft)))(audio)
 
     def __call__(
         self,
@@ -813,9 +871,10 @@ class DFTStem(eqx.Module):
         *,
         enable_dropout: bool = False,
         key: Optional[PRNGKeyArray] = None,
+        use_fft: Optional[bool] = None,
     ) -> Float[Array, "frames out_dim"]:
         backbone_dtype = self.backbone.blocks[0].conv1.weight.dtype
-        spec = self.extract_spectrogram(samples).astype(backbone_dtype)
+        spec = self.extract_spectrogram(samples, use_fft=use_fft).astype(backbone_dtype)
         return self.backbone(spec, enable_dropout=enable_dropout, key=key)
 
 
@@ -851,6 +910,7 @@ class MultiResDFTStem(eqx.Module):
         log_scale: float = DEFAULT_LOG_SCALE,
         mono: bool = True,
         trainable_frontend: bool = False,
+        use_fft: bool = True,
         backbone_channels: Sequence[int] = DEFAULT_BACKBONE_CHANNELS,
         out_dim: int = 256,
         sdd_rate: float = 0.0,
@@ -863,6 +923,7 @@ class MultiResDFTStem(eqx.Module):
             hop_length=hop_length,
             log_scale=log_scale,
             trainable=self.trainable_frontend,
+            use_fft=use_fft,
         )
         self.long_freq_proj = LogFreqProjection(
             sample_rate=sample_rate,
@@ -878,6 +939,7 @@ class MultiResDFTStem(eqx.Module):
             hop_length=hop_length,
             log_scale=log_scale,
             trainable=self.trainable_frontend,
+            use_fft=use_fft,
         )
         self.short_freq_proj = LogFreqProjection(
             sample_rate=sample_rate,
@@ -907,11 +969,16 @@ class MultiResDFTStem(eqx.Module):
             + self.short_freq_proj.num_buffer_elements
         )
 
-    def extract_spectrogram(self, samples: Float[Array, "channels num_samples"]) -> Array:
+    def extract_spectrogram(
+        self,
+        samples: Float[Array, "channels num_samples"],
+        *,
+        use_fft: Optional[bool] = None,
+    ) -> Array:
         """Compute `(C_audio, T, long_n_bins + short_n_bins)` concatenated spectrogram."""
         audio = _prepare_audio_channels(samples, self.mono)
-        long_spec = jax.vmap(lambda ch: self.long_freq_proj(self.long_stft(ch)))(audio)
-        short_spec = jax.vmap(lambda ch: self.short_freq_proj(self.short_stft(ch)))(audio)
+        long_spec = jax.vmap(lambda ch: self.long_freq_proj(self.long_stft(ch, use_fft=use_fft)))(audio)
+        short_spec = jax.vmap(lambda ch: self.short_freq_proj(self.short_stft(ch, use_fft=use_fft)))(audio)
         return jnp.concatenate([long_spec, short_spec], axis=-1)
 
     def __call__(
@@ -920,9 +987,10 @@ class MultiResDFTStem(eqx.Module):
         *,
         enable_dropout: bool = False,
         key: Optional[PRNGKeyArray] = None,
+        use_fft: Optional[bool] = None,
     ) -> Float[Array, "frames out_dim"]:
         backbone_dtype = self.backbone.blocks[0].conv1.weight.dtype
-        spec = self.extract_spectrogram(samples).astype(backbone_dtype)
+        spec = self.extract_spectrogram(samples, use_fft=use_fft).astype(backbone_dtype)
         return self.backbone(spec, enable_dropout=enable_dropout, key=key)
 
 
