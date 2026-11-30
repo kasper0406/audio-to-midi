@@ -296,7 +296,7 @@ class AudioToMidiDatasetLoader:
                 })
 
     @classmethod
-    def load_and_slice_full_audio(cls, filename: Path, overlap = 0.25):
+    def load_and_slice_full_audio(cls, filename: Path, overlap: float = 0.5):
         audio_samples = modelutil.load_full_audio(str(filename), AudioToMidiDatasetLoader.SAMPLE_RATE)
 
         window_size = round(MODEL_AUDIO_LENGTH * AudioToMidiDatasetLoader.SAMPLE_RATE)

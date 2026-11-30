@@ -67,20 +67,22 @@ pub struct ParsedTrackEvents {
 pub struct DecodedNote {
     pub onset_frame: u32,
     pub offset_frame: u32,
-    pub onset_time_frames: f32,
-    pub offset_time_frames: f32,
+    pub onset_time_frames: f64,
+    pub offset_time_frames: f64,
     /// Piano key index in 0..88 (MIDI note = key + 21).
     pub key: u8,
     /// Decoded MIDI velocity in 1..=127.
     pub velocity: u8,
+    /// Normalized continuous velocity in [0.0, 1.0].
+    pub velocity_norm: f32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecodedPedal {
     pub onset_frame: u32,
     pub offset_frame: u32,
-    pub onset_time_frames: f32,
-    pub offset_time_frames: f32,
+    pub onset_time_frames: f64,
+    pub offset_time_frames: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -89,7 +91,13 @@ pub struct DecodedEvents {
     pub pedals: Vec<DecodedPedal>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VelocityReadout {
+    Peak,
+    AttackWindow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DecodeConfig {
     pub onset_threshold: f32,
     pub offset_threshold: f32,
@@ -97,6 +105,9 @@ pub struct DecodeConfig {
     pub pedal_onset_threshold: f32,
     pub pedal_offset_threshold: f32,
     pub pedal_frame_threshold: f32,
+    pub min_gap_frames: usize,
+    pub velocity_readout: VelocityReadout,
+    pub pedal_extend_threshold: Option<f32>,
 }
 
 impl Default for DecodeConfig {
@@ -108,7 +119,38 @@ impl Default for DecodeConfig {
             pedal_onset_threshold: 0.3,
             pedal_offset_threshold: 0.3,
             pedal_frame_threshold: 0.3,
+            min_gap_frames: 0,
+            velocity_readout: VelocityReadout::Peak,
+            pedal_extend_threshold: None,
         }
+    }
+}
+
+impl DecodeConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        let checks = [
+            ("onset_threshold", self.onset_threshold),
+            ("offset_threshold", self.offset_threshold),
+            ("frame_threshold", self.frame_threshold),
+            ("pedal_onset_threshold", self.pedal_onset_threshold),
+            ("pedal_offset_threshold", self.pedal_offset_threshold),
+            ("pedal_frame_threshold", self.pedal_frame_threshold),
+        ];
+        for (name, val) in checks {
+            if !val.is_finite() || !(val > 0.0 && val < 1.0) {
+                return Err(format!(
+                    "DecodeConfig.{name} must be finite and in (0.0, 1.0), got {val}"
+                ));
+            }
+        }
+        if let Some(ext) = self.pedal_extend_threshold {
+            if !ext.is_finite() || !(ext > 0.0 && ext < 1.0) {
+                return Err(format!(
+                    "DecodeConfig.pedal_extend_threshold must be finite and in (0.0, 1.0), got {ext}"
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -414,6 +456,125 @@ pub fn build_factored_frame_targets(
     )
 }
 
+/// Compute hop-aligned integer frame start positions for `num_windows` windows,
+/// rounding `w * step_frames` to the nearest integer frame so exact hop-aligned overlaps
+/// never drift by 1 frame due to IEEE-754 floating-point representation.
+pub fn compute_hop_aligned_window_starts(
+    num_windows: usize,
+    frames_per_window: usize,
+    overlap: f64,
+    duration_per_frame: f64,
+) -> Vec<usize> {
+    if num_windows == 0 || frames_per_window == 0 {
+        return Vec::new();
+    }
+    let overlapping_frames = if duration_per_frame > 0.0 && overlap > 0.0 {
+        (overlap / duration_per_frame).clamp(0.0, frames_per_window.saturating_sub(1) as f64)
+    } else {
+        0.0
+    };
+    let step = (frames_per_window as f64) - overlapping_frames;
+    (0..num_windows)
+        .map(|w| ((w as f64) * step).round().max(0.0) as usize)
+        .collect()
+}
+
+/// Stitch windowed probabilities using explicit monotonically non-decreasing integer frame start
+/// positions, optionally trimming the stitched output to `valid_frames` frames.
+pub fn try_stitch_probs_with_starts<'a, T>(
+    all_probs: &ArrayView3<'a, T>,
+    window_frame_starts: &[usize],
+    valid_frames: Option<usize>,
+) -> Result<Array2<f32>, String>
+where
+    T: Zero + Clone + Copy + std::ops::Div<Output = T> + AsPrimitive<f32>,
+{
+    let [num_windows, frames_per_window, event_categories] = *all_probs.shape() else {
+        return Err("Expected 3D probs array (num_windows, frames_per_window, channels)".to_string());
+    };
+    if window_frame_starts.len() != num_windows {
+        return Err(format!(
+            "window_frame_starts length ({}) != num_windows ({})",
+            window_frame_starts.len(),
+            num_windows
+        ));
+    }
+    for w in 1..num_windows {
+        if window_frame_starts[w] < window_frame_starts[w - 1] {
+            return Err(format!(
+                "window_frame_starts must be monotonically non-decreasing: index {} ({}) < index {} ({})",
+                w,
+                window_frame_starts[w],
+                w - 1,
+                window_frame_starts[w - 1]
+            ));
+        }
+    }
+    if num_windows == 0 || frames_per_window == 0 {
+        return Ok(Array::zeros((0, event_categories)));
+    }
+
+    let output_frames = window_frame_starts[num_windows - 1]
+        .checked_add(frames_per_window)
+        .ok_or_else(|| "Stitched frame count overflow".to_string())?;
+    let final_frames = match valid_frames {
+        Some(v) => output_frames.min(v),
+        None => output_frames,
+    };
+    let mut stitched: Array2<f32> = Array::zeros((final_frames, event_categories));
+    if final_frames == 0 {
+        return Ok(stitched);
+    }
+
+    for window in 0..num_windows {
+        let base = window_frame_starts[window];
+        if base >= final_frames {
+            break;
+        }
+        let actual_overlap = if window > 0 {
+            let prev_end = window_frame_starts[window - 1] + frames_per_window;
+            prev_end.saturating_sub(base).min(frames_per_window)
+        } else {
+            0
+        };
+        let frame_limit = frames_per_window.min(final_frames - base);
+
+        for frame in 0..frame_limit {
+            for event in 0..event_categories {
+                let stitched_idx = (base + frame, event);
+                let probs_idx = (window, frame, event);
+
+                // Linearly blend strictly within the actual overlapping region [0, actual_overlap)
+                if frame < actual_overlap {
+                    let blend = (frame as f64) / (actual_overlap as f64); // Strictly in [0.0, 1.0)
+                    stitched[stitched_idx] = ((1.0 - blend) * (stitched[stitched_idx] as f64)
+                        + blend * (all_probs[probs_idx].as_() as f64))
+                        as f32;
+                } else {
+                    stitched[stitched_idx] = all_probs[probs_idx].as_();
+                }
+            }
+        }
+    }
+
+    Ok(stitched)
+}
+
+/// Stitch windowed probabilities using explicit integer frame starts and optional valid-frame trimming.
+///
+/// Panics if `window_frame_starts.len() != num_windows` or starts are not monotonically non-decreasing.
+pub fn stitch_probs_with_starts<'a, T>(
+    all_probs: &ArrayView3<'a, T>,
+    window_frame_starts: &[usize],
+    valid_frames: Option<usize>,
+) -> Array2<f32>
+where
+    T: Zero + Clone + Copy + std::ops::Div<Output = T> + AsPrimitive<f32>,
+{
+    try_stitch_probs_with_starts(all_probs, window_frame_starts, valid_frames)
+        .expect("Invalid arguments to stitch_probs_with_starts")
+}
+
 pub fn stitch_probs<'a, T>(all_probs: &ArrayView3<'a, T>, overlap: f64, duration_per_frame: f64) -> Array2<f32>
 where
     T: Zero + Clone + Copy + std::ops::Div<Output = T> + AsPrimitive<f32>,
@@ -439,47 +600,17 @@ where
     let window_bases: Vec<usize> = (0..num_windows)
         .map(|w| ((w as f64) * step) as usize)
         .collect();
-    let output_frames = window_bases[num_windows - 1] + frames_per_window;
-    let mut stitched: Array2<f32> = Array::zeros((output_frames, event_categories));
-
-    for window in 0..num_windows {
-        let base = window_bases[window];
-        let actual_overlap = if window > 0 {
-            let prev_end = window_bases[window - 1] + frames_per_window;
-            prev_end.saturating_sub(base).min(frames_per_window)
-        } else {
-            0
-        };
-
-        for frame in 0..frames_per_window {
-            for event in 0..event_categories {
-                let stitched_idx = (base + frame, event);
-                let probs_idx = (window, frame, event);
-
-                // Linearly blend strictly within the actual overlapping region [0, actual_overlap)
-                if frame < actual_overlap {
-                    let blend = (frame as f64) / (actual_overlap as f64); // Strictly in [0.0, 1.0)
-                    stitched[stitched_idx] = ((1.0 - blend) * (stitched[stitched_idx] as f64)
-                        + blend * (all_probs[probs_idx].as_() as f64))
-                        as f32;
-                } else {
-                    stitched[stitched_idx] = all_probs[probs_idx].as_();
-                }
-            }
-        }
-    }
-
-    stitched
+    stitch_probs_with_starts(all_probs, &window_bases, None)
 }
 
-fn parabolic_shift(series: &[f32], idx: usize) -> f32 {
+fn parabolic_shift(series: &[f32], idx: usize) -> f64 {
     let n = series.len();
     if idx == 0 || idx + 1 >= n {
         return 0.0;
     }
-    let prev_v = series[idx - 1];
-    let curr_v = series[idx];
-    let next_v = series[idx + 1];
+    let prev_v = series[idx - 1] as f64;
+    let curr_v = series[idx] as f64;
+    let next_v = series[idx + 1] as f64;
     let denom = 2.0 * (2.0 * curr_v - prev_v - next_v);
     if denom.abs() < 1e-6 {
         return 0.0;
@@ -513,11 +644,140 @@ fn find_local_peaks(series: &[f32], threshold: f32) -> Vec<bool> {
     peaks
 }
 
+fn readout_velocity(
+    vel_col: &[f32],
+    frame_col: &[f32],
+    start_f: usize,
+    end_f: usize,
+    mode: VelocityReadout,
+) -> f32 {
+    match mode {
+        VelocityReadout::Peak => vel_col[start_f].clamp(0.0, 1.0),
+        VelocityReadout::AttackWindow => {
+            let num_frames = vel_col.len();
+            let hi = num_frames.min(start_f + 3).min(end_f.max(start_f + 1));
+            let mut num = 0.0f64;
+            let mut den = 0.0f64;
+            for k in start_f..hi {
+                let w = (frame_col[k] as f64).max(0.0);
+                let v = (vel_col[k] as f64).clamp(0.0, 1.0);
+                num += w * v;
+                den += w;
+            }
+            if den > 1e-6 {
+                (num / den).clamp(0.0, 1.0) as f32
+            } else {
+                vel_col[start_f].clamp(0.0, 1.0)
+            }
+        }
+    }
+}
+
+fn decode_pedal_intervals(
+    p_onset: &[f32],
+    p_offset: &[f32],
+    p_frame: &[f32],
+    onset_threshold: f32,
+    offset_threshold: f32,
+    frame_threshold: f32,
+) -> Vec<DecodedPedal> {
+    let num_frames = p_frame.len();
+    if num_frames == 0 {
+        return Vec::new();
+    }
+
+    let p_onset_peaks = find_local_peaks(p_onset, onset_threshold);
+    let p_offset_peaks = find_local_peaks(p_offset, offset_threshold);
+
+    let mut pedals: Vec<DecodedPedal> = Vec::new();
+    let mut active_pedal: Option<(usize, f64)> = None;
+    for t in 0..num_frames {
+        if p_onset_peaks[t]
+            && !is_edge_peak_without_activity(t, num_frames, p_frame, frame_threshold)
+        {
+            let sub_t = (t as f64) + parabolic_shift(p_onset, t);
+            if let Some((start_f, start_sub)) = active_pedal {
+                pedals.push(DecodedPedal {
+                    onset_frame: start_f as u32,
+                    offset_frame: t.max(start_f + 1) as u32,
+                    onset_time_frames: start_sub.max(0.0),
+                    offset_time_frames: sub_t.max(start_sub + 1.0),
+                });
+            }
+            active_pedal = Some((t, sub_t));
+        } else if active_pedal.is_none() && p_frame[t] >= frame_threshold {
+            active_pedal = Some((t, t as f64));
+        } else if let Some((start_f, start_sub)) = active_pedal {
+            if t > start_f && (p_offset_peaks[t] || p_frame[t] < frame_threshold) {
+                let end_sub = if p_offset_peaks[t] {
+                    (t as f64) + parabolic_shift(p_offset, t)
+                } else {
+                    t as f64
+                };
+                pedals.push(DecodedPedal {
+                    onset_frame: start_f as u32,
+                    offset_frame: t.max(start_f + 1) as u32,
+                    onset_time_frames: start_sub.max(0.0),
+                    offset_time_frames: end_sub.max(start_sub + 1.0),
+                });
+                active_pedal = None;
+            }
+        }
+    }
+
+    if let Some((start_f, start_sub)) = active_pedal {
+        pedals.push(DecodedPedal {
+            onset_frame: start_f as u32,
+            offset_frame: num_frames.max(start_f + 1) as u32,
+            onset_time_frames: start_sub.max(0.0),
+            offset_time_frames: (num_frames as f64).max(start_sub + 1.0),
+        });
+    }
+
+    pedals
+}
+
+fn extend_key_notes_with_pedals(
+    key_notes: &mut [DecodedNote],
+    ext_pedals: &[DecodedPedal],
+    num_frames: usize,
+) {
+    if key_notes.is_empty() || ext_pedals.is_empty() {
+        return;
+    }
+    let n = key_notes.len();
+    for idx in 0..n {
+        let orig_end_sub = key_notes[idx].offset_time_frames;
+        let mut new_end_sub = orig_end_sub;
+        for ped in ext_pedals {
+            if ped.onset_time_frames <= orig_end_sub && orig_end_sub <= ped.offset_time_frames {
+                new_end_sub = new_end_sub.max(ped.offset_time_frames);
+                break;
+            }
+        }
+        let track_end_sub = (num_frames as f64).max(orig_end_sub);
+        if new_end_sub > track_end_sub {
+            new_end_sub = track_end_sub;
+        }
+        if idx + 1 < n {
+            let next_onset_sub = key_notes[idx + 1].onset_time_frames;
+            if new_end_sub > next_onset_sub {
+                new_end_sub = orig_end_sub.max(next_onset_sub);
+            }
+        }
+        if new_end_sub > orig_end_sub {
+            key_notes[idx].offset_time_frames = new_end_sub;
+            let rounded = round_half_up(new_end_sub).max(0) as u32;
+            key_notes[idx].offset_frame = rounded.max(key_notes[idx].onset_frame + 1);
+        }
+    }
+}
+
 /// Decode factored onset/offset/frame/velocity/pedal outputs into note and pedal events.
 ///
 /// Replaces the legacy 6-frame moving-average re-activation state machine with direct
 /// onset-peak / offset-peak / frame-activity decoding (Kong et al. 2021 lineage) and
-/// real velocity readout (no longer hardcoded to 7).
+/// real velocity readout (no longer hardcoded to 7). Mirrors `labels.py::decode_factored_heads`.
 pub fn decode_factored_events<T>(
     onset: &ArrayView2<T>,
     offset: &ArrayView2<T>,
@@ -532,6 +792,41 @@ where
     let [num_frames, num_keys] = *onset.shape() else {
         panic!("Expected 2D onset array")
     };
+    let required_gap = config.min_gap_frames.max(1);
+
+    let mut pedals: Vec<DecodedPedal> = Vec::new();
+    let mut ext_pedals: Vec<DecodedPedal> = Vec::new();
+    if let Some(pedal_view) = pedal {
+        if pedal_view.ncols() >= NUM_PEDAL_CHANNELS && pedal_view.nrows() == num_frames {
+            let p_onset: Vec<f32> = (0..num_frames).map(|t| pedal_view[(t, 0)].as_()).collect();
+            let p_offset: Vec<f32> = (0..num_frames).map(|t| pedal_view[(t, 1)].as_()).collect();
+            let p_frame: Vec<f32> = (0..num_frames).map(|t| pedal_view[(t, 2)].as_()).collect();
+
+            pedals = decode_pedal_intervals(
+                &p_onset,
+                &p_offset,
+                &p_frame,
+                config.pedal_onset_threshold,
+                config.pedal_offset_threshold,
+                config.pedal_frame_threshold,
+            );
+            if let Some(ext_thr) = config.pedal_extend_threshold {
+                if ext_thr == config.pedal_frame_threshold {
+                    ext_pedals = pedals.clone();
+                } else {
+                    ext_pedals = decode_pedal_intervals(
+                        &p_onset,
+                        &p_offset,
+                        &p_frame,
+                        config.pedal_onset_threshold,
+                        config.pedal_offset_threshold,
+                        ext_thr,
+                    );
+                }
+            }
+        }
+    }
+
     let mut notes: Vec<DecodedNote> = Vec::new();
 
     for key in 0..num_keys {
@@ -543,59 +838,127 @@ where
         let onset_peaks = find_local_peaks(&onset_col, config.onset_threshold);
         let offset_peaks = find_local_peaks(&offset_col, config.offset_threshold);
 
-        let mut active: Option<(usize, f32, f32)> = None; // (start_frame, onset_sub, vel_norm)
+        let mut key_notes: Vec<DecodedNote> = Vec::new();
+        let mut active: Option<(usize, f64)> = None; // (start_frame, onset_sub)
+        let mut low_run: usize = 0;
+        let mut low_start: Option<usize> = None;
 
         for t in 0..num_frames {
             if onset_peaks[t]
                 && !is_edge_peak_without_activity(t, num_frames, &frame_col, config.frame_threshold)
             {
-                let sub_t = (t as f32) + parabolic_shift(&onset_col, t);
-                if let Some((start_f, start_sub, vel_norm)) = active {
+                let sub_t = (t as f64) + parabolic_shift(&onset_col, t);
+                if let Some((start_f, start_sub)) = active {
                     let end_f = t.max(start_f + 1);
                     let end_sub = sub_t.max(start_sub + 1.0);
-                    notes.push(DecodedNote {
+                    let vel_norm = readout_velocity(
+                        &vel_col,
+                        &frame_col,
+                        start_f,
+                        end_f,
+                        config.velocity_readout,
+                    );
+                    key_notes.push(DecodedNote {
                         onset_frame: start_f as u32,
                         offset_frame: end_f as u32,
                         onset_time_frames: start_sub.max(0.0),
                         offset_time_frames: end_sub,
                         key: key as u8,
                         velocity: velocity_norm_to_midi(vel_norm),
+                        velocity_norm: vel_norm,
                     });
                 }
-                active = Some((t, sub_t, vel_col[t].clamp(0.0, 1.0)));
-            } else if let Some((start_f, start_sub, vel_norm)) = active {
-                if t > start_f && (offset_peaks[t] || frame_col[t] < config.frame_threshold) {
-                    let end_sub = if offset_peaks[t] {
-                        (t as f32) + parabolic_shift(&offset_col, t)
+                active = Some((t, sub_t));
+                low_run = 0;
+                low_start = None;
+            } else if let Some((start_f, start_sub)) = active {
+                if t > start_f {
+                    if offset_peaks[t] {
+                        let end_f = t.max(start_f + 1);
+                        let end_sub = ((t as f64) + parabolic_shift(&offset_col, t)).max(start_sub + 1.0);
+                        let vel_norm = readout_velocity(
+                            &vel_col,
+                            &frame_col,
+                            start_f,
+                            end_f,
+                            config.velocity_readout,
+                        );
+                        key_notes.push(DecodedNote {
+                            onset_frame: start_f as u32,
+                            offset_frame: end_f as u32,
+                            onset_time_frames: start_sub.max(0.0),
+                            offset_time_frames: end_sub,
+                            key: key as u8,
+                            velocity: velocity_norm_to_midi(vel_norm),
+                            velocity_norm: vel_norm,
+                        });
+                        active = None;
+                        low_run = 0;
+                        low_start = None;
+                    } else if frame_col[t] < config.frame_threshold {
+                        if low_run == 0 {
+                            low_start = Some(t);
+                        }
+                        low_run += 1;
+                        if low_run >= required_gap {
+                            let close_f = low_start.unwrap_or(t);
+                            let end_f = close_f.max(start_f + 1);
+                            let end_sub = (close_f as f64).max(start_sub + 1.0);
+                            let vel_norm = readout_velocity(
+                                &vel_col,
+                                &frame_col,
+                                start_f,
+                                end_f,
+                                config.velocity_readout,
+                            );
+                            key_notes.push(DecodedNote {
+                                onset_frame: start_f as u32,
+                                offset_frame: end_f as u32,
+                                onset_time_frames: start_sub.max(0.0),
+                                offset_time_frames: end_sub,
+                                key: key as u8,
+                                velocity: velocity_norm_to_midi(vel_norm),
+                                velocity_norm: vel_norm,
+                            });
+                            active = None;
+                            low_run = 0;
+                            low_start = None;
+                        }
                     } else {
-                        t as f32
-                    };
-                    let end_f = t.max(start_f + 1);
-                    notes.push(DecodedNote {
-                        onset_frame: start_f as u32,
-                        offset_frame: end_f as u32,
-                        onset_time_frames: start_sub.max(0.0),
-                        offset_time_frames: end_sub.max(start_sub + 1.0),
-                        key: key as u8,
-                        velocity: velocity_norm_to_midi(vel_norm),
-                    });
-                    active = None;
+                        low_run = 0;
+                        low_start = None;
+                    }
                 }
             }
         }
 
-        if let Some((start_f, start_sub, vel_norm)) = active {
-            let end_f = num_frames.max(start_f + 1);
-            let end_sub = (num_frames as f32).max(start_sub + 1.0);
-            notes.push(DecodedNote {
+        if let Some((start_f, start_sub)) = active {
+            let close_f = low_start.unwrap_or(num_frames);
+            let end_f = close_f.max(start_f + 1);
+            let end_sub = (close_f as f64).max(start_sub + 1.0);
+            let vel_norm = readout_velocity(
+                &vel_col,
+                &frame_col,
+                start_f,
+                end_f,
+                config.velocity_readout,
+            );
+            key_notes.push(DecodedNote {
                 onset_frame: start_f as u32,
                 offset_frame: end_f as u32,
                 onset_time_frames: start_sub.max(0.0),
                 offset_time_frames: end_sub,
                 key: key as u8,
                 velocity: velocity_norm_to_midi(vel_norm),
+                velocity_norm: vel_norm,
             });
         }
+
+        if !ext_pedals.is_empty() {
+            extend_key_notes_with_pedals(&mut key_notes, &ext_pedals, num_frames);
+        }
+
+        notes.extend(key_notes);
     }
 
     notes.sort_by(|a, b| {
@@ -604,64 +967,6 @@ where
             .then_with(|| a.key.cmp(&b.key))
             .then_with(|| a.offset_time_frames.total_cmp(&b.offset_time_frames))
     });
-
-    let mut pedals: Vec<DecodedPedal> = Vec::new();
-    if let Some(pedal_view) = pedal {
-        if pedal_view.ncols() >= NUM_PEDAL_CHANNELS && pedal_view.nrows() == num_frames {
-            let p_onset: Vec<f32> = (0..num_frames).map(|t| pedal_view[(t, 0)].as_()).collect();
-            let p_offset: Vec<f32> = (0..num_frames).map(|t| pedal_view[(t, 1)].as_()).collect();
-            let p_frame: Vec<f32> = (0..num_frames).map(|t| pedal_view[(t, 2)].as_()).collect();
-
-            let p_onset_peaks = find_local_peaks(&p_onset, config.pedal_onset_threshold);
-            let p_offset_peaks = find_local_peaks(&p_offset, config.pedal_offset_threshold);
-
-            let mut active_pedal: Option<(usize, f32)> = None;
-            for t in 0..num_frames {
-                if p_onset_peaks[t]
-                    && !is_edge_peak_without_activity(t, num_frames, &p_frame, config.pedal_frame_threshold)
-                {
-                    let sub_t = (t as f32) + parabolic_shift(&p_onset, t);
-                    if let Some((start_f, start_sub)) = active_pedal {
-                        pedals.push(DecodedPedal {
-                            onset_frame: start_f as u32,
-                            offset_frame: t.max(start_f + 1) as u32,
-                            onset_time_frames: start_sub.max(0.0),
-                            offset_time_frames: sub_t.max(start_sub + 1.0),
-                        });
-                    }
-                    active_pedal = Some((t, sub_t));
-                } else if active_pedal.is_none() && p_frame[t] >= config.pedal_frame_threshold {
-                    active_pedal = Some((t, t as f32));
-                } else if let Some((start_f, start_sub)) = active_pedal {
-                    if t > start_f
-                        && (p_offset_peaks[t] || p_frame[t] < config.pedal_frame_threshold)
-                    {
-                        let end_sub = if p_offset_peaks[t] {
-                            (t as f32) + parabolic_shift(&p_offset, t)
-                        } else {
-                            t as f32
-                        };
-                        pedals.push(DecodedPedal {
-                            onset_frame: start_f as u32,
-                            offset_frame: t.max(start_f + 1) as u32,
-                            onset_time_frames: start_sub.max(0.0),
-                            offset_time_frames: end_sub.max(start_sub + 1.0),
-                        });
-                        active_pedal = None;
-                    }
-                }
-            }
-
-            if let Some((start_f, start_sub)) = active_pedal {
-                pedals.push(DecodedPedal {
-                    onset_frame: start_f as u32,
-                    offset_frame: num_frames.max(start_f + 1) as u32,
-                    onset_time_frames: start_sub.max(0.0),
-                    offset_time_frames: (num_frames as f32).max(start_sub + 1.0),
-                });
-            }
-        }
-    }
 
     DecodedEvents { notes, pedals }
 }
@@ -871,8 +1176,8 @@ mod tests {
         assert_eq!(decoded.notes.len(), notes.len());
         for (orig, dec) in notes.iter().zip(decoded.notes.iter()) {
             assert_eq!(dec.key, orig.key);
-            let dec_onset = dec.onset_time_frames * dpf;
-            let dec_offset = dec.offset_time_frames * dpf;
+            let dec_onset = (dec.onset_time_frames as f32) * dpf;
+            let dec_offset = (dec.offset_time_frames as f32) * dpf;
             assert!(
                 (dec_onset - orig.onset_sec).abs() < 0.015,
                 "onset mismatch for key {}: orig={} dec={}",
@@ -890,8 +1195,8 @@ mod tests {
 
         assert_eq!(decoded.pedals.len(), pedals.len());
         for (orig, dec) in pedals.iter().zip(decoded.pedals.iter()) {
-            let dec_onset = dec.onset_time_frames * dpf;
-            let dec_offset = dec.offset_time_frames * dpf;
+            let dec_onset = (dec.onset_time_frames as f32) * dpf;
+            let dec_offset = (dec.offset_time_frames as f32) * dpf;
             assert!((dec_onset - orig.onset_sec).abs() < 0.015);
             assert!((dec_offset - orig.offset_sec).abs() < 0.015);
         }
@@ -1048,5 +1353,85 @@ mod tests {
                 assert_eq!(win1[f][VELOCITY_MASK_OFFSET + 39], 0.0);
             }
         }
+    }
+
+    #[test]
+    fn stitch_probs_with_starts_exact_hop_alignment_and_tail_trimming() {
+        // 3 windows of 250 frames with exact hop-aligned starts [0, 225, 450] (overlap=25 frames)
+        // Full stitched length = 700, trimmed to valid_frames = 615.
+        let mut probs = Array3::<f32>::zeros((3, 250, 2));
+        let starts = [0usize, 225, 450];
+        for (w, &base) in starts.iter().enumerate() {
+            for f in 0..250 {
+                probs[(w, f, 0)] = (base + f) as f32;
+                probs[(w, f, 1)] = 0.75;
+            }
+        }
+        let stitched = stitch_probs_with_starts(&probs.view(), &starts, Some(615));
+        assert_eq!(stitched.shape(), &[615, 2]);
+        for t in 0..615 {
+            assert!((stitched[(t, 0)] - t as f32).abs() < 1e-3, "frame {t}: got {}", stitched[(t, 0)]);
+            assert!((stitched[(t, 1)] - 0.75).abs() < 1e-5);
+        }
+
+        // Validation errors on wrong length or non-monotonic starts
+        assert!(try_stitch_probs_with_starts(&probs.view(), &[0, 225], None).is_err());
+        assert!(try_stitch_probs_with_starts(&probs.view(), &[0, 250, 200], None).is_err());
+    }
+
+    #[test]
+    fn decode_min_gap_frames_attack_window_and_pedal_extension() {
+        let num_frames = 50usize;
+        let mut packed = Array2::<f32>::zeros((num_frames, PACKED_HEAD_DIM));
+        let k = 39usize;
+
+        // Note 1: onset at frame 5, frame active [5..20) with 2-frame dip at 10..11,
+        // then 3+ low frames starting at 20.
+        packed[(5, ONSET_OFFSET + k)] = 0.9;
+        for t in 5..20 {
+            packed[(t, FRAME_OFFSET + k)] = 0.9;
+            packed[(t, VELOCITY_OFFSET + k)] = 0.8;
+        }
+        packed[(5, FRAME_OFFSET + k)] = 0.2;
+        packed[(5, VELOCITY_OFFSET + k)] = 0.3;
+        // 2-frame dip at 10..11
+        packed[(10, FRAME_OFFSET + k)] = 0.1;
+        packed[(11, FRAME_OFFSET + k)] = 0.1;
+
+        // Note 2 on same key at frame 30..36 (should cap pedal extension of note 1 at frame 30!)
+        packed[(30, ONSET_OFFSET + k)] = 0.95;
+        for t in 30..36 {
+            packed[(t, FRAME_OFFSET + k)] = 0.9;
+            packed[(t, VELOCITY_OFFSET + k)] = 0.5;
+        }
+
+        // High-confidence sustain pedal [4..42)
+        packed[(4, PEDAL_OFFSET)] = 0.95;
+        packed[(42, PEDAL_OFFSET + 1)] = 0.95;
+        for t in 4..42 {
+            packed[(t, PEDAL_OFFSET + 2)] = 0.85;
+        }
+
+        // Default config: note 1 closes at frame 10, peak vel=0.3, no pedal extension
+        let def = decode_packed_events(&packed.view(), &DecodeConfig::default()).unwrap();
+        assert_eq!(def.notes.len(), 2);
+        assert!((def.notes[0].offset_time_frames - 10.0).abs() < 1e-6);
+        assert!((def.notes[0].velocity_norm - 0.3).abs() < 1e-6);
+
+        // Upgraded config: min_gap=3 bridges 2-frame dip & closes at 20 (backdated!),
+        // attack_window averages frames [5, 6, 7], pedal_extend=0.60 extends note 1 to 30 (capped by note 2)
+        // and note 2 to 42 (pedal release).
+        let cfg = DecodeConfig {
+            min_gap_frames: 3,
+            velocity_readout: VelocityReadout::AttackWindow,
+            pedal_extend_threshold: Some(0.60),
+            ..DecodeConfig::default()
+        };
+        let dec = decode_packed_events(&packed.view(), &cfg).unwrap();
+        assert_eq!(dec.notes.len(), 2);
+        assert!((dec.notes[0].offset_time_frames - 30.0).abs() < 1e-6);
+        let expected_v0 = ((0.2 * 0.3 + 0.9 * 0.8 + 0.9 * 0.8) / (0.2 + 0.9 + 0.9)) as f32;
+        assert!((dec.notes[0].velocity_norm - expected_v0).abs() < 1e-5);
+        assert!((dec.notes[1].offset_time_frames - 42.0).abs() < 1e-6);
     }
 }

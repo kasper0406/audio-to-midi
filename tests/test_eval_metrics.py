@@ -545,10 +545,14 @@ def test_evaluate_decode_threshold_cli_wiring_validation_and_json_report(tmp_pat
         "--json-out", str(json_default),
     ])
     report_default = json.loads(json_default.read_text(encoding="utf-8"))
+    assert report_default["decoder"] == "python"
     assert report_default["decode_config"] == {
         "onset_threshold": pytest.approx(0.3),
         "offset_threshold": pytest.approx(0.3),
         "frame_threshold": pytest.approx(0.3),
+        "min_gap_frames": 0,
+        "velocity_readout": "peak",
+        "pedal_extend_threshold": None,
     }
     assert report_default["summary"]["note_onset_f1"] == pytest.approx(1.0)
 
@@ -559,13 +563,20 @@ def test_evaluate_decode_threshold_cli_wiring_validation_and_json_report(tmp_pat
         "--onset-threshold", "0.75",
         "--offset-threshold", "0.45",
         "--frame-threshold", "0.50",
+        "--min-gap-frames", "3",
+        "--velocity-readout", "attack_window",
+        "--pedal-extend-threshold", "0.60",
         "--json-out", str(json_strict),
     ])
     report_strict = json.loads(json_strict.read_text(encoding="utf-8"))
+    assert report_strict["decoder"] == "python"
     assert report_strict["decode_config"] == {
         "onset_threshold": pytest.approx(0.75),
         "offset_threshold": pytest.approx(0.45),
         "frame_threshold": pytest.approx(0.50),
+        "min_gap_frames": 3,
+        "velocity_readout": "attack_window",
+        "pedal_extend_threshold": pytest.approx(0.60),
     }
     assert report_strict["summary"]["note_onset_f1"] == pytest.approx(0.0)
 
@@ -576,6 +587,10 @@ def test_evaluate_decode_threshold_cli_wiring_validation_and_json_report(tmp_pat
         DecodeConfig(frame_threshold=1.0),
         DecodeConfig(onset_threshold=float("inf")),
         DecodeConfig(pedal_frame_threshold=-0.2),
+        DecodeConfig(min_gap_frames=-1),
+        DecodeConfig(velocity_readout="invalid"),
+        DecodeConfig(pedal_extend_threshold=0.0),
+        DecodeConfig(pedal_extend_threshold=1.0),
     ):
         with pytest.raises(ValueError):
             evaluate_module.evaluate_sample(

@@ -1,4 +1,6 @@
 from pathlib import Path
+import math
+from typing import List, Optional, Sequence, Tuple
 
 import os
 import equinox as eqx
@@ -64,10 +66,76 @@ def make_sharded_restore_target(tree, sharding: NamedSharding):
 
     return jax.tree_util.tree_map(to_sharded_struct, tree)
 
-def stitch_output_probs(all_probs, duration_per_frame: float, overlap: float):
-    return modelutil.stitch_probs(np.stack(all_probs), overlap, duration_per_frame)
+def compute_stitch_layout(
+    num_windows: int,
+    frames_per_window: int,
+    window_samples: int,
+    overlap_samples: int,
+    valid_samples: Optional[int] = None,
+) -> Tuple[List[int], Optional[int]]:
+    """Compute exact integer hop-aligned window frame starts and optional valid frame count.
 
-def predict_and_stitch(model, state, samples, window_duration: float, overlap=0.0):
+    For example, with 5.0 s windows at 16 kHz (80 000 samples) and 250 frames/window
+    (320 samples/frame hop), an overlap of 0.5 s (8 000 samples, step = 72 000 samples)
+    yields exact integer frame starts ``[0, 225, 450, ...]`` and trims any zero-padded
+    tail to ``round(valid_samples / hop_samples)``.
+    """
+    if num_windows <= 0 or frames_per_window <= 0:
+        return [], (0 if valid_samples is not None else None)
+    if window_samples <= 0:
+        raise ValueError(f"window_samples must be positive, got {window_samples}")
+    hop_samples = float(window_samples) / float(frames_per_window)
+    step_samples = max(1, int(window_samples) - max(0, int(overlap_samples)))
+    window_frame_starts = [
+        int(round((w * step_samples) / hop_samples)) for w in range(num_windows)
+    ]
+    if valid_samples is None:
+        return window_frame_starts, None
+    valid_samples_int = max(0, int(valid_samples))
+    if valid_samples_int == 0:
+        valid_frames = 0
+    else:
+        valid_frames = max(1, int(round(valid_samples_int / hop_samples)))
+    return window_frame_starts, valid_frames
+
+
+def stitch_output_probs(
+    all_probs,
+    duration_per_frame: float,
+    overlap: float,
+    *,
+    valid_frames: Optional[int] = None,
+    window_frame_starts: Optional[Sequence[int]] = None,
+):
+    stacked = np.ascontiguousarray(np.stack(all_probs), dtype=np.float32)
+    if window_frame_starts is not None:
+        if hasattr(modelutil, "stitch_probs_with_starts"):
+            return modelutil.stitch_probs_with_starts(
+                stacked, [int(s) for s in window_frame_starts], valid_frames
+            )
+        stitched = modelutil.stitch_probs(stacked, overlap, duration_per_frame)
+        return stitched[:valid_frames] if valid_frames is not None else stitched
+    if valid_frames is not None:
+        try:
+            return modelutil.stitch_probs(
+                stacked, overlap, duration_per_frame, valid_frames=int(valid_frames)
+            )
+        except TypeError:
+            stitched = modelutil.stitch_probs(stacked, overlap, duration_per_frame)
+            return stitched[:valid_frames]
+    return modelutil.stitch_probs(stacked, overlap, duration_per_frame)
+
+
+def predict_and_stitch(
+    model,
+    state,
+    samples,
+    window_duration: float,
+    overlap: float = 0.0,
+    *,
+    valid_samples: Optional[int] = None,
+    sample_rate: Optional[int] = None,
+):
     rope_freqs = precompute_frequencies(model_config["attention_size"], 512)
     # samples = samples.astype(np.float16)
     _logits, probs = jax.vmap(model.predict, in_axes=(None, 0, None))(state, samples, rope_freqs)
@@ -75,7 +143,27 @@ def predict_and_stitch(model, state, samples, window_duration: float, overlap=0.
     packed_probs = np.asarray(packed_probs, dtype=np.float32)  # Convert probs to f32 for stitching/decoding
     duration_per_frame = window_duration / packed_probs.shape[1]
     print(f"Duration per frame: {duration_per_frame}")
-    return packed_probs, stitch_output_probs(packed_probs, duration_per_frame, overlap), duration_per_frame
+    if valid_samples is not None:
+        window_samples = int(samples.shape[-1])
+        sr = int(sample_rate) if sample_rate is not None else int(round(window_samples / window_duration))
+        overlap_samples = int(round(overlap * sr))
+        window_frame_starts, valid_frames = compute_stitch_layout(
+            num_windows=int(packed_probs.shape[0]),
+            frames_per_window=int(packed_probs.shape[1]),
+            window_samples=window_samples,
+            overlap_samples=overlap_samples,
+            valid_samples=valid_samples,
+        )
+        stitched = stitch_output_probs(
+            packed_probs,
+            duration_per_frame,
+            overlap,
+            valid_frames=valid_frames,
+            window_frame_starts=window_frame_starts,
+        )
+    else:
+        stitched = stitch_output_probs(packed_probs, duration_per_frame, overlap)
+    return packed_probs, stitched, duration_per_frame
 
 def write_midi_file(events, duration_per_frame: float, output_file: str, pedal_events=None):
     midi = MidiFile()
@@ -483,10 +571,32 @@ def main():
         print("Average loss: ", np.mean(losses))
         return
 
-    # Infer a single file
-    overlap = 0.25
-    windowed_samples, window_duration = AudioToMidiDatasetLoader.load_and_slice_full_audio(input_file, overlap=overlap)  # Assuming this function exists
-    _probs, stitched_probs, duration_per_frame = predict_and_stitch(model, state, windowed_samples, window_duration, overlap=overlap) # Assuming this function exists
+    # Infer a single file using hop-aligned overlap (0.5 s = 25 frames at 50 fps) and exact tail trimming
+    overlap = 0.5
+    sample_rate = AudioToMidiDatasetLoader.SAMPLE_RATE
+    audio_samples = modelutil.load_full_audio(str(input_file), sample_rate)
+    valid_samples = int(audio_samples.shape[1])
+    window_size = round(MODEL_AUDIO_LENGTH * sample_rate)
+    overlap_samples = round(overlap * sample_rate)
+    step = window_size - overlap_samples
+    n_windows = max(1, math.ceil((valid_samples - overlap_samples) / step))
+    windows = []
+    for i in range(n_windows):
+        chunk = audio_samples[:, i * step : i * step + window_size]
+        if chunk.shape[1] < window_size:
+            chunk = jnp.pad(chunk, ((0, 0), (0, window_size - chunk.shape[1])), constant_values=(0, 0))
+        windows.append(chunk)
+    windowed_samples = jnp.stack(windows)
+    window_duration = MODEL_AUDIO_LENGTH
+    _probs, stitched_probs, duration_per_frame = predict_and_stitch(
+        model,
+        state,
+        windowed_samples,
+        window_duration,
+        overlap=overlap,
+        valid_samples=valid_samples,
+        sample_rate=sample_rate,
+    )
 
     print(f"Frame count: {stitched_probs.shape[0]}")
     decoded = decode_packed_probs(np.array(stitched_probs), duration_per_frame=duration_per_frame)

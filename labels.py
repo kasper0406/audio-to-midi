@@ -95,6 +95,9 @@ class PedalEvent:
         return max(0.0, self.offset_sec - self.onset_sec)
 
 
+VALID_VELOCITY_READOUTS: Tuple[str, ...] = ("peak", "attack_window")
+
+
 @dataclass(frozen=True)
 class DecodeConfig:
     onset_threshold: float = 0.3
@@ -103,6 +106,60 @@ class DecodeConfig:
     pedal_onset_threshold: float = 0.3
     pedal_offset_threshold: float = 0.3
     pedal_frame_threshold: float = 0.3
+    min_gap_frames: int = 0
+    velocity_readout: str = "peak"
+    pedal_extend_threshold: Optional[float] = None
+
+
+def validate_decode_config(cfg: DecodeConfig) -> DecodeConfig:
+    """Validate all thresholds and decoder options on ``DecodeConfig``."""
+    for field_name in (
+        "onset_threshold",
+        "offset_threshold",
+        "frame_threshold",
+        "pedal_onset_threshold",
+        "pedal_offset_threshold",
+        "pedal_frame_threshold",
+    ):
+        raw_val = getattr(cfg, field_name)
+        if isinstance(raw_val, (bool, np.bool_)):
+            raise ValueError(
+                f"DecodeConfig.{field_name} must be finite and in (0.0, 1.0), got bool {raw_val!r}"
+            )
+        val = float(raw_val)
+        if not math.isfinite(val) or not (0.0 < val < 1.0):
+            raise ValueError(
+                f"DecodeConfig.{field_name} must be finite and in (0.0, 1.0), got {raw_val}"
+            )
+
+    raw_gap = cfg.min_gap_frames
+    if isinstance(raw_gap, (bool, np.bool_)) or not isinstance(raw_gap, (int, np.integer)):
+        raise ValueError(
+            f"DecodeConfig.min_gap_frames must be a non-negative int, got {raw_gap!r}"
+        )
+    if int(raw_gap) < 0:
+        raise ValueError(
+            f"DecodeConfig.min_gap_frames must be >= 0, got {raw_gap}"
+        )
+
+    if not isinstance(cfg.velocity_readout, str) or cfg.velocity_readout not in VALID_VELOCITY_READOUTS:
+        raise ValueError(
+            f"DecodeConfig.velocity_readout must be one of {VALID_VELOCITY_READOUTS}, got {cfg.velocity_readout!r}"
+        )
+
+    if cfg.pedal_extend_threshold is not None:
+        raw_ped_ext = cfg.pedal_extend_threshold
+        if isinstance(raw_ped_ext, (bool, np.bool_)):
+            raise ValueError(
+                f"DecodeConfig.pedal_extend_threshold must be finite and in (0.0, 1.0), got bool {raw_ped_ext!r}"
+            )
+        ped_ext = float(raw_ped_ext)
+        if not math.isfinite(ped_ext) or not (0.0 < ped_ext < 1.0):
+            raise ValueError(
+                f"DecodeConfig.pedal_extend_threshold must be finite and in (0.0, 1.0), got {raw_ped_ext}"
+            )
+
+    return cfg
 
 
 @dataclass(frozen=True)
@@ -272,6 +329,114 @@ def _find_local_peaks(series: np.ndarray, threshold: float) -> np.ndarray:
     return peaks
 
 
+def _readout_velocity(
+    vel_col: np.ndarray,
+    frame_col: np.ndarray,
+    start_f: int,
+    end_f: int,
+    mode: str,
+) -> float:
+    """Read normalized velocity in [0.0, 1.0] for a decoded note spanning [start_f, end_f)."""
+    if mode == "peak":
+        return min(max(float(vel_col[start_f]), 0.0), 1.0)
+
+    # "attack_window": frame-weighted mean over [start_f, min(start_f + 2, end_f - 1)]
+    # (half-open [start_f, min(num_frames, start_f + 3, max(start_f + 1, end_f))))
+    num_frames = int(vel_col.shape[0])
+    hi = min(num_frames, start_f + 3, max(start_f + 1, end_f))
+    num = 0.0
+    den = 0.0
+    for k in range(start_f, hi):
+        w = max(0.0, float(frame_col[k]))
+        v = min(max(float(vel_col[k]), 0.0), 1.0)
+        num += w * v
+        den += w
+    if den > 1e-6:
+        return min(max(num / den, 0.0), 1.0)
+    return min(max(float(vel_col[start_f]), 0.0), 1.0)
+
+
+def _decode_pedal_intervals(
+    p_onset: np.ndarray,
+    p_offset: np.ndarray,
+    p_frame: np.ndarray,
+    *,
+    onset_threshold: float,
+    offset_threshold: float,
+    frame_threshold: float,
+) -> List[Tuple[float, float]]:
+    """Decode sustain pedal intervals as `(onset_subframe, offset_subframe)` tuples."""
+    num_frames = int(p_frame.shape[0])
+    if num_frames == 0:
+        return []
+
+    p_onset_peaks = _find_local_peaks(p_onset, onset_threshold)
+    p_offset_peaks = _find_local_peaks(p_offset, offset_threshold)
+
+    intervals: List[Tuple[float, float]] = []
+    active_pedal: Optional[Tuple[int, float]] = None  # (start_frame, start_subframe)
+    for t in range(num_frames):
+        if p_onset_peaks[t] and not _is_edge_peak_without_activity(
+            t, num_frames, p_frame, frame_threshold
+        ):
+            sub_t = t + _parabolic_shift(p_onset, t)
+            if active_pedal is not None:
+                _, start_sub = active_pedal
+                end_sub = max(sub_t, start_sub + 1.0)
+                intervals.append((max(0.0, start_sub), end_sub))
+            active_pedal = (t, sub_t)
+        elif active_pedal is None and float(p_frame[t]) >= frame_threshold:
+            active_pedal = (t, float(t))
+        elif active_pedal is not None and t > active_pedal[0]:
+            if p_offset_peaks[t] or float(p_frame[t]) < frame_threshold:
+                _, start_sub = active_pedal
+                end_sub = (
+                    t + _parabolic_shift(p_offset, t) if p_offset_peaks[t] else float(t)
+                )
+                end_sub = max(end_sub, start_sub + 1.0)
+                intervals.append((max(0.0, start_sub), end_sub))
+                active_pedal = None
+
+    if active_pedal is not None:
+        _, start_sub = active_pedal
+        end_sub = max(float(num_frames), start_sub + 1.0)
+        intervals.append((max(0.0, start_sub), end_sub))
+
+    return intervals
+
+
+def _extend_key_notes_with_pedals(
+    key_notes: List[Tuple[float, float, int, float]],
+    ext_pedals: Sequence[Tuple[float, float]],
+    num_frames: int,
+) -> List[Tuple[float, float, int, float]]:
+    """Extend note offsets ending inside a sustain pedal interval to pedal release.
+
+    Capped at the next same-key onset and at track end (`num_frames`).
+    Input `key_notes` must belong to a single key in ascending onset order.
+    """
+    if not key_notes or not ext_pedals:
+        return key_notes
+
+    extended: List[Tuple[float, float, int, float]] = []
+    n = len(key_notes)
+    for idx, (onset_sub, offset_sub, key, vel_norm) in enumerate(key_notes):
+        new_offset_sub = offset_sub
+        for ped_start_sub, ped_end_sub in ext_pedals:
+            if ped_start_sub <= offset_sub <= ped_end_sub:
+                new_offset_sub = max(new_offset_sub, ped_end_sub)
+                break
+        track_end_sub = max(offset_sub, float(num_frames))
+        if new_offset_sub > track_end_sub:
+            new_offset_sub = track_end_sub
+        if idx + 1 < n:
+            next_onset_sub = key_notes[idx + 1][0]
+            if new_offset_sub > next_onset_sub:
+                new_offset_sub = max(offset_sub, next_onset_sub)
+        extended.append((onset_sub, new_offset_sub, key, vel_norm))
+    return extended
+
+
 def decode_factored_heads(
     onset: np.ndarray,
     offset: np.ndarray,
@@ -287,13 +452,48 @@ def decode_factored_heads(
     Replaces the legacy 6-frame moving-average re-activation state machine with direct
     onset-peak / offset-peak / frame-activity decoding (Kong et al. 2021 lineage).
     """
+    validate_decode_config(config)
+    if not math.isfinite(duration_per_frame) or duration_per_frame <= 0.0:
+        raise ValueError(f"duration_per_frame must be finite and positive, got {duration_per_frame}")
+
     onset_arr = np.asarray(onset, dtype=np.float32)
     offset_arr = np.asarray(offset, dtype=np.float32)
     frame_arr = np.asarray(frame, dtype=np.float32)
     velocity_arr = np.asarray(velocity, dtype=np.float32)
 
     num_frames, num_keys = onset_arr.shape
-    notes: List[NoteEvent] = []
+    required_gap = max(1, int(config.min_gap_frames))
+
+    pedal_intervals: List[Tuple[float, float]] = []
+    ext_pedal_intervals: List[Tuple[float, float]] = []
+    if pedal is not None:
+        pedal_arr = np.asarray(pedal, dtype=np.float32)
+        if pedal_arr.ndim == 2 and pedal_arr.shape[0] == num_frames and pedal_arr.shape[1] >= NUM_PEDAL_CHANNELS:
+            p_onset = pedal_arr[:, 0]
+            p_offset = pedal_arr[:, 1]
+            p_frame = pedal_arr[:, 2]
+            pedal_intervals = _decode_pedal_intervals(
+                p_onset,
+                p_offset,
+                p_frame,
+                onset_threshold=config.pedal_onset_threshold,
+                offset_threshold=config.pedal_offset_threshold,
+                frame_threshold=config.pedal_frame_threshold,
+            )
+            if config.pedal_extend_threshold is not None:
+                if float(config.pedal_extend_threshold) == float(config.pedal_frame_threshold):
+                    ext_pedal_intervals = pedal_intervals
+                else:
+                    ext_pedal_intervals = _decode_pedal_intervals(
+                        p_onset,
+                        p_offset,
+                        p_frame,
+                        onset_threshold=config.pedal_onset_threshold,
+                        offset_threshold=config.pedal_offset_threshold,
+                        frame_threshold=float(config.pedal_extend_threshold),
+                    )
+
+    raw_notes: List[Tuple[float, float, int, float]] = []
 
     for key in range(num_keys):
         onset_col = onset_arr[:, key]
@@ -304,7 +504,10 @@ def decode_factored_heads(
         onset_peaks = _find_local_peaks(onset_col, config.onset_threshold)
         offset_peaks = _find_local_peaks(offset_col, config.offset_threshold)
 
-        active: Optional[Tuple[int, float, float]] = None  # (start_frame, onset_subframe, vel_norm)
+        key_notes: List[Tuple[float, float, int, float]] = []
+        active: Optional[Tuple[int, float]] = None  # (start_frame, onset_subframe)
+        low_run = 0
+        low_start: Optional[int] = None
 
         for t in range(num_frames):
             if onset_peaks[t] and not _is_edge_peak_without_activity(
@@ -312,103 +515,80 @@ def decode_factored_heads(
             ):
                 sub_t = t + _parabolic_shift(onset_col, t)
                 if active is not None:
-                    start_f, start_sub, vel_norm = active
+                    start_f, start_sub = active
+                    end_f = max(t, start_f + 1)
                     end_sub = max(sub_t, start_sub + 1.0)
-                    notes.append(
-                        NoteEvent(
-                            onset_sec=max(0.0, start_sub) * duration_per_frame,
-                            offset_sec=end_sub * duration_per_frame,
-                            key=key,
-                            velocity=vel_norm,
-                        )
+                    vel_norm = _readout_velocity(
+                        vel_col, frame_col, start_f, end_f, config.velocity_readout
                     )
-                vel_norm = min(max(float(vel_col[t]), 0.0), 1.0)
-                active = (t, sub_t, vel_norm)
+                    key_notes.append((max(0.0, start_sub), end_sub, key, vel_norm))
+                active = (t, sub_t)
+                low_run = 0
+                low_start = None
             elif active is not None and t > active[0]:
-                if offset_peaks[t] or float(frame_col[t]) < config.frame_threshold:
-                    start_f, start_sub, vel_norm = active
-                    if offset_peaks[t]:
-                        end_sub = t + _parabolic_shift(offset_col, t)
-                    else:
-                        end_sub = float(t)
-                    end_sub = max(end_sub, start_sub + 1.0)
-                    notes.append(
-                        NoteEvent(
-                            onset_sec=max(0.0, start_sub) * duration_per_frame,
-                            offset_sec=end_sub * duration_per_frame,
-                            key=key,
-                            velocity=vel_norm,
-                        )
+                if offset_peaks[t]:
+                    start_f, start_sub = active
+                    end_f = max(t, start_f + 1)
+                    end_sub = max(t + _parabolic_shift(offset_col, t), start_sub + 1.0)
+                    vel_norm = _readout_velocity(
+                        vel_col, frame_col, start_f, end_f, config.velocity_readout
                     )
+                    key_notes.append((max(0.0, start_sub), end_sub, key, vel_norm))
                     active = None
+                    low_run = 0
+                    low_start = None
+                elif float(frame_col[t]) < config.frame_threshold:
+                    if low_run == 0:
+                        low_start = t
+                    low_run += 1
+                    if low_run >= required_gap:
+                        start_f, start_sub = active
+                        close_f = low_start if low_start is not None else t
+                        end_f = max(close_f, start_f + 1)
+                        end_sub = max(float(close_f), start_sub + 1.0)
+                        vel_norm = _readout_velocity(
+                            vel_col, frame_col, start_f, end_f, config.velocity_readout
+                        )
+                        key_notes.append((max(0.0, start_sub), end_sub, key, vel_norm))
+                        active = None
+                        low_run = 0
+                        low_start = None
+                else:
+                    low_run = 0
+                    low_start = None
 
         if active is not None:
-            start_f, start_sub, vel_norm = active
-            end_sub = max(float(num_frames), start_sub + 1.0)
-            notes.append(
-                NoteEvent(
-                    onset_sec=max(0.0, start_sub) * duration_per_frame,
-                    offset_sec=end_sub * duration_per_frame,
-                    key=key,
-                    velocity=vel_norm,
-                )
+            start_f, start_sub = active
+            close_f = low_start if low_start is not None else num_frames
+            end_f = max(close_f, start_f + 1)
+            end_sub = max(float(close_f), start_sub + 1.0)
+            vel_norm = _readout_velocity(
+                vel_col, frame_col, start_f, end_f, config.velocity_readout
             )
+            key_notes.append((max(0.0, start_sub), end_sub, key, vel_norm))
 
-    notes.sort(key=lambda n: (n.onset_sec, n.key, n.offset_sec))
+        if ext_pedal_intervals:
+            key_notes = _extend_key_notes_with_pedals(key_notes, ext_pedal_intervals, num_frames)
 
-    pedals: List[PedalEvent] = []
-    if pedal is not None:
-        pedal_arr = np.asarray(pedal, dtype=np.float32)
-        if pedal_arr.ndim == 2 and pedal_arr.shape[1] >= NUM_PEDAL_CHANNELS:
-            p_onset = pedal_arr[:, 0]
-            p_offset = pedal_arr[:, 1]
-            p_frame = pedal_arr[:, 2]
+        raw_notes.extend(key_notes)
 
-            p_onset_peaks = _find_local_peaks(p_onset, config.pedal_onset_threshold)
-            p_offset_peaks = _find_local_peaks(p_offset, config.pedal_offset_threshold)
-
-            active_pedal: Optional[Tuple[int, float]] = None  # (start_frame, start_subframe)
-            for t in range(num_frames):
-                if p_onset_peaks[t] and not _is_edge_peak_without_activity(
-                    t, num_frames, p_frame, config.pedal_frame_threshold
-                ):
-                    sub_t = t + _parabolic_shift(p_onset, t)
-                    if active_pedal is not None:
-                        _, start_sub = active_pedal
-                        end_sub = max(sub_t, start_sub + 1.0)
-                        pedals.append(
-                            PedalEvent(
-                                onset_sec=max(0.0, start_sub) * duration_per_frame,
-                                offset_sec=end_sub * duration_per_frame,
-                            )
-                        )
-                    active_pedal = (t, sub_t)
-                elif active_pedal is None and float(p_frame[t]) >= config.pedal_frame_threshold:
-                    active_pedal = (t, float(t))
-                elif active_pedal is not None and t > active_pedal[0]:
-                    if p_offset_peaks[t] or float(p_frame[t]) < config.pedal_frame_threshold:
-                        _, start_sub = active_pedal
-                        end_sub = (
-                            t + _parabolic_shift(p_offset, t) if p_offset_peaks[t] else float(t)
-                        )
-                        end_sub = max(end_sub, start_sub + 1.0)
-                        pedals.append(
-                            PedalEvent(
-                                onset_sec=max(0.0, start_sub) * duration_per_frame,
-                                offset_sec=end_sub * duration_per_frame,
-                            )
-                        )
-                        active_pedal = None
-
-            if active_pedal is not None:
-                _, start_sub = active_pedal
-                end_sub = max(float(num_frames), start_sub + 1.0)
-                pedals.append(
-                    PedalEvent(
-                        onset_sec=max(0.0, start_sub) * duration_per_frame,
-                        offset_sec=end_sub * duration_per_frame,
-                    )
-                )
+    raw_notes.sort(key=lambda item: (item[0], item[2], item[1]))
+    notes = [
+        NoteEvent(
+            onset_sec=onset_sub * duration_per_frame,
+            offset_sec=offset_sub * duration_per_frame,
+            key=key,
+            velocity=vel_norm,
+        )
+        for onset_sub, offset_sub, key, vel_norm in raw_notes
+    ]
+    pedals = [
+        PedalEvent(
+            onset_sec=onset_sub * duration_per_frame,
+            offset_sec=offset_sub * duration_per_frame,
+        )
+        for onset_sub, offset_sub in pedal_intervals
+    ]
 
     return DecodedTranscription(notes=notes, pedals=pedals)
 
