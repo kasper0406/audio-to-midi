@@ -18,7 +18,9 @@ import pytest
 import infer
 import train as train_module
 from labels import (
+    FRAME_OFFSET,
     FRAME_SLICE,
+    LEGACY_PACKED_TARGET_DIM,
     NUM_PEDAL_CHANNELS,
     NUM_PIANO_KEYS,
     OFFSET_SLICE,
@@ -27,6 +29,9 @@ from labels import (
     PACKED_TARGET_DIM,
     PEDAL_MASK_INDEX,
     PEDAL_SLICE,
+    VELOCITY_MASK_OFFSET,
+    VELOCITY_MASK_SLICE,
+    VELOCITY_OFFSET,
     VELOCITY_SLICE,
 )
 from losses import (
@@ -42,6 +47,7 @@ from losses import (
     compute_transcription_loss,
     estimate_class_prior,
     prior_to_bias,
+    unpack_packed_targets,
     validate_loss_weights,
 )
 from model import Decoder, OutputSequenceGenerator, TranscriptionHeads, model_config
@@ -266,6 +272,7 @@ def test_pr2_cpu_smoke_train_loss_decreases():
     y = y.at[:, 6, 88 + 30 : 88 + 34].set(1.0)   # offset
     y = y.at[:, 2:6, 176 + 30 : 176 + 34].set(1.0)  # frame
     y = y.at[:, 2:6, 264 + 30 : 264 + 34].set(0.8)  # velocity
+    y = y.at[:, 2, VELOCITY_MASK_OFFSET + 30 : VELOCITY_MASK_OFFSET + 34].set(1.0)  # attack velocity_mask
     y = y.at[:, 1:7, 354].set(1.0)           # pedal frame
     y = y.at[:, :, PEDAL_MASK_INDEX].set(1.0)
 
@@ -402,6 +409,7 @@ def test_validate_loss_weights_and_weighted_gradient_scaling():
     targets = targets.at[2, OFFSET_SLICE].set(1.0)
     targets = targets.at[1:3, FRAME_SLICE].set(1.0)
     targets = targets.at[1:3, VELOCITY_SLICE].set(0.8)
+    targets = targets.at[1, VELOCITY_MASK_SLICE].set(1.0)
     targets = targets.at[:, PEDAL_MASK_INDEX].set(1.0)
 
     custom_weights = {"onset": 5.0, "offset": 2.0, "frame": 1.0, "velocity": 0.5, "pedal": 0.0}
@@ -703,3 +711,279 @@ def test_weighted_validation_loss_and_ensemble_ranking(monkeypatch):
     )
     assert len(seen_evolve_scores) == 1
     assert float(seen_evolve_scores[0][0]) < float(seen_evolve_scores[0][1])
+
+
+def test_attack_vs_frame_velocity_masking_and_legacy_355_356_compat():
+    """Verify exact 0.0 sustain-tail velocity gradient in 'attack' mode, full active gradient in 'frame' mode, and 355/356 compat."""
+    # Note active on frames 2..6 (attack at frame 2, sustain tail at frames 3..5) on key 15.
+    # Deliberately give attack frame velocity=0.9 and sustain frames velocity=0.1 so MSE values differ clearly!
+    t444 = jnp.zeros((8, PACKED_TARGET_DIM), dtype=jnp.float32)
+    t444 = t444.at[2, 15].set(1.0)                         # onset
+    t444 = t444.at[2:6, FRAME_OFFSET + 15].set(1.0)        # active frames 2,3,4,5
+    t444 = t444.at[2, VELOCITY_OFFSET + 15].set(0.9)       # attack vel (0.5 - 0.9)^2 = 0.16
+    t444 = t444.at[3:6, VELOCITY_OFFSET + 15].set(0.1)     # sustain tail vel (0.5 - 0.1)^2 = 0.16
+    t444 = t444.at[2, VELOCITY_MASK_OFFSET + 15].set(1.0)  # attack-only mask
+    t444 = t444.at[:, PEDAL_MASK_INDEX].set(1.0)
+
+    # Distinct predictions: exact on attack frame (logit->0.9 -> 0 error), wrong on sustain frames (logit=0 -> 0.5 vs 0.1)
+    vel_logits = jnp.zeros((8, NUM_PIANO_KEYS), dtype=jnp.float32)
+    vel_logits = vel_logits.at[2, 15].set(math.log(0.9 / 0.1))  # sigmoid == 0.9 -> zero error at attack!
+    vel_logits = vel_logits.at[3:6, 15].set(2.0)                # huge error on sustain tail!
+    logits = TranscriptionHeads(
+        onset=jnp.zeros((8, NUM_PIANO_KEYS)),
+        offset=jnp.zeros((8, NUM_PIANO_KEYS)),
+        frame=jnp.zeros((8, NUM_PIANO_KEYS)),
+        velocity=vel_logits,
+        pedal=jnp.zeros((8, NUM_PEDAL_CHANNELS)),
+    )
+
+    # 1. 'attack' mode: sustain-tail errors produce ZERO loss and EXACT 0.0 gradient!
+    b_attack = compute_factored_loss_breakdown(logits, t444, velocity_mask_mode="attack")
+    assert float(b_attack.velocity) == pytest.approx(0.0, abs=1e-6)
+    grads_attack = jax.grad(
+        lambda l: compute_transcription_loss(l, t444, velocity_mask_mode="attack")
+    )(logits)
+    assert jnp.all(grads_attack.velocity[3:6, 15] == 0.0)
+    assert jnp.all(grads_attack.velocity[:2, :] == 0.0)
+    assert jnp.all(grads_attack.velocity[6:, :] == 0.0)
+
+    # Now introduce error ONLY on attack frame -> attack frame gets full gradient, sustain still EXACT 0.0!
+    logits_err = TranscriptionHeads(
+        onset=logits.onset,
+        offset=logits.offset,
+        frame=logits.frame,
+        velocity=vel_logits.at[2, 15].set(0.0),  # sigmoid(0)=0.5 vs 0.9 -> (0.4)^2 = 0.16
+        pedal=logits.pedal,
+    )
+    b_attack_err = compute_factored_loss_breakdown(logits_err, t444, velocity_mask_mode="attack")
+    assert float(b_attack_err.velocity) == pytest.approx(0.16, abs=1e-6)
+    grads_attack_err = jax.grad(
+        lambda l: compute_transcription_loss(l, t444, velocity_mask_mode="attack")
+    )(logits_err)
+    assert abs(float(grads_attack_err.velocity[2, 15])) > 0.1
+    assert jnp.all(grads_attack_err.velocity[3:6, 15] == 0.0)
+
+    # 2. 'frame' mode: sustain-tail frames DO contribute loss and non-zero gradient!
+    b_frame = compute_factored_loss_breakdown(logits, t444, velocity_mask_mode="frame")
+    assert float(b_frame.velocity) > 0.1
+    grads_frame = jax.grad(
+        lambda l: compute_transcription_loss(l, t444, velocity_mask_mode="frame")
+    )(logits)
+    assert jnp.all(grads_frame.velocity[3:6, 15] != 0.0)
+    assert jnp.all(grads_frame.velocity[:2, :] == 0.0)
+
+    # 3. Backward compatibility: legacy 355-dim and 356-dim targets unpack cleanly and fall back to frame > 0.5
+    t356 = t444[:, :LEGACY_PACKED_TARGET_DIM]
+    t355 = t444[:, :PACKED_HEAD_DIM]
+    assert t356.shape == (8, 356)
+    assert t355.shape == (8, 355)
+
+    for legacy_tgt in (t355, t356):
+        _, _, f_u, _, _, pm_u, vm_u = unpack_packed_targets(legacy_tgt)
+        assert pm_u.shape == (8, 1)
+        assert vm_u.shape == (8, NUM_PIANO_KEYS)
+        assert jnp.array_equal(vm_u, (f_u > 0.5).astype(jnp.float32))
+        b_leg = compute_factored_loss_breakdown(logits, legacy_tgt, velocity_mask_mode="attack")
+        assert float(b_leg.velocity) == pytest.approx(float(b_frame.velocity), abs=1e-6)
+
+    # 4. Invalid velocity_mask_mode raises ValueError
+    with pytest.raises(ValueError):
+        compute_factored_loss_breakdown(logits, t444, velocity_mask_mode="invalid")
+    with pytest.raises(ValueError):
+        compute_transcription_loss(logits, t444, velocity_mask_mode="onset")
+    with pytest.raises(ValueError):
+        unpack_packed_targets(jnp.zeros((8, 300), dtype=jnp.float32))
+
+
+def test_train_cli_phase1_presets_velocity_mode_label_smoothing_and_lr_min_ratio():
+    # Defaults
+    defaults = train_module.parse_args([])
+    assert defaults.aug_preset == "mild"
+    assert defaults.velocity_mask_mode == "attack"
+    assert defaults.label_smoothing is None
+    assert defaults.lr_min_ratio == pytest.approx(0.05)
+
+    # Clean preset: all probabilities 0.0 and label_smoothing_alpha == 0.0
+    clean_ts = train_module.build_transform_settings("clean")
+    assert clean_ts.pan_probability == 0.0
+    assert clean_ts.channel_switch_probability == 0.0
+    assert clean_ts.random_erasing_probability == 0.0
+    assert clean_ts.mixup_probability == 0.0
+    assert clean_ts.gain_probability == 0.0
+    assert clean_ts.noise_probability == 0.0
+    assert clean_ts.label_smoothing_alpha == 0.0
+    assert clean_ts.tuning_jitter_probability == 0.0
+    assert clean_ts.reverb_probability == 0.0
+    assert clean_ts.eq_probability == 0.0
+
+    # Mild preset (default): zero mixup/erasing/channel_switch/label_smoothing, mild audio ranges
+    mild_ts = train_module.build_transform_settings("mild")
+    assert mild_ts.mixup_probability == 0.0
+    assert mild_ts.random_erasing_probability == 0.0
+    assert mild_ts.label_smoothing_alpha == 0.0
+    assert mild_ts.channel_switch_probability == 0.0
+    assert mild_ts.pan_probability == pytest.approx(0.15)
+    assert mild_ts.gain_probability == pytest.approx(0.4)
+    assert mild_ts.noise_probability == pytest.approx(0.25)
+    assert mild_ts.tuning_jitter_probability == pytest.approx(0.2)
+    assert mild_ts.reverb_probability == pytest.approx(0.2)
+    assert mild_ts.eq_probability == pytest.approx(0.25)
+    assert mild_ts.gain_max_db == pytest.approx(3.0)
+    assert mild_ts.eq_max_db == pytest.approx(3.0)
+    assert mild_ts.reverb_min_wet == pytest.approx(0.10)
+    assert mild_ts.reverb_max_wet == pytest.approx(0.35)
+    assert mild_ts.reverb_max_rt60 == pytest.approx(0.60)
+
+    # Legacy preset: previous probabilities + wide ranges
+    legacy_ts = train_module.build_transform_settings("legacy")
+    assert legacy_ts.pan_probability == pytest.approx(0.8)
+    assert legacy_ts.channel_switch_probability == pytest.approx(0.5)
+    assert legacy_ts.random_erasing_probability == pytest.approx(0.2)
+    assert legacy_ts.mixup_probability == pytest.approx(0.6)
+    assert legacy_ts.gain_probability == pytest.approx(0.8)
+    assert legacy_ts.noise_probability == pytest.approx(0.8)
+    assert legacy_ts.label_smoothing_alpha == pytest.approx(0.005)
+    assert legacy_ts.tuning_jitter_probability == pytest.approx(0.5)
+    assert legacy_ts.reverb_probability == pytest.approx(0.5)
+    assert legacy_ts.eq_probability == pytest.approx(0.5)
+    assert legacy_ts.gain_max_db == pytest.approx(6.0)
+    assert legacy_ts.eq_max_db == pytest.approx(9.0)
+    assert legacy_ts.reverb_max_wet == pytest.approx(0.70)
+    assert legacy_ts.reverb_max_rt60 == pytest.approx(1.20)
+
+    # Explicit --label-smoothing override (including upper boundary 0.25)
+    overridden = train_module.build_transform_settings("mild", label_smoothing=0.01)
+    assert overridden.label_smoothing_alpha == pytest.approx(0.01)
+    at_max = train_module.build_transform_settings("mild", label_smoothing=0.25)
+    assert at_max.label_smoothing_alpha == pytest.approx(0.25)
+    legacy_zero = train_module.build_transform_settings("legacy", label_smoothing=0.0)
+    assert legacy_zero.label_smoothing_alpha == 0.0
+    for bad_ls in (-0.01, 0.25001, 0.49999, 0.5, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            train_module.build_transform_settings("mild", label_smoothing=bad_ls)
+
+    # CLI flags parse cleanly
+    parsed = train_module.parse_args([
+        "--aug-preset", "clean",
+        "--velocity-mask-mode", "frame",
+        "--label-smoothing", "0.02",
+        "--lr-min-ratio", "0.10",
+    ])
+    assert parsed.aug_preset == "clean"
+    assert parsed.velocity_mask_mode == "frame"
+    assert parsed.label_smoothing == pytest.approx(0.02)
+    assert parsed.lr_min_ratio == pytest.approx(0.10)
+
+    # Invalid CLI arguments rejected
+    for bad_argv in (
+        ["--aug-preset", "extreme"],
+        ["--velocity-mask-mode", "sustain"],
+        ["--label-smoothing", "-0.01"],
+        ["--label-smoothing", "0.25001"],
+        ["--label-smoothing", "0.49999"],
+        ["--label-smoothing", "0.5"],
+        ["--label-smoothing", "nan"],
+        ["--lr-min-ratio", "-0.01"],
+        ["--lr-min-ratio", "1.01"],
+        ["--lr-min-ratio", "nan"],
+        ["--lr-min-ratio", "inf"],
+    ):
+        with pytest.raises(SystemExit):
+            train_module.parse_args(bad_argv)
+
+    # Cosine LR schedule finishes at lr_min_ratio * base_lr
+    sched_default = train_module.create_learning_rate_schedule(1e-4, warmup_steps=10, cosine_decay_steps=100)
+    assert float(sched_default(0)) == pytest.approx(0.0, abs=1e-9)
+    assert float(sched_default(10)) == pytest.approx(1e-4, rel=1e-6)
+    assert float(sched_default(110)) == pytest.approx(5e-6, rel=1e-5)
+
+    sched_zero = train_module.create_learning_rate_schedule(
+        1e-4, warmup_steps=10, cosine_decay_steps=100, lr_min_ratio=0.0
+    )
+    assert float(sched_zero(110)) == pytest.approx(0.0, abs=1e-9)
+
+    with pytest.raises(ValueError):
+        train_module.create_learning_rate_schedule(1e-4, 10, 100, lr_min_ratio=-0.1)
+    with pytest.raises(ValueError):
+        train_module.create_learning_rate_schedule(1e-4, 10, 100, lr_min_ratio=1.5)
+
+
+def test_train_make_loss_fn_and_testset_thread_velocity_mask_mode(monkeypatch):
+    """make_loss_fn and compute_testset_loss respect velocity_mask_mode ('attack' vs 'frame')."""
+    class VelOnlyModel(eqx.Module):
+        vel_logits: jax.Array
+
+        def __call__(self, audio, state, rope_freqs, key=None, enable_dropout=False):
+            t = 6
+            zeros = jnp.zeros((t, NUM_PIANO_KEYS), dtype=audio.dtype)
+            zeros_p = jnp.zeros((t, NUM_PEDAL_CHANNELS), dtype=audio.dtype)
+            vel = self.vel_logits.astype(audio.dtype)
+            logits = TranscriptionHeads(onset=zeros, offset=zeros, frame=zeros, velocity=vel, pedal=zeros_p)
+            probs = TranscriptionHeads(
+                onset=jax.nn.sigmoid(zeros),
+                offset=jax.nn.sigmoid(zeros),
+                frame=jax.nn.sigmoid(zeros),
+                velocity=jax.nn.sigmoid(vel),
+                pedal=jax.nn.sigmoid(zeros_p),
+            )
+            return (logits, probs), state
+
+    # Zero error at attack frame 1 (vel=0.9), large error at sustain frames 2..5 (vel=0.9 vs pred 0.5)
+    vel_init = jnp.zeros((6, NUM_PIANO_KEYS), dtype=jnp.float32).at[1, 10].set(math.log(0.9 / 0.1))
+    model = VelOnlyModel(vel_logits=vel_init)
+    state = jnp.zeros((), dtype=jnp.float32)
+    rope = precompute_frequencies(8, 32)
+
+    audio = jnp.zeros((1, 2, 16), dtype=jnp.float32)
+    targets = jnp.zeros((1, 6, PACKED_TARGET_DIM), dtype=jnp.float32)
+    targets = targets.at[:, 1:5, FRAME_OFFSET + 10].set(1.0)
+    targets = targets.at[:, 1:5, VELOCITY_OFFSET + 10].set(0.9)
+    targets = targets.at[:, 1, VELOCITY_MASK_OFFSET + 10].set(1.0)
+
+    vel_only_weights = {"onset": 0.0, "offset": 0.0, "frame": 0.0, "velocity": 1.0, "pedal": 0.0}
+    attack_fn = train_module.make_loss_fn(vel_only_weights, velocity_mask_mode="attack")
+    frame_fn = train_module.make_loss_fn(vel_only_weights, velocity_mask_mode="frame")
+
+    (loss_atk, (_, heads_atk)), grads_atk = attack_fn(
+        model,
+        jnp.array(state, copy=True),
+        jnp.array(audio, copy=True),
+        jax.tree_util.tree_map(lambda x: jnp.array(x, copy=True), rope),
+        jnp.array(targets, copy=True),
+        jax.random.PRNGKey(0),
+    )
+    (loss_frm, (_, heads_frm)), grads_frm = frame_fn(
+        model,
+        jnp.array(state, copy=True),
+        jnp.array(audio, copy=True),
+        jax.tree_util.tree_map(lambda x: jnp.array(x, copy=True), rope),
+        jnp.array(targets, copy=True),
+        jax.random.PRNGKey(0),
+    )
+    assert float(loss_atk) < 1e-4
+    assert float(heads_atk["velocity"]) < 1e-4
+    assert jnp.all(grads_atk.vel_logits[2:5, 10] == 0.0)
+    assert float(loss_frm) > 0.1
+    assert float(heads_frm["velocity"]) > 0.1
+    assert jnp.all(grads_frm.vel_logits[2:5, 10] != 0.0)
+
+    # Also verify compute_testset_loss threads velocity_mask_mode
+    model_ens = eqx.filter_vmap(lambda v: VelOnlyModel(vel_logits=v))(vel_init[None, ...])
+    state_ens = jnp.zeros((1,), dtype=jnp.float32)
+    dummy_detail = infer.DetailedEventLoss(0, 0.0, 0.0, 0, 1.0, None)
+    monkeypatch.setattr(train_module, "detailed_event_loss", lambda *a, **kw: dummy_detail)
+    monkeypatch.setattr(
+        train_module,
+        "load_test_set",
+        lambda *a, **kw: [("s1", np.array(audio), np.array(targets))],
+    )
+    res_atk = train_module.compute_testset_loss(
+        model_ens, state_ens, rope, Path("/fake"), 6, jax.random.PRNGKey(0),
+        sharding=None, loss_weights=vel_only_weights, velocity_mask_mode="attack",
+    )
+    res_frm = train_module.compute_testset_loss(
+        model_ens, state_ens, rope, Path("/fake"), 6, jax.random.PRNGKey(0),
+        sharding=None, loss_weights=vel_only_weights, velocity_mask_mode="frame",
+    )
+    assert float(res_atk["loss"][0]) < 1e-4
+    assert float(res_frm["loss"][0]) > 0.1

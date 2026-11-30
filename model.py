@@ -210,7 +210,7 @@ class TranscriptionHeads:
 
     @classmethod
     def from_packed(cls, arr: Array) -> "TranscriptionHeads":
-        """Unpack a `(..., 355)` or `(..., 356)` array into a TranscriptionHeads instance."""
+        """Unpack a `(..., 355)`, `(..., 356)`, or `(..., 444)` array into a TranscriptionHeads instance."""
         return cls(
             onset=arr[..., ONSET_SLICE],
             offset=arr[..., OFFSET_SLICE],

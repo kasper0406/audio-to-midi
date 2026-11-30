@@ -20,21 +20,24 @@ from functools import reduce
 from more_itertools import chunked
 import numpy as np
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import einops
 
 from audio_to_midi_dataset import AudioToMidiDatasetLoader, visualize_sample, MODEL_AUDIO_LENGTH
 from eval_metrics import aggregate_metrics, load_notes_from_csv
-from labels import FRAME_SLICE, PACKED_HEAD_DIM, PACKED_TARGET_DIM
+from labels import FRAME_SLICE, LEGACY_PACKED_TARGET_DIM, PACKED_HEAD_DIM, PACKED_TARGET_DIM
 from losses import (
     DEFAULT_FRAME_PRIOR,
     DEFAULT_LOSS_WEIGHTS,
+    DEFAULT_VELOCITY_MASK_MODE,
     LOSS_HEAD_NAMES,
+    VALID_VELOCITY_MASK_MODES,
     compute_factored_loss_breakdown,
     compute_transcription_loss,
     estimate_class_prior,
     prior_to_bias,
     validate_loss_weights,
+    validate_velocity_mask_mode,
 )
 from model import OutputSequenceGenerator, model_config, get_model_metadata, SelfAttention
 from stems import DEFAULT_DFT_LR_SCALE, VALID_STEMS, is_dft_frontend_path
@@ -60,6 +63,78 @@ MODEL_DTYPE = jnp.float32
 FORWARD_DTYPE = jnp.bfloat16
 BACKWARD_DTYPE = jnp.bfloat16
 
+VALID_AUG_PRESETS = ("mild", "clean", "legacy")
+DEFAULT_AUG_PRESET = "mild"
+DEFAULT_LR_MIN_RATIO = 0.05
+
+
+def build_transform_settings(
+    aug_preset: str = DEFAULT_AUG_PRESET,
+    *,
+    label_smoothing: Optional[float] = None,
+) -> TransformSettings:
+    """Build ``TransformSettings`` for the requested augmentation preset with optional label-smoothing override."""
+    if aug_preset not in VALID_AUG_PRESETS:
+        raise ValueError(f"aug_preset must be one of {VALID_AUG_PRESETS}, got {aug_preset!r}")
+
+    if aug_preset == "clean":
+        settings = TransformSettings(
+            pan_probability=0.0,
+            channel_switch_probability=0.0,
+            random_erasing_probability=0.0,
+            mixup_probability=0.0,
+            gain_probability=0.0,
+            noise_probability=0.0,
+            label_smoothing_alpha=0.0,
+            tuning_jitter_probability=0.0,
+            reverb_probability=0.0,
+            eq_probability=0.0,
+        )
+    elif aug_preset == "mild":
+        settings = TransformSettings(
+            pan_probability=0.15,
+            channel_switch_probability=0.0,
+            random_erasing_probability=0.0,
+            mixup_probability=0.0,
+            gain_probability=0.4,
+            noise_probability=0.25,
+            label_smoothing_alpha=0.0,
+            tuning_jitter_probability=0.2,
+            reverb_probability=0.2,
+            eq_probability=0.25,
+            gain_max_db=3.0,
+            eq_max_db=3.0,
+            reverb_min_wet=0.10,
+            reverb_max_wet=0.35,
+            reverb_max_rt60=0.60,
+        )
+    else:  # "legacy"
+        settings = TransformSettings(
+            pan_probability=0.8,
+            channel_switch_probability=0.5,
+            random_erasing_probability=0.2,
+            mixup_probability=0.6,
+            gain_probability=0.8,
+            noise_probability=0.8,
+            label_smoothing_alpha=0.005,
+            tuning_jitter_probability=0.5,
+            reverb_probability=0.5,
+            eq_probability=0.5,
+            gain_max_db=6.0,
+            eq_max_db=9.0,
+            reverb_min_wet=0.15,
+            reverb_max_wet=0.70,
+            reverb_max_rt60=1.20,
+        )
+
+    if label_smoothing is not None:
+        alpha = float(label_smoothing)
+        if not math.isfinite(alpha) or not (0.0 <= alpha <= 0.25):
+            raise ValueError(f"label_smoothing must be finite and in [0.0, 0.25], got {label_smoothing}")
+        settings = replace(settings, label_smoothing_alpha=alpha)
+
+    return settings
+
 @eqx.filter_jit(donate="all")
 def compute_loss_from_output(logits, expected_output):
     return compute_transcription_loss(logits, expected_output)
@@ -82,12 +157,17 @@ def compute_loss(model_back_precision, state, audio, rope_freqs, expected_output
     return jnp.mean(loss), state
 
 
-def make_loss_fn(loss_weights: Optional[Mapping[str, float]] = None):
+def make_loss_fn(
+    loss_weights: Optional[Mapping[str, float]] = None,
+    *,
+    velocity_mask_mode: str = DEFAULT_VELOCITY_MASK_MODE,
+):
     """Build a JIT-compiled `value_and_grad(has_aux=True)` training loss with static head weights.
 
     Returns `(total_loss, (new_state, head_losses_dict)), grads` where `head_losses_dict`
     contains the raw unweighted per-head losses (`onset`, `offset`, `frame`, `velocity`, `pedal`).
     """
+    resolved_vel_mode = validate_velocity_mask_mode(velocity_mask_mode)
     is_custom_weights = loss_weights is not None
     resolved_weights = validate_loss_weights(loss_weights)
     # Keep weights as a static closure of Python floats so JAX JIT compiles without tracing them.
@@ -100,12 +180,15 @@ def make_loss_fn(loss_weights: Optional[Mapping[str, float]] = None):
             or (
                 hasattr(logits, "shape")
                 and len(logits.shape) > 0
-                and logits.shape[-1] in (PACKED_HEAD_DIM, PACKED_TARGET_DIM)
+                and logits.shape[-1] in (PACKED_HEAD_DIM, LEGACY_PACKED_TARGET_DIM, PACKED_TARGET_DIM)
             )
         )
         if is_factored:
             breakdown = compute_factored_loss_breakdown(
-                logits, expected_output, weights=weights_dict
+                logits,
+                expected_output,
+                weights=weights_dict,
+                velocity_mask_mode=resolved_vel_mode,
             )
             head_losses = {
                 "onset": breakdown.onset,
@@ -196,14 +279,21 @@ def compute_testset_loss_individual(
     sharding,
     batch_size: int = 32,
     loss_weights: Optional[Mapping[str, float]] = None,
+    velocity_mask_mode: str = DEFAULT_VELOCITY_MASK_MODE,
 ):
     resolved_loss_weights = None if loss_weights is None else validate_loss_weights(loss_weights)
+    resolved_vel_mode = validate_velocity_mask_mode(velocity_mask_mode)
     batches = load_test_set(testset_dir, num_model_output_frames, sharding, batch_size=batch_size)
     print("Loaded test set")
 
     @eqx.filter_jit(donate="all-except-first")
     def testset_loss_function(logits, expected_output):
-        return compute_transcription_loss(logits, expected_output, weights=resolved_loss_weights)
+        return compute_transcription_loss(
+            logits,
+            expected_output,
+            weights=resolved_loss_weights,
+            velocity_mask_mode=resolved_vel_mode,
+        )
 
     @eqx.filter_jit
     @eqx.filter_vmap(
@@ -307,6 +397,7 @@ def compute_testset_loss(
     batch_size: int = 32,
     return_detailed: bool = False,
     loss_weights: Optional[Mapping[str, float]] = None,
+    velocity_mask_mode: str = DEFAULT_VELOCITY_MASK_MODE,
 ):
     per_sample_map = compute_testset_loss_individual(
         model_ensemble,
@@ -318,6 +409,7 @@ def compute_testset_loss(
         sharding,
         batch_size,
         loss_weights=loss_weights,
+        velocity_mask_mode=velocity_mask_mode,
     )
 
     first_entry = list(per_sample_map.values())[0]
@@ -373,10 +465,16 @@ def train(
     testset_loss_every: int = 1000,
     key: Optional[jax.random.PRNGKey] = None,
     loss_weights: Optional[Mapping[str, float]] = None,
+    velocity_mask_mode: str = DEFAULT_VELOCITY_MASK_MODE,
 ):
     start_time = time.time()
     resolved_loss_weights = validate_loss_weights(loss_weights)
-    step_compute_loss = _DEFAULT_STEP_LOSS_FN if loss_weights is None else make_loss_fn(resolved_loss_weights)
+    resolved_vel_mode = validate_velocity_mask_mode(velocity_mask_mode)
+    step_compute_loss = (
+        _DEFAULT_STEP_LOSS_FN
+        if loss_weights is None and resolved_vel_mode == DEFAULT_VELOCITY_MASK_MODE
+        else make_loss_fn(resolved_loss_weights, velocity_mask_mode=resolved_vel_mode)
+    )
 
     start_step = (
         checkpoint_manager.latest_step() + 1
@@ -625,6 +723,7 @@ def train(
                     batch_sharding,
                     return_detailed=True,
                     loss_weights=resolved_loss_weights,
+                    velocity_mask_mode=resolved_vel_mode,
                 )
                 if isinstance(eval_result, dict):
                     testset_loss = eval_result["loss"]
@@ -723,14 +822,22 @@ def train(
 
     return model_ensemble, state_ensemble, opt_state_ensemble
 
-def create_learning_rate_schedule(base_learning_rate: float, warmup_steps: int, cosine_decay_steps: int):
+def create_learning_rate_schedule(
+    base_learning_rate: float,
+    warmup_steps: int,
+    cosine_decay_steps: int,
+    lr_min_ratio: float = DEFAULT_LR_MIN_RATIO,
+):
+    if not math.isfinite(lr_min_ratio) or not (0.0 <= lr_min_ratio <= 1.0):
+        raise ValueError(f"lr_min_ratio must be finite and in [0.0, 1.0], got {lr_min_ratio}")
     warmup_fn = optax.linear_schedule(
         init_value=0.,
         end_value=base_learning_rate,
         transition_steps=warmup_steps)
     cosine_fn = optax.cosine_decay_schedule(
         init_value=base_learning_rate,
-        decay_steps=cosine_decay_steps
+        decay_steps=cosine_decay_steps,
+        alpha=float(lr_min_ratio),
     )
     return optax.join_schedules(
         schedules=[warmup_fn, cosine_fn],
@@ -953,7 +1060,10 @@ def setup_optimizers(
     warmup_steps: int,
     num_steps: int,
     dft_lr_scale: Optional[float] = None,
+    lr_min_ratio: float = DEFAULT_LR_MIN_RATIO,
 ):
+    if not math.isfinite(lr_min_ratio) or not (0.0 <= lr_min_ratio <= 1.0):
+        raise ValueError(f"lr_min_ratio must be finite and in [0.0, 1.0], got {lr_min_ratio}")
     # Implement layer learning-rate decay and lower DFT front-end LR via optax.multi_transform
     stage_depths = (
         [max(len(stage.layers) - 1, 1) for stage in model.layers]
@@ -993,7 +1103,12 @@ def setup_optimizers(
     decay_steps = max(1, num_steps - warmup_steps)
     conv_lr_by_depth = {
         f"conv_layer|{depth}": optax.adamw(
-            create_learning_rate_schedule(base_cnn_rate * (layer_lr_decay ** (max_conv_depth - depth)), warmup_steps, decay_steps),
+            create_learning_rate_schedule(
+                base_cnn_rate * (layer_lr_decay ** (max_conv_depth - depth)),
+                warmup_steps,
+                decay_steps,
+                lr_min_ratio=lr_min_ratio,
+            ),
             weight_decay=weight_decay, eps=eps, b1=b1, b2=b2,
         )
         for depth in range(max_conv_depth + 1)
@@ -1002,14 +1117,24 @@ def setup_optimizers(
         optax.set_to_zero()
         if effective_dft_lr_scale <= 0.0
         else optax.adamw(
-            create_learning_rate_schedule(base_learning_rate * effective_dft_lr_scale, warmup_steps, decay_steps),
+            create_learning_rate_schedule(
+                base_learning_rate * effective_dft_lr_scale,
+                warmup_steps,
+                decay_steps,
+                lr_min_ratio=lr_min_ratio,
+            ),
             weight_decay=weight_decay, eps=eps, b1=b1, b2=b2,
         )
     )
     dft_lr = {"dft_stem|0": dft_stem_tx}
     default_lr = {
         "default|0": optax.adamw(
-            create_learning_rate_schedule(base_learning_rate, warmup_steps, decay_steps),
+            create_learning_rate_schedule(
+                base_learning_rate,
+                warmup_steps,
+                decay_steps,
+                lr_min_ratio=lr_min_ratio,
+            ),
             weight_decay=weight_decay, eps=eps, b1=b1, b2=b2,
         )
     }
@@ -1022,7 +1147,9 @@ def setup_optimizers(
     # (tiny, lr-scaled) updates, which never reach norm 1.0, so it was a no-op.
     tx = optax.chain(optax.clip_by_global_norm(1.0), tx)
 
-    base_lr_schedule = create_learning_rate_schedule(base_learning_rate, warmup_steps, decay_steps)
+    base_lr_schedule = create_learning_rate_schedule(
+        base_learning_rate, warmup_steps, decay_steps, lr_min_ratio=lr_min_ratio
+    )
     return tx, base_lr_schedule
 
 
@@ -1273,6 +1400,30 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         default=DEFAULT_LOSS_WEIGHTS["pedal"],
         help=f"Loss weight for the pedal head (default: {DEFAULT_LOSS_WEIGHTS['pedal']}).",
     )
+    parser.add_argument(
+        "--velocity-mask-mode",
+        choices=VALID_VELOCITY_MASK_MODES,
+        default=DEFAULT_VELOCITY_MASK_MODE,
+        help=f"Velocity loss masking mode: 'attack' (attack frames only) or 'frame' (all active frames) (default: {DEFAULT_VELOCITY_MASK_MODE}).",
+    )
+    parser.add_argument(
+        "--aug-preset",
+        choices=VALID_AUG_PRESETS,
+        default=DEFAULT_AUG_PRESET,
+        help=f"Audio/label augmentation preset: 'mild', 'clean', or 'legacy' (default: {DEFAULT_AUG_PRESET}).",
+    )
+    parser.add_argument(
+        "--label-smoothing",
+        type=float,
+        default=None,
+        help="Optional override for label smoothing alpha in [0.0, 0.25] (default: use --aug-preset value).",
+    )
+    parser.add_argument(
+        "--lr-min-ratio",
+        type=float,
+        default=DEFAULT_LR_MIN_RATIO,
+        help=f"Minimum cosine decay learning-rate ratio in [0.0, 1.0] (default: {DEFAULT_LR_MIN_RATIO}).",
+    )
     return parser
 
 
@@ -1297,6 +1448,11 @@ def parse_args(
         parser.error("--num-workers must be >= 0")
     if not (0.0 <= args.maestro_ratio <= 1.0):
         parser.error("--maestro-ratio must be in [0.0, 1.0]")
+    if args.label_smoothing is not None:
+        if not math.isfinite(args.label_smoothing) or not (0.0 <= args.label_smoothing <= 0.25):
+            parser.error("--label-smoothing must be finite and in [0.0, 0.25]")
+    if not math.isfinite(args.lr_min_ratio) or not (0.0 <= args.lr_min_ratio <= 1.0):
+        parser.error("--lr-min-ratio must be finite and in [0.0, 1.0]")
 
     head_weights = {
         "onset": args.onset_weight,
@@ -1361,17 +1517,9 @@ def main():
         # jax.random.key(5),
     ])
 
-    transform_settings = TransformSettings(
-        pan_probability=0.8,
-        channel_switch_probability=0.5,
-        random_erasing_probability=0.2,
-        mixup_probability=0.6,
-        gain_probability=0.8,
-        noise_probability=0.8,
-        label_smoothing_alpha=0.005,
-        tuning_jitter_probability=0.5,
-        reverb_probability=0.5,
-        eq_probability=0.5,
+    transform_settings = build_transform_settings(
+        args.aug_preset,
+        label_smoothing=args.label_smoothing,
     )
 
     checkpoint_every = args.checkpoint_every
@@ -1399,6 +1547,10 @@ def main():
     h_params["train/batch_size"] = batch_size
     h_params["train/total_steps"] = num_steps
     h_params["train/warmup_steps"] = warmup_steps
+    h_params["train/velocity_mask_mode"] = args.velocity_mask_mode
+    h_params["train/aug_preset"] = args.aug_preset
+    h_params["train/label_smoothing"] = float(transform_settings.label_smoothing_alpha)
+    h_params["train/lr_min_ratio"] = float(args.lr_min_ratio)
     for head_name in LOSS_HEAD_NAMES:
         h_params[f"train/weight_{head_name}"] = float(loss_weights[head_name])
     summary_writer.add_hparams(h_params, {})
@@ -1479,7 +1631,15 @@ def main():
     model_states = jax.device_put(model_states, replicate_everywhere)
 
     print("Setting up optimizers...")
-    tx, base_learning_rate_schedule = setup_optimizers(audio_to_midi_ensemble, base_learning_rate, layer_lr_decay, weight_decay, warmup_steps, num_steps)
+    tx, base_learning_rate_schedule = setup_optimizers(
+        audio_to_midi_ensemble,
+        base_learning_rate,
+        layer_lr_decay,
+        weight_decay,
+        warmup_steps,
+        num_steps,
+        lr_min_ratio=args.lr_min_ratio,
+    )
 
     @eqx.filter_vmap
     def make_opt_states(model):
@@ -1520,7 +1680,11 @@ def main():
         )
     dataset_loader_iter = iter(dataset_loader)
 
-    print(f"Starting training with loss weights: {loss_weights}")
+    print(
+        f"Starting training with loss weights: {loss_weights}, "
+        f"velocity_mask_mode={args.velocity_mask_mode}, aug_preset={args.aug_preset}, "
+        f"label_smoothing={transform_settings.label_smoothing_alpha}, lr_min_ratio={args.lr_min_ratio}"
+    )
     audio_to_midi_ensemble, model_states, opt_state = train(
         summary_writer,
         audio_to_midi_ensemble,
@@ -1540,6 +1704,7 @@ def main():
         testset_loss_every=args.testset_loss_every,
         minibatch_size=minibatch_size,
         loss_weights=loss_weights,
+        velocity_mask_mode=args.velocity_mask_mode,
     )
 
     checkpoint_manager.wait_until_finished()

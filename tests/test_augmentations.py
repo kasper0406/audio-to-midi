@@ -250,3 +250,208 @@ def test_eq_filtering_and_full_pipeline_determinism_and_bounds():
         assert np.all(np.isfinite(a1))
         assert np.all(np.isfinite(e1))
         assert float(np.min(e1)) >= 0.0 and float(np.max(e1)) <= 1.0
+
+
+def test_snr_referenced_noise_rust_and_numpy():
+    """Noise scales proportionally to mono-downmix RMS (25-40 dB SNR) and stays tiny on silent windows."""
+    from maestro_dataset import _apply_transformations_numpy
+
+    sr = 16000
+    n = 16000
+    t = np.arange(n, dtype=np.float32) / float(sr)
+    unit_sine = (np.sqrt(2.0) * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+
+    quiet_audio = np.stack([0.1 * unit_sine, 0.1 * unit_sine], axis=0)   # mono RMS = 0.1
+    loud_audio = np.stack([1.0 * unit_sine, 1.0 * unit_sine], axis=0)    # mono RMS = 1.0
+    silent_audio = np.zeros((2, n), dtype=np.float32)                    # mono RMS = 0.0
+
+    audio_batch = np.stack([quiet_audio, loud_audio, silent_audio], axis=0)
+    events_batch = np.zeros((3, 50, MIDI_EVENT_VOCCAB_SIZE), dtype=np.float32)
+    ts = TransformSettings(noise_probability=1.0, seed=1234)
+
+    def _check_snr(orig, aug):
+        for idx, expected_rms in ((0, 0.1), (1, 1.0)):
+            diff = aug[idx].astype(np.float64) - orig[idx].astype(np.float64)
+            noise_rms = float(np.sqrt(np.mean(diff * diff)))
+            snr_db = 20.0 * np.log10(expected_rms / noise_rms)
+            assert 24.0 <= snr_db <= 41.0, f"idx={idx}: expected 25-40 dB SNR, got {snr_db:.2f} dB"
+        # Silent window stays at continuous 1e-4 floor (~25-40 dB below 1e-4 -> ~1e-6..5.6e-6)
+        silent_noise_rms = float(np.sqrt(np.mean(aug[2].astype(np.float64) ** 2)))
+        assert 0.9e-6 <= silent_noise_rms <= 6.5e-6, (
+            f"silent window noise RMS outside continuous floor: {silent_noise_rms}"
+        )
+
+    # 1. NumPy fallback
+    _ev_np, au_np = _apply_transformations_numpy(
+        events_batch,
+        audio_batch,
+        ts,
+        is_mono=[True, True, True],
+        allow_stereo_augment_on_mono=False,
+        rng=np.random.default_rng(1234),
+    )
+    _check_snr(audio_batch, au_np)
+
+    # Continuity across 1e-4 floor (9.99e-5 vs 1.001e-4) in NumPy
+    below = np.stack([9.99e-5 * unit_sine, 9.99e-5 * unit_sine], axis=0)[None, ...]
+    above = np.stack([1.001e-4 * unit_sine, 1.001e-4 * unit_sine], axis=0)[None, ...]
+    ev1 = np.zeros((1, 50, MIDI_EVENT_VOCCAB_SIZE), dtype=np.float32)
+    _, au_b_np = _apply_transformations_numpy(ev1, below, ts, [True], False, rng=np.random.default_rng(55))
+    _, au_a_np = _apply_transformations_numpy(ev1, above, ts, [True], False, rng=np.random.default_rng(55))
+    nr_b_np = float(np.sqrt(np.mean((au_b_np - below).astype(np.float64) ** 2)))
+    nr_a_np = float(np.sqrt(np.mean((au_a_np - above).astype(np.float64) ** 2)))
+    assert abs(nr_a_np / nr_b_np - 1.0) < 0.02
+
+    # 2. Compiled Rust extension
+    if HAS_RUST_AUGS:
+        au_rust, _ev_rust = modelutil.transform_events_and_audio(
+            audio_batch,
+            events_batch,
+            ts.to_modelutils(),
+            is_mono=[True, True, True],
+            allow_stereo_augment_on_mono=False,
+            sample_rate=sr,
+        )
+        _check_snr(audio_batch, au_rust)
+
+        au_b_r, _ = modelutil.transform_events_and_audio(
+            below, ev1, ts.to_modelutils(), is_mono=[True], allow_stereo_augment_on_mono=False, sample_rate=sr
+        )
+        au_a_r, _ = modelutil.transform_events_and_audio(
+            above, ev1, ts.to_modelutils(), is_mono=[True], allow_stereo_augment_on_mono=False, sample_rate=sr
+        )
+        nr_b_r = float(np.sqrt(np.mean((au_b_r - below).astype(np.float64) ** 2)))
+        nr_a_r = float(np.sqrt(np.mean((au_a_r - above).astype(np.float64) ** 2)))
+        assert abs(nr_a_r / nr_b_r - 1.0) < 0.02
+
+
+def test_mixup_sole_attack_over_sustain_tail_and_tuning_jitter_313_isolated_attack():
+    """Verify MixUp preserves sole attack velocity over sustain tail, and tuning jitter never drops isolated 1-frame attacks."""
+    from labels import FRAME_OFFSET, VELOCITY_MASK_OFFSET, VELOCITY_OFFSET
+    from maestro_dataset import _apply_transformations_numpy
+
+    # 1. MixUp: sample 0 attacks key 42 (vel=0.92, mask=1), sample 1 sustains key 42 (vel=0.20, frame=1, mask=0)
+    audio = np.full((2, 2, 800), 0.5, dtype=np.float32)
+    events = np.zeros((2, 20, MIDI_EVENT_VOCCAB_SIZE), dtype=np.float32)
+    events[0, 5, FRAME_OFFSET + 42] = 1.0
+    events[0, 5, VELOCITY_OFFSET + 42] = 0.92
+    events[0, 5, VELOCITY_MASK_OFFSET + 42] = 1.0
+    events[1, 5, FRAME_OFFSET + 42] = 1.0
+    events[1, 5, VELOCITY_OFFSET + 42] = 0.20
+    # mask on sample 1 is 0.0 (sustain tail)
+
+    ts_mix = TransformSettings(mixup_probability=1.0, seed=42)
+    ev_np, _ = _apply_transformations_numpy(
+        events, audio, ts_mix, is_mono=[True, True], allow_stereo_augment_on_mono=False,
+        rng=np.random.default_rng(42),
+    )
+    for idx in range(2):
+        assert ev_np[idx, 5, VELOCITY_MASK_OFFSET + 42] == 1.0
+        assert ev_np[idx, 5, VELOCITY_OFFSET + 42] == pytest.approx(0.92, abs=1e-6)
+
+    if HAS_RUST_AUGS:
+        _, ev_r = modelutil.transform_events_and_audio(
+            audio, events, ts_mix.to_modelutils(), is_mono=[True, True], allow_stereo_augment_on_mono=False, sample_rate=16000
+        )
+        for idx in range(2):
+            assert ev_r[idx, 5, VELOCITY_MASK_OFFSET + 42] == 1.0
+            assert ev_r[idx, 5, VELOCITY_OFFSET + 42] == pytest.approx(0.92, abs=1e-6)
+
+        # 2. Tuning jitter with seed=2 on 313-frame clip must preserve isolated 1-frame velocity_mask attacks
+        tj_audio = np.full((1, 2, 8000), 0.3, dtype=np.float32)
+        tj_events = np.zeros((1, 313, MIDI_EVENT_VOCCAB_SIZE), dtype=np.float32)
+        for src_f in (30, 100, 156, 220):
+            tj_events[0, src_f, FRAME_OFFSET + 39] = 1.0
+            tj_events[0, src_f, VELOCITY_OFFSET + 39] = 0.73
+            tj_events[0, src_f, VELOCITY_MASK_OFFSET + 39] = 1.0
+        ts_tj = TransformSettings(tuning_jitter_probability=1.0, seed=2)
+        _, tj_out = modelutil.transform_events_and_audio(
+            tj_audio, tj_events, ts_tj.to_modelutils(), is_mono=[True], allow_stereo_augment_on_mono=False, sample_rate=16000
+        )
+        mask_frames = np.where(tj_out[0, :, VELOCITY_MASK_OFFSET + 39] > 0.5)[0]
+        assert len(mask_frames) == 4
+        np.testing.assert_allclose(tj_out[0, mask_frames, VELOCITY_OFFSET + 39], 0.73, atol=1e-6)
+
+
+def test_transform_settings_range_validation_rejects_nan_inf_and_invalid_bounds():
+    """Invalid range fields raise ValueError in both Python TransformSettings and Rust DatasetTransfromSettings."""
+    bad_kwargs_list = [
+        {"gain_max_db": float("nan")},
+        {"gain_max_db": float("inf")},
+        {"gain_max_db": -1.0},
+        {"eq_max_db": float("nan")},
+        {"eq_max_db": -0.5},
+        {"reverb_min_wet": float("nan")},
+        {"reverb_min_wet": -0.1},
+        {"reverb_max_wet": 1.1},
+        {"reverb_min_wet": 0.5, "reverb_max_wet": 0.2},
+        {"reverb_max_rt60": 0.0},
+        {"reverb_max_rt60": -0.2},
+        {"reverb_max_rt60": float("inf")},
+    ]
+    for bad_kwargs in bad_kwargs_list:
+        with pytest.raises(ValueError):
+            TransformSettings(**bad_kwargs)
+        if HAS_RUST_AUGS:
+            with pytest.raises(ValueError):
+                modelutil.DatasetTransfromSettings(**bad_kwargs)
+
+    # Small positive reverb_max_rt60 < 0.15 is valid and must not panic
+    small_rt60 = TransformSettings(reverb_probability=1.0, reverb_max_rt60=0.05, seed=9)
+    if HAS_RUST_AUGS:
+        audio = np.full((1, 2, 2000), 0.4, dtype=np.float32)
+        events = np.zeros((1, 20, MIDI_EVENT_VOCCAB_SIZE), dtype=np.float32)
+        out_a, _ = modelutil.transform_events_and_audio(
+            audio, events, small_rt60.to_modelutils(), is_mono=[True], allow_stereo_augment_on_mono=False, sample_rate=16000
+        )
+        assert np.all(np.isfinite(out_a))
+
+
+def test_mild_gain_range_and_velocity_mask_under_augmentations():
+    """Verify mild ±3 dB gain bounds and velocity_mask invariants in both Rust and NumPy paths."""
+    from labels import FRAME_OFFSET, ONSET_OFFSET, PEDAL_MASK_INDEX, VELOCITY_MASK_OFFSET, VELOCITY_MASK_SLICE, VELOCITY_OFFSET
+    from maestro_dataset import _apply_transformations_numpy
+
+    sr = 16000
+    n = 4000
+    num_frames = 40
+    base_audio = np.full((8, 2, n), 0.5, dtype=np.float32)
+    base_events = np.zeros((8, num_frames, MIDI_EVENT_VOCCAB_SIZE), dtype=np.float32)
+    base_events[:, 5:15, FRAME_OFFSET + 39] = 1.0
+    base_events[:, 5, ONSET_OFFSET + 39] = 1.0
+    base_events[:, 5:15, VELOCITY_OFFSET + 39] = 0.8
+    base_events[:, 5, VELOCITY_MASK_OFFSET + 39] = 1.0
+    base_events[:, :, PEDAL_MASK_INDEX] = 1.0
+
+    # Mild gain ±3 dB -> scale in [10^(-3/20), 10^(3/20)]
+    min_scale = 10.0 ** (-3.0 / 20.0)
+    max_scale = 10.0 ** (3.0 / 20.0)
+    ts_gain = TransformSettings(gain_probability=1.0, gain_max_db=3.0, label_smoothing_alpha=0.05, seed=77)
+
+    ev_np, au_np = _apply_transformations_numpy(
+        base_events,
+        base_audio,
+        ts_gain,
+        is_mono=[False] * 8,
+        allow_stereo_augment_on_mono=True,
+        rng=np.random.default_rng(77),
+    )
+    scales_np = au_np[:, 0, 0] / 0.5
+    assert np.all((scales_np >= min_scale - 1e-5) & (scales_np <= max_scale + 1e-5))
+    # velocity_mask & pedal_mask must NOT be smoothed by label_smoothing_alpha=0.05
+    np.testing.assert_array_equal(ev_np[:, :, VELOCITY_MASK_SLICE], base_events[:, :, VELOCITY_MASK_SLICE])
+    np.testing.assert_array_equal(ev_np[:, :, PEDAL_MASK_INDEX], base_events[:, :, PEDAL_MASK_INDEX])
+
+    if HAS_RUST_AUGS:
+        au_r, ev_r = modelutil.transform_events_and_audio(
+            base_audio,
+            base_events,
+            ts_gain.to_modelutils(),
+            is_mono=[False] * 8,
+            allow_stereo_augment_on_mono=True,
+            sample_rate=sr,
+        )
+        scales_r = au_r[:, 0, 0] / 0.5
+        assert np.all((scales_r >= min_scale - 1e-5) & (scales_r <= max_scale + 1e-5))
+        np.testing.assert_array_equal(ev_r[:, :, VELOCITY_MASK_SLICE], base_events[:, :, VELOCITY_MASK_SLICE])
+        np.testing.assert_array_equal(ev_r[:, :, PEDAL_MASK_INDEX], base_events[:, :, PEDAL_MASK_INDEX])

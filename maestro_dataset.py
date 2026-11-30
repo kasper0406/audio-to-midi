@@ -12,9 +12,9 @@ Supports:
 - Multi-track MIDI parsing via ``labels.parse_midi_file`` with tempo-map integration,
   velocity-0 note-off handling, continuous MIDI velocities, and CC64 sustain pedal intervals.
 - Converting parsed MIDI notes and sustain pedal intervals into the repository's packed
-  ``(T, 356)`` factored target layout via ``labels.build_factored_targets`` (matching
+  ``(T, 444)`` factored target layout via ``labels.build_factored_targets`` (matching
   ``rust-plugins/src/python.rs::convert_to_frame_events`` for SwiftMidiBouncer), with
-  ``pedal_mask = 1.0`` on all valid frames.
+  ``pedal_mask = 1.0`` on all valid frames and attack-only ``velocity_mask``.
 - Co-training on MAESTRO + SwiftMidiBouncer with a configurable per-sample mixing ratio.
 """
 
@@ -61,6 +61,8 @@ from labels import (
     PEDAL_MASK_INDEX,
     PEDAL_OFFSET,
     PEDAL_SLICE,
+    VELOCITY_MASK_OFFSET,
+    VELOCITY_MASK_SLICE,
     VELOCITY_OFFSET,
     VELOCITY_SLICE,
     NoteEvent as LabelNoteEvent,
@@ -260,11 +262,11 @@ class ParsedMidi:
         num_frames_with_backing_samples: Optional[int] = None,
         apply_sustain: bool = False,
     ) -> np.ndarray:
-        """Convert parsed notes and sustain pedal into packed ``(num_frames, 356)`` factored targets.
+        """Convert parsed notes and sustain pedal into packed ``(num_frames, 444)`` factored targets.
 
         Delegates to ``labels.build_factored_targets`` so MAESTRO windows produce the exact same
         packed layout as SwiftMidiBouncer:
-            ``[onset(88), offset(88), frame(88), velocity(88), pedal(3), pedal_mask(1)]``
+            ``[onset(88), offset(88), frame(88), velocity(88), pedal(3), pedal_mask(1), velocity_mask(88)]``
         with ``has_pedal=self.has_pedal`` (``True`` for MAESTRO MIDI files).
         """
         if duration_per_frame <= 0:
@@ -875,7 +877,7 @@ def load_maestro_window(
     ``load_maestro_audio(..., normalize=True)``.
 
     Returns ``(events, audio)`` (or ``(events, audio, pedal)`` when ``include_pedal=True``):
-    - ``events``: ``(output_divisions, 356)`` float32 packed factored targets (including pedal & pedal_mask)
+    - ``events``: ``(output_divisions, 444)`` float32 packed factored targets (including pedal, pedal_mask & velocity_mask)
     - ``audio``: ``(2, int(round(sample_rate * audio_duration)))`` float32
     - ``pedal`` (optional): ``(output_divisions,)`` float32 in ``[0, 1]``
     """
@@ -951,7 +953,7 @@ def load_maestro_entry_windows(
     ``build_maestro_window_index``), dropping a trailing partial window of at most half a
     window when ``num_splits > 1`` while retaining a sole short window.
     Returns ``(events, audio)`` (or ``(events, audio, pedal)`` when ``include_pedal=True``):
-    - ``events``: ``(num_windows, output_divisions, 356)`` float32 packed factored targets
+    - ``events``: ``(num_windows, output_divisions, 444)`` float32 packed factored targets
     - ``audio``: ``(num_windows, 2, int(round(sample_rate * audio_duration)))`` float32
     - ``pedal`` (optional): ``(num_windows, output_divisions)`` float32 in ``[0, 1]``
     """
@@ -1081,6 +1083,7 @@ def _apply_transformations_numpy(
             audio_end = min(num_samples, int(round((frame_end / float(num_frames)) * num_samples)))
             aug_audio[idx, :, audio_start:audio_end] = 0.0
             aug_events[idx, frame_start:frame_end, :] = 0.0
+            # Do NOT set velocity_mask on the synthetic re-attack frame after erasing.
             if frame_start < frame_end < num_frames and is_factored:
                 active_keys = aug_events[idx, frame_end, FRAME_SLICE] > 0.5
                 aug_events[idx, frame_end, ONSET_SLICE] = np.where(
@@ -1089,10 +1092,11 @@ def _apply_transformations_numpy(
                 if aug_events[idx, frame_end, PEDAL_OFFSET + 2] > 0.5:
                     aug_events[idx, frame_end, PEDAL_OFFSET] = 1.0
 
-    # 4. MixUp (snapshot originals, clamp lambda to [0.25, 0.75], preserve factored velocity & pedal_mask)
+    # 4. MixUp (snapshot originals, clamp lambda to [0.25, 0.75], preserve factored velocity, pedal_mask & velocity_mask)
     if size >= 2 and settings.mixup_probability > 0.0:
         orig_audio = aug_audio.copy()
         orig_events = aug_events.copy()
+        has_vel_mask = num_channels >= VELOCITY_MASK_OFFSET + NUM_PIANO_KEYS
         for a in range(size):
             if float(rng.random()) >= settings.mixup_probability:
                 continue
@@ -1107,11 +1111,21 @@ def _apply_transformations_numpy(
                 active_b = orig_events[b, :, FRAME_SLICE] > 0.5
                 vel_a = orig_events[a, :, VELOCITY_SLICE]
                 vel_b = orig_events[b, :, VELOCITY_SLICE]
-                mixed[:, VELOCITY_SLICE] = np.where(
+                frame_vel = np.where(
                     active_a & active_b,
                     lam * vel_a + (1.0 - lam) * vel_b,
                     np.where(active_a, vel_a, np.where(active_b, vel_b, 0.0)),
                 )
+                if has_vel_mask:
+                    mask_a = orig_events[a, :, VELOCITY_MASK_SLICE] > 0.5
+                    mask_b = orig_events[b, :, VELOCITY_MASK_SLICE] > 0.5
+                    mixed[:, VELOCITY_SLICE] = np.where(
+                        mask_a & mask_b,
+                        lam * vel_a + (1.0 - lam) * vel_b,
+                        np.where(mask_a, vel_a, np.where(mask_b, vel_b, frame_vel)),
+                    )
+                else:
+                    mixed[:, VELOCITY_SLICE] = frame_vel
                 if num_channels > PEDAL_MASK_INDEX:
                     mixed[:, PEDAL_MASK_INDEX] = np.minimum(
                         orig_events[a, :, PEDAL_MASK_INDEX],
@@ -1121,23 +1135,29 @@ def _apply_transformations_numpy(
             else:
                 aug_events[a] = np.maximum(orig_events[a], orig_events[b])
 
-    # 5. Gain
-    if settings.gain_probability > 0.0:
+    # 5. Gain (symmetric dB range configured by gain_max_db)
+    if settings.gain_probability > 0.0 and settings.gain_max_db > 0.0:
+        max_db = float(settings.gain_max_db)
         for idx in range(size):
             if float(rng.random()) >= settings.gain_probability:
                 continue
-            gain = float(np.clip(rng.normal(1.0, 0.25), 0.5, 1.5))
+            gain_db = float(rng.uniform(-max_db, max_db))
+            gain = 10.0 ** (gain_db / 20.0)
             aug_audio[idx] *= gain
 
-    # 6. Noise
+    # 6. Noise (continuous SNR-referenced to sample mono-downmix RMS with 1e-4 floor)
     if settings.noise_probability > 0.0:
         for idx in range(size):
             if float(rng.random()) >= settings.noise_probability:
                 continue
-            sigma = float(rng.uniform(0.0, 0.25))
-            aug_audio[idx] += rng.normal(0.0, sigma, size=aug_audio[idx].shape).astype(np.float32)
+            mono = 0.5 * (aug_audio[idx, 0].astype(np.float64) + aug_audio[idx, 1].astype(np.float64))
+            rms = float(np.sqrt(np.mean(mono * mono))) if mono.size > 0 else 0.0
+            snr_db = float(rng.uniform(25.0, 40.0))
+            sigma = max(rms, 1e-4) * (10.0 ** (-snr_db / 20.0))
+            if sigma > 0.0:
+                aug_audio[idx] += rng.normal(0.0, sigma, size=aug_audio[idx].shape).astype(np.float32)
 
-    # 7. Label smoothing (never smooth continuous velocity or pedal validity mask)
+    # 7. Label smoothing (never smooth continuous velocity, pedal_mask, or velocity_mask)
     alpha = float(settings.label_smoothing_alpha)
     if alpha > 0.0:
         if is_factored:

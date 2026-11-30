@@ -26,6 +26,36 @@ class TransformSettings:
     eq_probability: float = 0.0
     rir_dir: Optional[str] = None
     seed: Optional[int] = None
+    gain_max_db: float = 3.0
+    eq_max_db: float = 3.0
+    reverb_min_wet: float = 0.10
+    reverb_max_wet: float = 0.35
+    reverb_max_rt60: float = 0.60
+
+    def __post_init__(self):
+        for name, val in (
+            ("gain_max_db", self.gain_max_db),
+            ("eq_max_db", self.eq_max_db),
+            ("reverb_min_wet", self.reverb_min_wet),
+            ("reverb_max_wet", self.reverb_max_wet),
+            ("reverb_max_rt60", self.reverb_max_rt60),
+        ):
+            if isinstance(val, bool) or not math.isfinite(float(val)):
+                raise ValueError(f"{name} must be a finite float, got {val!r}")
+        if self.gain_max_db < 0.0:
+            raise ValueError(f"gain_max_db must be >= 0.0, got {self.gain_max_db}")
+        if self.eq_max_db < 0.0:
+            raise ValueError(f"eq_max_db must be >= 0.0, got {self.eq_max_db}")
+        if not (0.0 <= self.reverb_min_wet <= 1.0):
+            raise ValueError(f"reverb_min_wet must be in [0.0, 1.0], got {self.reverb_min_wet}")
+        if not (0.0 <= self.reverb_max_wet <= 1.0):
+            raise ValueError(f"reverb_max_wet must be in [0.0, 1.0], got {self.reverb_max_wet}")
+        if self.reverb_min_wet > self.reverb_max_wet:
+            raise ValueError(
+                f"reverb_min_wet ({self.reverb_min_wet}) must be <= reverb_max_wet ({self.reverb_max_wet})"
+            )
+        if self.reverb_max_rt60 <= 0.0:
+            raise ValueError(f"reverb_max_rt60 must be > 0.0, got {self.reverb_max_rt60}")
 
     def to_modelutils(self):
         return modelutil.DatasetTransfromSettings(
@@ -41,6 +71,11 @@ class TransformSettings:
             eq_probability=self.eq_probability,
             rir_dir=self.rir_dir,
             seed=self.seed,
+            gain_max_db=self.gain_max_db,
+            eq_max_db=self.eq_max_db,
+            reverb_min_wet=self.reverb_min_wet,
+            reverb_max_wet=self.reverb_max_wet,
+            reverb_max_rt60=self.reverb_max_rt60,
         )
 
 

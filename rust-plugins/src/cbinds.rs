@@ -295,7 +295,7 @@ mod tests {
             offset_sec: 0.52,
             value: 1.0,
         }];
-        let targets = build_factored_frame_targets(&notes, &pedals, true, num_frames, 0.0, dpf, num_frames);
+        let targets = build_factored_frame_targets(&notes, &pedals, true, num_frames, 0.0, dpf as f64, num_frames);
 
         let mut onset_buf = vec![f16::from_f32(0.0); num_frames * NUM_PIANO_KEYS];
         let mut offset_buf = vec![f16::from_f32(0.0); num_frames * NUM_PIANO_KEYS];
@@ -358,7 +358,7 @@ mod tests {
             key: 0,
             velocity: 0.60,
         }];
-        let targets = build_factored_frame_targets(&notes, &[], false, num_frames, 0.0, dpf, num_frames);
+        let targets = build_factored_frame_targets(&notes, &[], false, num_frames, 0.0, dpf as f64, num_frames);
         let dims = [2u64, num_frames as u64, PACKED_HEAD_DIM as u64];
         let mut buf = vec![f16::from_f32(0.0); (dims[0] * dims[1] * dims[2]) as usize];
         for t in 0..num_frames {
