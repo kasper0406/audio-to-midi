@@ -4,5 +4,8 @@ pub mod common;
 pub mod cbinds;
 
 #[cfg(feature = "python")]
+mod distractor;
+
+#[cfg(feature = "python")]
 pub mod python;
 
