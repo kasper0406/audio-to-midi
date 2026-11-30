@@ -31,6 +31,10 @@ class TransformSettings:
     reverb_min_wet: float = 0.10
     reverb_max_wet: float = 0.35
     reverb_max_rt60: float = 0.60
+    distractor_dir: Optional[str] = None
+    distractor_probability: float = 0.0
+    distractor_negative_probability: float = 0.0
+    distractor_split: str = "train"
 
     def __post_init__(self):
         for name, val in (
@@ -39,6 +43,8 @@ class TransformSettings:
             ("reverb_min_wet", self.reverb_min_wet),
             ("reverb_max_wet", self.reverb_max_wet),
             ("reverb_max_rt60", self.reverb_max_rt60),
+            ("distractor_probability", self.distractor_probability),
+            ("distractor_negative_probability", self.distractor_negative_probability),
         ):
             if isinstance(val, bool) or not math.isfinite(float(val)):
                 raise ValueError(f"{name} must be a finite float, got {val!r}")
@@ -56,9 +62,33 @@ class TransformSettings:
             )
         if self.reverb_max_rt60 <= 0.0:
             raise ValueError(f"reverb_max_rt60 must be > 0.0, got {self.reverb_max_rt60}")
+        if not (0.0 <= self.distractor_probability <= 1.0):
+            raise ValueError(
+                f"distractor_probability must be in [0.0, 1.0], got {self.distractor_probability}"
+            )
+        if not (0.0 <= self.distractor_negative_probability <= 1.0):
+            raise ValueError(
+                "distractor_negative_probability must be in [0.0, 1.0], "
+                f"got {self.distractor_negative_probability}"
+            )
+        if self.distractor_probability + self.distractor_negative_probability > 1.0:
+            raise ValueError(
+                f"distractor_probability ({self.distractor_probability}) + "
+                f"distractor_negative_probability ({self.distractor_negative_probability}) must be <= 1.0"
+            )
+        if self.distractor_probability > 0.0 or self.distractor_negative_probability > 0.0:
+            if self.distractor_dir is None or str(self.distractor_dir).strip() == "":
+                raise ValueError(
+                    "distractor_dir must be provided when distractor_probability > 0 "
+                    "or distractor_negative_probability > 0"
+                )
+            if not isinstance(self.distractor_split, str) or not self.distractor_split.strip():
+                raise ValueError(
+                    f"distractor_split must be a non-empty string, got {self.distractor_split!r}"
+                )
 
     def to_modelutils(self):
-        return modelutil.DatasetTransfromSettings(
+        kwargs = dict(
             pan_probability=self.pan_probability,
             channel_switch_probability=self.channel_switch_probability,
             random_erasing_probability=self.random_erasing_probability,
@@ -77,6 +107,19 @@ class TransformSettings:
             reverb_max_wet=self.reverb_max_wet,
             reverb_max_rt60=self.reverb_max_rt60,
         )
+        # Forward distractor kwargs only when distractor mixing is enabled so older compiled
+        # modelutil extensions continue to work seamlessly even if distractor_dir is set with p=0.
+        if (
+            self.distractor_probability > 0.0
+            or self.distractor_negative_probability > 0.0
+        ):
+            kwargs.update(
+                distractor_dir=None if self.distractor_dir is None else str(self.distractor_dir),
+                distractor_probability=self.distractor_probability,
+                distractor_negative_probability=self.distractor_negative_probability,
+                distractor_split=self.distractor_split,
+            )
+        return modelutil.DatasetTransfromSettings(**kwargs)
 
 
 class AudioToMidiSource(grain.RandomAccessDataSource):

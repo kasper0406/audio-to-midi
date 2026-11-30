@@ -72,8 +72,11 @@ def build_transform_settings(
     aug_preset: str = DEFAULT_AUG_PRESET,
     *,
     label_smoothing: Optional[float] = None,
+    distractor_dir: Optional[Path | str] = None,
+    distractor_probability: float = 0.0,
+    distractor_negative_probability: float = 0.0,
 ) -> TransformSettings:
-    """Build ``TransformSettings`` for the requested augmentation preset with optional label-smoothing override."""
+    """Build ``TransformSettings`` for the requested augmentation preset with optional overrides."""
     if aug_preset not in VALID_AUG_PRESETS:
         raise ValueError(f"aug_preset must be one of {VALID_AUG_PRESETS}, got {aug_preset!r}")
 
@@ -132,6 +135,18 @@ def build_transform_settings(
         if not math.isfinite(alpha) or not (0.0 <= alpha <= 0.25):
             raise ValueError(f"label_smoothing must be finite and in [0.0, 0.25], got {label_smoothing}")
         settings = replace(settings, label_smoothing_alpha=alpha)
+
+    if (
+        distractor_dir is not None
+        or distractor_probability != 0.0
+        or distractor_negative_probability != 0.0
+    ):
+        settings = replace(
+            settings,
+            distractor_dir=None if distractor_dir is None else str(distractor_dir),
+            distractor_probability=float(distractor_probability),
+            distractor_negative_probability=float(distractor_negative_probability),
+        )
 
     return settings
 
@@ -1424,6 +1439,24 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         default=DEFAULT_LR_MIN_RATIO,
         help=f"Minimum cosine decay learning-rate ratio in [0.0, 1.0] (default: {DEFAULT_LR_MIN_RATIO}).",
     )
+    parser.add_argument(
+        "--distractor-dir",
+        type=Path,
+        default=None,
+        help="Optional path to a prepared phone-noise distractor corpus directory containing manifest.json.",
+    )
+    parser.add_argument(
+        "--distractor-probability",
+        type=float,
+        default=0.0,
+        help="Probability of mixing a phone-noise distractor into a positive piano window in [0.0, 1.0] (default: 0.0).",
+    )
+    parser.add_argument(
+        "--distractor-negative-probability",
+        type=float,
+        default=0.0,
+        help="Probability of replacing a training window with a pure-distractor negative in [0.0, 1.0] (default: 0.0).",
+    )
     return parser
 
 
@@ -1453,6 +1486,28 @@ def parse_args(
             parser.error("--label-smoothing must be finite and in [0.0, 0.25]")
     if not math.isfinite(args.lr_min_ratio) or not (0.0 <= args.lr_min_ratio <= 1.0):
         parser.error("--lr-min-ratio must be finite and in [0.0, 1.0]")
+    if not math.isfinite(args.distractor_probability) or not (0.0 <= args.distractor_probability <= 1.0):
+        parser.error("--distractor-probability must be finite and in [0.0, 1.0]")
+    if not math.isfinite(args.distractor_negative_probability) or not (
+        0.0 <= args.distractor_negative_probability <= 1.0
+    ):
+        parser.error("--distractor-negative-probability must be finite and in [0.0, 1.0]")
+    if args.distractor_probability + args.distractor_negative_probability > 1.0:
+        parser.error("--distractor-probability + --distractor-negative-probability must be <= 1.0")
+    if args.distractor_probability > 0.0 or args.distractor_negative_probability > 0.0:
+        if args.distractor_dir is None:
+            parser.error(
+                "--distractor-dir is required when --distractor-probability > 0 "
+                "or --distractor-negative-probability > 0"
+            )
+        if args.maestro_dir is not None and args.maestro_ratio == 1.0 and not args.maestro_augment:
+            parser.error(
+                "--distractor-probability / --distractor-negative-probability cannot be enabled "
+                "on a MAESTRO-only run (--maestro-ratio 1.0) with --no-maestro-augment"
+            )
+        manifest_path = Path(args.distractor_dir) / "manifest.json"
+        if not manifest_path.is_file():
+            parser.error(f"Distractor manifest not found: {manifest_path}")
 
     head_weights = {
         "onset": args.onset_weight,
@@ -1520,6 +1575,9 @@ def main():
     transform_settings = build_transform_settings(
         args.aug_preset,
         label_smoothing=args.label_smoothing,
+        distractor_dir=args.distractor_dir,
+        distractor_probability=args.distractor_probability,
+        distractor_negative_probability=args.distractor_negative_probability,
     )
 
     checkpoint_every = args.checkpoint_every
@@ -1551,6 +1609,11 @@ def main():
     h_params["train/aug_preset"] = args.aug_preset
     h_params["train/label_smoothing"] = float(transform_settings.label_smoothing_alpha)
     h_params["train/lr_min_ratio"] = float(args.lr_min_ratio)
+    h_params["train/distractor_probability"] = float(transform_settings.distractor_probability)
+    h_params["train/distractor_negative_probability"] = float(
+        transform_settings.distractor_negative_probability
+    )
+    h_params["train/distractor_dir"] = str(transform_settings.distractor_dir or "")
     for head_name in LOSS_HEAD_NAMES:
         h_params[f"train/weight_{head_name}"] = float(loss_weights[head_name])
     summary_writer.add_hparams(h_params, {})

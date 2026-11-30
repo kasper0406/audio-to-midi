@@ -314,10 +314,108 @@ def _runner_accepts_kwarg(fn: Callable, kwarg: str) -> bool:
     return kwarg in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
-def evaluate_sample(
+def coerce_stereo_audio_array(
+    audio: np.ndarray,
+    *,
+    normalize: bool = False,
+) -> np.ndarray:
+    """Validate and coerce an in-memory audio array to ``(2, N)`` float32 stereo."""
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.ndim == 1:
+        stereo = np.stack([arr, arr], axis=0)
+    elif arr.ndim == 2 and arr.shape[0] == 2:
+        stereo = np.ascontiguousarray(arr, dtype=np.float32)
+    else:
+        raise ValueError(f"Expected audio array of shape (N,) or (2, N), got {arr.shape}")
+    if normalize:
+        return _normalize_stereo_rms(stereo)
+    return stereo
+
+
+def predict_stitched_audio_array(
     model,
     state,
-    audio_path: Path,
+    audio: np.ndarray,
+    *,
+    sample_rate: int = AudioToMidiDatasetLoader.SAMPLE_RATE,
+    window_duration: float = MODEL_AUDIO_LENGTH,
+    overlap: float = 0.5,
+    predict_fn: Optional[Callable] = None,
+    normalize_audio: bool = False,
+) -> Tuple[np.ndarray, float, int]:
+    """Slice an in-memory audio array into windows, run inference, stitch, and trim tail padding.
+
+    Returns ``(stitched_probs_np, duration_per_frame, valid_samples)``.
+    """
+    stereo = coerce_stereo_audio_array(audio, normalize=normalize_audio)
+    valid_samples = int(stereo.shape[1])
+    if valid_samples == 0:
+        return np.zeros((0, PACKED_HEAD_DIM), dtype=np.float32), float(window_duration) / 250.0, 0
+
+    windows, win_dur = slice_audio_windows(
+        stereo, sample_rate, window_duration=window_duration, overlap=overlap
+    )
+
+    runner = predict_fn or predict_and_stitch
+    extra_kwargs = {}
+    if _runner_accepts_kwarg(runner, "valid_samples"):
+        extra_kwargs["valid_samples"] = valid_samples
+    if _runner_accepts_kwarg(runner, "sample_rate"):
+        extra_kwargs["sample_rate"] = sample_rate
+    _individual_probs, stitched_probs, duration_per_frame = runner(
+        model, state, windows, win_dur, overlap=overlap, **extra_kwargs
+    )
+    stitched_probs_np = np.asarray(stitched_probs, dtype=np.float32)
+    dpf = float(duration_per_frame)
+    if dpf > 0.0 and sample_rate > 0:
+        hop_samples = dpf * float(sample_rate)
+        valid_frames = max(1, int(math.floor(valid_samples / hop_samples + 0.5)))
+        if stitched_probs_np.shape[0] > valid_frames:
+            stitched_probs_np = stitched_probs_np[:valid_frames]
+    return stitched_probs_np, dpf, valid_samples
+
+
+def decode_audio_array(
+    model,
+    state,
+    audio: np.ndarray,
+    *,
+    sample_rate: int = AudioToMidiDatasetLoader.SAMPLE_RATE,
+    window_duration: float = MODEL_AUDIO_LENGTH,
+    overlap: float = 0.5,
+    decode_config: Optional[DecodeConfig] = None,
+    decoder: str = "python",
+    predict_fn: Optional[Callable] = None,
+    normalize_audio: bool = False,
+) -> Tuple[DecodedTranscription, float, int]:
+    """Run stitched inference and factored decoding on an in-memory audio array."""
+    active_decode_config = _validate_decode_config(
+        decode_config if decode_config is not None else DecodeConfig()
+    )
+    active_decoder = _validate_decoder(decoder)
+    stitched_probs_np, dpf, valid_samples = predict_stitched_audio_array(
+        model,
+        state,
+        audio,
+        sample_rate=sample_rate,
+        window_duration=window_duration,
+        overlap=overlap,
+        predict_fn=predict_fn,
+        normalize_audio=normalize_audio,
+    )
+    decoded = _decode_packed_with_backend(
+        stitched_probs_np,
+        duration_per_frame=dpf,
+        config=active_decode_config,
+        decoder=active_decoder,
+    )
+    return decoded, dpf, valid_samples
+
+
+def evaluate_audio_array(
+    model,
+    state,
+    audio: np.ndarray,
     ref_notes: NoteList,
     *,
     sample_rate: int = AudioToMidiDatasetLoader.SAMPLE_RATE,
@@ -331,38 +429,23 @@ def evaluate_sample(
     decoder: str = "python",
     predict_fn: Optional[Callable] = None,
     extract_events_fn: Optional[Callable] = None,
+    normalize_audio: bool = False,
 ) -> TranscriptionMetrics:
-    """Run inference on a single audio file and evaluate against ``ref_notes``."""
+    """Run inference on an in-memory stereo/mono audio array and evaluate against ``ref_notes``."""
     active_decode_config = _validate_decode_config(
         decode_config if decode_config is not None else DecodeConfig()
     )
     active_decoder = _validate_decoder(decoder)
-    audio = _load_full_audio_fallback(audio_path, sample_rate)
-    valid_samples = int(audio.shape[1])
-    windows, win_dur = slice_audio_windows(audio, sample_rate, window_duration=window_duration, overlap=overlap)
-
-    runner = predict_fn or predict_and_stitch
-    if _runner_accepts_kwarg(runner, "valid_samples"):
-        _individual_probs, stitched_probs, duration_per_frame = runner(
-            model,
-            state,
-            windows,
-            win_dur,
-            overlap=overlap,
-            valid_samples=valid_samples,
-            sample_rate=sample_rate,
-        )
-    else:
-        _individual_probs, stitched_probs, duration_per_frame = runner(
-            model, state, windows, win_dur, overlap=overlap
-        )
-    stitched_probs_np = np.asarray(stitched_probs, dtype=np.float32)
-    dpf = float(duration_per_frame)
-    if valid_samples > 0 and dpf > 0.0 and sample_rate > 0:
-        hop_samples = dpf * float(sample_rate)
-        valid_frames = max(1, int(math.floor(valid_samples / hop_samples + 0.5)))
-        if stitched_probs_np.shape[0] > valid_frames:
-            stitched_probs_np = stitched_probs_np[:valid_frames]
+    stitched_probs_np, dpf, _valid_samples = predict_stitched_audio_array(
+        model,
+        state,
+        audio,
+        sample_rate=sample_rate,
+        window_duration=window_duration,
+        overlap=overlap,
+        predict_fn=predict_fn,
+        normalize_audio=normalize_audio,
+    )
     num_frames = int(stitched_probs_np.shape[0])
 
     if extract_events_fn is None and stitched_probs_np.shape[-1] >= VELOCITY_OFFSET + NUM_PIANO_KEYS:
@@ -415,6 +498,50 @@ def evaluate_sample(
         onset_tolerance=onset_tolerance,
         offset_ratio=offset_ratio,
         offset_min_tolerance=offset_min_tolerance,
+    )
+
+
+def evaluate_sample(
+    model,
+    state,
+    audio_path: Path,
+    ref_notes: NoteList,
+    *,
+    sample_rate: int = AudioToMidiDatasetLoader.SAMPLE_RATE,
+    window_duration: float = MODEL_AUDIO_LENGTH,
+    overlap: float = 0.5,
+    include_velocity: bool = False,
+    onset_tolerance: float = DEFAULT_ONSET_TOLERANCE,
+    offset_ratio: float = DEFAULT_OFFSET_RATIO,
+    offset_min_tolerance: float = DEFAULT_OFFSET_MIN_TOLERANCE,
+    decode_config: Optional[DecodeConfig] = None,
+    decoder: str = "python",
+    predict_fn: Optional[Callable] = None,
+    extract_events_fn: Optional[Callable] = None,
+) -> TranscriptionMetrics:
+    """Run inference on a single audio file and evaluate against ``ref_notes``."""
+    active_decode_config = _validate_decode_config(
+        decode_config if decode_config is not None else DecodeConfig()
+    )
+    active_decoder = _validate_decoder(decoder)
+    audio = _load_full_audio_fallback(audio_path, sample_rate)
+    return evaluate_audio_array(
+        model,
+        state,
+        audio,
+        ref_notes,
+        sample_rate=sample_rate,
+        window_duration=window_duration,
+        overlap=overlap,
+        include_velocity=include_velocity,
+        onset_tolerance=onset_tolerance,
+        offset_ratio=offset_ratio,
+        offset_min_tolerance=offset_min_tolerance,
+        decode_config=active_decode_config,
+        decoder=active_decoder,
+        predict_fn=predict_fn,
+        extract_events_fn=extract_events_fn,
+        normalize_audio=False,
     )
 
 

@@ -5,6 +5,10 @@ use crate::common::{
     PACKED_HEAD_DIM, PACKED_TARGET_DIM, PEDAL_MASK_INDEX, PEDAL_OFFSET, VELOCITY_MASK_OFFSET,
     VELOCITY_OFFSET,
 };
+use crate::distractor::{
+    derive_distractor_rng, mix_positive_distractor_sample,
+    replace_with_negative_distractor_sample, DistractorBank,
+};
 
 use std::path::Path;
 use std::fmt;
@@ -1574,6 +1578,18 @@ struct DatasetTransfromSettings {
 
     #[pyo3(get, set)]
     reverb_max_rt60: f64,
+
+    #[pyo3(get, set)]
+    distractor_dir: Option<String>,
+
+    #[pyo3(get, set)]
+    distractor_probability: f64,
+
+    #[pyo3(get, set)]
+    distractor_negative_probability: f64,
+
+    #[pyo3(get, set)]
+    distractor_split: String,
 }
 
 fn validate_transform_ranges(
@@ -1616,6 +1632,68 @@ fn validate_transform_ranges(
     Ok(())
 }
 
+fn validate_distractor_settings(
+    distractor_dir: &Option<String>,
+    distractor_probability: f64,
+    distractor_negative_probability: f64,
+    distractor_split: &str,
+) -> Result<(), String> {
+    if !distractor_probability.is_finite() || !(0.0..=1.0).contains(&distractor_probability) {
+        return Err(format!(
+            "distractor_probability must be finite and in [0.0, 1.0], got {}",
+            distractor_probability
+        ));
+    }
+    if !distractor_negative_probability.is_finite()
+        || !(0.0..=1.0).contains(&distractor_negative_probability)
+    {
+        return Err(format!(
+            "distractor_negative_probability must be finite and in [0.0, 1.0], got {}",
+            distractor_negative_probability
+        ));
+    }
+    if distractor_probability + distractor_negative_probability > 1.0 {
+        return Err(format!(
+            "distractor_probability ({}) + distractor_negative_probability ({}) must be <= 1.0",
+            distractor_probability, distractor_negative_probability
+        ));
+    }
+    if distractor_probability > 0.0 || distractor_negative_probability > 0.0 {
+        let has_dir = distractor_dir
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if !has_dir {
+            return Err(
+                "distractor_dir must be provided when distractor_probability > 0 or distractor_negative_probability > 0"
+                    .to_string(),
+            );
+        }
+        if distractor_split.trim().is_empty() {
+            return Err("distractor_split must be a non-empty string".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn load_distractor_bank_if_enabled(
+    settings: &DatasetTransfromSettings,
+    sample_rate: u32,
+) -> Result<Option<std::sync::Arc<DistractorBank>>, String> {
+    if settings.distractor_probability <= 0.0 && settings.distractor_negative_probability <= 0.0 {
+        return Ok(None);
+    }
+    let dir = settings
+        .distractor_dir
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            "distractor_dir must be provided when distractor probabilities are > 0".to_string()
+        })?;
+    let bank = DistractorBank::load_cached(dir, &settings.distractor_split, sample_rate)?;
+    Ok(Some(bank))
+}
+
 impl DatasetTransfromSettings {
     #[allow(clippy::too_many_arguments)]
     fn try_new(
@@ -1636,6 +1714,10 @@ impl DatasetTransfromSettings {
         reverb_min_wet: f32,
         reverb_max_wet: f32,
         reverb_max_rt60: f64,
+        distractor_dir: Option<String>,
+        distractor_probability: f64,
+        distractor_negative_probability: f64,
+        distractor_split: String,
     ) -> Result<Self, String> {
         validate_transform_ranges(
             gain_max_db,
@@ -1643,6 +1725,12 @@ impl DatasetTransfromSettings {
             reverb_min_wet,
             reverb_max_wet,
             reverb_max_rt60,
+        )?;
+        validate_distractor_settings(
+            &distractor_dir,
+            distractor_probability,
+            distractor_negative_probability,
+            &distractor_split,
         )?;
         Ok(DatasetTransfromSettings {
             pan_probability,
@@ -1662,6 +1750,10 @@ impl DatasetTransfromSettings {
             reverb_min_wet,
             reverb_max_wet,
             reverb_max_rt60,
+            distractor_dir,
+            distractor_probability,
+            distractor_negative_probability,
+            distractor_split,
         })
     }
 
@@ -1672,6 +1764,13 @@ impl DatasetTransfromSettings {
             self.reverb_min_wet,
             self.reverb_max_wet,
             self.reverb_max_rt60,
+        )
+        .map_err(PyValueError::new_err)?;
+        validate_distractor_settings(
+            &self.distractor_dir,
+            self.distractor_probability,
+            self.distractor_negative_probability,
+            &self.distractor_split,
         )
         .map_err(PyValueError::new_err)
     }
@@ -1698,6 +1797,10 @@ impl DatasetTransfromSettings {
         reverb_min_wet = 0.10,
         reverb_max_wet = 0.35,
         reverb_max_rt60 = 0.60,
+        distractor_dir = None,
+        distractor_probability = 0.0,
+        distractor_negative_probability = 0.0,
+        distractor_split = String::from("train"),
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1718,6 +1821,10 @@ impl DatasetTransfromSettings {
         reverb_min_wet: f32,
         reverb_max_wet: f32,
         reverb_max_rt60: f64,
+        distractor_dir: Option<String>,
+        distractor_probability: f64,
+        distractor_negative_probability: f64,
+        distractor_split: String,
     ) -> PyResult<Self> {
         Self::try_new(
             pan_probability,
@@ -1737,6 +1844,10 @@ impl DatasetTransfromSettings {
             reverb_min_wet,
             reverb_max_wet,
             reverb_max_rt60,
+            distractor_dir,
+            distractor_probability,
+            distractor_negative_probability,
+            distractor_split,
         )
         .map_err(PyValueError::new_err)
     }
@@ -1760,7 +1871,11 @@ impl DatasetTransfromSettings {
                 eq_max_db={},
                 reverb_min_wet={},
                 reverb_max_wet={},
-                reverb_max_rt60={}
+                reverb_max_rt60={},
+                distractor_dir={:?},
+                distractor_probability={},
+                distractor_negative_probability={},
+                distractor_split={:?}
             )"#,
             self.pan_probability,
             self.channel_switch_probability,
@@ -1778,22 +1893,27 @@ impl DatasetTransfromSettings {
             self.eq_max_db,
             self.reverb_min_wet,
             self.reverb_max_wet,
-            self.reverb_max_rt60
+            self.reverb_max_rt60,
+            self.distractor_dir,
+            self.distractor_probability,
+            self.distractor_negative_probability,
+            self.distractor_split
         )
     }
 }
 
-fn transform_for_training_with_rng(
+fn try_transform_for_training_with_rng(
     events_and_audio: &mut EventsAndAudio,
     sample_rate: u32,
     settings: &DatasetTransfromSettings,
     is_mono: Option<&[bool]>,
     allow_stereo_augment_on_mono: bool,
     rng: &mut impl Rng,
-) {
+) -> Result<(), String> {
+    let distractor_bank = load_distractor_bank_if_enabled(settings, sample_rate)?;
     let size = events_and_audio.samples.len();
     if size == 0 {
-        return;
+        return Ok(());
     }
 
     // Phase 1: pre-mixup per-sample augmentations in parallel with deterministically pre-drawn seeds.
@@ -1834,26 +1954,71 @@ fn transform_for_training_with_rng(
 
     // Phase 3: post-mixup per-sample augmentations in parallel with deterministically pre-drawn seeds.
     let post_seeds: Vec<u64> = (0..size).map(|_| rng.gen::<u64>()).collect();
+    let p_pos = settings.distractor_probability;
+    let p_neg = settings.distractor_negative_probability;
     events_and_audio
         .samples
         .par_iter_mut()
         .zip(events_and_audio.events.par_iter_mut())
         .enumerate()
-        .for_each(|(idx, (sample, events))| {
+        .try_for_each(|(idx, (sample, events))| -> Result<(), String> {
             let mut sample_rng = StdRng::seed_from_u64(post_seeds[idx]);
+            if let Some(ref bank) = distractor_bank {
+                let mut d_rng = derive_distractor_rng(post_seeds[idx]);
+                let u = d_rng.gen::<f64>();
+                if u < p_neg {
+                    let applied = replace_with_negative_distractor_sample(
+                        sample,
+                        events,
+                        bank,
+                        sample_rate,
+                        &mut d_rng,
+                    )?;
+                    if applied {
+                        gain_sample(
+                            idx,
+                            sample,
+                            settings.gain_probability,
+                            settings.gain_max_db,
+                            &mut sample_rng,
+                        );
+                        // Bypass Gaussian noise (legacy branch only) and label smoothing
+                        // (pure-distractor negatives must strictly carry hard-zero targets).
+                        return Ok(());
+                    }
+                } else if u < p_neg + p_pos {
+                    let applied =
+                        mix_positive_distractor_sample(sample, bank, sample_rate, &mut d_rng)?;
+                    if applied {
+                        gain_sample(
+                            idx,
+                            sample,
+                            settings.gain_probability,
+                            settings.gain_max_db,
+                            &mut sample_rng,
+                        );
+                        // Legacy branch carries Gaussian noise; mixed distractor branch skips it
+                        // so real distractor SNR is exact and unmasked.
+                        label_smoothing_sample(events, settings.label_smoothing_alpha);
+                        return Ok(());
+                    }
+                }
+            }
             gain_sample(idx, sample, settings.gain_probability, settings.gain_max_db, &mut sample_rng);
             noise_sample(idx, sample, settings.noise_probability, &mut sample_rng);
             label_smoothing_sample(events, settings.label_smoothing_alpha);
-        });
+            Ok(())
+        })?;
+    Ok(())
 }
 
-fn transform_for_training_with_options(
+fn try_transform_for_training_with_options(
     events_and_audio: &mut EventsAndAudio,
     sample_rate: u32,
     settings: &DatasetTransfromSettings,
     is_mono: Option<&[bool]>,
     allow_stereo_augment_on_mono: bool,
-) {
+) -> Result<(), String> {
     if let Some(seed) = settings.seed {
         // Derive the stream from the batch's sample names too, so a fixed seed stays reproducible
         // without giving every batch the identical sequence of augmentation parameters.
@@ -1865,27 +2030,46 @@ fn transform_for_training_with_options(
         let digest = hasher.finalize();
         let names_hash = u64::from_le_bytes(digest[..8].try_into().unwrap());
         let mut rng = StdRng::seed_from_u64(seed ^ names_hash);
-        transform_for_training_with_rng(
+        try_transform_for_training_with_rng(
             events_and_audio,
             sample_rate,
             settings,
             is_mono,
             allow_stereo_augment_on_mono,
             &mut rng,
-        );
+        )
     } else {
         let mut rng = rand::thread_rng();
-        transform_for_training_with_rng(
+        try_transform_for_training_with_rng(
             events_and_audio,
             sample_rate,
             settings,
             is_mono,
             allow_stereo_augment_on_mono,
             &mut rng,
-        );
+        )
     }
 }
 
+#[cfg(test)]
+fn transform_for_training_with_options(
+    events_and_audio: &mut EventsAndAudio,
+    sample_rate: u32,
+    settings: &DatasetTransfromSettings,
+    is_mono: Option<&[bool]>,
+    allow_stereo_augment_on_mono: bool,
+) {
+    try_transform_for_training_with_options(
+        events_and_audio,
+        sample_rate,
+        settings,
+        is_mono,
+        allow_stereo_augment_on_mono,
+    )
+    .expect("transform_for_training_with_options failed");
+}
+
+#[cfg(test)]
 fn transform_for_training(
     events_and_audio: &mut EventsAndAudio,
     sample_rate: u32,
@@ -1940,6 +2124,8 @@ fn transform_events_and_audio(
     }
 
     if batch == 0 {
+        // Still validate/load the distractor bank so invalid manifests fail eagerly
+        load_distractor_bank_if_enabled(&settings, sample_rate).map_err(PyValueError::new_err)?;
         let empty_audio = Array3::<f32>::zeros((0, 2, num_samples));
         let empty_events = Array3::<f32>::zeros((0, num_frames, vocab_size));
         return Ok((
@@ -2004,14 +2190,14 @@ fn transform_events_and_audio(
         sample_names: names_vec,
     };
 
-    let (audio_out, events_out) = py.allow_threads(move || {
-        transform_for_training_with_options(
+    let (audio_out, events_out) = py.allow_threads(move || -> Result<(Array3<f32>, Array3<f32>), String> {
+        try_transform_for_training_with_options(
             &mut events_and_audio,
             sample_rate,
             &settings,
             is_mono.as_deref(),
             allow_stereo_augment_on_mono,
-        );
+        )?;
         let mut audio_out = Array3::<f32>::zeros((batch, 2, num_samples));
         let mut events_out = Array3::<f32>::zeros((batch, num_frames, vocab_size));
         let audio_stride = 2 * num_samples;
@@ -2042,8 +2228,9 @@ fn transform_events_and_audio(
                     });
             }
         }
-        (audio_out, events_out)
-    });
+        Ok((audio_out, events_out))
+    })
+    .map_err(PyValueError::new_err)?;
 
     Ok((
         audio_out.into_pyarray(py).unbind(),
@@ -2056,13 +2243,14 @@ fn load_events_and_audio_with_transformations(py: Python, dataset_dir: String, s
     settings.validate()?;
     let sample_files = get_sample_files(py, dataset_dir, sample_names)?;
 
-    let events_and_audio = py.allow_threads(move || {
+    let events_and_audio = py.allow_threads(move || -> Result<EventsAndAudio, String> {
         TOKIO_RUNTIME.block_on(async {
             let mut events_and_audio = load_events_and_audio_rust(&sample_files, sample_rate, model_duration, num_model_outputs, skip_cache).await;
-            transform_for_training(&mut events_and_audio, sample_rate, &settings);
-            return events_and_audio
+            try_transform_for_training_with_options(&mut events_and_audio, sample_rate, &settings, None, true)?;
+            Ok(events_and_audio)
         })
-    });
+    })
+    .map_err(PyValueError::new_err)?;
 
     audio_and_samples_to_python(py, events_and_audio)
 }
@@ -2102,9 +2290,10 @@ fn apply_augmentations(
     }
 
     let mut batch = EventsAndAudio { samples, events, sample_names };
-    py.allow_threads(|| {
-        transform_for_training(&mut batch, sample_rate, &settings);
-    });
+    py.allow_threads(|| -> Result<(), String> {
+        try_transform_for_training_with_options(&mut batch, sample_rate, &settings, None, true)
+    })
+    .map_err(PyValueError::new_err)?;
 
     let (py_audio, py_events, _py_names) = audio_and_samples_to_python(py, batch)?;
     Ok((py_audio, py_events))
@@ -2541,6 +2730,7 @@ mod tests {
         DatasetTransfromSettings::try_new(
             0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None, seed,
             3.0, 3.0, 0.10, 0.35, 0.60,
+            None, 0.0, 0.0, String::from("train"),
         )
         .unwrap()
     }
@@ -2909,6 +3099,10 @@ mod tests {
             0.10,  // reverb_min_wet
             0.35,  // reverb_max_wet
             0.60,  // reverb_max_rt60
+            None,
+            0.0,
+            0.0,
+            String::from("train"),
         )
         .unwrap();
         let is_mono: Vec<bool> = (0..16).map(|i| i % 3 == 0).collect();
@@ -3159,5 +3353,316 @@ mod tests {
         let mut batch = make_sine_batch(2, 2000, 50, 16000, 440.0);
         transform_for_training(&mut batch, 16000, &small_rt60);
         assert_finite_and_bounded(&batch, 1.05);
+    }
+
+    fn write_mono_pcm16_wav(path: &Path, sample_rate: u32, samples: &[f32]) {
+        let mut pcm = Vec::with_capacity(samples.len() * 2);
+        for &s in samples {
+            let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            pcm.extend_from_slice(&v.to_le_bytes());
+        }
+        let data_bytes = pcm.len() as u32;
+        let mut wav = Vec::with_capacity(44 + pcm.len());
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        wav.extend_from_slice(&pcm);
+        std::fs::write(path, wav).unwrap();
+    }
+
+    fn create_test_distractor_dir(sr: u32) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("a2m_dist_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("audio")).unwrap();
+
+        let n = (sr * 4) as usize; // 4 seconds (> 2 s RIR truncation)
+        let cont: Vec<f32> = (0..n)
+            .map(|i| 0.3 * (2.0 * PI * 180.0 * (i as f64) / (sr as f64)).sin() as f32)
+            .collect();
+        let trans: Vec<f32> = (0..n)
+            .map(|i| 0.4 * (2.0 * PI * 900.0 * (i as f64) / (sr as f64)).sin() as f32)
+            .collect();
+        let multi: Vec<f32> = (0..n)
+            .map(|i| 0.35 * (2.0 * PI * 1500.0 * (i as f64) / (sr as f64)).sin() as f32)
+            .collect();
+
+        write_mono_pcm16_wav(&dir.join("audio/cont.wav"), sr, &cont);
+        write_mono_pcm16_wav(&dir.join("audio/trans.wav"), sr, &trans);
+        write_mono_pcm16_wav(&dir.join("audio/multi.wav"), sr, &multi);
+
+        let manifest = r#"{
+            "version": 1,
+            "sample_rate": 16000,
+            "category_weights": {
+                "room_hum": 0.4,
+                "key_clicks": 0.3,
+                "speech": 0.3
+            },
+            "entries": [
+                {
+                    "path": "audio/cont.wav",
+                    "category": "room_hum",
+                    "mode": "continuous",
+                    "split": "train",
+                    "snr_min_db": 20.0,
+                    "snr_max_db": 20.0
+                },
+                {
+                    "path": "audio/trans.wav",
+                    "category": "speech",
+                    "mode": "transient",
+                    "split": "train",
+                    "snr_min_db": 15.0,
+                    "snr_max_db": 15.0
+                },
+                {
+                    "path": "audio/multi.wav",
+                    "category": "key_clicks",
+                    "mode": "multi_burst",
+                    "split": "train",
+                    "snr_min_db": 18.0,
+                    "snr_max_db": 18.0
+                }
+            ]
+        }"#;
+        std::fs::write(dir.join("manifest.json"), manifest).unwrap();
+        dir
+    }
+
+    #[test]
+    fn distractor_validation_rejects_invalid_probs_and_missing_dir() {
+        assert!(validate_distractor_settings(&None, -0.1, 0.0, "train").is_err());
+        assert!(validate_distractor_settings(&None, 1.1, 0.0, "train").is_err());
+        assert!(validate_distractor_settings(&None, 0.0, -0.1, "train").is_err());
+        assert!(validate_distractor_settings(&None, 0.0, 1.1, "train").is_err());
+        assert!(validate_distractor_settings(&None, f64::NAN, 0.0, "train").is_err());
+        assert!(validate_distractor_settings(&Some("/tmp".into()), 0.6, 0.5, "train").is_err());
+        assert!(validate_distractor_settings(&None, 0.15, 0.0, "train").is_err());
+        assert!(validate_distractor_settings(&None, 0.0, 0.03, "train").is_err());
+        assert!(validate_distractor_settings(&Some("   ".into()), 0.1, 0.0, "train").is_err());
+        assert!(validate_distractor_settings(&Some("/tmp".into()), 0.1, 0.0, "").is_err());
+        assert!(validate_distractor_settings(&None, 0.0, 0.0, "train").is_ok());
+        assert!(validate_distractor_settings(&Some("/tmp".into()), 0.5, 0.5, "train").is_ok());
+    }
+
+    #[test]
+    fn distractor_disabled_preserves_bit_exact_legacy_parity() {
+        let dir = create_test_distractor_dir(16000);
+        let mut s_none = zero_settings(Some(2028));
+        s_none.gain_probability = 0.8;
+        s_none.noise_probability = 0.8;
+        s_none.label_smoothing_alpha = 0.01;
+        s_none.reverb_probability = 0.5;
+
+        let mut s_zero_probs = s_none.clone();
+        s_zero_probs.distractor_dir = Some(dir.to_string_lossy().into_owned());
+        s_zero_probs.distractor_probability = 0.0;
+        s_zero_probs.distractor_negative_probability = 0.0;
+
+        let mut b1 = make_sine_batch(6, 8000, 100, 16000, 440.0);
+        let mut b2 = make_sine_batch(6, 8000, 100, 16000, 440.0);
+        transform_for_training(&mut b1, 16000, &s_none);
+        transform_for_training(&mut b2, 16000, &s_zero_probs);
+
+        assert_eq!(b1.samples, b2.samples);
+        assert_eq!(b1.events, b2.events);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn distractor_positive_exact_snr_continuous_transient_and_silent_floor() {
+        let sr = 16000u32;
+        let dir = std::env::temp_dir().join(format!("a2m_dist_snr_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("audio")).unwrap();
+
+        let n = (sr * 3) as usize;
+        let noise_wave: Vec<f32> = (0..n)
+            .map(|i| 0.35 * (2.0 * PI * 700.0 * (i as f64) / (sr as f64)).sin() as f32)
+            .collect();
+        write_mono_pcm16_wav(&dir.join("audio/d.wav"), sr, &noise_wave);
+
+        for (mode, target_snr) in [("continuous", 15.0f64), ("transient", 12.0f64)] {
+            let manifest = format!(
+                r#"{{"version":1,"entries":[{{"path":"audio/d.wav","category":"speech","mode":"{}","split":"train","snr_min_db":{},"snr_max_db":{}}}]}}"#,
+                mode, target_snr, target_snr
+            );
+            std::fs::write(dir.join("manifest.json"), manifest).unwrap();
+
+            let mut settings = zero_settings(Some(500));
+            settings.distractor_dir = Some(dir.to_string_lossy().into_owned());
+            settings.distractor_probability = 1.0;
+
+            let win_len = (sr * 2) as usize;
+            let mut batch = make_sine_batch(2, win_len, 100, sr, 440.0);
+            // Make sample 1 completely silent to test 1e-5 RMS floor safety
+            batch.samples[1].0.fill(0.0);
+            batch.samples[1].1.fill(0.0);
+            let orig_samples = batch.samples.clone();
+            let orig_events = batch.events.clone();
+
+            transform_for_training(&mut batch, sr, &settings);
+
+            // Labels completely untouched on positive mix
+            assert_eq!(batch.events, orig_events);
+
+            // Compute diff (added distractor) on sample 0 over active samples
+            let diff_l: Vec<f32> = batch.samples[0]
+                .0
+                .iter()
+                .zip(orig_samples[0].0.iter())
+                .map(|(a, b)| a - b)
+                .collect();
+            let diff_r: Vec<f32> = batch.samples[0]
+                .1
+                .iter()
+                .zip(orig_samples[0].1.iter())
+                .map(|(a, b)| a - b)
+                .collect();
+
+            let active_indices: Vec<usize> = (0..win_len)
+                .filter(|&i| diff_l[i].abs() > 1e-9 || diff_r[i].abs() > 1e-9)
+                .collect();
+            assert!(!active_indices.is_empty(), "mode={}: expected non-zero distractor", mode);
+            let start = *active_indices.first().unwrap();
+            let end = *active_indices.last().unwrap() + 1;
+            if mode == "transient" {
+                assert!(
+                    end - start < win_len,
+                    "transient burst should be shorter than full 2 s window or bounded; got {}",
+                    end - start
+                );
+            }
+
+            let p_rms = mono_downmix_rms(&orig_samples[0].0[start..end], &orig_samples[0].1[start..end]);
+            let d_rms = mono_downmix_rms(&diff_l[start..end], &diff_r[start..end]);
+            let measured_snr = 20.0 * (p_rms / d_rms).log10();
+            assert!(
+                (measured_snr - target_snr).abs() < 0.15,
+                "mode={}: expected SNR {:.2} dB, got {:.3} dB",
+                mode,
+                target_snr,
+                measured_snr
+            );
+
+            // Silent piano window must NOT explode gain (RMS <= 1e-5 * 10^(-snr/20) * 1.1)
+            let silent_rms = mono_downmix_rms(&batch.samples[1].0, &batch.samples[1].1);
+            let expected_cap = 1e-5 * 10.0f64.powf(-target_snr / 20.0) * 1.2;
+            assert!(
+                silent_rms.is_finite() && silent_rms <= expected_cap,
+                "mode={}: silent piano floor violated: rms={} > cap={}",
+                mode,
+                silent_rms,
+                expected_cap
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn distractor_negative_zeros_targets_sets_pedal_mask_and_bypasses_label_smoothing() {
+        let sr = 16000u32;
+        let dir = create_test_distractor_dir(sr);
+
+        let mut settings = zero_settings(Some(900));
+        settings.distractor_dir = Some(dir.to_string_lossy().into_owned());
+        settings.distractor_negative_probability = 1.0;
+        settings.label_smoothing_alpha = 0.05; // MUST be bypassed on negatives!
+
+        let mut batch = make_sine_batch(3, 16000, 50, sr, 440.0);
+        // Set non-zero velocity_mask & pedal_mask=0 initially so we confirm overwrite
+        for b in 0..3 {
+            for f in 0..50 {
+                batch.events[b][f][PEDAL_MASK_INDEX] = 0.0;
+                batch.events[b][f][VELOCITY_MASK_OFFSET + 39] = 1.0;
+            }
+        }
+        let orig_audio = batch.samples.clone();
+
+        transform_for_training(&mut batch, sr, &settings);
+
+        for b in 0..3 {
+            assert_ne!(batch.samples[b], orig_audio[b], "negative audio must be replaced");
+            let rms = mono_downmix_rms(&batch.samples[b].0, &batch.samples[b].1);
+            assert!(rms > 0.01 && rms.is_finite(), "expected realistic distractor RMS, got {}", rms);
+
+            for f in 0..50 {
+                for col in 0..PACKED_HEAD_DIM {
+                    assert_eq!(
+                        batch.events[b][f][col], 0.0,
+                        "negative head target col {} must be strictly 0.0 (no label smoothing)",
+                        col
+                    );
+                }
+                assert_eq!(
+                    batch.events[b][f][PEDAL_MASK_INDEX], 1.0,
+                    "negative pedal_mask must be 1.0"
+                );
+                for col in VELOCITY_MASK_OFFSET..PACKED_TARGET_DIM {
+                    assert_eq!(
+                        batch.events[b][f][col], 0.0,
+                        "negative velocity_mask col {} must be strictly 0.0",
+                        col
+                    );
+                }
+            }
+        }
+
+        // Backward-compat check for 355-col and 356-col target widths
+        for width in [PACKED_HEAD_DIM, PEDAL_MASK_INDEX + 1] {
+            let mut compat_batch = EventsAndAudio {
+                samples: vec![(vec![0.5; 4000], vec![0.5; 4000])],
+                events: vec![vec![vec![1.0f32; width]; 10]],
+                sample_names: vec!["compat".into()],
+            };
+            transform_for_training(&mut compat_batch, sr, &settings);
+            for f in 0..10 {
+                for col in 0..PACKED_HEAD_DIM {
+                    assert_eq!(compat_batch.events[0][f][col], 0.0);
+                }
+                if width > PEDAL_MASK_INDEX {
+                    assert_eq!(compat_batch.events[0][f][PEDAL_MASK_INDEX], 1.0);
+                }
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn distractor_parallel_transform_is_bit_identical_across_thread_counts() {
+        let sr = 16000u32;
+        let dir = create_test_distractor_dir(sr);
+
+        let mut settings = zero_settings(Some(3030));
+        settings.distractor_dir = Some(dir.to_string_lossy().into_owned());
+        settings.distractor_probability = 0.45;
+        settings.distractor_negative_probability = 0.25;
+        settings.gain_probability = 0.5;
+        settings.noise_probability = 0.5;
+        settings.label_smoothing_alpha = 0.01;
+
+        let pool_1 = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let pool_8 = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
+
+        let mut b_1 = make_sine_batch(16, 16000, 50, sr, 440.0);
+        let mut b_8 = make_sine_batch(16, 16000, 50, sr, 440.0);
+
+        pool_1.install(|| transform_for_training(&mut b_1, sr, &settings));
+        pool_8.install(|| transform_for_training(&mut b_8, sr, &settings));
+
+        assert_eq!(b_1.samples, b_8.samples);
+        assert_eq!(b_1.events, b_8.events);
+        assert_finite_and_bounded(&b_8, 10.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
