@@ -1,7 +1,7 @@
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, Mapping
 
 import equinox as eqx
 import jax
@@ -124,6 +124,13 @@ class TrainingMetricsLogger:
     def log_train_step(self, step: int, train_loss: float, learning_rate: float):
         self.summary_writer.add_scalar("train/loss", train_loss, step)
         self.summary_writer.add_scalar("train/learning_rate", learning_rate, step)
+
+    def log_head_losses(self, step: int, head_losses: Mapping[str, float]):
+        for head_name in ("onset", "offset", "frame", "velocity", "pedal"):
+            if head_name in head_losses:
+                self.summary_writer.add_scalar(
+                    f"train/loss_{head_name}", float(head_losses[head_name]), step
+                )
 
     def log_alerts(self, step: int, flags: AlertFlags):
         self.summary_writer.add_scalar("alerts/class_collapse_low_gap", flags.class_collapse_low_gap, step)

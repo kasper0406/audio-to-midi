@@ -31,15 +31,18 @@ from labels import (
 )
 from losses import (
     DEFAULT_FRAME_PRIOR,
+    DEFAULT_LOSS_WEIGHTS,
     DEFAULT_OFFSET_PRIOR,
     DEFAULT_ONSET_PRIOR,
     DEFAULT_PEDAL_FRAME_PRIOR,
     DEFAULT_PEDAL_OFFSET_PRIOR,
     DEFAULT_PEDAL_ONSET_PRIOR,
+    LOSS_HEAD_NAMES,
     compute_factored_loss_breakdown,
     compute_transcription_loss,
     estimate_class_prior,
     prior_to_bias,
+    validate_loss_weights,
 )
 from model import Decoder, OutputSequenceGenerator, TranscriptionHeads, model_config
 from rope import precompute_frequencies
@@ -350,3 +353,191 @@ def test_startup_prior_estimation_uses_dataset_sample_and_falls_back(tmp_path, m
     model_ens, _ = make_ens(jnp.stack([jax.random.PRNGKey(80)]))
     updated = train_module.apply_output_prior_bias(model_ens, est)
     assert jnp.allclose(updated.decoder.frame_head.bias, prior_to_bias(8.0 / 88.0), atol=1e-5)
+
+
+def test_validate_loss_weights_and_weighted_gradient_scaling():
+    assert DEFAULT_LOSS_WEIGHTS == {
+        "onset": 1.0,
+        "offset": 1.0,
+        "frame": 1.0,
+        "velocity": 1.0,
+        "pedal": 1.0,
+    }
+    assert validate_loss_weights(None) == DEFAULT_LOSS_WEIGHTS
+    assert validate_loss_weights({"onset": 5.0, "pedal": 0.0}) == {
+        "onset": 5.0,
+        "offset": 1.0,
+        "frame": 1.0,
+        "velocity": 1.0,
+        "pedal": 0.0,
+    }
+
+    for invalid in (
+        {"unknown_head": 1.0},
+        {"onset": -0.5},
+        {"frame": float("nan")},
+        {"velocity": float("inf")},
+        {"pedal": float("-inf")},
+        {"onset": True},
+        {head: 0.0 for head in LOSS_HEAD_NAMES},
+    ):
+        with pytest.raises(ValueError):
+            validate_loss_weights(invalid)
+
+    # Breakdown head fields stay raw/unweighted while total and gradients scale with weights
+    zero_logits = TranscriptionHeads(
+        onset=jnp.zeros((4, NUM_PIANO_KEYS)),
+        offset=jnp.zeros((4, NUM_PIANO_KEYS)),
+        frame=jnp.zeros((4, NUM_PIANO_KEYS)),
+        velocity=jnp.zeros((4, NUM_PIANO_KEYS)),
+        pedal=jnp.zeros((4, NUM_PEDAL_CHANNELS)),
+    )
+    targets = jnp.zeros((4, PACKED_TARGET_DIM), dtype=jnp.float32)
+    targets = targets.at[1, ONSET_SLICE].set(1.0)
+    targets = targets.at[2, OFFSET_SLICE].set(1.0)
+    targets = targets.at[1:3, FRAME_SLICE].set(1.0)
+    targets = targets.at[1:3, VELOCITY_SLICE].set(0.8)
+    targets = targets.at[:, PEDAL_MASK_INDEX].set(1.0)
+
+    custom_weights = {"onset": 5.0, "offset": 2.0, "frame": 1.0, "velocity": 0.5, "pedal": 0.0}
+    b_default = compute_factored_loss_breakdown(zero_logits, targets)
+    b_weighted = compute_factored_loss_breakdown(zero_logits, targets, weights=custom_weights)
+
+    for head in LOSS_HEAD_NAMES:
+        assert float(getattr(b_weighted, head)) == pytest.approx(float(getattr(b_default, head)), abs=1e-6)
+    expected_total = sum(custom_weights[h] * float(getattr(b_default, h)) for h in LOSS_HEAD_NAMES)
+    assert float(b_weighted.total) == pytest.approx(expected_total, abs=1e-6)
+
+    grads_default = jax.grad(lambda l: compute_transcription_loss(l, targets))(zero_logits)
+    grads_weighted = jax.grad(lambda l: compute_transcription_loss(l, targets, weights=custom_weights))(zero_logits)
+    assert jnp.allclose(grads_weighted.onset, 5.0 * grads_default.onset, atol=1e-6)
+    assert jnp.allclose(grads_weighted.offset, 2.0 * grads_default.offset, atol=1e-6)
+    assert jnp.allclose(grads_weighted.frame, 1.0 * grads_default.frame, atol=1e-6)
+    assert jnp.allclose(grads_weighted.velocity, 0.5 * grads_default.velocity, atol=1e-6)
+    assert jnp.allclose(grads_weighted.pedal, 0.0, atol=1e-7)
+
+    # Verify train() threads loss_weights so onset-only weight updates onset_head without moving frame_head
+    cfg = _small_model_config()
+    rope = precompute_frequencies(cfg["attention_size"], 64)
+
+    @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
+    def make_ens(k):
+        return eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, k)
+
+    class _NoopWriter:
+        def __init__(self):
+            self.scalars = {}
+
+        def add_scalar(self, tag, val, step):
+            self.scalars[tag] = float(val)
+
+        def add_figure(self, *args, **kwargs):
+            pass
+
+        def flush(self):
+            pass
+
+    class _NoopCkpt:
+        def latest_step(self):
+            return None
+
+        def should_save(self, step):
+            return False
+
+    audio = jax.random.normal(jax.random.PRNGKey(91), (2, 2, 100), dtype=jnp.float32)
+    batch_targets = jnp.zeros((2, 10, PACKED_TARGET_DIM), dtype=jnp.float32)
+    batch_targets = batch_targets.at[:, 2, 10].set(1.0)
+    batch_targets = batch_targets.at[:, 2:5, 176 + 10].set(1.0)
+    batch_targets = batch_targets.at[:, 2:5, 264 + 10].set(0.75)
+    batch_targets = batch_targets.at[:, :, PEDAL_MASK_INDEX].set(1.0)
+
+    tx = optax.sgd(1.0)
+    mesh = jax.experimental.mesh_utils.create_device_mesh((len(jax.devices()),))
+
+    def run_one_step(weights):
+        m_ens, s_ens = make_ens(jnp.stack([jax.random.PRNGKey(90)]))
+        orig_onset_bias = np.array(m_ens.decoder.onset_head.bias, copy=True)
+        orig_frame_bias = np.array(m_ens.decoder.frame_head.bias, copy=True)
+        o_ens = eqx.filter_vmap(lambda m: tx.init(eqx.filter(m, eqx.is_inexact_array)))(m_ens)
+        writer = _NoopWriter()
+        m_out, _, _ = train_module.train(
+            summary_writer=writer,
+            model_ensemble=m_ens,
+            state_ensemble=s_ens,
+            tx=tx,
+            data_loader=[(batch_targets, audio)],
+            opt_state_ensemble=o_ens,
+            checkpoint_manager=_NoopCkpt(),
+            learning_rate_schedule=lambda s: 1.0,
+            device_mesh=mesh,
+            num_model_output_frames=10,
+            rope_freqs=rope,
+            testset_dirs={},
+            minibatch_size=1,
+            num_steps=1,
+            print_every=1,
+            testset_loss_every=100,
+            key=jax.random.PRNGKey(92),
+            loss_weights=weights,
+        )
+        return orig_onset_bias, orig_frame_bias, m_out, writer.scalars
+
+    orig_onset_bias, orig_frame_bias, m_onset_1x, scalars_1x = run_one_step(
+        {"onset": 1.0, "offset": 0.0, "frame": 0.0, "velocity": 0.0, "pedal": 0.0}
+    )
+    _, _, m_onset_5x, scalars_5x = run_one_step(
+        {"onset": 5.0, "offset": 0.0, "frame": 0.0, "velocity": 0.0, "pedal": 0.0}
+    )
+
+    # Zero-weighted frame head bias receives zero gradient and stays unchanged
+    assert np.array_equal(np.asarray(m_onset_1x.decoder.frame_head.bias), orig_frame_bias)
+    assert np.array_equal(np.asarray(m_onset_5x.decoder.frame_head.bias), orig_frame_bias)
+
+    # 5x onset weight produces 5x larger SGD delta on onset_head.bias
+    delta_1x = np.asarray(m_onset_1x.decoder.onset_head.bias) - orig_onset_bias
+    delta_5x = np.asarray(m_onset_5x.decoder.onset_head.bias) - orig_onset_bias
+    assert float(np.max(np.abs(delta_1x))) > 0.0
+    np.testing.assert_allclose(delta_5x, 5.0 * delta_1x, rtol=2e-2, atol=1e-5)
+
+    # Logged per-head onset loss is raw unweighted, while train/loss reflects the weight
+    assert scalars_5x["train/loss_onset"] == pytest.approx(scalars_1x["train/loss_onset"], rel=1e-5)
+    assert scalars_5x["train/loss"] == pytest.approx(5.0 * scalars_1x["train/loss"], rel=1e-5)
+
+
+def test_train_cli_loss_weight_parsing_and_validation():
+    defaults = train_module.parse_args([])
+    assert defaults.onset_weight == pytest.approx(1.0)
+    assert defaults.offset_weight == pytest.approx(1.0)
+    assert defaults.frame_weight == pytest.approx(1.0)
+    assert defaults.velocity_weight == pytest.approx(1.0)
+    assert defaults.pedal_weight == pytest.approx(1.0)
+
+    custom = train_module.parse_args([
+        "--onset-weight", "5.0",
+        "--offset-weight", "2.5",
+        "--frame-weight", "1.0",
+        "--velocity-weight", "0.25",
+        "--pedal-weight", "0.0",
+    ])
+    assert custom.onset_weight == pytest.approx(5.0)
+    assert custom.offset_weight == pytest.approx(2.5)
+    assert custom.frame_weight == pytest.approx(1.0)
+    assert custom.velocity_weight == pytest.approx(0.25)
+    assert custom.pedal_weight == pytest.approx(0.0)
+
+    for bad_argv in (
+        ["--onset-weight", "-0.1"],
+        ["--offset-weight", "nan"],
+        ["--frame-weight", "inf"],
+        ["--velocity-weight", "-inf"],
+        ["--pedal-weight", "-1.0"],
+        [
+            "--onset-weight", "0",
+            "--offset-weight", "0",
+            "--frame-weight", "0",
+            "--velocity-weight", "0",
+            "--pedal-weight", "0",
+        ],
+    ):
+        with pytest.raises(SystemExit):
+            train_module.parse_args(bad_argv)

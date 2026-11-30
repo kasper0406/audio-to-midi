@@ -46,6 +46,42 @@ DEFAULT_LOSS_WEIGHTS: Dict[str, float] = {
     "velocity": 1.0,
     "pedal": 1.0,
 }
+LOSS_HEAD_NAMES: Tuple[str, ...] = tuple(DEFAULT_LOSS_WEIGHTS.keys())
+
+
+def validate_loss_weights(weights: Optional[Mapping[str, float]]) -> Dict[str, float]:
+    """Validate and normalize per-head loss weights into a complete dict of Python floats.
+
+    Ensures all keys are valid head names in ``DEFAULT_LOSS_WEIGHTS``, all values are
+    finite and ``>= 0.0``, and at least one head weight is strictly ``> 0.0``.
+    """
+    if weights is None:
+        return dict(DEFAULT_LOSS_WEIGHTS)
+
+    unknown = set(weights.keys()) - set(DEFAULT_LOSS_WEIGHTS.keys())
+    if unknown:
+        raise ValueError(
+            f"Unknown loss weight head(s): {sorted(unknown)}. "
+            f"Valid heads are {list(LOSS_HEAD_NAMES)}."
+        )
+
+    resolved: Dict[str, float] = dict(DEFAULT_LOSS_WEIGHTS)
+    for name, raw_value in weights.items():
+        if isinstance(raw_value, bool):
+            raise ValueError(
+                f"Loss weight for '{name}' must be a finite float >= 0.0, got bool {raw_value!r}"
+            )
+        value = float(raw_value)
+        if not math.isfinite(value) or value < 0.0:
+            raise ValueError(
+                f"Loss weight for '{name}' must be finite and >= 0.0, got {raw_value}"
+            )
+        resolved[name] = value
+
+    if not any(v > 0.0 for v in resolved.values()):
+        raise ValueError("At least one head loss weight must be > 0.0")
+
+    return resolved
 
 
 @dataclass(frozen=True)
@@ -128,7 +164,7 @@ def compute_factored_loss_breakdown(
     - pedal: masked BCE over `[pedal_onset, pedal_offset, pedal_frame]` weighted by `pedal_mask`
       and normalized by `(valid_frames * NUM_PIANO_KEYS)` (zero loss & gradient when unannotated)
     """
-    w = DEFAULT_LOSS_WEIGHTS if weights is None else {**DEFAULT_LOSS_WEIGHTS, **weights}
+    w = DEFAULT_LOSS_WEIGHTS if weights is None else validate_loss_weights(weights)
 
     # Unpack predictions (either TranscriptionHeads or packed array)
     if hasattr(logits, "onset") and hasattr(logits, "frame"):
@@ -200,6 +236,11 @@ def compute_factored_loss_breakdown(
     )
 
 
-def compute_transcription_loss(logits, expected_output) -> Array:
+def compute_transcription_loss(
+    logits,
+    expected_output,
+    *,
+    weights: Optional[Mapping[str, float]] = None,
+) -> Array:
     """Unified mean-normalized factored loss used identically for train, val, and test."""
-    return compute_factored_loss_breakdown(logits, expected_output).total
+    return compute_factored_loss_breakdown(logits, expected_output, weights=weights).total
