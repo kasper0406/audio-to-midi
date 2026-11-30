@@ -440,3 +440,198 @@ def test_evaluate_cli_new_decoder_flags_rust_backend_and_tail_trimming(tmp_path,
 
     # Python and Rust CLI summaries match identically
     assert reports["python"]["summary"] == reports["rust"]["summary"]
+
+
+def test_stitch_rejects_uncovered_gaps_and_nonzero_first_start():
+    """Regression (P1 #2): reject uncovered interior gaps [0, 5] and non-zero first starts [1, 3]."""
+    modelutil = _require_modelutil()
+    small = np.zeros((2, 4, 2), dtype=np.float32)
+
+    with pytest.raises(ValueError, match="uncovered gap"):
+        modelutil.stitch_probs_with_starts(small, [0, 5], None)
+    with pytest.raises(ValueError, match="must be 0"):
+        modelutil.stitch_probs_with_starts(small, [1, 3], None)
+    # Contiguous adjacent windows [0, 4] with 4-frame windows succeed
+    out = modelutil.stitch_probs_with_starts(small, [0, 4], None)
+    assert out.shape == (8, 2)
+
+
+def test_compute_stitch_layout_half_away_from_zero_matches_rust_0_25s():
+    """Regression (P2 #3): 0.25 s at 20 ms/frame tie-breaks identically (half-away-from-zero) to Rust."""
+    starts, valid_frames = infer_module.compute_stitch_layout(
+        num_windows=5,
+        frames_per_window=250,
+        window_samples=80_000,
+        overlap_samples=4_000,  # 0.25 s -> step = 76_000 / 320 = 237.5 frames
+        valid_samples=160,  # 0.5 frames -> half-away-from-zero rounds to 1
+    )
+    assert starts == [0, 238, 475, 713, 950]
+    assert valid_frames == 1
+
+
+def test_f64_threshold_boundary_parity_python_and_rust():
+    """Regression (P2 #4): Python & Rust agree at f64 threshold boundaries 0.30000002 and 0.99999999."""
+    modelutil = _require_modelutil()
+    probs = np.zeros((20, PACKED_HEAD_DIM), dtype=np.float32)
+    k = 39
+    val = np.float32(0.30000002)
+    probs[5, ONSET_OFFSET + k] = val
+    probs[5:12, FRAME_OFFSET + k] = 0.85
+    probs[5:12, VELOCITY_OFFSET + k] = 0.70
+
+    # 1. Exact f64 boundary around np.float32(0.30000002) (= 0.30000001192092896 in f64)
+    val_f64 = float(val)
+    for thr in (val_f64 - 1e-12, val_f64, val_f64 + 1e-12, 0.30000002):
+        cfg = DecodeConfig(onset_threshold=thr)
+        _assert_py_rust_parity(probs, 0.02, cfg)
+
+    # 2. High f64 threshold 0.99999999 (rounds to 1.0 in f32, valid in f64!)
+    probs_hi = np.zeros((20, PACKED_HEAD_DIM), dtype=np.float32)
+    probs_hi[5, ONSET_OFFSET + k] = np.float32(1.0)
+    probs_hi[5:12, FRAME_OFFSET + k] = np.float32(1.0)
+    probs_hi[5:12, VELOCITY_OFFSET + k] = 0.75
+    cfg_hi = DecodeConfig(onset_threshold=0.99999999, frame_threshold=0.99999999)
+    _assert_py_rust_parity(probs_hi, 0.02, cfg_hi)
+    rust_notes, _ = modelutil.decode_factored_events_rust(
+        probs_hi, duration_per_frame=0.02, onset_threshold=0.99999999, frame_threshold=0.99999999
+    )
+    assert len(rust_notes) == 1
+
+
+def test_half_open_adjacent_pedal_intervals_extend_across_shared_boundary():
+    """Regression (P2 #5): note ending at boundary 4 between [0, 4) and [4, 8) extends to 8."""
+    dpf = 0.02
+    probs = np.zeros((12, PACKED_HEAD_DIM), dtype=np.float32)
+    k = 39
+    probs[1, ONSET_OFFSET + k] = 0.95
+    probs[1:4, FRAME_OFFSET + k] = 0.90
+    probs[1:4, VELOCITY_OFFSET + k] = 0.70
+
+    # Adjacent pedals [0, 4) and [4, 8) via re-pedal onset at frame 4
+    probs[0, PEDAL_OFFSET] = 0.95
+    probs[4, PEDAL_OFFSET] = 0.95
+    probs[8, PEDAL_OFFSET + 1] = 0.95
+    probs[0:8, PEDAL_OFFSET + 2] = 0.85
+
+    cfg = DecodeConfig(pedal_extend_threshold=0.60)
+    _assert_py_rust_parity(probs, dpf, cfg)
+    dec = decode_packed_probs(probs, duration_per_frame=dpf, config=cfg)
+    assert len(dec.pedals) == 2
+    assert len(dec.notes) == 1
+    assert dec.notes[0].offset_sec == pytest.approx(8 * dpf, abs=1e-5)
+
+
+def test_evaluate_sample_routes_352_column_factored_tensors_through_decoder(tmp_path):
+    """Regression (P2 #6): 352-column (no pedal) tensors use configurable factored decoder, not legacy extract_events."""
+    _require_modelutil()
+    from eval_metrics import NoteList
+
+    sr = 16000
+    t = np.linspace(0.0, 2.0, sr * 2, endpoint=False, dtype=np.float32)
+    sf.write(str(tmp_path / "no_pedal.wav"), np.stack([0.2 * np.sin(440 * t)] * 2, axis=1), sr)
+
+    dpf = 0.02
+    k = 60 - 21
+    ref_notes = NoteList.from_midi_notes([[0.20, 0.80]], [60], velocities=[0.80 * 127.0])
+
+    def fake_predict_352(model, state, windows, window_duration, overlap=0.5):
+        num_frames = int(round(window_duration / dpf))
+        probs = np.zeros((num_frames, VELOCITY_OFFSET + 88), dtype=np.float32)  # 352 cols (no pedal)
+        assert probs.shape[1] == 352
+        probs[10, ONSET_OFFSET + k] = 0.95
+        probs[10:40, FRAME_OFFSET + k] = 0.92
+        probs[10:40, VELOCITY_OFFSET + k] = 0.80
+        # 2-frame dip at 20..21 — ONLY bridged if DecodeConfig(min_gap_frames=3) is honored!
+        probs[20:22, FRAME_OFFSET + k] = 0.10
+        # Early onset vel dip — ONLY fixed if velocity_readout='attack_window' is honored!
+        probs[10, FRAME_OFFSET + k] = 0.15
+        probs[10, VELOCITY_OFFSET + k] = 0.20
+        return probs[None, ...], probs, dpf
+
+    cfg = DecodeConfig(min_gap_frames=3, velocity_readout="attack_window")
+    for backend in ("python", "rust"):
+        m = evaluate_module.evaluate_sample(
+            model=None,
+            state=None,
+            audio_path=tmp_path / "no_pedal.wav",
+            ref_notes=ref_notes,
+            include_velocity=True,
+            decode_config=cfg,
+            decoder=backend,
+            predict_fn=fake_predict_352,
+        )
+        assert m.note_onset_f1 == pytest.approx(1.0)
+        assert m.note_onset_offset_f1 == pytest.approx(1.0)
+        assert m.note_onset_offset_velocity_f1 == pytest.approx(1.0)
+
+
+def test_pyo3_handles_unaligned_and_non_element_strided_numpy_views():
+    """Regression (P2 #7): unaligned buffers and non-element-multiple/negative strides work safely in PyO3."""
+    modelutil = _require_modelutil()
+    probs = _build_rich_stress_probs(120)
+    dpf = 0.02
+
+    # 1. Truly unaligned buffer (offset by +1 byte so ctypes.data % 4 == 1)
+    raw = bytearray(1 + probs.nbytes)
+    raw[1 : 1 + probs.nbytes] = probs.tobytes()
+    unaligned_2d = np.frombuffer(raw, dtype=np.float32, count=probs.size, offset=1).reshape(probs.shape)
+    assert unaligned_2d.ctypes.data % 4 == 1
+
+    expected_notes, expected_pedals = modelutil.decode_factored_events_rust(
+        probs,
+        duration_per_frame=dpf,
+        min_gap_frames=3,
+        velocity_readout="attack_window",
+        pedal_extend_threshold=0.60,
+    )
+    got_notes, got_pedals = modelutil.decode_factored_events_rust(
+        unaligned_2d,
+        duration_per_frame=dpf,
+        min_gap_frames=3,
+        velocity_readout="attack_window",
+        pedal_extend_threshold=0.60,
+    )
+    assert got_notes == expected_notes
+    assert got_pedals == expected_pedals
+    assert modelutil.extract_events(unaligned_2d) == modelutil.extract_events(probs)
+    assert modelutil.extract_factored_events(unaligned_2d) == modelutil.extract_factored_events(probs)
+
+    # 2. Negative-strided view (reversed time axis)
+    rev_view = probs[::-1]
+    assert rev_view.strides[0] < 0
+    assert modelutil.decode_factored_events_rust(rev_view, duration_per_frame=dpf) == (
+        modelutil.decode_factored_events_rust(np.ascontiguousarray(rev_view), duration_per_frame=dpf)
+    )
+
+    # 3. Unaligned + non-element-multiple byte-strided 3D view for stitch_probs & stitch_probs_with_starts
+    w3 = np.stack([probs[:20], probs[15:35]], axis=0)  # (2, 20, 355)
+    raw3 = bytearray(1 + w3.nbytes + 16)
+    raw3[1 : 1 + w3.nbytes] = w3.tobytes()
+    unaligned_3d = np.frombuffer(raw3, dtype=np.float32, count=w3.size, offset=1).reshape(w3.shape)
+    assert unaligned_3d.ctypes.data % 4 == 1
+
+    ref_stitched = modelutil.stitch_probs_with_starts(w3, [0, 15], 32)
+    got_stitched = modelutil.stitch_probs_with_starts(unaligned_3d, [0, 15], 32)
+    np.testing.assert_array_equal(got_stitched, ref_stitched)
+    np.testing.assert_array_equal(
+        modelutil.stitch_probs(unaligned_3d, 0.10, dpf, valid_frames=32),
+        modelutil.stitch_probs(w3, 0.10, dpf, valid_frames=32),
+    )
+
+    # Non-element-multiple byte stride (stride = 5 bytes per row for a (2, 4, 1) view)
+    buf_odd = bytearray(64)
+    for w in range(2):
+        for f in range(4):
+            off = w * 25 + f * 5
+            buf_odd[off : off + 4] = np.float32(w * 10 + f).tobytes()
+    odd_strided = np.lib.stride_tricks.as_strided(
+        np.frombuffer(buf_odd, dtype=np.float32, count=1),
+        shape=(2, 4, 1),
+        strides=(25, 5, 4),
+    )
+    assert odd_strided.strides[1] % 4 != 0
+    np.testing.assert_array_equal(
+        modelutil.stitch_probs_with_starts(odd_strided, [0, 2], None),
+        modelutil.stitch_probs_with_starts(np.ascontiguousarray(odd_strided), [0, 2], None),
+    )
+

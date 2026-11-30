@@ -42,10 +42,12 @@ from infer import compute_stitch_layout, load_newest_checkpoint, stitch_output_p
 from labels import (
     DecodeConfig,
     DecodedTranscription,
+    NUM_PIANO_KEYS,
     NoteEvent,
     PACKED_HEAD_DIM,
     PedalEvent,
     VALID_VELOCITY_READOUTS,
+    VELOCITY_OFFSET,
     decode_packed_probs,
     validate_decode_config,
 )
@@ -358,12 +360,12 @@ def evaluate_sample(
     dpf = float(duration_per_frame)
     if valid_samples > 0 and dpf > 0.0 and sample_rate > 0:
         hop_samples = dpf * float(sample_rate)
-        valid_frames = max(1, int(round(valid_samples / hop_samples)))
+        valid_frames = max(1, int(math.floor(valid_samples / hop_samples + 0.5)))
         if stitched_probs_np.shape[0] > valid_frames:
             stitched_probs_np = stitched_probs_np[:valid_frames]
     num_frames = int(stitched_probs_np.shape[0])
 
-    if extract_events_fn is None and stitched_probs_np.shape[-1] >= PACKED_HEAD_DIM:
+    if extract_events_fn is None and stitched_probs_np.shape[-1] >= VELOCITY_OFFSET + NUM_PIANO_KEYS:
         decoded = _decode_packed_with_backend(
             stitched_probs_np,
             duration_per_frame=dpf,

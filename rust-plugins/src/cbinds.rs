@@ -84,11 +84,61 @@ macro_rules! define_mlmultiarray_helpers {
     ($($N:expr),*) => {
         $(
             impl MLMultiArrayWrapper<$N> {
-                pub fn view<'a, T>(&self) -> ArrayView<'a, T, Dim<[Ix; $N]>> {
-                    let dims: [usize; $N] = self.dims.map(|d| d as usize);
-                    let strides: [usize; $N] = self.strides.map(|s| s as usize);
+                /// Validate pointer alignment, checked dimension/stride conversion (`usize::try_from`),
+                /// checked shape product, checked max element offset, and checked byte span (`<= isize::MAX`)
+                /// before constructing an `ndarray::ArrayView`.
+                pub fn try_view<'a, T>(&self) -> Option<ArrayView<'a, T, Dim<[Ix; $N]>>> {
+                    if self.data.is_null() {
+                        return None;
+                    }
+                    let align = std::mem::align_of::<T>();
+                    let addr = self.data as usize;
+                    if align > 1 && addr % align != 0 {
+                        return None;
+                    }
+
+                    let mut dims = [0usize; $N];
+                    let mut strides = [0usize; $N];
+                    let max_isize = isize::MAX as usize;
+                    for i in 0..$N {
+                        let d = usize::try_from(self.dims[i]).ok()?;
+                        let s = usize::try_from(self.strides[i]).ok()?;
+                        if d > max_isize || s > max_isize {
+                            return None;
+                        }
+                        dims[i] = d;
+                        strides[i] = s;
+                    }
+
+                    let mut total_elems: usize = 1;
+                    for &d in &dims {
+                        total_elems = total_elems.checked_mul(d)?;
+                    }
+                    if total_elems > max_isize {
+                        return None;
+                    }
+
+                    if total_elems > 0 {
+                        let mut max_offset: usize = 0;
+                        for i in 0..$N {
+                            let dim_span = (dims[i] - 1).checked_mul(strides[i])?;
+                            max_offset = max_offset.checked_add(dim_span)?;
+                        }
+                        let elem_span = max_offset.checked_add(1)?;
+                        let byte_span = elem_span.checked_mul(std::mem::size_of::<T>())?;
+                        if byte_span > max_isize {
+                            return None;
+                        }
+                        addr.checked_add(byte_span)?;
+                    }
+
                     let shape = Dim(dims).strides(Dim(strides));
-                    unsafe { ArrayView::from_shape_ptr(shape, self.data as *const T) }
+                    Some(unsafe { ArrayView::from_shape_ptr(shape, self.data as *const T) })
+                }
+
+                pub fn view<'a, T>(&self) -> ArrayView<'a, T, Dim<[Ix; $N]>> {
+                    self.try_view::<T>()
+                        .expect("Invalid MLMultiArrayWrapper metadata or pointer")
                 }
             }
         )*
@@ -99,10 +149,6 @@ pub type MLMultiArrayWrapper1 = MLMultiArrayWrapper<1>;
 pub type MLMultiArrayWrapper2 = MLMultiArrayWrapper<2>;
 pub type MLMultiArrayWrapper3 = MLMultiArrayWrapper<3>;
 define_mlmultiarray_helpers!(1, 2, 3);
-
-fn is_valid_f16_wrapper(w: &MLMultiArrayWrapper3) -> bool {
-    !w.data.is_null() && (w.data as usize) % std::mem::align_of::<f16>() == 0
-}
 
 fn notes_to_c_vec(notes: Vec<crate::common::DecodedNote>) -> Vec<MidiEvent> {
     let mut events = Vec::with_capacity(notes.len());
@@ -134,32 +180,40 @@ pub extern "C" fn extract_factored_midi_events(
     duration_per_frame: f64,
 ) -> *mut TranscriptionResult {
     catch_unwind(AssertUnwindSafe(|| {
-        if !is_valid_f16_wrapper(&onset)
-            || !is_valid_f16_wrapper(&offset)
-            || !is_valid_f16_wrapper(&frame)
-            || !is_valid_f16_wrapper(&velocity)
-        {
+        let Some(onset_view) = onset.try_view::<f16>() else {
             return std::ptr::null_mut();
-        }
-        if onset.dims[2] as usize != NUM_PIANO_KEYS
-            || offset.dims != onset.dims
-            || frame.dims != onset.dims
-            || velocity.dims != onset.dims
+        };
+        let Some(offset_view) = offset.try_view::<f16>() else {
+            return std::ptr::null_mut();
+        };
+        let Some(frame_view) = frame.try_view::<f16>() else {
+            return std::ptr::null_mut();
+        };
+        let Some(velocity_view) = velocity.try_view::<f16>() else {
+            return std::ptr::null_mut();
+        };
+        if onset_view.shape()[2] != NUM_PIANO_KEYS
+            || offset_view.shape() != onset_view.shape()
+            || frame_view.shape() != onset_view.shape()
+            || velocity_view.shape() != onset_view.shape()
         {
             return std::ptr::null_mut();
         }
 
-        let stitched_onset = crate::common::stitch_probs(&onset.view::<f16>(), overlap, duration_per_frame);
-        let stitched_offset = crate::common::stitch_probs(&offset.view::<f16>(), overlap, duration_per_frame);
-        let stitched_frame = crate::common::stitch_probs(&frame.view::<f16>(), overlap, duration_per_frame);
-        let stitched_velocity = crate::common::stitch_probs(&velocity.view::<f16>(), overlap, duration_per_frame);
+        let stitched_onset = crate::common::stitch_probs(&onset_view, overlap, duration_per_frame);
+        let stitched_offset = crate::common::stitch_probs(&offset_view, overlap, duration_per_frame);
+        let stitched_frame = crate::common::stitch_probs(&frame_view, overlap, duration_per_frame);
+        let stitched_velocity = crate::common::stitch_probs(&velocity_view, overlap, duration_per_frame);
 
-        let stitched_pedal = if is_valid_f16_wrapper(&pedal)
-            && pedal.dims[0] == onset.dims[0]
-            && pedal.dims[1] == onset.dims[1]
-            && (pedal.dims[2] as usize) >= NUM_PEDAL_CHANNELS
-        {
-            Some(crate::common::stitch_probs(&pedal.view::<f16>(), overlap, duration_per_frame))
+        let stitched_pedal = if let Some(pedal_view) = pedal.try_view::<f16>() {
+            if pedal_view.shape()[0] == onset_view.shape()[0]
+                && pedal_view.shape()[1] == onset_view.shape()[1]
+                && pedal_view.shape()[2] >= NUM_PEDAL_CHANNELS
+            {
+                Some(crate::common::stitch_probs(&pedal_view, overlap, duration_per_frame))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -234,14 +288,13 @@ pub extern "C" fn extract_midi_events(
     duration_per_frame: f64,
 ) -> *mut MidiEventList {
     catch_unwind(AssertUnwindSafe(|| {
-        if !is_valid_f16_wrapper(&data) {
+        let Some(array_view) = data.try_view::<f16>() else {
             return std::ptr::null_mut();
-        }
-        if (data.dims[2] as usize) < 4 * NUM_PIANO_KEYS {
+        };
+        if array_view.shape()[2] < 4 * NUM_PIANO_KEYS {
             return std::ptr::null_mut();
         }
 
-        let array_view = data.view::<f16>();
         let stitched = crate::common::stitch_probs(&array_view, overlap, duration_per_frame);
         let Some(decoded) = crate::common::decode_packed_events(&stitched.view(), &DecodeConfig::default()) else {
             return std::ptr::null_mut();
@@ -329,16 +382,24 @@ pub struct TranscriptionResultV3 {
 pub extern "C" fn default_decode_config_v3() -> CDecodeConfig {
     let d = DecodeConfig::default();
     CDecodeConfig {
-        onset_threshold: d.onset_threshold,
-        offset_threshold: d.offset_threshold,
-        frame_threshold: d.frame_threshold,
-        pedal_onset_threshold: d.pedal_onset_threshold,
-        pedal_offset_threshold: d.pedal_offset_threshold,
-        pedal_frame_threshold: d.pedal_frame_threshold,
+        onset_threshold: d.onset_threshold as f32,
+        offset_threshold: d.offset_threshold as f32,
+        frame_threshold: d.frame_threshold as f32,
+        pedal_onset_threshold: d.pedal_onset_threshold as f32,
+        pedal_offset_threshold: d.pedal_offset_threshold as f32,
+        pedal_frame_threshold: d.pedal_frame_threshold as f32,
         min_gap_frames: d.min_gap_frames as u32,
         velocity_readout_mode: VELOCITY_READOUT_PEAK,
         pedal_extend_threshold: 0.0,
         valid_frames: 0,
+    }
+}
+
+fn validate_c_f32_threshold(val: f32) -> Option<f64> {
+    if val.is_finite() && val > 0.0 && val < 1.0 {
+        Some(val as f64)
+    } else {
+        None
     }
 }
 
@@ -361,15 +422,15 @@ fn parse_c_decode_config(config: *const CDecodeConfig) -> Option<(DecodeConfig, 
     let pedal_extend_threshold = if cfg.pedal_extend_threshold <= 0.0 {
         None
     } else {
-        Some(cfg.pedal_extend_threshold)
+        Some(validate_c_f32_threshold(cfg.pedal_extend_threshold)?)
     };
     let decode_cfg = DecodeConfig {
-        onset_threshold: cfg.onset_threshold,
-        offset_threshold: cfg.offset_threshold,
-        frame_threshold: cfg.frame_threshold,
-        pedal_onset_threshold: cfg.pedal_onset_threshold,
-        pedal_offset_threshold: cfg.pedal_offset_threshold,
-        pedal_frame_threshold: cfg.pedal_frame_threshold,
+        onset_threshold: validate_c_f32_threshold(cfg.onset_threshold)?,
+        offset_threshold: validate_c_f32_threshold(cfg.offset_threshold)?,
+        frame_threshold: validate_c_f32_threshold(cfg.frame_threshold)?,
+        pedal_onset_threshold: validate_c_f32_threshold(cfg.pedal_onset_threshold)?,
+        pedal_offset_threshold: validate_c_f32_threshold(cfg.pedal_offset_threshold)?,
+        pedal_frame_threshold: validate_c_f32_threshold(cfg.pedal_frame_threshold)?,
         min_gap_frames: cfg.min_gap_frames as usize,
         velocity_readout,
         pedal_extend_threshold,
@@ -393,7 +454,11 @@ fn parse_c_decode_config(config: *const CDecodeConfig) -> Option<(DecodeConfig, 
 /// trimming, returning fractional-second `TimedMidiEvent` and `TimedPedalEvent` lists.
 ///
 /// Pass `config = NULL` to use default decoder settings without tail trimming.
-/// The caller must release the returned pointer with `free_transcription_result_v3`.
+///
+/// # Ownership Contract
+/// The caller owns the returned `TranscriptionResultV3` pointer and must release it at most once
+/// by passing the unmodified original pointer to `free_transcription_result_v3` without mutating
+/// its pointer/length/capacity ownership fields.
 #[no_mangle]
 pub extern "C" fn extract_factored_midi_events_v3(
     onset: MLMultiArrayWrapper3,
@@ -416,23 +481,28 @@ pub extern "C" fn extract_factored_midi_events_v3(
         let Some((decode_cfg, valid_frames)) = parse_c_decode_config(config) else {
             return std::ptr::null_mut();
         };
-        if !is_valid_f16_wrapper(&onset)
-            || !is_valid_f16_wrapper(&offset)
-            || !is_valid_f16_wrapper(&frame)
-            || !is_valid_f16_wrapper(&velocity)
-        {
+        let Some(onset_view) = onset.try_view::<f16>() else {
             return std::ptr::null_mut();
-        }
-        if onset.dims[2] as usize != NUM_PIANO_KEYS
-            || offset.dims != onset.dims
-            || frame.dims != onset.dims
-            || velocity.dims != onset.dims
+        };
+        let Some(offset_view) = offset.try_view::<f16>() else {
+            return std::ptr::null_mut();
+        };
+        let Some(frame_view) = frame.try_view::<f16>() else {
+            return std::ptr::null_mut();
+        };
+        let Some(velocity_view) = velocity.try_view::<f16>() else {
+            return std::ptr::null_mut();
+        };
+        if onset_view.shape()[2] != NUM_PIANO_KEYS
+            || offset_view.shape() != onset_view.shape()
+            || frame_view.shape() != onset_view.shape()
+            || velocity_view.shape() != onset_view.shape()
         {
             return std::ptr::null_mut();
         }
 
-        let num_windows = onset.dims[0] as usize;
-        let frames_per_window = onset.dims[1] as usize;
+        let num_windows = onset_view.shape()[0];
+        let frames_per_window = onset_view.shape()[1];
         let window_starts = compute_hop_aligned_window_starts(
             num_windows,
             frames_per_window,
@@ -441,34 +511,45 @@ pub extern "C" fn extract_factored_midi_events_v3(
         );
 
         let Ok(stitched_onset) =
-            try_stitch_probs_with_starts(&onset.view::<f16>(), &window_starts, valid_frames)
+            try_stitch_probs_with_starts(&onset_view, &window_starts, valid_frames)
         else {
             return std::ptr::null_mut();
         };
         let Ok(stitched_offset) =
-            try_stitch_probs_with_starts(&offset.view::<f16>(), &window_starts, valid_frames)
+            try_stitch_probs_with_starts(&offset_view, &window_starts, valid_frames)
         else {
             return std::ptr::null_mut();
         };
         let Ok(stitched_frame) =
-            try_stitch_probs_with_starts(&frame.view::<f16>(), &window_starts, valid_frames)
+            try_stitch_probs_with_starts(&frame_view, &window_starts, valid_frames)
         else {
             return std::ptr::null_mut();
         };
         let Ok(stitched_velocity) =
-            try_stitch_probs_with_starts(&velocity.view::<f16>(), &window_starts, valid_frames)
+            try_stitch_probs_with_starts(&velocity_view, &window_starts, valid_frames)
         else {
             return std::ptr::null_mut();
         };
 
-        let stitched_pedal = if is_valid_f16_wrapper(&pedal)
-            && pedal.dims[0] == onset.dims[0]
-            && pedal.dims[1] == onset.dims[1]
-            && (pedal.dims[2] as usize) >= NUM_PEDAL_CHANNELS
-        {
-            try_stitch_probs_with_starts(&pedal.view::<f16>(), &window_starts, valid_frames).ok()
-        } else {
+        let stitched_pedal = if pedal.data.is_null() {
             None
+        } else {
+            let Some(pedal_view) = pedal.try_view::<f16>() else {
+                return std::ptr::null_mut();
+            };
+            if pedal_view.shape()[0] == num_windows
+                && pedal_view.shape()[1] == frames_per_window
+                && pedal_view.shape()[2] >= NUM_PEDAL_CHANNELS
+            {
+                let Ok(stitched) =
+                    try_stitch_probs_with_starts(&pedal_view, &window_starts, valid_frames)
+                else {
+                    return std::ptr::null_mut();
+                };
+                Some(stitched)
+            } else {
+                None
+            }
         };
 
         let pedal_view = stitched_pedal.as_ref().map(|p| p.view());
@@ -516,26 +597,40 @@ pub extern "C" fn extract_factored_midi_events_v3(
     .unwrap_or(std::ptr::null_mut())
 }
 
+/// Release a `TranscriptionResultV3` returned by `extract_factored_midi_events_v3`.
+///
+/// # C Ownership Contract
+/// - Pass `NULL` (no-op) or the exact pointer returned by `extract_factored_midi_events_v3`.
+/// - Pass each non-null pointer at most once (double-free is undefined behavior).
+/// - Do not mutate `notes_ptr`, `notes_length`, `_notes_capacity`, `pedals_ptr`,
+///   `pedals_length`, or `_pedals_capacity` before freeing.
 #[no_mangle]
 pub extern "C" fn free_transcription_result_v3(ptr: *mut TranscriptionResultV3) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if !ptr.is_null() {
-            unsafe {
-                let res = Box::from_raw(ptr);
-                if !res.notes_ptr.is_null() {
-                    drop(Vec::from_raw_parts(
-                        res.notes_ptr,
-                        res.notes_length,
-                        res._notes_capacity,
-                    ));
-                }
-                if !res.pedals_ptr.is_null() {
-                    drop(Vec::from_raw_parts(
-                        res.pedals_ptr,
-                        res.pedals_length,
-                        res._pedals_capacity,
-                    ));
-                }
+        if ptr.is_null() || (ptr as usize) % std::mem::align_of::<TranscriptionResultV3>() != 0 {
+            return;
+        }
+        unsafe {
+            let res = Box::from_raw(ptr);
+            if !res.notes_ptr.is_null()
+                && (res.notes_ptr as usize) % std::mem::align_of::<TimedMidiEvent>() == 0
+                && res.notes_length <= res._notes_capacity
+            {
+                drop(Vec::from_raw_parts(
+                    res.notes_ptr,
+                    res.notes_length,
+                    res._notes_capacity,
+                ));
+            }
+            if !res.pedals_ptr.is_null()
+                && (res.pedals_ptr as usize) % std::mem::align_of::<TimedPedalEvent>() == 0
+                && res.pedals_length <= res._pedals_capacity
+            {
+                drop(Vec::from_raw_parts(
+                    res.pedals_ptr,
+                    res.pedals_length,
+                    res._pedals_capacity,
+                ));
             }
         }
     }));
@@ -845,6 +940,50 @@ mod tests {
 
         assert!(extract_factored_midi_events_v3(w_key(), w_key(), w_key(), w_key(), w_ped(), 0.0, 0.0, std::ptr::null()).is_null());
         assert!(extract_factored_midi_events_v3(w_key(), w_key(), w_key(), w_key(), w_ped(), -0.1, 0.02, std::ptr::null()).is_null());
+
+        // Regression (P1 #1): negative (high-bit u64) strides, dim-product overflow, and byte-span overflow
+        let neg_stride_w = MLMultiArrayWrapper3 {
+            strides: [u64::MAX, NUM_PIANO_KEYS as u64, 1],
+            dims: key_dims,
+            data: key_buf.as_ptr() as *const u8,
+        };
+        assert!(neg_stride_w.try_view::<f16>().is_none());
+        assert!(extract_factored_midi_events_v3(neg_stride_w, w_key(), w_key(), w_key(), w_ped(), 0.0, 0.02, std::ptr::null()).is_null());
+
+        let dim_overflow_w = || MLMultiArrayWrapper3 {
+            strides: [1, 1, 1],
+            dims: [u64::MAX / 2, 4, NUM_PIANO_KEYS as u64],
+            data: key_buf.as_ptr() as *const u8,
+        };
+        assert!(dim_overflow_w().try_view::<f16>().is_none());
+        assert!(extract_factored_midi_events_v3(dim_overflow_w(), dim_overflow_w(), dim_overflow_w(), dim_overflow_w(), w_ped(), 0.0, 0.02, std::ptr::null()).is_null());
+
+        let span_overflow_w = MLMultiArrayWrapper3 {
+            strides: [(isize::MAX as u64) / 2, NUM_PIANO_KEYS as u64, 1],
+            dims: [3, 10, NUM_PIANO_KEYS as u64],
+            data: key_buf.as_ptr() as *const u8,
+        };
+        assert!(span_overflow_w.try_view::<f16>().is_none());
+        assert!(extract_midi_events(
+            MLMultiArrayWrapper3 {
+                strides: [(isize::MAX as u64) / 2, PACKED_HEAD_DIM as u64, 1],
+                dims: [3, 10, PACKED_HEAD_DIM as u64],
+                data: key_buf.as_ptr() as *const u8,
+            },
+            0.0,
+            0.02,
+        ).is_null());
+
+        // Malformed non-null pedal wrapper is rejected cleanly
+        let bad_pedal_w = MLMultiArrayWrapper3 {
+            strides: [u64::MAX, NUM_PEDAL_CHANNELS as u64, 1],
+            dims: pedal_dims,
+            data: pedal_buf.as_ptr() as *const u8,
+        };
+        assert!(extract_factored_midi_events_v3(w_key(), w_key(), w_key(), w_key(), bad_pedal_w, 0.0, 0.02, std::ptr::null()).is_null());
+
+        // Unaligned pointer to free_transcription_result_v3 is safely ignored
+        free_transcription_result_v3(1usize as *mut TranscriptionResultV3);
     }
 
     #[test]

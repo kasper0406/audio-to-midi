@@ -423,7 +423,9 @@ def _extend_key_notes_with_pedals(
     for idx, (onset_sub, offset_sub, key, vel_norm) in enumerate(key_notes):
         new_offset_sub = offset_sub
         for ped_start_sub, ped_end_sub in ext_pedals:
-            if ped_start_sub <= offset_sub <= ped_end_sub:
+            # Half-open [ped_start_sub, ped_end_sub): a note ending on a shared boundary
+            # between adjacent pedal holds [p0, b) and [b, p1) extends through [b, p1).
+            if ped_start_sub <= offset_sub < ped_end_sub:
                 new_offset_sub = max(new_offset_sub, ped_end_sub)
                 break
         track_end_sub = max(offset_sub, float(num_frames))

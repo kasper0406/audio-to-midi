@@ -87,7 +87,7 @@ def compute_stitch_layout(
     hop_samples = float(window_samples) / float(frames_per_window)
     step_samples = max(1, int(window_samples) - max(0, int(overlap_samples)))
     window_frame_starts = [
-        int(round((w * step_samples) / hop_samples)) for w in range(num_windows)
+        int(math.floor((w * step_samples) / hop_samples + 0.5)) for w in range(num_windows)
     ]
     if valid_samples is None:
         return window_frame_starts, None
@@ -95,7 +95,7 @@ def compute_stitch_layout(
     if valid_samples_int == 0:
         valid_frames = 0
     else:
-        valid_frames = max(1, int(round(valid_samples_int / hop_samples)))
+        valid_frames = max(1, int(math.floor(valid_samples_int / hop_samples + 0.5)))
     return window_frame_starts, valid_frames
 
 
