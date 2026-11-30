@@ -378,8 +378,13 @@ def test_validate_loss_weights_and_weighted_gradient_scaling():
         {"frame": float("nan")},
         {"velocity": float("inf")},
         {"pedal": float("-inf")},
+        {"onset": 1e100},
         {"onset": True},
+        {"onset": np.bool_(True)},
+        {"onset": np.array(True)},
+        {"onset": jnp.array(True)},
         {head: 0.0 for head in LOSS_HEAD_NAMES},
+        {head: 1e-100 for head in LOSS_HEAD_NAMES},
     ):
         with pytest.raises(ValueError):
             validate_loss_weights(invalid)
@@ -531,6 +536,7 @@ def test_train_cli_loss_weight_parsing_and_validation():
         ["--frame-weight", "inf"],
         ["--velocity-weight", "-inf"],
         ["--pedal-weight", "-1.0"],
+        ["--onset-weight", "1e100"],
         [
             "--onset-weight", "0",
             "--offset-weight", "0",
@@ -538,6 +544,162 @@ def test_train_cli_loss_weight_parsing_and_validation():
             "--velocity-weight", "0",
             "--pedal-weight", "0",
         ],
+        [
+            "--onset-weight", "1e-100",
+            "--offset-weight", "1e-100",
+            "--frame-weight", "1e-100",
+            "--velocity-weight", "1e-100",
+            "--pedal-weight", "1e-100",
+        ],
     ):
         with pytest.raises(SystemExit):
             train_module.parse_args(bad_argv)
+
+
+def test_traced_scalar_weights_and_compute_loss_backward_compat():
+    """compute_factored_loss_breakdown supports JAX traced weights, and train.compute_loss preserves (loss, state)."""
+    zero_logits = TranscriptionHeads(
+        onset=jnp.zeros((4, NUM_PIANO_KEYS)),
+        offset=jnp.zeros((4, NUM_PIANO_KEYS)),
+        frame=jnp.zeros((4, NUM_PIANO_KEYS)),
+        velocity=jnp.zeros((4, NUM_PIANO_KEYS)),
+        pedal=jnp.zeros((4, NUM_PEDAL_CHANNELS)),
+    )
+    targets = jnp.zeros((4, PACKED_TARGET_DIM), dtype=jnp.float32)
+    targets = targets.at[1, ONSET_SLICE].set(1.0)
+    targets = targets.at[1:3, FRAME_SLICE].set(1.0)
+    targets = targets.at[:, PEDAL_MASK_INDEX].set(1.0)
+
+    @jax.jit
+    def jit_total(w_onset):
+        return compute_transcription_loss(zero_logits, targets, weights={"onset": w_onset})
+
+    base_b = compute_factored_loss_breakdown(zero_logits, targets)
+    traced_total = jit_total(jnp.float32(4.0))
+    expected = (
+        4.0 * float(base_b.onset)
+        + float(base_b.offset)
+        + float(base_b.frame)
+        + float(base_b.velocity)
+        + float(base_b.pedal)
+    )
+    assert float(traced_total) == pytest.approx(expected, abs=1e-5)
+
+    # Differentiating wrt a traced scalar weight yields the unweighted onset head loss
+    dw = jax.grad(jit_total)(jnp.float32(4.0))
+    assert float(dw) == pytest.approx(float(base_b.onset), abs=1e-5)
+
+    # train.compute_loss keeps the exact original (loss, new_state), grads contract
+    cfg = _small_model_config()
+    model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(101))
+    bf16_model = infer.change_fp_precision(model, dtype=train_module.BACKWARD_DTYPE)
+    rope = precompute_frequencies(cfg["attention_size"], 64)
+    audio = jax.random.normal(jax.random.PRNGKey(102), (1, 2, 100), dtype=jnp.float32)
+    y = jnp.zeros((1, 10, PACKED_TARGET_DIM), dtype=jnp.float32)
+
+    (loss_val, new_state), _grads = train_module.compute_loss(
+        bf16_model, state, audio, rope, y, jax.random.PRNGKey(103)
+    )
+    assert jnp.isfinite(loss_val)
+    assert jax.tree_util.tree_structure(new_state) == jax.tree_util.tree_structure(state)
+
+
+def test_weighted_validation_loss_and_ensemble_ranking(monkeypatch):
+    """compute_testset_loss and train() score/rank ensemble members with configured loss_weights."""
+    class ConstantHeadModel(eqx.Module):
+        onset_logit: jax.Array
+        frame_logit: jax.Array
+
+        def __call__(self, audio, state, rope_freqs, key=None, enable_dropout=False):
+            t = 4
+            onset = jnp.full((t, NUM_PIANO_KEYS), self.onset_logit, dtype=audio.dtype)
+            offset = jnp.zeros((t, NUM_PIANO_KEYS), dtype=audio.dtype)
+            frame = jnp.full((t, NUM_PIANO_KEYS), self.frame_logit, dtype=audio.dtype)
+            vel = jnp.zeros((t, NUM_PIANO_KEYS), dtype=audio.dtype)
+            pedal = jnp.zeros((t, NUM_PEDAL_CHANNELS), dtype=audio.dtype)
+            logits = TranscriptionHeads(onset=onset, offset=offset, frame=frame, velocity=vel, pedal=pedal)
+            probs = TranscriptionHeads(
+                onset=jax.nn.sigmoid(onset),
+                offset=jax.nn.sigmoid(offset),
+                frame=jax.nn.sigmoid(frame),
+                velocity=jax.nn.sigmoid(vel),
+                pedal=jax.nn.sigmoid(pedal),
+            )
+            return (logits, probs), state
+
+    # Member 0: accurate onset (logit=+4 vs tgt=1), wrong frame (logit=-4 vs tgt=1)
+    # Member 1: wrong onset (logit=-4 vs tgt=1), accurate frame (logit=+4 vs tgt=1)
+    model_ens = eqx.filter_vmap(lambda o, f: ConstantHeadModel(onset_logit=o, frame_logit=f))(
+        jnp.array([4.0, -4.0], dtype=jnp.float32),
+        jnp.array([-4.0, 4.0], dtype=jnp.float32),
+    )
+    state_ens = jnp.zeros((2,), dtype=jnp.float32)
+    rope = precompute_frequencies(8, 32)
+
+    fake_audio = np.zeros((1, 2, 16), dtype=np.float32)
+    fake_target = np.zeros((1, 4, PACKED_TARGET_DIM), dtype=np.float32)
+    fake_target[:, :, ONSET_SLICE] = 1.0
+    fake_target[:, :, FRAME_SLICE] = 1.0
+
+    dummy_detail = infer.DetailedEventLoss(0, 0.0, 0.0, 0, 1.0, None)
+    monkeypatch.setattr(train_module, "detailed_event_loss", lambda *a, **kw: dummy_detail)
+    monkeypatch.setattr(
+        train_module,
+        "load_test_set",
+        lambda *a, **kw: [("s1", fake_audio, fake_target)],
+    )
+
+    onset_weights = {"onset": 10.0, "offset": 0.0, "frame": 0.0, "velocity": 0.0, "pedal": 0.0}
+    frame_weights = {"onset": 0.0, "offset": 0.0, "frame": 10.0, "velocity": 0.0, "pedal": 0.0}
+
+    res_onset = train_module.compute_testset_loss(
+        model_ens, state_ens, rope, Path("/fake"), 4, jax.random.PRNGKey(0), sharding=None, loss_weights=onset_weights
+    )
+    res_frame = train_module.compute_testset_loss(
+        model_ens, state_ens, rope, Path("/fake"), 4, jax.random.PRNGKey(0), sharding=None, loss_weights=frame_weights
+    )
+    assert float(res_onset["loss"][0]) < float(res_onset["loss"][1])
+    assert float(res_frame["loss"][1]) < float(res_frame["loss"][0])
+
+    # Confirm train() passes resolved loss_weights into compute_testset_loss and ranks via evolve_model_ensemble
+    seen_evolve_scores = []
+
+    def capture_evolve(m, scores, k):
+        seen_evolve_scores.append(np.asarray(scores, dtype=np.float32).copy())
+        return m
+
+    monkeypatch.setattr(train_module, "evolve_model_ensemble", capture_evolve)
+
+    class _Writer:
+        def add_scalar(self, *a, **kw): pass
+        def add_figure(self, *a, **kw): pass
+        def flush(self): pass
+
+    class _Ckpt:
+        def latest_step(self): return None
+        def should_save(self, step): return False
+
+    tx = optax.sgd(0.0)
+    opt_state_ens = eqx.filter_vmap(lambda m: tx.init(eqx.filter(m, eqx.is_inexact_array)))(model_ens)
+    train_module.train(
+        summary_writer=_Writer(),
+        model_ensemble=model_ens,
+        state_ensemble=state_ens,
+        tx=tx,
+        data_loader=[(jnp.array(fake_target), jnp.array(fake_audio))],
+        opt_state_ensemble=opt_state_ens,
+        checkpoint_manager=_Ckpt(),
+        learning_rate_schedule=lambda s: 0.0,
+        device_mesh=jax.experimental.mesh_utils.create_device_mesh((len(jax.devices()),)),
+        num_model_output_frames=4,
+        rope_freqs=rope,
+        testset_dirs={"val": Path("/fake")},
+        minibatch_size=1,
+        num_steps=1,
+        print_every=1,
+        testset_loss_every=1,
+        key=jax.random.PRNGKey(0),
+        loss_weights=onset_weights,
+    )
+    assert len(seen_evolve_scores) == 1
+    assert float(seen_evolve_scores[0][0]) < float(seen_evolve_scores[0][1])

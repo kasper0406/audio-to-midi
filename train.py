@@ -65,12 +65,30 @@ def compute_loss_from_output(logits, expected_output):
     return compute_transcription_loss(logits, expected_output)
 
 
+@eqx.filter_jit(donate="all-except-first")
+@eqx.filter_value_and_grad(has_aux=True)
+def compute_loss(model_back_precision, state, audio, rope_freqs, expected_outputs, key):
+    batch_size = audio.shape[0]
+    batched_keys = jax.random.split(key, num=batch_size)
+    model_forward = change_fp_precision(model_back_precision, dtype=FORWARD_DTYPE)
+    audio = audio.astype(dtype=FORWARD_DTYPE)
+    (logits, probs), state = jax.vmap(
+        model_forward, in_axes=(0, None, None, 0, None), out_axes=(0, None), axis_name="batch",
+    )(audio, state, rope_freqs, batched_keys, True)
+
+    logits = jax.tree_util.tree_map(lambda x: x.astype(dtype=jnp.float32), logits)  # Calculate the actual losses with float32 precision
+    expected_outputs = expected_outputs.astype(dtype=jnp.float32)
+    loss = jax.vmap(compute_loss_from_output, in_axes=(0, 0))(logits, expected_outputs)
+    return jnp.mean(loss), state
+
+
 def make_loss_fn(loss_weights: Optional[Mapping[str, float]] = None):
     """Build a JIT-compiled `value_and_grad(has_aux=True)` training loss with static head weights.
 
     Returns `(total_loss, (new_state, head_losses_dict)), grads` where `head_losses_dict`
     contains the raw unweighted per-head losses (`onset`, `offset`, `frame`, `velocity`, `pedal`).
     """
+    is_custom_weights = loss_weights is not None
     resolved_weights = validate_loss_weights(loss_weights)
     # Keep weights as a static closure of Python floats so JAX JIT compiles without tracing them.
     static_weights = tuple((head, float(resolved_weights[head])) for head in LOSS_HEAD_NAMES)
@@ -99,6 +117,12 @@ def make_loss_fn(loss_weights: Optional[Mapping[str, float]] = None):
             return breakdown.total, head_losses
 
         # Fallback for legacy non-factored test stubs returning a raw (T, C) tensor
+        frame_weight = weights_dict["frame"]
+        if is_custom_weights and float(np.float32(frame_weight)) <= 0.0:
+            raise ValueError(
+                "Legacy non-factored models only expose a frame head; "
+                "custom loss_weights cannot set frame weight to 0.0."
+            )
         bce = jnp.mean(
             optax.losses.sigmoid_binary_cross_entropy(
                 logits.astype(jnp.float32),
@@ -113,7 +137,7 @@ def make_loss_fn(loss_weights: Optional[Mapping[str, float]] = None):
             "velocity": zero,
             "pedal": zero,
         }
-        return bce, head_losses
+        return frame_weight * bce, head_losses
 
     @eqx.filter_jit(donate="all-except-first")
     @eqx.filter_value_and_grad(has_aux=True)
@@ -137,7 +161,7 @@ def make_loss_fn(loss_weights: Optional[Mapping[str, float]] = None):
     return _compute_loss
 
 
-compute_loss = make_loss_fn()
+_DEFAULT_STEP_LOSS_FN = make_loss_fn()
 
 @eqx.filter_vmap(in_axes=(None, None, None, eqx.if_array(0), eqx.if_array(0), None))
 def compute_model_output_frames(batch_size, sample_rate: int, audio_duration: float, model, state, rope_freqs: RopeFreqs):
@@ -171,13 +195,15 @@ def compute_testset_loss_individual(
     key: jax.random.PRNGKey,
     sharding,
     batch_size: int = 32,
+    loss_weights: Optional[Mapping[str, float]] = None,
 ):
+    resolved_loss_weights = None if loss_weights is None else validate_loss_weights(loss_weights)
     batches = load_test_set(testset_dir, num_model_output_frames, sharding, batch_size=batch_size)
     print("Loaded test set")
 
     @eqx.filter_jit(donate="all-except-first")
     def testset_loss_function(logits, expected_output):
-        return compute_transcription_loss(logits, expected_output)
+        return compute_transcription_loss(logits, expected_output, weights=resolved_loss_weights)
 
     @eqx.filter_jit
     @eqx.filter_vmap(
@@ -280,6 +306,7 @@ def compute_testset_loss(
     sharding,
     batch_size: int = 32,
     return_detailed: bool = False,
+    loss_weights: Optional[Mapping[str, float]] = None,
 ):
     per_sample_map = compute_testset_loss_individual(
         model_ensemble,
@@ -290,6 +317,7 @@ def compute_testset_loss(
         key,
         sharding,
         batch_size,
+        loss_weights=loss_weights,
     )
 
     first_entry = list(per_sample_map.values())[0]
@@ -348,7 +376,7 @@ def train(
 ):
     start_time = time.time()
     resolved_loss_weights = validate_loss_weights(loss_weights)
-    step_compute_loss = compute_loss if loss_weights is None else make_loss_fn(resolved_loss_weights)
+    step_compute_loss = _DEFAULT_STEP_LOSS_FN if loss_weights is None else make_loss_fn(resolved_loss_weights)
 
     start_step = (
         checkpoint_manager.latest_step() + 1
@@ -596,6 +624,7 @@ def train(
                     eval_key,
                     batch_sharding,
                     return_detailed=True,
+                    loss_weights=resolved_loss_weights,
                 )
                 if isinstance(eval_result, dict):
                     testset_loss = eval_result["loss"]
@@ -1276,11 +1305,10 @@ def parse_args(
         "velocity": args.velocity_weight,
         "pedal": args.pedal_weight,
     }
-    for head_name, weight in head_weights.items():
-        if not math.isfinite(weight) or weight < 0.0:
-            parser.error(f"--{head_name}-weight must be finite and >= 0.0")
-    if sum(head_weights.values()) <= 0.0:
-        parser.error("At least one head loss weight must be > 0.0")
+    try:
+        validate_loss_weights(head_weights)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     explicit_args = getattr(args, "_explicit_args", set())
     if "warmup_steps" in explicit_args:

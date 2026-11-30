@@ -569,3 +569,29 @@ def test_evaluate_decode_threshold_cli_wiring_validation_and_json_report(tmp_pat
     }
     assert report_strict["summary"]["note_onset_f1"] == pytest.approx(0.0)
 
+    # 4. Direct evaluate_sample / evaluate_dataset callers reject invalid DecodeConfig values
+    for bad_cfg in (
+        DecodeConfig(onset_threshold=float("nan")),
+        DecodeConfig(offset_threshold=0.0),
+        DecodeConfig(frame_threshold=1.0),
+        DecodeConfig(onset_threshold=float("inf")),
+        DecodeConfig(pedal_frame_threshold=-0.2),
+    ):
+        with pytest.raises(ValueError):
+            evaluate_module.evaluate_sample(
+                model=None,
+                state=None,
+                audio_path=tmp_path / "clip_thresh.wav",
+                ref_notes=NoteList.empty(),
+                decode_config=bad_cfg,
+                predict_fn=fake_predict_and_stitch,
+            )
+        with pytest.raises(ValueError):
+            evaluate_module.evaluate_dataset(
+                model=None,
+                state=None,
+                dataset_dir=tmp_path,
+                decode_config=bad_cfg,
+                predict_fn=fake_predict_and_stitch,
+            )
+

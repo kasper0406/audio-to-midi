@@ -218,6 +218,29 @@ def _events_to_quick_notes(
     return events_to_notes(events, duration_per_frame, include_velocity=False)
 
 
+def _validate_decode_config(cfg: DecodeConfig) -> DecodeConfig:
+    """Validate that all probability thresholds in ``DecodeConfig`` are finite and in ``(0.0, 1.0)``."""
+    for field_name in (
+        "onset_threshold",
+        "offset_threshold",
+        "frame_threshold",
+        "pedal_onset_threshold",
+        "pedal_offset_threshold",
+        "pedal_frame_threshold",
+    ):
+        raw_val = getattr(cfg, field_name)
+        if isinstance(raw_val, (bool, np.bool_)):
+            raise ValueError(
+                f"DecodeConfig.{field_name} must be finite and in (0.0, 1.0), got bool {raw_val!r}"
+            )
+        val = float(raw_val)
+        if not math.isfinite(val) or not (0.0 < val < 1.0):
+            raise ValueError(
+                f"DecodeConfig.{field_name} must be finite and in (0.0, 1.0), got {raw_val}"
+            )
+    return cfg
+
+
 def evaluate_sample(
     model,
     state,
@@ -236,6 +259,9 @@ def evaluate_sample(
     extract_events_fn: Optional[Callable] = None,
 ) -> TranscriptionMetrics:
     """Run inference on a single audio file and evaluate against ``ref_notes``."""
+    active_decode_config = _validate_decode_config(
+        decode_config if decode_config is not None else DecodeConfig()
+    )
     audio = _load_full_audio_fallback(audio_path, sample_rate)
     windows, win_dur = slice_audio_windows(audio, sample_rate, window_duration=window_duration, overlap=overlap)
 
@@ -248,7 +274,6 @@ def evaluate_sample(
     dpf = float(duration_per_frame)
 
     if extract_events_fn is None and stitched_probs_np.shape[-1] >= PACKED_HEAD_DIM:
-        active_decode_config = decode_config if decode_config is not None else DecodeConfig()
         decoded = decode_packed_probs(
             stitched_probs_np,
             duration_per_frame=dpf,
@@ -316,6 +341,8 @@ def evaluate_dataset(
     extract_events_fn: Optional[Callable] = None,
 ) -> Tuple[TranscriptionMetrics, Dict[str, TranscriptionMetrics]]:
     """Evaluate a checkpoint over a SwiftMidiBouncer-layout dataset directory."""
+    if decode_config is not None:
+        _validate_decode_config(decode_config)
     samples = discover_dataset_samples(dataset_dir)
     if max_samples is not None:
         samples = samples[:max_samples]
@@ -367,6 +394,8 @@ def evaluate_maestro_split(
     (CC64 >= 64) is held, matching standard published MAESTRO evaluation (Onsets & Frames /
     Kong et al.). Pass ``apply_sustain=False`` to evaluate against raw MIDI note-off offsets.
     """
+    if decode_config is not None:
+        _validate_decode_config(decode_config)
     entries = load_maestro_metadata(maestro_dir, split=split, metadata_file=metadata_file)
     if max_samples is not None:
         entries = entries[:max_samples]
@@ -525,16 +554,18 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 def build_decode_config(args: argparse.Namespace) -> DecodeConfig:
     defaults = DecodeConfig()
-    return DecodeConfig(
-        onset_threshold=(
-            defaults.onset_threshold if args.onset_threshold is None else float(args.onset_threshold)
-        ),
-        offset_threshold=(
-            defaults.offset_threshold if args.offset_threshold is None else float(args.offset_threshold)
-        ),
-        frame_threshold=(
-            defaults.frame_threshold if args.frame_threshold is None else float(args.frame_threshold)
-        ),
+    return _validate_decode_config(
+        DecodeConfig(
+            onset_threshold=(
+                defaults.onset_threshold if args.onset_threshold is None else float(args.onset_threshold)
+            ),
+            offset_threshold=(
+                defaults.offset_threshold if args.offset_threshold is None else float(args.offset_threshold)
+            ),
+            frame_threshold=(
+                defaults.frame_threshold if args.frame_threshold is None else float(args.frame_threshold)
+            ),
+        )
     )
 
 
