@@ -349,28 +349,25 @@ def predict_stitched_audio_array(
     """
     stereo = coerce_stereo_audio_array(audio, normalize=normalize_audio)
     valid_samples = int(stereo.shape[1])
+    if valid_samples == 0:
+        return np.zeros((0, PACKED_HEAD_DIM), dtype=np.float32), float(window_duration) / 250.0, 0
+
     windows, win_dur = slice_audio_windows(
         stereo, sample_rate, window_duration=window_duration, overlap=overlap
     )
 
     runner = predict_fn or predict_and_stitch
+    extra_kwargs = {}
     if _runner_accepts_kwarg(runner, "valid_samples"):
-        _individual_probs, stitched_probs, duration_per_frame = runner(
-            model,
-            state,
-            windows,
-            win_dur,
-            overlap=overlap,
-            valid_samples=valid_samples,
-            sample_rate=sample_rate,
-        )
-    else:
-        _individual_probs, stitched_probs, duration_per_frame = runner(
-            model, state, windows, win_dur, overlap=overlap
-        )
+        extra_kwargs["valid_samples"] = valid_samples
+    if _runner_accepts_kwarg(runner, "sample_rate"):
+        extra_kwargs["sample_rate"] = sample_rate
+    _individual_probs, stitched_probs, duration_per_frame = runner(
+        model, state, windows, win_dur, overlap=overlap, **extra_kwargs
+    )
     stitched_probs_np = np.asarray(stitched_probs, dtype=np.float32)
     dpf = float(duration_per_frame)
-    if valid_samples > 0 and dpf > 0.0 and sample_rate > 0:
+    if dpf > 0.0 and sample_rate > 0:
         hop_samples = dpf * float(sample_rate)
         valid_frames = max(1, int(math.floor(valid_samples / hop_samples + 0.5)))
         if stitched_probs_np.shape[0] > valid_frames:

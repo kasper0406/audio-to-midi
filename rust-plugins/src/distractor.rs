@@ -2,24 +2,41 @@
 //!
 //! Reads plain PCM WAV (and FLAC via `ffmpeg`) clips listed in `<distractor_dir>/manifest.json`
 //! without any RIR peak-trimming, 2-second truncation, or peak normalization. Decoded clips
-//! are cached lazily per `(bank_dir, split, sample_rate)` so worker processes avoid repeated
-//! disk I/O while preserving 100% bit-identical determinism across Rayon thread counts.
+//! are cached inside a byte-bounded LRU per `(bank_dir, split, sample_rate)` with file
+//! fingerprint validation so worker processes stay memory-bounded while preserving 100%
+//! bit-identical determinism across Rayon thread counts.
 
 use crate::common::{
     NUM_PIANO_KEYS, PACKED_HEAD_DIM, PEDAL_MASK_INDEX, VELOCITY_MASK_OFFSET,
 };
 
-use once_cell::sync::{Lazy, OnceCell};
+use once_cell::sync::Lazy;
 use rand::prelude::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::f64::consts::PI;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::UNIX_EPOCH;
 
 // ---------------------------------------------------------------------------
-// Minimal RFC-8259 JSON parser (avoids adding external crates for offline builds)
+// Safety & memory-budget constants
+// ---------------------------------------------------------------------------
+
+const MAX_JSON_DEPTH: usize = 32;
+const MIN_SAMPLE_RATE_HZ: u32 = 1_000;
+const MAX_SAMPLE_RATE_HZ: u32 = 384_000;
+const MAX_CLIP_FILE_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB on-disk cap per clip
+const MAX_DECODED_CLIP_BYTES: usize = 64 * 1024 * 1024; // 64 MiB decoded f32 cap per clip
+const DEFAULT_BANK_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024; // 256 MiB LRU per bank
+const MAX_CACHED_BANKS: usize = 8;
+const MIN_VALID_SNR_DB: f64 = -60.0;
+const MAX_VALID_SNR_DB: f64 = 100.0;
+const MAX_NON_SILENT_RETRIES: usize = 4;
+
+// ---------------------------------------------------------------------------
+// Minimal RFC-8259 JSON parser (depth-bounded, O(n) UTF-8 string decoding)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]
@@ -63,15 +80,19 @@ impl JsonValue {
 }
 
 struct JsonParser<'a> {
+    input: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
     fn new(input: &'a str) -> Self {
         Self {
+            input,
             bytes: input.as_bytes(),
             pos: 0,
+            depth: 0,
         }
     }
 
@@ -100,7 +121,9 @@ impl<'a> JsonParser<'a> {
 
     fn parse_value(&mut self) -> Result<JsonValue, String> {
         self.skip_ws();
-        let b = self.peek().ok_or_else(|| "Unexpected end of JSON input".to_string())?;
+        let b = self
+            .peek()
+            .ok_or_else(|| "Unexpected end of JSON input".to_string())?;
         match b {
             b'{' => self.parse_object(),
             b'[' => self.parse_array(),
@@ -131,12 +154,21 @@ impl<'a> JsonParser<'a> {
         }
         self.pos += 1;
         let mut out = String::new();
+        let mut chunk_start = self.pos;
+
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
-            self.pos += 1;
             match b {
-                b'"' => return Ok(out),
+                b'"' => {
+                    // `self.input` is already validated UTF-8, and `chunk_start..self.pos`
+                    // starts and ends on ASCII delimiters, so slicing is O(1) and infallible.
+                    out.push_str(&self.input[chunk_start..self.pos]);
+                    self.pos += 1;
+                    return Ok(out);
+                }
                 b'\\' => {
+                    out.push_str(&self.input[chunk_start..self.pos]);
+                    self.pos += 1;
                     if self.pos >= self.bytes.len() {
                         return Err("Unterminated escape in JSON string".to_string());
                     }
@@ -154,7 +186,6 @@ impl<'a> JsonParser<'a> {
                         b'u' => {
                             let code = self.parse_hex4()?;
                             if (0xD800..=0xDBFF).contains(&code) {
-                                // UTF-16 surrogate pair
                                 if self.pos + 2 <= self.bytes.len()
                                     && self.bytes[self.pos] == b'\\'
                                     && self.bytes[self.pos + 1] == b'u'
@@ -167,6 +198,7 @@ impl<'a> JsonParser<'a> {
                                                 | (low as u32 - 0xDC00));
                                         if let Some(ch) = char::from_u32(combined) {
                                             out.push(ch);
+                                            chunk_start = self.pos;
                                             continue;
                                         }
                                     }
@@ -181,18 +213,18 @@ impl<'a> JsonParser<'a> {
                             return Err(format!("Invalid escape '\\{}' in JSON string", other as char));
                         }
                     }
+                    chunk_start = self.pos;
                 }
                 0x00..=0x1F => {
-                    return Err(format!("Unescaped control character in JSON string at {}", self.pos));
+                    return Err(format!(
+                        "Unescaped control character in JSON string at {}",
+                        self.pos
+                    ));
                 }
                 _ => {
-                    // Advance through valid UTF-8 sequence
-                    let start = self.pos - 1;
-                    let remaining = std::str::from_utf8(&self.bytes[start..])
-                        .map_err(|_| "Invalid UTF-8 in JSON string".to_string())?;
-                    let ch = remaining.chars().next().unwrap();
-                    out.push(ch);
-                    self.pos = start + ch.len_utf8();
+                    // Valid UTF-8 continuation/leading bytes never contain ASCII 0x00..0x7F,
+                    // so advancing byte-by-byte is strictly O(n) with zero suffix re-validation.
+                    self.pos += 1;
                 }
             }
         }
@@ -203,8 +235,7 @@ impl<'a> JsonParser<'a> {
         if self.pos + 4 > self.bytes.len() {
             return Err("Truncated \\uXXXX escape in JSON string".to_string());
         }
-        let hex_str = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-            .map_err(|_| "Invalid UTF-8 in \\u escape".to_string())?;
+        let hex_str = &self.input[self.pos..self.pos + 4];
         let val = u16::from_str_radix(hex_str, 16)
             .map_err(|_| format!("Invalid hex digits in \\u{}", hex_str))?;
         self.pos += 4;
@@ -247,8 +278,7 @@ impl<'a> JsonParser<'a> {
                 self.pos += 1;
             }
         }
-        let num_str = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| "Invalid UTF-8 in JSON number".to_string())?;
+        let num_str = &self.input[start..self.pos];
         let val: f64 = num_str
             .parse()
             .map_err(|_| format!("Failed to parse JSON number '{}'", num_str))?;
@@ -259,11 +289,19 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_array(&mut self) -> Result<JsonValue, String> {
+        self.depth += 1;
+        if self.depth > MAX_JSON_DEPTH {
+            return Err(format!(
+                "JSON nesting depth exceeded maximum allowed limit ({})",
+                MAX_JSON_DEPTH
+            ));
+        }
         self.pos += 1; // '['
         let mut items = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(JsonValue::Array(items));
         }
         loop {
@@ -276,6 +314,7 @@ impl<'a> JsonParser<'a> {
                 }
                 Some(b']') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(JsonValue::Array(items));
                 }
                 _ => return Err(format!("Expected ',' or ']' in JSON array at {}", self.pos)),
@@ -284,11 +323,19 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_object(&mut self) -> Result<JsonValue, String> {
+        self.depth += 1;
+        if self.depth > MAX_JSON_DEPTH {
+            return Err(format!(
+                "JSON nesting depth exceeded maximum allowed limit ({})",
+                MAX_JSON_DEPTH
+            ));
+        }
         self.pos += 1; // '{'
         let mut map = BTreeMap::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(JsonValue::Object(map));
         }
         loop {
@@ -308,6 +355,7 @@ impl<'a> JsonParser<'a> {
                 }
                 Some(b'}') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(JsonValue::Object(map));
                 }
                 _ => return Err(format!("Expected ',' or '}}' in JSON object at {}", self.pos)),
@@ -338,6 +386,16 @@ impl ClipAudio {
         self.len() == 0
     }
 
+    pub(crate) fn approx_bytes(&self) -> usize {
+        match self {
+            ClipAudio::Mono(m) => m.len().saturating_mul(std::mem::size_of::<f32>()),
+            ClipAudio::Stereo(l, r) => l
+                .len()
+                .saturating_add(r.len())
+                .saturating_mul(std::mem::size_of::<f32>()),
+        }
+    }
+
     #[inline]
     fn sample_pair(&self, idx: usize) -> (f32, f32) {
         match self {
@@ -350,14 +408,56 @@ impl ClipAudio {
     }
 }
 
-/// Resample a 1D signal from `src_sr` to `dst_sr` using an 8-tap Hann-windowed sinc filter.
-fn resample_1d_rate(input: &[f32], src_sr: u32, dst_sr: u32) -> Vec<f32> {
-    if input.is_empty() || src_sr == dst_sr || src_sr == 0 || dst_sr == 0 {
-        return input.to_vec();
+fn validate_sample_rate(sr: u32, label: &str) -> Result<(), String> {
+    if !(MIN_SAMPLE_RATE_HZ..=MAX_SAMPLE_RATE_HZ).contains(&sr) {
+        return Err(format!(
+            "{} sample_rate {} Hz is outside allowed range [{}..={}] Hz",
+            label, sr, MIN_SAMPLE_RATE_HZ, MAX_SAMPLE_RATE_HZ
+        ));
     }
+    Ok(())
+}
+
+/// Resample a 1D signal from `src_sr` to `dst_sr` using a Blackman-windowed sinc anti-aliasing filter.
+///
+/// The kernel half-width scales with `ceil(src_sr / dst_sr)` (at least 16 taps per side) so
+/// downsampling (e.g. 48 kHz -> 16 kHz) achieves strong stopband attenuation (>55 dB) while
+/// bounding output allocations against pathological headers.
+fn resample_1d_rate(
+    input: &[f32],
+    src_sr: u32,
+    dst_sr: u32,
+    max_output_samples: usize,
+) -> Result<Vec<f32>, String> {
+    if input.is_empty() {
+        return Ok(Vec::new());
+    }
+    validate_sample_rate(src_sr, "input")?;
+    validate_sample_rate(dst_sr, "target")?;
+    if src_sr == dst_sr {
+        if input.len() > max_output_samples {
+            return Err(format!(
+                "Audio clip length {} samples exceeds memory cap {} samples",
+                input.len(),
+                max_output_samples
+            ));
+        }
+        return Ok(input.to_vec());
+    }
+
     let ratio = (src_sr as f64) / (dst_sr as f64);
-    let out_len = (((input.len() as f64) / ratio).round() as usize).max(1);
-    let half_width: isize = 4;
+    let out_len_f = ((input.len() as f64) / ratio).round();
+    if !out_len_f.is_finite() || out_len_f < 1.0 || out_len_f > (max_output_samples as f64) {
+        return Err(format!(
+            "Resampled audio length ({:.0} samples from {} Hz -> {} Hz) exceeds cap {} samples",
+            out_len_f, src_sr, dst_sr, max_output_samples
+        ));
+    }
+    let out_len = out_len_f as usize;
+
+    // Scale kernel half-width with downsampling factor for clean anti-aliasing
+    let half_width: isize = ((16.0 * ratio.max(1.0)).ceil() as isize).clamp(16, 128);
+    let half_width_f = half_width as f64;
     let cutoff = (1.0 / ratio).min(1.0);
     let n = input.len();
     let mut output = vec![0.0f32; out_len];
@@ -365,11 +465,13 @@ fn resample_1d_rate(input: &[f32], src_sr: u32, dst_sr: u32) -> Vec<f32> {
     for i in 0..out_len {
         let src_pos = (i as f64) * ratio;
         let center = src_pos.floor() as isize;
+        let k_start = (center - half_width + 1).max(0);
+        let k_end = (center + half_width).min((n as isize) - 1);
         let mut acc = 0.0f64;
         let mut weight_sum = 0.0f64;
-        for k in (center - half_width + 1)..=(center + half_width) {
+        for k in k_start..=k_end {
             let x = src_pos - (k as f64);
-            if x.abs() >= (half_width as f64) {
+            if x.abs() >= half_width_f {
                 continue;
             }
             let sinc_arg = PI * x * cutoff;
@@ -378,22 +480,34 @@ fn resample_1d_rate(input: &[f32], src_sr: u32, dst_sr: u32) -> Vec<f32> {
             } else {
                 sinc_arg.sin() / (PI * x)
             };
-            let window = 0.5 * (1.0 + (PI * x / (half_width as f64)).cos());
+            // Symmetric Blackman window over [-half_width, +half_width]
+            let u = PI * x / half_width_f;
+            let window = 0.42 + 0.50 * u.cos() + 0.08 * (2.0 * u).cos();
             let w = sinc * window;
-            if k >= 0 && (k as usize) < n {
-                acc += (input[k as usize] as f64) * w;
-                weight_sum += w;
-            }
+            acc += (input[k as usize] as f64) * w;
+            weight_sum += w;
         }
         if weight_sum.abs() > 1e-12 {
             output[i] = (acc / weight_sum) as f32;
         }
     }
-    output
+    Ok(output)
 }
 
 /// Read a plain PCM/IEEE-float RIFF/WAVE file without peak trimming, truncation, or normalization.
 pub(crate) fn read_plain_wav(path: &Path, target_sample_rate: u32) -> Result<ClipAudio, String> {
+    validate_sample_rate(target_sample_rate, "target")?;
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("Failed to stat WAV file '{}': {}", path.display(), e))?;
+    if meta.len() > MAX_CLIP_FILE_BYTES {
+        return Err(format!(
+            "WAV file '{}' ({} bytes) exceeds maximum allowed size ({} bytes)",
+            path.display(),
+            meta.len(),
+            MAX_CLIP_FILE_BYTES
+        ));
+    }
+
     let bytes = std::fs::read(path)
         .map_err(|e| format!("Failed to read WAV file '{}': {}", path.display(), e))?;
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
@@ -416,16 +530,32 @@ pub(crate) fn read_plain_wav(path: &Path, target_sample_rate: u32) -> Result<Cli
         ) as usize;
         pos += 8;
         let available = bytes.len().saturating_sub(pos);
-        let effective_size = chunk_size.min(available);
-        let chunk = &bytes[pos..pos + effective_size];
+        if chunk_size > available {
+            return Err(format!(
+                "Truncated WAV chunk '{}' in '{}' (declared {} bytes, only {} bytes remaining)",
+                String::from_utf8_lossy(chunk_id),
+                path.display(),
+                chunk_size,
+                available
+            ));
+        }
+        let chunk = &bytes[pos..pos + chunk_size];
 
-        if chunk_id == b"fmt " && chunk.len() >= 16 {
+        if chunk_id == b"fmt " {
+            if chunk.len() < 16 {
+                return Err(format!("Truncated 'fmt ' chunk in '{}'", path.display()));
+            }
             let raw_fmt = u16::from_le_bytes(chunk[0..2].try_into().unwrap());
             num_channels = u16::from_le_bytes(chunk[2..4].try_into().unwrap());
             file_sr = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
             bits_per_sample = u16::from_le_bytes(chunk[14..16].try_into().unwrap());
-            audio_format = if raw_fmt == 0xFFFE && chunk.len() >= 40 {
-                // WAVE_FORMAT_EXTENSIBLE: first 2 bytes of SubFormat GUID carry format tag
+            audio_format = if raw_fmt == 0xFFFE {
+                if chunk.len() < 40 {
+                    return Err(format!(
+                        "Truncated WAVE_FORMAT_EXTENSIBLE 'fmt ' chunk in '{}'",
+                        path.display()
+                    ));
+                }
                 u16::from_le_bytes(chunk[24..26].try_into().unwrap())
             } else {
                 raw_fmt
@@ -434,28 +564,32 @@ pub(crate) fn read_plain_wav(path: &Path, target_sample_rate: u32) -> Result<Cli
             data_slice = Some(chunk);
         }
 
-        if chunk_size > available {
-            break;
-        }
         pos = pos.saturating_add(chunk_size).saturating_add(chunk_size & 1);
     }
 
     let data = data_slice.ok_or_else(|| format!("Missing 'data' chunk in '{}'", path.display()))?;
-    if num_channels == 0 || file_sr == 0 {
-        return Err(format!(
-            "Invalid WAV format metadata (channels={}, sr={}) in '{}'",
-            num_channels,
-            file_sr,
-            path.display()
-        ));
+    if num_channels == 0 {
+        return Err(format!("Invalid WAV channel count 0 in '{}'", path.display()));
     }
+    validate_sample_rate(file_sr, "WAV")?;
+
     let bytes_per_sample = (bits_per_sample / 8) as usize;
-    let frame_bytes = bytes_per_sample * (num_channels as usize);
-    if bytes_per_sample == 0 || frame_bytes == 0 {
+    let frame_bytes = bytes_per_sample
+        .checked_mul(num_channels as usize)
+        .ok_or_else(|| format!("Overflow computing frame_bytes in '{}'", path.display()))?;
+    if bytes_per_sample == 0 || frame_bytes == 0 || bits_per_sample % 8 != 0 {
         return Err(format!(
             "Unsupported bits_per_sample={} in '{}'",
             bits_per_sample,
             path.display()
+        ));
+    }
+    if data.len() % frame_bytes != 0 {
+        return Err(format!(
+            "Truncated WAV 'data' chunk in '{}': {} bytes is not a multiple of frame size {}",
+            path.display(),
+            data.len(),
+            frame_bytes
         ));
     }
 
@@ -491,51 +625,100 @@ pub(crate) fn read_plain_wav(path: &Path, target_sample_rate: u32) -> Result<Cli
         return Err(format!("Empty audio data in '{}'", path.display()));
     }
 
+    let max_samples_mono = MAX_DECODED_CLIP_BYTES / std::mem::size_of::<f32>();
+    let max_samples_stereo = MAX_DECODED_CLIP_BYTES / (2 * std::mem::size_of::<f32>());
+
     if num_channels == 1 {
         let mut mono = Vec::with_capacity(num_frames);
         for frame in data.chunks_exact(frame_bytes) {
             mono.push(decode_sample(frame)?);
         }
-        let mono = resample_1d_rate(&mono, file_sr, target_sample_rate);
+        let mono = resample_1d_rate(&mono, file_sr, target_sample_rate, max_samples_mono)?;
         Ok(ClipAudio::Mono(mono))
     } else {
-        let mut left = Vec::with_capacity(num_frames);
-        let mut right = Vec::with_capacity(num_frames);
         let ch_count = num_channels as usize;
-        for frame in data.chunks_exact(frame_bytes) {
-            if ch_count == 2 {
+        if ch_count == 2 {
+            let mut left = Vec::with_capacity(num_frames);
+            let mut right = Vec::with_capacity(num_frames);
+            for frame in data.chunks_exact(frame_bytes) {
                 left.push(decode_sample(&frame[0..bytes_per_sample])?);
                 right.push(decode_sample(&frame[bytes_per_sample..2 * bytes_per_sample])?);
+            }
+            let left = resample_1d_rate(&left, file_sr, target_sample_rate, max_samples_stereo)?;
+            let right = resample_1d_rate(&right, file_sr, target_sample_rate, max_samples_stereo)?;
+            if left == right {
+                Ok(ClipAudio::Mono(left))
             } else {
-                // Downmix >2 channels equally to mono-in-stereo
+                Ok(ClipAudio::Stereo(left, right))
+            }
+        } else {
+            let mut mono = Vec::with_capacity(num_frames);
+            for frame in data.chunks_exact(frame_bytes) {
                 let mut sum = 0.0f32;
                 for ch in 0..ch_count {
                     sum += decode_sample(&frame[ch * bytes_per_sample..(ch + 1) * bytes_per_sample])?;
                 }
-                let avg = sum / (ch_count as f32);
-                left.push(avg);
-                right.push(avg);
+                mono.push(sum / (ch_count as f32));
             }
-        }
-        let left = resample_1d_rate(&left, file_sr, target_sample_rate);
-        let right = resample_1d_rate(&right, file_sr, target_sample_rate);
-        if left == right {
-            Ok(ClipAudio::Mono(left))
-        } else {
-            Ok(ClipAudio::Stereo(left, right))
+            let mono = resample_1d_rate(&mono, file_sr, target_sample_rate, max_samples_mono)?;
+            Ok(ClipAudio::Mono(mono))
         }
     }
 }
 
-/// Decode a FLAC (or non-WAV) audio clip via `ffmpeg` to plain float32 PCM without normalization.
+/// Probe native channel count via `ffprobe` so mono FLAC files decode with exact 0 dB parity
+/// (avoiding FFmpeg's -3 dB mono-to-stereo pan attenuation).
+fn probe_audio_channels_ffprobe(path: &Path) -> Option<u32> {
+    let output = Command::new("ffprobe")
+        .arg("-v")
+        .arg("error")
+        .arg("-select_streams")
+        .arg("a:0")
+        .arg("-show_entries")
+        .arg("stream=channels")
+        .arg("-of")
+        .arg("default=noprint_wrappers=1:nokey=1")
+        .arg(path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.trim().parse::<u32>().ok().filter(|&c| c > 0)
+}
+
+/// Decode a FLAC (or non-WAV) audio clip via `ffmpeg` to plain float32 PCM without normalization,
+/// enforcing a strict memory budget on decoded stdout bytes.
 fn read_audio_via_ffmpeg(path: &Path, target_sample_rate: u32) -> Result<ClipAudio, String> {
-    let output = Command::new("ffmpeg")
+    validate_sample_rate(target_sample_rate, "target")?;
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("Failed to stat audio file '{}': {}", path.display(), e))?;
+    if meta.len() > MAX_CLIP_FILE_BYTES {
+        return Err(format!(
+            "Audio file '{}' ({} bytes) exceeds maximum allowed size ({} bytes)",
+            path.display(),
+            meta.len(),
+            MAX_CLIP_FILE_BYTES
+        ));
+    }
+
+    // Decode mono natively as 1-channel so we duplicate L=R at 0 dB (matching WAV reader)
+    let decode_channels: u32 = match probe_audio_channels_ffprobe(path) {
+        Some(2) => 2,
+        Some(_) => 1,
+        None => 1,
+    };
+
+    let mut child = Command::new("ffmpeg")
         .arg("-v")
         .arg("error")
         .arg("-i")
         .arg(path)
         .arg("-ac")
-        .arg("2")
+        .arg(decode_channels.to_string())
         .arg("-ar")
         .arg(target_sample_rate.to_string())
         .arg("-f")
@@ -543,42 +726,80 @@ fn read_audio_via_ffmpeg(path: &Path, target_sample_rate: u32) -> Result<ClipAud
         .arg("pipe:1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .spawn()
         .map_err(|e| format!("Failed to invoke ffmpeg for '{}': {}", path.display(), e))?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture ffmpeg stdout".to_string())?;
+    let mut bytes = Vec::new();
+    let mut limited = stdout.by_ref().take((MAX_DECODED_CLIP_BYTES + 1) as u64);
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed reading ffmpeg stdout for '{}': {}", path.display(), e))?;
+
+    if bytes.len() > MAX_DECODED_CLIP_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
         return Err(format!(
-            "ffmpeg failed decoding '{}' (status {:?}): {}",
+            "Decoded audio from '{}' exceeded memory cap ({} bytes)",
             path.display(),
-            output.status.code(),
-            stderr.trim()
+            MAX_DECODED_CLIP_BYTES
         ));
     }
 
-    let bytes = &output.stdout;
-    let pair_count = bytes.len() / 8;
-    if pair_count == 0 {
-        return Err(format!("Decoded empty audio from '{}'", path.display()));
-    }
-    let mut left = Vec::with_capacity(pair_count);
-    let mut right = Vec::with_capacity(pair_count);
-    let mut identical = true;
-    for chunk in bytes.chunks_exact(8) {
-        let l = f32::from_le_bytes(chunk[0..4].try_into().unwrap());
-        let r = f32::from_le_bytes(chunk[4..8].try_into().unwrap());
-        let l = if l.is_finite() { l } else { 0.0 };
-        let r = if r.is_finite() { r } else { 0.0 };
-        if l != r {
-            identical = false;
+    let status = child
+        .wait()
+        .map_err(|e| format!("Failed waiting on ffmpeg for '{}': {}", path.display(), e))?;
+    if !status.success() {
+        let mut stderr_buf = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            let _ = stderr.read_to_string(&mut stderr_buf);
         }
-        left.push(l);
-        right.push(r);
+        return Err(format!(
+            "ffmpeg failed decoding '{}' (status {:?}): {}",
+            path.display(),
+            status.code(),
+            stderr_buf.trim()
+        ));
     }
-    if identical {
-        Ok(ClipAudio::Mono(left))
+
+    if decode_channels == 1 {
+        let count = bytes.len() / 4;
+        if count == 0 {
+            return Err(format!("Decoded empty audio from '{}'", path.display()));
+        }
+        let mut mono = Vec::with_capacity(count);
+        for chunk in bytes.chunks_exact(4) {
+            let s = f32::from_le_bytes(chunk.try_into().unwrap());
+            mono.push(if s.is_finite() { s } else { 0.0 });
+        }
+        Ok(ClipAudio::Mono(mono))
     } else {
-        Ok(ClipAudio::Stereo(left, right))
+        let pair_count = bytes.len() / 8;
+        if pair_count == 0 {
+            return Err(format!("Decoded empty audio from '{}'", path.display()));
+        }
+        let mut left = Vec::with_capacity(pair_count);
+        let mut right = Vec::with_capacity(pair_count);
+        let mut identical = true;
+        for chunk in bytes.chunks_exact(8) {
+            let l = f32::from_le_bytes(chunk[0..4].try_into().unwrap());
+            let r = f32::from_le_bytes(chunk[4..8].try_into().unwrap());
+            let l = if l.is_finite() { l } else { 0.0 };
+            let r = if r.is_finite() { r } else { 0.0 };
+            if l != r {
+                identical = false;
+            }
+            left.push(l);
+            right.push(r);
+        }
+        if identical {
+            Ok(ClipAudio::Mono(left))
+        } else {
+            Ok(ClipAudio::Stereo(left, right))
+        }
     }
 }
 
@@ -599,7 +820,7 @@ pub(crate) fn read_plain_audio(path: &Path, target_sample_rate: u32) -> Result<C
 }
 
 // ---------------------------------------------------------------------------
-// Manifest types, defaults, and thread-safe bank cache
+// Manifest types, defaults, path confinement, and byte-bounded LRU caches
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -650,24 +871,107 @@ fn default_category_snr_range(category: &str) -> (f64, f64) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileFingerprint {
+    len: u64,
+    mtime_nanos: u128,
+}
+
+fn file_fingerprint(path: &Path) -> Result<FileFingerprint, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("Failed to stat '{}': {}", path.display(), e))?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Ok(FileFingerprint {
+        len: meta.len(),
+        mtime_nanos,
+    })
+}
+
+#[derive(Debug)]
+struct CachedClipRecord {
+    fingerprint: FileFingerprint,
+    audio: Arc<ClipAudio>,
+    bytes: usize,
+}
+
+#[derive(Debug)]
+struct ClipLruCache {
+    max_bytes: usize,
+    total_bytes: usize,
+    map: HashMap<usize, CachedClipRecord>,
+    order: VecDeque<usize>,
+}
+
+impl ClipLruCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            total_bytes: 0,
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&mut self, idx: usize, fp: &FileFingerprint) -> Option<Arc<ClipAudio>> {
+        let hit = match self.map.get(&idx) {
+            Some(rec) if &rec.fingerprint == fp => Some(Arc::clone(&rec.audio)),
+            _ => None,
+        };
+        if hit.is_some() {
+            if let Some(pos) = self.order.iter().position(|&k| k == idx) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(idx);
+        }
+        hit
+    }
+
+    fn insert(&mut self, idx: usize, fp: FileFingerprint, audio: Arc<ClipAudio>) {
+        let bytes = audio.approx_bytes();
+        if let Some(old) = self.map.remove(&idx) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+            if let Some(pos) = self.order.iter().position(|&k| k == idx) {
+                self.order.remove(pos);
+            }
+        }
+        if bytes > self.max_bytes {
+            // Clip alone exceeds cache budget; serve without pinning in RAM
+            return;
+        }
+        while self.total_bytes.saturating_add(bytes) > self.max_bytes {
+            let Some(evict_idx) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.map.remove(&evict_idx) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.map.insert(
+            idx,
+            CachedClipRecord {
+                fingerprint: fp,
+                audio,
+                bytes,
+            },
+        );
+        self.order.push_back(idx);
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct DistractorEntry {
     pub(crate) rel_path: String,
-    pub(crate) full_path: PathBuf,
     pub(crate) category: String,
     pub(crate) mode: ClipMode,
     pub(crate) snr_min_db: f64,
     pub(crate) snr_max_db: f64,
     pub(crate) weight: f64,
-    audio_cache: OnceCell<Arc<ClipAudio>>,
-}
-
-impl DistractorEntry {
-    fn get_or_load(&self, target_sample_rate: u32) -> Result<Arc<ClipAudio>, String> {
-        self.audio_cache
-            .get_or_try_init(|| read_plain_audio(&self.full_path, target_sample_rate).map(Arc::new))
-            .map(Arc::clone)
-    }
 }
 
 #[derive(Debug)]
@@ -679,47 +983,32 @@ struct CategoryBucket {
 
 #[derive(Debug)]
 pub(crate) struct DistractorBank {
+    canonical_dir: PathBuf,
     entries: Vec<DistractorEntry>,
     categories: Vec<CategoryBucket>,
     category_cumulative_weights: Vec<f64>,
     category_weight_total: f64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ManifestFingerprint {
-    len: u64,
-    mtime_nanos: u128,
+    clip_cache: Mutex<ClipLruCache>,
 }
 
 struct CachedBankEntry {
-    fingerprint: ManifestFingerprint,
+    fingerprint: FileFingerprint,
     bank: Arc<DistractorBank>,
 }
 
-static DISTRACTOR_BANK_CACHE: Lazy<RwLock<HashMap<(PathBuf, String, u32), CachedBankEntry>>> =
-    Lazy::new(|| RwLock::new(HashMap::new()));
-
-fn manifest_fingerprint(manifest_path: &Path) -> Result<ManifestFingerprint, String> {
-    let meta = std::fs::metadata(manifest_path).map_err(|e| {
-        format!(
-            "Failed to stat distractor manifest '{}': {}",
-            manifest_path.display(),
-            e
-        )
-    })?;
-    let mtime_nanos = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    Ok(ManifestFingerprint {
-        len: meta.len(),
-        mtime_nanos,
-    })
+struct BankCacheState {
+    map: HashMap<(PathBuf, String, u32), CachedBankEntry>,
+    order: VecDeque<(PathBuf, String, u32)>,
 }
 
-fn resolve_safe_relative_path(base_dir: &Path, rel: &str) -> Result<PathBuf, String> {
+static DISTRACTOR_BANK_CACHE: Lazy<RwLock<BankCacheState>> = Lazy::new(|| {
+    RwLock::new(BankCacheState {
+        map: HashMap::new(),
+        order: VecDeque::new(),
+    })
+});
+
+fn resolve_confined_path(canonical_base: &Path, rel: &str) -> Result<PathBuf, String> {
     let rel_path = Path::new(rel);
     if rel.is_empty() || rel_path.is_absolute() {
         return Err(format!(
@@ -728,14 +1017,38 @@ fn resolve_safe_relative_path(base_dir: &Path, rel: &str) -> Result<PathBuf, Str
         ));
     }
     for comp in rel_path.components() {
-        if matches!(comp, Component::ParentDir | Component::RootDir | Component::Prefix(_)) {
+        if matches!(
+            comp,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
             return Err(format!(
                 "Distractor manifest path '{}' must not traverse outside distractor_dir",
                 rel
             ));
         }
     }
-    Ok(base_dir.join(rel_path))
+    let joined = canonical_base.join(rel_path);
+    let canonical_target = std::fs::canonicalize(&joined).map_err(|e| {
+        format!(
+            "Distractor audio file '{}' referenced in manifest could not be resolved: {}",
+            joined.display(),
+            e
+        )
+    })?;
+    if !canonical_target.starts_with(canonical_base) {
+        return Err(format!(
+            "Distractor audio path '{}' resolves outside distractor_dir '{}'",
+            rel,
+            canonical_base.display()
+        ));
+    }
+    if !canonical_target.is_file() {
+        return Err(format!(
+            "Distractor audio path '{}' is not a regular file",
+            rel
+        ));
+    }
+    Ok(canonical_target)
 }
 
 impl DistractorBank {
@@ -744,14 +1057,27 @@ impl DistractorBank {
         split: &str,
         target_sample_rate: u32,
     ) -> Result<Arc<DistractorBank>, String> {
+        validate_sample_rate(target_sample_rate, "target")?;
         let dir_path = PathBuf::from(distractor_dir);
-        let canonical_dir = std::fs::canonicalize(&dir_path).unwrap_or(dir_path);
+        let canonical_dir = std::fs::canonicalize(&dir_path).map_err(|e| {
+            format!(
+                "Failed to resolve distractor_dir '{}': {}",
+                dir_path.display(),
+                e
+            )
+        })?;
+        if !canonical_dir.is_dir() {
+            return Err(format!(
+                "distractor_dir '{}' is not a directory",
+                canonical_dir.display()
+            ));
+        }
         let manifest_path = canonical_dir.join("manifest.json");
-        let fp = manifest_fingerprint(&manifest_path)?;
+        let fp = file_fingerprint(&manifest_path)?;
         let cache_key = (canonical_dir.clone(), split.to_string(), target_sample_rate);
 
         if let Ok(guard) = DISTRACTOR_BANK_CACHE.read() {
-            if let Some(cached) = guard.get(&cache_key) {
+            if let Some(cached) = guard.map.get(&cache_key) {
                 if cached.fingerprint == fp {
                     return Ok(Arc::clone(&cached.bank));
                 }
@@ -763,29 +1089,38 @@ impl DistractorBank {
             &manifest_path,
             split,
             target_sample_rate,
+            DEFAULT_BANK_CACHE_MAX_BYTES,
         )?);
 
         if let Ok(mut guard) = DISTRACTOR_BANK_CACHE.write() {
-            guard.insert(
-                cache_key,
+            if let Some(pos) = guard.order.iter().position(|k| k == &cache_key) {
+                guard.order.remove(pos);
+            }
+            guard.map.insert(
+                cache_key.clone(),
                 CachedBankEntry {
                     fingerprint: fp,
                     bank: Arc::clone(&bank),
                 },
             );
+            guard.order.push_back(cache_key);
+            while guard.order.len() > MAX_CACHED_BANKS {
+                if let Some(oldest) = guard.order.pop_front() {
+                    guard.map.remove(&oldest);
+                }
+            }
         }
         Ok(bank)
     }
 
     fn load_from_disk(
-        dir_path: &Path,
+        canonical_dir: &Path,
         manifest_path: &Path,
         split: &str,
         target_sample_rate: u32,
+        cache_max_bytes: usize,
     ) -> Result<Self, String> {
-        if target_sample_rate == 0 {
-            return Err("sample_rate must be > 0 for distractor mixing".to_string());
-        }
+        validate_sample_rate(target_sample_rate, "target")?;
         let raw = std::fs::read_to_string(manifest_path).map_err(|e| {
             format!(
                 "Failed to read distractor manifest '{}': {}",
@@ -796,9 +1131,30 @@ impl DistractorBank {
         let root = JsonParser::new(&raw)
             .parse()
             .map_err(|e| format!("Failed to parse '{}': {}", manifest_path.display(), e))?;
-        let obj = root
-            .as_object()
-            .ok_or_else(|| format!("Manifest '{}' root must be a JSON object", manifest_path.display()))?;
+        let obj = root.as_object().ok_or_else(|| {
+            format!(
+                "Manifest '{}' root must be a JSON object",
+                manifest_path.display()
+            )
+        })?;
+
+        // Validate manifest version == 1
+        let version = obj
+            .get("version")
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| {
+                format!(
+                    "Manifest '{}' missing numeric 'version' field (expected 1)",
+                    manifest_path.display()
+                )
+            })?;
+        if (version - 1.0).abs() > 1e-9 {
+            return Err(format!(
+                "Unsupported distractor manifest version {} in '{}' (expected 1)",
+                version,
+                manifest_path.display()
+            ));
+        }
 
         let mut custom_cat_weights: BTreeMap<String, f64> = BTreeMap::new();
         if let Some(cw_val) = obj.get("category_weights") {
@@ -836,10 +1192,12 @@ impl DistractorBank {
                 .as_object()
                 .ok_or_else(|| format!("Manifest entries[{}] must be an object", i))?;
 
-            let entry_split = item_obj
-                .get("split")
-                .and_then(|v| v.as_str())
-                .unwrap_or("train");
+            let entry_split = match item_obj.get("split") {
+                None => "train",
+                Some(v) => v.as_str().ok_or_else(|| {
+                    format!("Manifest entries[{}].split must be a string", i)
+                })?,
+            };
             if entry_split != split {
                 continue;
             }
@@ -849,13 +1207,7 @@ impl DistractorBank {
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| format!("Manifest entries[{}] missing string 'path'", i))?
                 .to_string();
-            let full_path = resolve_safe_relative_path(dir_path, &rel_path)?;
-            if !full_path.is_file() {
-                return Err(format!(
-                    "Distractor audio file '{}' referenced in manifest does not exist",
-                    full_path.display()
-                ));
-            }
+            let _resolved_path = resolve_confined_path(canonical_dir, &rel_path)?;
 
             let category = item_obj
                 .get("category")
@@ -866,9 +1218,14 @@ impl DistractorBank {
                 return Err(format!("Manifest entries[{}] has empty 'category'", i));
             }
 
-            let mode = match item_obj.get("mode").and_then(|v| v.as_str()) {
-                Some(m) => ClipMode::from_str(m)?,
-                None => ClipMode::Continuous,
+            let mode = match item_obj.get("mode") {
+                None | Some(JsonValue::Null) => ClipMode::Continuous,
+                Some(v) => {
+                    let s = v.as_str().ok_or_else(|| {
+                        format!("Manifest entries[{}].mode must be a string", i)
+                    })?;
+                    ClipMode::from_str(s)?
+                }
             };
 
             let (def_min, def_max) = default_category_snr_range(&category);
@@ -884,10 +1241,15 @@ impl DistractorBank {
                     .ok_or_else(|| format!("Manifest entries[{}].snr_max_db must be a number", i))?,
                 _ => def_max,
             };
-            if !snr_min_db.is_finite() || !snr_max_db.is_finite() || snr_min_db > snr_max_db {
+            if !snr_min_db.is_finite()
+                || !snr_max_db.is_finite()
+                || snr_min_db < MIN_VALID_SNR_DB
+                || snr_max_db > MAX_VALID_SNR_DB
+                || snr_min_db > snr_max_db
+            {
                 return Err(format!(
-                    "Manifest entries[{}] has invalid SNR range [{}, {}]",
-                    i, snr_min_db, snr_max_db
+                    "Manifest entries[{}] has invalid SNR range [{}, {}] (expected finite within [{}, {}] with min <= max)",
+                    i, snr_min_db, snr_max_db, MIN_VALID_SNR_DB, MAX_VALID_SNR_DB
                 ));
             }
 
@@ -906,13 +1268,11 @@ impl DistractorBank {
 
             entries.push(DistractorEntry {
                 rel_path,
-                full_path,
                 category,
                 mode,
                 snr_min_db,
                 snr_max_db,
                 weight,
-                audio_cache: OnceCell::new(),
             });
         }
 
@@ -924,7 +1284,7 @@ impl DistractorBank {
             ));
         }
 
-        // Deterministic sort by (category, rel_path) so ordering never depends on manifest/fs order
+        // Deterministic sort by (category, rel_path)
         entries.sort_by(|a, b| {
             a.category
                 .cmp(&b.category)
@@ -952,9 +1312,18 @@ impl DistractorBank {
             let mut total = 0.0f64;
             for &idx in &idxs {
                 total += entries[idx].weight;
+                if !total.is_finite() {
+                    return Err(format!(
+                        "Entry weight sum overflowed to non-finite in category '{}'",
+                        cat_name
+                    ));
+                }
                 cum.push(total);
             }
             cat_total += cat_weight;
+            if !cat_total.is_finite() {
+                return Err("Category weight sum overflowed to non-finite".to_string());
+            }
             category_cumulative_weights.push(cat_total);
             categories.push(CategoryBucket {
                 entry_indices: idxs,
@@ -963,7 +1332,7 @@ impl DistractorBank {
             });
         }
 
-        if categories.is_empty() || cat_total <= 0.0 {
+        if categories.is_empty() || !cat_total.is_finite() || cat_total <= 0.0 {
             return Err(format!(
                 "Distractor manifest '{}' has zero total positive category weight for split '{}'",
                 manifest_path.display(),
@@ -972,10 +1341,12 @@ impl DistractorBank {
         }
 
         Ok(Self {
+            canonical_dir: canonical_dir.to_path_buf(),
             entries,
             categories,
             category_cumulative_weights,
             category_weight_total: cat_total,
+            clip_cache: Mutex::new(ClipLruCache::new(cache_max_bytes)),
         })
     }
 
@@ -983,7 +1354,26 @@ impl DistractorBank {
         self.entries.len()
     }
 
-    fn sample_entry(&self, rng: &mut impl Rng) -> &DistractorEntry {
+    fn get_or_load_clip(&self, entry_idx: usize, sample_rate: u32) -> Result<Arc<ClipAudio>, String> {
+        let entry = &self.entries[entry_idx];
+        // Re-verify confinement and check current file fingerprint so on-disk edits invalidate cache
+        let resolved = resolve_confined_path(&self.canonical_dir, &entry.rel_path)?;
+        let fp = file_fingerprint(&resolved)?;
+
+        if let Ok(mut cache) = self.clip_cache.lock() {
+            if let Some(hit) = cache.get(entry_idx, &fp) {
+                return Ok(hit);
+            }
+        }
+
+        let decoded = Arc::new(read_plain_audio(&resolved, sample_rate)?);
+        if let Ok(mut cache) = self.clip_cache.lock() {
+            cache.insert(entry_idx, fp, Arc::clone(&decoded));
+        }
+        Ok(decoded)
+    }
+
+    fn sample_entry_index(&self, rng: &mut impl Rng) -> usize {
         let u_cat = rng.gen::<f64>() * self.category_weight_total;
         let cat_idx = match self
             .category_cumulative_weights
@@ -1001,7 +1391,7 @@ impl DistractorBank {
             Ok(i) => i.min(bucket.entry_indices.len() - 1),
             Err(i) => i.min(bucket.entry_indices.len() - 1),
         };
-        &self.entries[bucket.entry_indices[local_idx]]
+        bucket.entry_indices[local_idx]
     }
 }
 
@@ -1052,6 +1442,24 @@ fn mono_downmix_rms_intervals(
     }
 }
 
+fn mono_downmix_rms_mask(left: &[f32], right: &[f32], mask: &[bool]) -> f64 {
+    let n = left.len().min(right.len()).min(mask.len());
+    let mut sum_sq = 0.0f64;
+    let mut count = 0usize;
+    for i in 0..n {
+        if mask[i] {
+            let m = 0.5 * ((left[i] as f64) + (right[i] as f64));
+            sum_sq += m * m;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        0.0
+    } else {
+        (sum_sq / (count as f64)).sqrt()
+    }
+}
+
 /// Extract a crop of exact length `target_len` from `clip`, tiling with short crossfade if shorter.
 fn extract_crop(
     clip: &ClipAudio,
@@ -1066,7 +1474,6 @@ fn extract_crop(
 
     if clip_len >= target_len {
         let max_start = clip_len - target_len;
-        // Draw up to 4 candidate offsets so silent gaps inside long clips rarely produce empty crops
         let attempts = if max_start == 0 { 1 } else { 4 };
         let mut best_start = 0usize;
         let mut best_rms = -1.0f64;
@@ -1101,7 +1508,6 @@ fn extract_crop(
         return (out_l, out_r);
     }
 
-    // Clip is shorter than target_len: loop with a random initial phase and gentle crossfade at seams
     let start_offset = rng.gen_range(0..clip_len);
     let fade_len = ((0.02 * sample_rate as f64).round() as usize)
         .min(clip_len / 4)
@@ -1111,7 +1517,6 @@ fn extract_crop(
     for i in 0..target_len {
         let pos = (start_offset + i) % clip_len;
         let (mut l, mut r) = clip.sample_pair(pos);
-        // Apply raised-cosine crossfade near wrap boundary if crossing a seam after sample 0
         if i >= clip_len - start_offset && fade_len > 1 {
             let dist_from_start = pos;
             let dist_to_end = clip_len - 1 - pos;
@@ -1198,7 +1603,6 @@ fn render_distractor_window(
             (out_l, out_r, vec![(start, end)])
         }
         ClipMode::MultiBurst => {
-            // Place 2..=4 non-overlapping transient bursts across the window (or 1 if very short)
             let min_seg = ((0.15 * sr).round() as usize).max(1).min(window_len);
             let max_bursts = (window_len / min_seg.max(1)).clamp(1, 4);
             let num_bursts = if max_bursts <= 1 {
@@ -1253,135 +1657,171 @@ fn render_distractor_window(
 }
 
 /// Mix a positive piano window with a sampled distractor at exact mono-downmix SNR over active interval(s).
+///
+/// Returns `Ok(true)` when a non-silent distractor was mixed, or `Ok(false)` when no non-silent
+/// distractor could be drawn after retries (allowing the caller to fall back to the legacy path).
 /// Preserves MIDI targets, velocity, and masks completely untouched.
 pub(crate) fn mix_positive_distractor_sample(
     sample: &mut (Vec<f32>, Vec<f32>),
     bank: &DistractorBank,
     sample_rate: u32,
     rng: &mut impl Rng,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let window_len = sample.0.len().min(sample.1.len());
     if window_len == 0 {
-        return Ok(());
+        return Ok(false);
     }
 
-    let entry = bank.sample_entry(rng);
-    let clip = entry.get_or_load(sample_rate)?;
-    let (dl, dr, active_intervals) =
-        render_distractor_window(&clip, entry.mode, window_len, sample_rate, rng);
+    for _attempt in 0..MAX_NON_SILENT_RETRIES {
+        let entry_idx = bank.sample_entry_index(rng);
+        let entry = &bank.entries[entry_idx];
+        let clip = bank.get_or_load_clip(entry_idx, sample_rate)?;
+        let (dl, dr, active_intervals) =
+            render_distractor_window(&clip, entry.mode, window_len, sample_rate, rng);
 
-    let distractor_rms = mono_downmix_rms_intervals(&dl, &dr, &active_intervals);
-    if !distractor_rms.is_finite() || distractor_rms < DISTRACTOR_SILENCE_FLOOR {
-        return Ok(());
-    }
-
-    let mut piano_rms = mono_downmix_rms_intervals(&sample.0, &sample.1, &active_intervals);
-    if !piano_rms.is_finite() || piano_rms < PIANO_RMS_FLOOR {
-        // Fallback to full-window piano RMS when a transient falls inside a short musical rest
-        let full_rms = mono_downmix_rms_slice(&sample.0, &sample.1);
-        if full_rms.is_finite() && full_rms > piano_rms {
-            piano_rms = full_rms;
+        let distractor_rms = mono_downmix_rms_intervals(&dl, &dr, &active_intervals);
+        if !distractor_rms.is_finite() || distractor_rms < DISTRACTOR_SILENCE_FLOOR {
+            continue;
         }
-    }
-    let ref_piano_rms = piano_rms.max(PIANO_RMS_FLOOR);
 
-    let snr_db = if (entry.snr_max_db - entry.snr_min_db).abs() < 1e-12 {
-        entry.snr_min_db
-    } else {
-        rng.gen_range(entry.snr_min_db..=entry.snr_max_db)
-    };
-    let scale = (ref_piano_rms / distractor_rms) * 10.0f64.powf(-snr_db / 20.0);
-    if !scale.is_finite() || scale <= 0.0 {
-        return Ok(());
-    }
-    let scale_f32 = scale as f32;
-
-    for &(start, end) in &active_intervals {
-        let s = start.min(window_len);
-        let e = end.min(window_len);
-        for i in s..e {
-            sample.0[i] += dl[i] * scale_f32;
-            sample.1[i] += dr[i] * scale_f32;
+        let mut piano_rms = mono_downmix_rms_intervals(&sample.0, &sample.1, &active_intervals);
+        if !piano_rms.is_finite() || piano_rms < PIANO_RMS_FLOOR {
+            let full_rms = mono_downmix_rms_slice(&sample.0, &sample.1);
+            if full_rms.is_finite() && full_rms > piano_rms {
+                piano_rms = full_rms;
+            }
         }
+        let ref_piano_rms = piano_rms.max(PIANO_RMS_FLOOR);
+
+        let snr_db = if (entry.snr_max_db - entry.snr_min_db).abs() < 1e-12 {
+            entry.snr_min_db
+        } else {
+            rng.gen_range(entry.snr_min_db..=entry.snr_max_db)
+        };
+        let scale = (ref_piano_rms / distractor_rms) * 10.0f64.powf(-snr_db / 20.0);
+        let scale_f32 = scale as f32;
+        if !scale.is_finite() || !scale_f32.is_finite() || scale_f32 <= 0.0 {
+            continue;
+        }
+
+        for &(start, end) in &active_intervals {
+            let s = start.min(window_len);
+            let e = end.min(window_len);
+            for i in s..e {
+                let nl = sample.0[i] + dl[i] * scale_f32;
+                let nr = sample.1[i] + dr[i] * scale_f32;
+                if nl.is_finite() {
+                    sample.0[i] = nl;
+                }
+                if nr.is_finite() {
+                    sample.1[i] = nr;
+                }
+            }
+        }
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Replace a window with a pure-distractor negative example and hard-zero MIDI targets.
 ///
-/// Sets all note/velocity/pedal targets to `0.0`, `pedal_mask = 1.0` (col 355 when present),
-/// and `velocity_mask = 0.0` (cols 356..444 when present). Caller MUST bypass label smoothing.
+/// Returns `Ok(true)` if a non-silent distractor negative was applied (caller MUST bypass label
+/// smoothing), or `Ok(false)` if no non-silent distractor could be drawn after retries (leaving
+/// the piano audio and targets untouched so labels are never erased for digital silence).
 pub(crate) fn replace_with_negative_distractor_sample(
     sample: &mut (Vec<f32>, Vec<f32>),
     events: &mut [Vec<f32>],
     bank: &DistractorBank,
     sample_rate: u32,
     rng: &mut impl Rng,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let window_len = sample.0.len().min(sample.1.len());
+    if window_len == 0 {
+        return Ok(false);
+    }
 
-    let entry_a = bank.sample_entry(rng);
-    let clip_a = entry_a.get_or_load(sample_rate)?;
-    let (mut out_l, mut out_r, active_a) =
-        render_distractor_window(&clip_a, entry_a.mode, window_len, sample_rate, rng);
-
-    // 25% chance to layer a second distractor for realistic multi-source room negatives
-    let mut rms_intervals = active_a;
-    if bank.len() >= 2 && rng.gen::<f64>() < 0.25 {
-        let entry_b = bank.sample_entry(rng);
-        let clip_b = entry_b.get_or_load(sample_rate)?;
-        let (bl, br, active_b) =
-            render_distractor_window(&clip_b, entry_b.mode, window_len, sample_rate, rng);
-        let rms_a = mono_downmix_rms_intervals(&out_l, &out_r, &rms_intervals);
-        let rms_b = mono_downmix_rms_intervals(&bl, &br, &active_b);
-        if rms_b >= DISTRACTOR_SILENCE_FLOOR {
-            let rel_gain = if rms_a >= DISTRACTOR_SILENCE_FLOOR {
-                let rel_db = rng.gen_range(-12.0f64..=3.0f64);
-                ((rms_a / rms_b) * 10.0f64.powf(rel_db / 20.0)) as f32
-            } else {
-                1.0f32
-            };
-            for i in 0..window_len {
-                out_l[i] += bl[i] * rel_gain;
-                out_r[i] += br[i] * rel_gain;
-            }
-            rms_intervals.extend(active_b);
+    let mut primary: Option<(Vec<f32>, Vec<f32>, Vec<(usize, usize)>, f64)> = None;
+    for _attempt in 0..MAX_NON_SILENT_RETRIES {
+        let entry_idx = bank.sample_entry_index(rng);
+        let mode = bank.entries[entry_idx].mode;
+        let clip = bank.get_or_load_clip(entry_idx, sample_rate)?;
+        let (dl, dr, active) = render_distractor_window(&clip, mode, window_len, sample_rate, rng);
+        let rms = mono_downmix_rms_intervals(&dl, &dr, &active);
+        if rms.is_finite() && rms >= DISTRACTOR_SILENCE_FLOOR {
+            primary = Some((dl, dr, active, rms));
+            break;
         }
     }
 
-    // Match realistic normalized recording RMS (log-uniform in [0.05, 1.2], matching
-    // quiet unnormalized beds up to unit-RMS offline-normalized speech/room recordings)
+    let Some((mut out_l, mut out_r, active_a, rms_a)) = primary else {
+        return Ok(false);
+    };
+
+    let mut active_mask = vec![false; window_len];
+    for &(s, e) in &active_a {
+        for flag in &mut active_mask[s.min(window_len)..e.min(window_len)] {
+            *flag = true;
+        }
+    }
+
+    // 25% chance to layer a second distractor for realistic multi-source room negatives
+    if bank.len() >= 2 && rng.gen::<f64>() < 0.25 {
+        let entry_b_idx = bank.sample_entry_index(rng);
+        let mode_b = bank.entries[entry_b_idx].mode;
+        let clip_b = bank.get_or_load_clip(entry_b_idx, sample_rate)?;
+        let (bl, br, active_b) =
+            render_distractor_window(&clip_b, mode_b, window_len, sample_rate, rng);
+        let rms_b = mono_downmix_rms_intervals(&bl, &br, &active_b);
+        if rms_b.is_finite() && rms_b >= DISTRACTOR_SILENCE_FLOOR {
+            let rel_db = rng.gen_range(-12.0f64..=3.0f64);
+            let rel_gain = ((rms_a / rms_b) * 10.0f64.powf(rel_db / 20.0)) as f32;
+            if rel_gain.is_finite() && rel_gain > 0.0 {
+                for i in 0..window_len {
+                    out_l[i] += bl[i] * rel_gain;
+                    out_r[i] += br[i] * rel_gain;
+                }
+                for &(s, e) in &active_b {
+                    for flag in &mut active_mask[s.min(window_len)..e.min(window_len)] {
+                        *flag = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Measure combined buffer RMS once over the deduplicated union mask of active samples
     let cur_rms = {
-        let active_rms = mono_downmix_rms_intervals(&out_l, &out_r, &rms_intervals);
-        if active_rms >= DISTRACTOR_SILENCE_FLOOR {
-            active_rms
+        let masked_rms = mono_downmix_rms_mask(&out_l, &out_r, &active_mask);
+        if masked_rms.is_finite() && masked_rms >= DISTRACTOR_SILENCE_FLOOR {
+            masked_rms
         } else {
             mono_downmix_rms_slice(&out_l, &out_r)
         }
     };
+    if !cur_rms.is_finite() || cur_rms < DISTRACTOR_SILENCE_FLOOR {
+        return Ok(false);
+    }
 
-    if cur_rms >= DISTRACTOR_SILENCE_FLOOR && cur_rms.is_finite() {
-        let log_lo = 0.05f64.ln();
-        let log_hi = 1.20f64.ln();
-        let target_rms = (log_lo + rng.gen::<f64>() * (log_hi - log_lo)).exp();
-        let mut scale = (target_rms / cur_rms) as f32;
-        let peak = out_l
-            .iter()
-            .chain(out_r.iter())
-            .fold(0.0f32, |acc, &v| acc.max(v.abs()));
-        let max_peak = 6.0f32;
-        if peak * scale > max_peak && peak > 0.0 {
-            scale = max_peak / peak;
-        }
-        for i in 0..window_len {
-            let l = out_l[i] * scale;
-            let r = out_r[i] * scale;
-            out_l[i] = if l.is_finite() { l } else { 0.0 };
-            out_r[i] = if r.is_finite() { r } else { 0.0 };
-        }
-    } else {
-        out_l.fill(0.0);
-        out_r.fill(0.0);
+    let log_lo = 0.05f64.ln();
+    let log_hi = 1.20f64.ln();
+    let target_rms = (log_lo + rng.gen::<f64>() * (log_hi - log_lo)).exp();
+    let mut scale = (target_rms / cur_rms) as f32;
+    if !scale.is_finite() || scale <= 0.0 {
+        return Ok(false);
+    }
+    let peak = out_l
+        .iter()
+        .chain(out_r.iter())
+        .fold(0.0f32, |acc, &v| acc.max(v.abs()));
+    let max_peak = 6.0f32;
+    if peak * scale > max_peak && peak > 0.0 {
+        scale = max_peak / peak;
+    }
+    for i in 0..window_len {
+        let l = out_l[i] * scale;
+        let r = out_r[i] * scale;
+        out_l[i] = if l.is_finite() { l } else { 0.0 };
+        out_r[i] = if r.is_finite() { r } else { 0.0 };
     }
 
     sample.0 = out_l;
@@ -1397,7 +1837,6 @@ pub(crate) fn replace_with_negative_distractor_sample(
         if num_cols > PEDAL_MASK_INDEX && num_cols >= PACKED_HEAD_DIM {
             frame[PEDAL_MASK_INDEX] = 1.0;
         }
-        // Explicitly assert velocity_mask remains 0.0 when 444-col width is used
         if num_cols >= VELOCITY_MASK_OFFSET + NUM_PIANO_KEYS {
             for col in VELOCITY_MASK_OFFSET..(VELOCITY_MASK_OFFSET + NUM_PIANO_KEYS) {
                 frame[col] = 0.0;
@@ -1405,7 +1844,7 @@ pub(crate) fn replace_with_negative_distractor_sample(
         }
     }
 
-    Ok(())
+    Ok(true)
 }
 
 /// Derive a domain-separated per-sample RNG from `post_seed` without disturbing legacy RNG draws.
@@ -1453,7 +1892,6 @@ mod tests {
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let wav_path = tmp_dir.join("long_clip.wav");
 
-        // 4 seconds at 16 kHz (exceeds RIR 2-second cap) with 0.5 s leading silence before peak
         let sr = 16000u32;
         let n = (sr * 4) as usize;
         let mut sig = vec![0.0f32; n];
@@ -1466,9 +1904,7 @@ mod tests {
         assert_eq!(decoded.len(), n, "must NOT truncate at 2 seconds");
         match decoded {
             ClipAudio::Mono(m) => {
-                // Leading silence preserved (NOT trimmed to impulse peak!)
                 assert!(m[0..4000].iter().all(|&x| x.abs() < 1e-4));
-                // Amplitude preserved (~0.25, NOT peak-normalized to 1.0 or L2-normalized!)
                 let peak = m.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
                 assert!((peak - 0.25).abs() < 1e-3, "expected peak ~0.25, got {}", peak);
             }
@@ -1479,7 +1915,46 @@ mod tests {
     }
 
     #[test]
-    fn json_parser_handles_manifest_structures_and_escapes() {
+    fn plain_wav_rejects_truncated_data_and_antialias_downsampling_attenuates_12khz() {
+        let tmp_dir = std::env::temp_dir().join(format!("a2m_wav_aa_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // 1. Truncated WAV data chunk must be rejected
+        let trunc_path = tmp_dir.join("trunc.wav");
+        write_test_wav_pcm16(&trunc_path, 16000, &[0.1; 100]);
+        let mut bytes = std::fs::read(&trunc_path).unwrap();
+        bytes.pop(); // drop 1 byte so data chunk is truncated
+        std::fs::write(&trunc_path, bytes).unwrap();
+        assert!(read_plain_wav(&trunc_path, 16000).is_err());
+
+        // 2. 12 kHz tone at 48 kHz downsampled to 16 kHz must be strongly attenuated (> 40 dB)
+        let sr_in = 48000u32;
+        let n_in = sr_in as usize;
+        let tone_12k: Vec<f32> = (0..n_in)
+            .map(|i| 0.5 * (2.0 * PI * 12000.0 * (i as f64) / (sr_in as f64)).sin() as f32)
+            .collect();
+        let hi_path = tmp_dir.join("tone_12k_48k.wav");
+        write_test_wav_pcm16(&hi_path, sr_in, &tone_12k);
+        let decoded = read_plain_wav(&hi_path, 16000).unwrap();
+        let ClipAudio::Mono(m) = decoded else {
+            panic!("expected mono");
+        };
+        // Ignore short edge transient (first/last 200 samples)
+        let mid = &m[200..m.len() - 200];
+        let out_rms = (mid.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / (mid.len() as f64)).sqrt();
+        let in_rms = 0.5 / 2.0f64.sqrt();
+        let atten_db = 20.0 * (in_rms / out_rms.max(1e-12)).log10();
+        assert!(
+            atten_db > 45.0,
+            "expected >45 dB anti-aliasing attenuation for 12 kHz @ 48->16 kHz, got {:.1} dB",
+            atten_db
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn json_parser_handles_manifest_structures_depth_limit_and_utf8() {
         let raw = r#"{
             "version": 1,
             "sample_rate": 16000,
@@ -1493,7 +1968,7 @@ mod tests {
                     "duration_s": 5.25,
                     "snr_min_db": 12.0,
                     "snr_max_db": 28.0,
-                    "license": "CC-BY \"4.0\" \u0041"
+                    "license": "CC-BY \"4.0\" \u0041 café 🎹"
                 }
             ]
         }"#;
@@ -1503,19 +1978,69 @@ mod tests {
         let entries = obj["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 1);
         let e0 = entries[0].as_object().unwrap();
-        assert_eq!(e0["license"].as_str(), Some("CC-BY \"4.0\" A"));
+        assert_eq!(e0["license"].as_str(), Some("CC-BY \"4.0\" A café 🎹"));
+
+        // Deeply nested JSON must fail cleanly (no stack overflow)
+        let deep = format!("{}{}", "[".repeat(MAX_JSON_DEPTH + 4), "]".repeat(MAX_JSON_DEPTH + 4));
+        assert!(JsonParser::new(&deep).parse().is_err());
     }
 
     #[test]
-    fn bank_rejects_path_traversal_and_empty_split() {
+    fn bank_rejects_traversal_symlink_escape_bad_version_bad_snr_and_empty_split() {
         let tmp_dir = std::env::temp_dir().join(format!("a2m_bank_err_{}", Uuid::new_v4()));
+        let outside_dir = std::env::temp_dir().join(format!("a2m_bank_out_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
         write_test_wav_pcm16(&tmp_dir.join("ok.wav"), 16000, &[0.1; 1600]);
+        write_test_wav_pcm16(&outside_dir.join("secret.wav"), 16000, &[0.1; 1600]);
 
         // Path traversal rejected
         std::fs::write(
             tmp_dir.join("manifest.json"),
             r#"{"version":1,"entries":[{"path":"../escape.wav","category":"speech","mode":"continuous","split":"train"}]}"#,
+        )
+        .unwrap();
+        assert!(DistractorBank::load_cached(&tmp_dir.to_string_lossy(), "train", 16000).is_err());
+
+        // Symlink escaping distractor_dir MUST be rejected
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                outside_dir.join("secret.wav"),
+                tmp_dir.join("escape_link.wav"),
+            )
+            .unwrap();
+            std::fs::write(
+                tmp_dir.join("manifest.json"),
+                r#"{"version":1,"entries":[{"path":"escape_link.wav","category":"speech","mode":"continuous","split":"train"}]}"#,
+            )
+            .unwrap();
+            assert!(
+                DistractorBank::load_cached(&tmp_dir.to_string_lossy(), "train", 16000).is_err(),
+                "symlink escaping distractor_dir must be rejected"
+            );
+        }
+
+        // Unsupported manifest version rejected
+        std::fs::write(
+            tmp_dir.join("manifest.json"),
+            r#"{"version":2,"entries":[{"path":"ok.wav","category":"speech","mode":"continuous","split":"train"}]}"#,
+        )
+        .unwrap();
+        assert!(DistractorBank::load_cached(&tmp_dir.to_string_lossy(), "train", 16000).is_err());
+
+        // Non-string split rejected
+        std::fs::write(
+            tmp_dir.join("manifest.json"),
+            r#"{"version":1,"entries":[{"path":"ok.wav","category":"speech","mode":"continuous","split":123}]}"#,
+        )
+        .unwrap();
+        assert!(DistractorBank::load_cached(&tmp_dir.to_string_lossy(), "train", 16000).is_err());
+
+        // Extreme SNR range rejected (prevents rand overflow & f32 scale overflow)
+        std::fs::write(
+            tmp_dir.join("manifest.json"),
+            r#"{"version":1,"entries":[{"path":"ok.wav","category":"speech","mode":"continuous","split":"train","snr_min_db":-1e308,"snr_max_db":1e308}]}"#,
         )
         .unwrap();
         assert!(DistractorBank::load_cached(&tmp_dir.to_string_lossy(), "train", 16000).is_err());
@@ -1528,6 +2053,112 @@ mod tests {
         .unwrap();
         assert!(DistractorBank::load_cached(&tmp_dir.to_string_lossy(), "train", 16000).is_err());
         assert!(DistractorBank::load_cached(&tmp_dir.to_string_lossy(), "val", 16000).is_ok());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+
+    #[test]
+    fn lru_clip_cache_respects_byte_budget_and_reloads_modified_files() {
+        let tmp_dir = std::env::temp_dir().join(format!("a2m_bank_lru_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        write_test_wav_pcm16(&tmp_dir.join("a.wav"), 16000, &[0.2; 4000]); // 16 KB mono f32
+        write_test_wav_pcm16(&tmp_dir.join("b.wav"), 16000, &[0.4; 4000]); // 16 KB mono f32
+        let manifest_path = tmp_dir.join("manifest.json");
+        std::fs::write(
+            &manifest_path,
+            r#"{"version":1,"entries":[
+                {"path":"a.wav","category":"speech","mode":"continuous","split":"train"},
+                {"path":"b.wav","category":"speech","mode":"continuous","split":"train"}
+            ]}"#,
+        )
+        .unwrap();
+        let canonical = std::fs::canonicalize(&tmp_dir).unwrap();
+        // Budget = 20 KB -> holds only 1 clip at a time
+        let bank = DistractorBank::load_from_disk(&canonical, &manifest_path, "train", 16000, 20_000).unwrap();
+        let c0 = bank.get_or_load_clip(0, 16000).unwrap();
+        assert_eq!(bank.clip_cache.lock().unwrap().map.len(), 1);
+        let _c1 = bank.get_or_load_clip(1, 16000).unwrap();
+        assert_eq!(bank.clip_cache.lock().unwrap().map.len(), 1);
+        assert!(bank.clip_cache.lock().unwrap().total_bytes <= 20_000);
+
+        // Overwrite a.wav with different length -> cache invalidates automatically on fingerprint change
+        write_test_wav_pcm16(&tmp_dir.join("a.wav"), 16000, &[0.6; 4100]);
+        let c0_new = bank.get_or_load_clip(0, 16000).unwrap();
+        assert_ne!(c0.len(), c0_new.len());
+        assert_eq!(c0_new.len(), 4100);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn silent_distractor_falls_back_cleanly_without_erasing_piano_labels() {
+        let tmp_dir = std::env::temp_dir().join(format!("a2m_bank_sil_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        write_test_wav_pcm16(&tmp_dir.join("silent.wav"), 16000, &[0.0; 16000]);
+        let manifest_path = tmp_dir.join("manifest.json");
+        std::fs::write(
+            &manifest_path,
+            r#"{"version":1,"entries":[{"path":"silent.wav","category":"speech","mode":"continuous","split":"train"}]}"#,
+        )
+        .unwrap();
+        let canonical = std::fs::canonicalize(&tmp_dir).unwrap();
+        let bank = DistractorBank::load_from_disk(&canonical, &manifest_path, "train", 16000, DEFAULT_BANK_CACHE_MAX_BYTES).unwrap();
+
+        let mut rng = StdRng::seed_from_u64(42);
+        let mut sample = (vec![0.5f32; 4000], vec![0.5f32; 4000]);
+        let mut events = vec![vec![1.0f32; 444]; 10];
+        let orig_sample = sample.clone();
+        let orig_events = events.clone();
+
+        let pos_applied = mix_positive_distractor_sample(&mut sample, &bank, 16000, &mut rng).unwrap();
+        assert!(!pos_applied);
+        assert_eq!(sample, orig_sample);
+
+        let neg_applied = replace_with_negative_distractor_sample(&mut sample, &mut events, &bank, 16000, &mut rng).unwrap();
+        assert!(!neg_applied);
+        assert_eq!(sample, orig_sample);
+        assert_eq!(events, orig_events);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn raw_mono_wav_and_mono_flac_decode_at_exact_zero_db_parity() {
+        let tmp_dir = std::env::temp_dir().join(format!("a2m_wav_flac_0db_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let sr = 16000u32;
+        let samples: Vec<f32> = (0..sr as usize)
+            .map(|i| 0.35 * (2.0 * PI * 440.0 * (i as f64) / (sr as f64)).sin() as f32)
+            .collect();
+        let wav_path = tmp_dir.join("mono.wav");
+        let flac_path = tmp_dir.join("mono.flac");
+        write_test_wav_pcm16(&wav_path, sr, &samples);
+
+        let status = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&wav_path)
+            .arg(&flac_path)
+            .status()
+            .expect("ffmpeg must be available");
+        assert!(status.success());
+
+        let wav_clip = read_plain_audio(&wav_path, sr).unwrap();
+        let flac_clip = read_plain_audio(&flac_path, sr).unwrap();
+        assert_eq!(wav_clip.len(), flac_clip.len());
+        let (ClipAudio::Mono(w), ClipAudio::Mono(f)) = (wav_clip, flac_clip) else {
+            panic!("expected both WAV and FLAC to decode as Mono");
+        };
+        let max_diff = w
+            .iter()
+            .zip(f.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-4,
+            "mono WAV and mono FLAC must decode at exact 0 dB parity (no -3 dB pan); max_diff={}",
+            max_diff
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

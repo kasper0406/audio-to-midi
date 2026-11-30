@@ -1032,12 +1032,11 @@ def _apply_transformations_numpy(
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Pure-NumPy fallback matching ``rust-plugins/src/python.rs::transform_for_training_with_options``."""
     if (
-        settings.distractor_dir is not None
-        or settings.distractor_probability > 0.0
+        settings.distractor_probability > 0.0
         or settings.distractor_negative_probability > 0.0
     ):
         raise RuntimeError(
-            "Phone-noise distractor mixing (distractor_dir / distractor_probability / "
+            "Phone-noise distractor mixing (distractor_probability / "
             "distractor_negative_probability) requires the compiled Rust modelutil extension "
             "and is not supported on the NumPy augmentation fallback path."
         )

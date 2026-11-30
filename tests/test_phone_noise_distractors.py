@@ -682,3 +682,426 @@ def test_eval_phone_noise_three_part_benchmark_smoke(tmp_path):
     # Verify JSON serializability
     serialized = json.dumps(report)
     assert len(serialized) > 100
+
+
+# ---------------------------------------------------------------------------
+# 5. Codex review P1 & P2 regression tests
+# ---------------------------------------------------------------------------
+
+def test_p1_path_confinement_prep_eval_and_rust(tmp_path):
+    # 1. prepare_distractor_corpus rejects unsafe category names
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    sf.write(str(src_dir / "a.wav"), np.full(16000, 0.2, dtype=np.float32), 16000, subtype="PCM_16")
+    for bad_cat in ("../escape", "/abs", "a/b", "a\\b", "UpperCase", ""):
+        with pytest.raises(ValueError, match="Invalid category"):
+            prepare_distractor_corpus.prepare_corpus(
+                tmp_path / "out",
+                include_synthetic=False,
+                extra_dirs=[(bad_cat, src_dir)],
+            )
+
+    # 2. eval_phone_noise rejects absolute, '..', and symlink-escaping manifest paths
+    bank = tmp_path / "bank_escape"
+    bank.mkdir()
+    outside = tmp_path / "outside.wav"
+    sf.write(str(outside), np.full(16000, 0.2, dtype=np.float32), 16000, subtype="PCM_16")
+    link = bank / "link.wav"
+    os.symlink(outside, link)
+
+    for bad_path in (str(outside), "../outside.wav", "link.wav"):
+        (bank / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "entries": [
+                        {"path": bad_path, "category": "speech", "mode": "continuous", "split": "val"}
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError):
+            eval_phone_noise._load_distractor_manifest(bank, split="val")
+
+    # 3. Rust rejects symlink escaping distractor_dir via PyO3
+    if HAS_RUST_DISTRACTOR:
+        (bank / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "entries": [
+                        {"path": "link.wav", "category": "speech", "mode": "continuous", "split": "train"}
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        audio, events = _make_factored_batch(batch_size=1, num_samples=4000, num_frames=20)
+        ts = TransformSettings(distractor_dir=str(bank), distractor_probability=1.0, seed=1)
+        with pytest.raises(ValueError, match="outside distractor_dir"):
+            modelutil.transform_events_and_audio(audio, events, ts.to_modelutils(), sample_rate=16000)
+
+
+def test_p1_cross_category_leakage_filename_collision_and_exact_pcm16_checksum(tmp_path):
+    # Two distinct files whose sanitized stems collide (take.a.wav vs take_a.wav)
+    # plus a reused directory passed under two categories
+    shared_dir = tmp_path / "shared"
+    shared_dir.mkdir()
+    t = np.arange(16000, dtype=np.float32) / 16000.0
+    sf.write(str(shared_dir / "take.a.wav"), 0.3 * np.sin(2.0 * np.pi * 300.0 * t), 16000, subtype="PCM_16")
+    sf.write(str(shared_dir / "take_a.wav"), 0.3 * np.sin(2.0 * np.pi * 650.0 * t), 16000, subtype="PCM_16")
+
+    # Duplicate content copy in a separate directory under another category
+    dup_dir = tmp_path / "dup_cat"
+    dup_dir.mkdir()
+    sf.write(str(dup_dir / "othername.wav"), 0.3 * np.sin(2.0 * np.pi * 300.0 * t), 16000, subtype="PCM_16")
+
+    out_dir = tmp_path / "corp"
+    manifest = prepare_distractor_corpus.prepare_corpus(
+        out_dir,
+        sample_rate=16000,
+        include_synthetic=False,
+        extra_dirs=[("cough_clap", shared_dir), ("handling", dup_dir)],
+        seed=42,
+    )
+    entries = manifest["entries"]
+    # Duplicate PCM16 file deduplicated, while take.a and take_a BOTH survive with distinct output paths
+    assert len(entries) == 2
+    paths = [e["path"] for e in entries]
+    assert len(set(paths)) == 2
+
+    # Every manifest sha256 MUST equal the exact int16 PCM bytes read back from disk!
+    import hashlib
+
+    for e in entries:
+        disk_pcm16, disk_sr = sf.read(str(out_dir / e["path"]), dtype="int16")
+        assert disk_sr == 16000
+        disk_hash = hashlib.sha256(np.ascontiguousarray(disk_pcm16, dtype="<i2").tobytes()).hexdigest()
+        assert e["sha256"] == disk_hash
+
+
+def test_p1_paired_snr_reuses_exact_stimulus_and_skips_failed_mixes(tmp_path):
+    sr = 16000
+    maestro_dir = tmp_path / "maestro_p1"
+    (maestro_dir / "2018").mkdir(parents=True)
+    dur = 4.0
+    t = np.arange(int(sr * dur), dtype=np.float32) / float(sr)
+    # Piece 0: active piano; Piece 1: all-zero silent piano (must be skipped in noisy grid!)
+    sig0 = 0.4 * np.sin(2.0 * np.pi * 440.0 * t)
+    sig1 = np.zeros_like(t)
+    sf.write(str(maestro_dir / "2018/p0.wav"), np.stack([sig0, sig0], axis=1), sr, subtype="PCM_16")
+    sf.write(str(maestro_dir / "2018/p1.wav"), np.stack([sig1, sig1], axis=1), sr, subtype="PCM_16")
+    _write_test_midi(maestro_dir / "2018/p0.midi", [(0.5, 2.0, 60, 84)])
+    _write_test_midi(maestro_dir / "2018/p1.midi", [(0.5, 2.0, 60, 84)])
+
+    with (maestro_dir / "maestro-v3.0.0.csv").open("w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(
+            fh,
+            fieldnames=[
+                "canonical_composer",
+                "canonical_title",
+                "split",
+                "year",
+                "midi_filename",
+                "audio_filename",
+                "duration",
+            ],
+        )
+        w.writeheader()
+        for idx in (0, 1):
+            w.writerow(
+                {
+                    "canonical_composer": "C",
+                    "canonical_title": f"P{idx}",
+                    "split": "validation",
+                    "year": "2018",
+                    "midi_filename": f"2018/p{idx}.midi",
+                    "audio_filename": f"2018/p{idx}.wav",
+                    "duration": str(dur),
+                }
+            )
+
+    dist_dir = _write_mini_distractor_bank(
+        tmp_path / "dist_p1",
+        sample_rate=sr,
+        entries_spec=[
+            {"category": "key_clicks", "mode": "clicks", "split": "val", "duration_s": 3.0, "freq_hz": 700.0},
+            {"category": "key_clicks", "mode": "clicks", "split": "val", "duration_s": 3.0, "freq_hz": 1200.0},
+        ],
+    )
+
+    # Record input windows passed to predict_fn to prove stimulus is identical across 20 dB and 10 dB
+    seen_windows: list[np.ndarray] = []
+
+    def capture_predict(_model, _state, windows, win_dur, overlap=0.0, valid_samples=None, sample_rate=None):
+        seen_windows.append(windows[0, 0, : int(sr * dur)].copy())
+        dpf = win_dur / 250.0
+        n_frames = max(1, int(math.floor((valid_samples or windows.shape[-1]) / (dpf * (sample_rate or sr)) + 0.5)))
+        notes = [NoteEvent(onset_sec=0.5, offset_sec=2.0, key=60 - 21, velocity=0.7)]
+        stitched = build_factored_targets(notes, num_frames=n_frames, duration_per_frame=dpf, has_pedal=True)[
+            :, :PACKED_HEAD_DIM
+        ]
+        return np.zeros((windows.shape[0], 250, PACKED_HEAD_DIM), dtype=np.float32), stitched, dpf
+
+    report = eval_phone_noise.run_phone_noise_benchmark(
+        None,
+        None,
+        maestro_dir=maestro_dir,
+        distractor_dir=dist_dir,
+        maestro_split="validation",
+        snr_db_levels=[20.0, 10.0],
+        sample_rate=sr,
+        predict_fn=capture_predict,
+        seed=99,
+    )
+
+    # Piece 1 (silent piano) must be skipped (1 skipped trial per SNR, 1 evaluated piece)
+    for snr_key in ("20", "10"):
+        cblock = report["paired_noise_grid"][snr_key]["by_category"]["key_clicks"]
+        assert cblock["num_pieces"] == 1
+        assert cblock["skipped_trials"] == 1
+        assert abs(cblock["mean_realized_snr_db"] - float(snr_key)) < 0.25
+
+    # seen_windows[0] = piece0 clean, [1] = piece0 @ 20 dB, [2] = piece0 @ 10 dB
+    # Verify the overlay mask/support is identical across 20 dB and 10 dB (exact same stimulus!)
+    # Check active burst support by comparing normalized diffs against clean
+    # (note: post-mix RMS normalization scales slightly differently, so check correlation of diffs > 0.999)
+    clean_w = seen_windows[0].astype(np.float64)
+    w20 = seen_windows[1].astype(np.float64)
+    w10 = seen_windows[2].astype(np.float64)
+    # Remove best-fit clean projection to isolate the exact noise overlay waveform
+    d20 = w20 - (np.dot(w20, clean_w) / np.dot(clean_w, clean_w)) * clean_w
+    d10 = w10 - (np.dot(w10, clean_w) / np.dot(clean_w, clean_w)) * clean_w
+    corr = float(np.dot(d20, d10) / (np.linalg.norm(d20) * np.linalg.norm(d10)))
+    assert corr > 0.9999, f"Expected identical noise stimulus across SNRs, got correlation={corr}"
+
+
+def test_p1_to_modelutils_backward_compat_with_old_extension(monkeypatch):
+    # Simulate an older compiled modelutil.DatasetTransfromSettings without distractor_* kwargs
+    received = {}
+
+    def legacy_ctor(
+        pan_probability=0.0,
+        channel_switch_probability=0.0,
+        random_erasing_probability=0.0,
+        mixup_probability=0.0,
+        gain_probability=0.0,
+        noise_probability=0.0,
+        label_smoothing_alpha=0.0,
+        tuning_jitter_probability=0.0,
+        reverb_probability=0.0,
+        eq_probability=0.0,
+        rir_dir=None,
+        seed=None,
+        gain_max_db=3.0,
+        eq_max_db=3.0,
+        reverb_min_wet=0.10,
+        reverb_max_wet=0.35,
+        reverb_max_rt60=0.60,
+    ):
+        received["called"] = True
+        return "legacy_ok"
+
+    import grain_loader
+
+    monkeypatch.setattr(grain_loader.modelutil, "DatasetTransfromSettings", legacy_ctor)
+    ts_disabled = TransformSettings(gain_probability=0.5, seed=7)
+    assert ts_disabled.to_modelutils() == "legacy_ok"
+    assert received["called"] is True
+
+    # When distractors ARE enabled, forwarding distractor kwargs raises TypeError on old extension
+    ts_enabled = TransformSettings(distractor_dir="/tmp/d", distractor_probability=0.1)
+    with pytest.raises(TypeError):
+        ts_enabled.to_modelutils()
+
+
+def test_p2_regressions_snr_bounds_8khz_prep_no_maestro_aug_empty_audio_and_ghost_denoms(
+    tmp_path, monkeypatch
+):
+    # 1. Extreme CLI SNR rejected
+    with pytest.raises(ValueError, match="must be finite and in"):
+        eval_phone_noise._validate_snr_levels([200.0])
+    with pytest.raises(ValueError, match="must be finite and in"):
+        eval_phone_noise._validate_snr_levels([-50.0])
+
+    # 2. 8 kHz synthetic key_clicks & --require-all-splits
+    out_8k = tmp_path / "corp_8k"
+    m_8k = prepare_distractor_corpus.prepare_corpus(
+        out_8k,
+        sample_rate=8000,
+        include_synthetic=True,
+        synthetic_groups_per_category=3,
+        synthetic_clips_per_group=1,
+        synthetic_duration_s=1.0,
+        require_all_splits=True,
+        seed=1,
+    )
+    assert m_8k["stats"]["empty_splits"] == []
+    assert sum(m_8k["split_ratios"].values()) == pytest.approx(1.0, abs=0.01)
+
+    with pytest.raises(ValueError, match="empty split"):
+        prepare_distractor_corpus.prepare_corpus(
+            tmp_path / "corp_1grp",
+            sample_rate=16000,
+            include_synthetic=True,
+            synthetic_groups_per_category=1,
+            synthetic_clips_per_group=1,
+            synthetic_duration_s=1.0,
+            require_all_splits=True,
+        )
+
+    # 3. train.py rejects distractors on MAESTRO-only + --no-maestro-augment
+    bank = _write_mini_distractor_bank(
+        tmp_path / "bank_cli",
+        entries_spec=[{"category": "speech", "mode": "continuous", "split": "train"}],
+    )
+    with pytest.raises(SystemExit):
+        train_mod.parse_args(
+            [
+                "--maestro-dir",
+                str(tmp_path),
+                "--maestro-ratio",
+                "1.0",
+                "--no-maestro-augment",
+                "--distractor-dir",
+                str(bank),
+                "--distractor-probability",
+                "0.15",
+            ]
+        )
+
+    # 4. maestro_dataset.py NumPy fallback allows distractor_dir alone when probabilities == 0.0
+    audio, events = _make_factored_batch(batch_size=2, num_samples=4000, num_frames=20)
+    monkeypatch.delattr(maestro_dataset.modelutil, "transform_events_and_audio", raising=False)
+    ts_zero = TransformSettings(distractor_dir=str(bank), distractor_probability=0.0, distractor_negative_probability=0.0)
+    out_e, out_a = maestro_dataset.apply_maestro_augmentations(events, audio, ts_zero, sample_rate=16000)
+    assert np.array_equal(out_a, audio)
+    assert np.array_equal(out_e, events)
+
+    # 5. evaluate.py array seam: predictor accepting valid_samples WITHOUT sample_rate, and empty audio
+    called = {"count": 0}
+
+    def valid_only_predictor(_model, _state, windows, win_dur, overlap=0.0, valid_samples=None):
+        called["count"] += 1
+        dpf = win_dur / 250.0
+        n_frames = max(1, int(math.floor((valid_samples or 1) / (dpf * 16000.0) + 0.5)))
+        return np.zeros((windows.shape[0], 250, PACKED_HEAD_DIM), dtype=np.float32), np.zeros(
+            (n_frames, PACKED_HEAD_DIM), dtype=np.float32
+        ), dpf
+
+    stitched_empty, _dpf, v_empty = evaluate.predict_stitched_audio_array(
+        None, None, np.zeros((2, 0), dtype=np.float32), sample_rate=16000, predict_fn=valid_only_predictor
+    )
+    assert stitched_empty.shape == (0, PACKED_HEAD_DIM)
+    assert v_empty == 0
+    assert called["count"] == 0
+
+    stitched_ok, _dpf, v_ok = evaluate.predict_stitched_audio_array(
+        None, None, np.zeros((2, 8000), dtype=np.float32), sample_rate=16000, predict_fn=valid_only_predictor
+    )
+    assert v_ok == 8000
+    assert stitched_ok.shape[0] > 0
+    assert called["count"] == 1
+
+    # 6. Ghost-note denominators exclude empty clips & handle 0 evaluated seconds cleanly
+    dist_empty_mix = tmp_path / "dist_ghost_denom"
+    dist_empty_mix.mkdir()
+    (dist_empty_mix / "audio").mkdir()
+    sf.write(str(dist_empty_mix / "audio/nonempty.wav"), np.full(16000, 0.2, dtype=np.float32), 16000, subtype="PCM_16")
+    sf.write(str(dist_empty_mix / "audio/empty.wav"), np.zeros(0, dtype=np.float32), 16000, subtype="PCM_16")
+    (dist_empty_mix / "manifest.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "entries": [
+                    {"path": "audio/nonempty.wav", "category": "speech", "mode": "continuous", "split": "val"},
+                    {"path": "audio/empty.wav", "category": "speech", "mode": "continuous", "split": "val"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    maestro_tiny = tmp_path / "m_tiny"
+    (maestro_tiny / "2018").mkdir(parents=True)
+    sf.write(str(maestro_tiny / "2018/p.wav"), np.full((16000, 2), 0.2, dtype=np.float32), 16000, subtype="PCM_16")
+    _write_test_midi(maestro_tiny / "2018/p.midi", [(0.1, 0.8, 60, 80)])
+    with (maestro_tiny / "maestro-v3.0.0.csv").open("w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(
+            fh,
+            fieldnames=["canonical_composer", "canonical_title", "split", "year", "midi_filename", "audio_filename", "duration"],
+        )
+        w.writeheader()
+        w.writerow({"canonical_composer": "C", "canonical_title": "P", "split": "validation", "year": "2018", "midi_filename": "2018/p.midi", "audio_filename": "2018/p.wav", "duration": "1.0"})
+
+    def ghost_predict(_model, _state, windows, win_dur, overlap=0.0, valid_samples=None, sample_rate=None):
+        dpf = win_dur / 250.0
+        n_frames = max(1, int(math.floor((valid_samples or 1) / (dpf * (sample_rate or 16000)) + 0.5)))
+        notes = [NoteEvent(onset_sec=0.2, offset_sec=0.6, key=39, velocity=0.7)]
+        stitched = build_factored_targets(notes, num_frames=n_frames, duration_per_frame=dpf, has_pedal=True)[
+            :, :PACKED_HEAD_DIM
+        ]
+        return np.zeros((windows.shape[0], 250, PACKED_HEAD_DIM), dtype=np.float32), stitched, dpf
+
+    rep = eval_phone_noise.run_phone_noise_benchmark(
+        None,
+        None,
+        maestro_dir=maestro_tiny,
+        distractor_dir=dist_empty_mix,
+        snr_db_levels=[15.0],
+        predict_fn=ghost_predict,
+    )
+    ov_g = rep["pure_distractor_ghost_notes"]["overall"]
+    cat_g = rep["pure_distractor_ghost_notes"]["by_category"]["speech"]
+    assert ov_g["num_clips"] == 1
+    assert ov_g["skipped_empty_clips"] == 1
+    assert ov_g["fraction_clips_with_ghost_notes"] == pytest.approx(1.0)
+    assert cat_g["fraction_clips_with_ghost_notes"] == pytest.approx(1.0)
+
+
+@pytest.mark.skipif(not HAS_RUST_DISTRACTOR, reason="Compiled modelutil extension unavailable")
+def test_p2_rust_wav_and_flac_mono_zero_db_parity(tmp_path):
+    """Verify mono WAV and mono FLAC produce the exact same amplitude (0 dB parity, no -3 dB pan)."""
+    sr = 16000
+    t = np.arange(sr * 2, dtype=np.float32) / float(sr)
+    wave = (0.35 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+
+    bank_wav = tmp_path / "bw"
+    bank_flac = tmp_path / "bf"
+    for root, fmt in ((bank_wav, "wav"), (bank_flac, "flac")):
+        (root / "audio").mkdir(parents=True)
+        sf.write(str(root / f"audio/tone.{fmt}"), wave, sr, subtype="PCM_16")
+        (root / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "entries": [
+                        {
+                            "path": f"audio/tone.{fmt}",
+                            "category": "speech",
+                            "mode": "continuous",
+                            "split": "train",
+                            "snr_min_db": 15.0,
+                            "snr_max_db": 15.0,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    audio, events = _make_factored_batch(batch_size=1, num_samples=sr, num_frames=50, sample_rate=sr)
+    a_wav, _ = modelutil.transform_events_and_audio(
+        audio,
+        events,
+        TransformSettings(distractor_dir=str(bank_wav), distractor_negative_probability=1.0, seed=42).to_modelutils(),
+        sample_rate=sr,
+    )
+    a_flac, _ = modelutil.transform_events_and_audio(
+        audio,
+        events,
+        TransformSettings(distractor_dir=str(bank_flac), distractor_negative_probability=1.0, seed=42).to_modelutils(),
+        sample_rate=sr,
+    )
+    # Mono WAV and mono FLAC have identical decoded samples -> identical RMS-matched negative output
+    assert np.allclose(a_wav, a_flac, atol=1e-4)

@@ -88,7 +88,7 @@ class TransformSettings:
                 )
 
     def to_modelutils(self):
-        return modelutil.DatasetTransfromSettings(
+        kwargs = dict(
             pan_probability=self.pan_probability,
             channel_switch_probability=self.channel_switch_probability,
             random_erasing_probability=self.random_erasing_probability,
@@ -106,11 +106,22 @@ class TransformSettings:
             reverb_min_wet=self.reverb_min_wet,
             reverb_max_wet=self.reverb_max_wet,
             reverb_max_rt60=self.reverb_max_rt60,
-            distractor_dir=None if self.distractor_dir is None else str(self.distractor_dir),
-            distractor_probability=self.distractor_probability,
-            distractor_negative_probability=self.distractor_negative_probability,
-            distractor_split=self.distractor_split,
         )
+        # Forward distractor kwargs only when configured so older compiled modelutil
+        # extensions continue to work seamlessly when distractors are disabled.
+        if (
+            self.distractor_dir is not None
+            or self.distractor_probability > 0.0
+            or self.distractor_negative_probability > 0.0
+            or self.distractor_split != "train"
+        ):
+            kwargs.update(
+                distractor_dir=None if self.distractor_dir is None else str(self.distractor_dir),
+                distractor_probability=self.distractor_probability,
+                distractor_negative_probability=self.distractor_negative_probability,
+                distractor_split=self.distractor_split,
+            )
+        return modelutil.DatasetTransfromSettings(**kwargs)
 
 
 class AudioToMidiSource(grain.RandomAccessDataSource):

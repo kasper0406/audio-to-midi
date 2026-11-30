@@ -1967,36 +1967,41 @@ fn try_transform_for_training_with_rng(
                 let mut d_rng = derive_distractor_rng(post_seeds[idx]);
                 let u = d_rng.gen::<f64>();
                 if u < p_neg {
-                    replace_with_negative_distractor_sample(
+                    let applied = replace_with_negative_distractor_sample(
                         sample,
                         events,
                         bank,
                         sample_rate,
                         &mut d_rng,
                     )?;
-                    gain_sample(
-                        idx,
-                        sample,
-                        settings.gain_probability,
-                        settings.gain_max_db,
-                        &mut sample_rng,
-                    );
-                    // Bypass Gaussian noise (legacy branch only) and label smoothing
-                    // (pure-distractor negatives must strictly carry hard-zero targets).
-                    return Ok(());
+                    if applied {
+                        gain_sample(
+                            idx,
+                            sample,
+                            settings.gain_probability,
+                            settings.gain_max_db,
+                            &mut sample_rng,
+                        );
+                        // Bypass Gaussian noise (legacy branch only) and label smoothing
+                        // (pure-distractor negatives must strictly carry hard-zero targets).
+                        return Ok(());
+                    }
                 } else if u < p_neg + p_pos {
-                    mix_positive_distractor_sample(sample, bank, sample_rate, &mut d_rng)?;
-                    gain_sample(
-                        idx,
-                        sample,
-                        settings.gain_probability,
-                        settings.gain_max_db,
-                        &mut sample_rng,
-                    );
-                    // Legacy branch carries Gaussian noise; mixed distractor branch skips it
-                    // so real distractor SNR is exact and unmasked.
-                    label_smoothing_sample(events, settings.label_smoothing_alpha);
-                    return Ok(());
+                    let applied =
+                        mix_positive_distractor_sample(sample, bank, sample_rate, &mut d_rng)?;
+                    if applied {
+                        gain_sample(
+                            idx,
+                            sample,
+                            settings.gain_probability,
+                            settings.gain_max_db,
+                            &mut sample_rng,
+                        );
+                        // Legacy branch carries Gaussian noise; mixed distractor branch skips it
+                        // so real distractor SNR is exact and unmasked.
+                        label_smoothing_sample(events, settings.label_smoothing_alpha);
+                        return Ok(());
+                    }
                 }
             }
             gain_sample(idx, sample, settings.gain_probability, settings.gain_max_db, &mut sample_rng);

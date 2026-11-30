@@ -1500,6 +1500,11 @@ def parse_args(
                 "--distractor-dir is required when --distractor-probability > 0 "
                 "or --distractor-negative-probability > 0"
             )
+        if args.maestro_dir is not None and args.maestro_ratio == 1.0 and not args.maestro_augment:
+            parser.error(
+                "--distractor-probability / --distractor-negative-probability cannot be enabled "
+                "on a MAESTRO-only run (--maestro-ratio 1.0) with --no-maestro-augment"
+            )
         manifest_path = Path(args.distractor_dir) / "manifest.json"
         if not manifest_path.is_file():
             parser.error(f"Distractor manifest not found: {manifest_path}")

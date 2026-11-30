@@ -6,10 +6,12 @@ Python/Rust factored decoding, and ``mir_eval`` scoring via ``evaluate_audio_arr
 ``decode_audio_array`` (zero duplicated inference/decoding logic).
 
 Parts:
-  1. Clean MAESTRO gate (``validation`` or ``test``, full or ``--max-pieces`` subset).
+  1. Clean MAESTRO gate (``validation`` or ``test``, full or ``--max-pieces`` subset),
+     using ``evaluate._load_full_audio_fallback`` for bit-exact parity with ``evaluate.py``.
   2. Paired recording-level noise grid across ``--snr-db`` (default ``20,15,10``) mixing
      held-out ``val``/``test`` distractors at exact mono-downmix SNR BEFORE windowing,
-     reporting overall & per-category Onset / OO / OOV / Frame F1 + deltas vs clean.
+     reusing the exact same noise stimulus across SNR levels for each ``(piece, category)``
+     and reporting overall & per-category Onset / OO / OOV / Frame F1 + matched deltas vs clean.
   3. Pure-distractor ghost-note rate (``decoded_onsets / total_minutes``, total false notes,
      false pedal rate, and per-category breakdown) on held-out distractors with zero piano.
 """
@@ -17,7 +19,7 @@ Parts:
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 import hashlib
 import inspect
 import json
@@ -46,7 +48,7 @@ from eval_metrics import (
 )
 from evaluate import (
     VALID_DECODERS,
-    _normalize_stereo_rms,
+    _load_full_audio_fallback,
     build_decode_config,
     decode_audio_array,
     evaluate_audio_array,
@@ -57,6 +59,42 @@ from maestro_dataset import load_maestro_audio, load_maestro_metadata, parse_mid
 
 PIANO_RMS_FLOOR = 1e-5
 DISTRACTOR_SILENCE_FLOOR = 1e-7
+MIN_CLI_SNR_DB = -40.0
+MAX_CLI_SNR_DB = 80.0
+DEFAULT_DISTRACTOR_CACHE_BYTES = 256 * 1024 * 1024  # 256 MiB LRU cap
+BURST_MODES = frozenset(("transient", "burst", "multi_burst", "multiburst", "clicks"))
+
+
+def _validate_snr_levels(snr_db_levels: Sequence[float]) -> List[float]:
+    if not snr_db_levels:
+        raise ValueError("snr_db_levels must be non-empty")
+    validated: List[float] = []
+    for raw in snr_db_levels:
+        v = float(raw)
+        if not math.isfinite(v) or not (MIN_CLI_SNR_DB <= v <= MAX_CLI_SNR_DB):
+            raise ValueError(
+                f"SNR value {raw!r} must be finite and in [{MIN_CLI_SNR_DB}, {MAX_CLI_SNR_DB}] dB"
+            )
+        validated.append(v)
+    return validated
+
+
+def _resolve_confined_manifest_path(resolved_root: Path, rel: str) -> Path:
+    if not isinstance(rel, str) or not rel.strip():
+        raise ValueError(f"Manifest entry path must be a non-empty string, got {rel!r}")
+    rel_path = Path(rel)
+    if rel_path.is_absolute() or ".." in rel_path.parts:
+        raise ValueError(
+            f"Manifest audio path {rel!r} must be relative and must not contain '..'"
+        )
+    candidate = (resolved_root / rel_path).resolve()
+    if not candidate.is_relative_to(resolved_root):
+        raise ValueError(
+            f"Manifest audio path {rel!r} resolves outside distractor_dir {resolved_root}"
+        )
+    if not candidate.is_file():
+        raise FileNotFoundError(f"Distractor audio file missing: {candidate}")
+    return candidate
 
 
 def _load_distractor_manifest(
@@ -65,28 +103,38 @@ def _load_distractor_manifest(
     split: str,
     categories: Optional[Sequence[str]] = None,
 ) -> List[Dict[str, object]]:
-    manifest_path = Path(distractor_dir) / "manifest.json"
+    resolved_root = Path(distractor_dir).resolve()
+    manifest_path = resolved_root / "manifest.json"
     if not manifest_path.is_file():
         raise FileNotFoundError(f"Distractor manifest not found: {manifest_path}")
     payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError(f"Manifest {manifest_path} root must be a JSON object")
+    version = payload.get("version")
+    if isinstance(version, bool) or version != 1:
+        raise ValueError(f"Unsupported manifest version {version!r} in {manifest_path} (expected 1)")
+
     raw_entries = payload.get("entries")
     if not isinstance(raw_entries, list):
         raise ValueError(f"Manifest {manifest_path} missing 'entries' list")
 
     cat_filter = set(categories) if categories else None
     entries: List[Dict[str, object]] = []
-    for item in raw_entries:
+    for idx, item in enumerate(raw_entries):
         if not isinstance(item, dict):
+            raise ValueError(f"Manifest entries[{idx}] must be an object")
+        raw_split = item.get("split", "train")
+        if not isinstance(raw_split, str):
+            raise ValueError(f"Manifest entries[{idx}].split must be a string, got {raw_split!r}")
+        if raw_split != split:
             continue
-        if str(item.get("split", "train")) != split:
-            continue
-        cat = str(item.get("category", ""))
+        cat = item.get("category")
+        if not isinstance(cat, str) or not cat:
+            raise ValueError(f"Manifest entries[{idx}].category must be a non-empty string")
         if cat_filter is not None and cat not in cat_filter:
             continue
-        rel_path = str(item.get("path", ""))
-        full_path = Path(distractor_dir) / rel_path
-        if not full_path.is_file():
-            raise FileNotFoundError(f"Distractor audio file missing: {full_path}")
+        rel_path = item.get("path", "")
+        full_path = _resolve_confined_manifest_path(resolved_root, str(rel_path))
         entry = dict(item)
         entry["full_path"] = full_path
         entries.append(entry)
@@ -119,6 +167,30 @@ def _load_plain_stereo(audio_path: Path, target_sample_rate: int) -> np.ndarray:
         stereo = np.stack([left, right], axis=0)
 
     return stereo.astype(np.float32)
+
+
+class _BoundedAudioCache:
+    """Simple byte-bounded LRU cache for decoded distractor arrays."""
+
+    def __init__(self, max_bytes: int = DEFAULT_DISTRACTOR_CACHE_BYTES) -> None:
+        self._max_bytes = max(1, int(max_bytes))
+        self._total_bytes = 0
+        self._store: "OrderedDict[str, np.ndarray]" = OrderedDict()
+
+    def get_or_load(self, key: str, path: Path, sample_rate: int) -> np.ndarray:
+        cached = self._store.get(key)
+        if cached is not None:
+            self._store.move_to_end(key)
+            return cached
+        arr = _load_plain_stereo(path, sample_rate)
+        nbytes = int(arr.nbytes)
+        if nbytes <= self._max_bytes:
+            while self._total_bytes + nbytes > self._max_bytes and self._store:
+                _, evicted = self._store.popitem(last=False)
+                self._total_bytes -= int(evicted.nbytes)
+            self._store[key] = arr
+            self._total_bytes += nbytes
+        return arr
 
 
 def _mono_downmix_rms(stereo: np.ndarray, mask: Optional[np.ndarray] = None) -> float:
@@ -159,7 +231,6 @@ def _tile_or_crop(
         start = 0 if clip_len == target_len else int(rng.integers(0, clip_len - target_len + 1))
         return clip[:, start : start + target_len].copy()
 
-    # Loop clip with gentle 20 ms seam taper
     fade = min(max(1, int(round(0.02 * sample_rate))), clip_len // 4)
     tapered = _apply_raised_cosine_ramps(clip, fade)
     start_phase = int(rng.integers(0, clip_len))
@@ -175,32 +246,31 @@ def _tile_or_crop(
     return out
 
 
-def mix_recording_at_snr(
-    piano_raw: np.ndarray,
+def render_recording_overlay(
+    target_len: int,
     distractor_raw: np.ndarray,
     *,
-    snr_db: float,
     mode: str,
     sample_rate: int,
     rng: np.random.Generator,
-) -> Tuple[np.ndarray, float]:
-    """Mix a raw distractor recording into a raw piano recording at exact mono-downmix SNR.
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Render an unscaled recording-length distractor overlay + active-sample boolean mask.
 
-    Returns ``(mixed_raw_stereo, realized_snr_db)`` BEFORE whole-recording normalization.
+    Rendered ONCE per ``(piece, category)`` and reused across all SNR levels so paired SNR curves
+    isolate SNR strictly on the exact same distractor clip, crop offset, and burst schedule.
     """
-    n = int(piano_raw.shape[1])
+    n = int(target_len)
     if n == 0 or distractor_raw.shape[1] == 0:
-        return piano_raw.copy(), float("nan")
+        return np.zeros((2, n), dtype=np.float32), np.zeros(n, dtype=bool)
 
     mode_norm = mode.lower()
-    if mode_norm in ("transient", "burst", "multi_burst", "multiburst"):
+    if mode_norm in BURST_MODES:
         overlay = np.zeros((2, n), dtype=np.float32)
         active_mask = np.zeros(n, dtype=bool)
         min_burst = min(n, max(1, int(round(0.3 * sample_rate))))
         max_burst = min(n, max(min_burst, int(round(3.0 * sample_rate))))
         ramp_samples = int(round(0.02 * sample_rate))
 
-        # Place spaced bursts across the recording so bursts naturally cross inference window boundaries
         cursor = int(rng.integers(0, max(1, min(n // 4, int(round(1.5 * sample_rate))) + 1)))
         while cursor < n:
             avail = n - cursor
@@ -215,30 +285,85 @@ def mix_recording_at_snr(
             active_mask[cursor : cursor + blen] = True
             gap = int(rng.integers(int(round(0.5 * sample_rate)), int(round(3.0 * sample_rate)) + 1))
             cursor += blen + gap
-    else:
-        overlay = _tile_or_crop(distractor_raw, n, sample_rate, rng)
-        active_mask = np.ones(n, dtype=bool)
+        return overlay, active_mask
+
+    overlay = _tile_or_crop(distractor_raw, n, sample_rate, rng)
+    active_mask = np.ones(n, dtype=bool)
+    return overlay, active_mask
+
+
+def scale_and_mix_overlay_at_snr(
+    piano_raw: np.ndarray,
+    overlay: np.ndarray,
+    active_mask: np.ndarray,
+    *,
+    snr_db: float,
+) -> Tuple[Optional[np.ndarray], Optional[float]]:
+    """Scale a pre-rendered ``overlay`` to exact mono-downmix SNR and add to ``piano_raw``.
+
+    Returns ``(mixed_raw_f32, realized_snr_db)`` where ``realized_snr_db`` is measured from the
+    actual float32 delta ``(mixed_raw - piano_raw)`` against the unfloored piano RMS over
+    ``active_mask``. Returns ``(None, None)`` if the piano or overlay is effectively silent or the
+    float32 sum loses the overlay completely (so failed mixes are skipped rather than counted).
+    """
+    if not math.isfinite(snr_db) or not (MIN_CLI_SNR_DB <= snr_db <= MAX_CLI_SNR_DB):
+        raise ValueError(
+            f"snr_db must be finite and in [{MIN_CLI_SNR_DB}, {MAX_CLI_SNR_DB}], got {snr_db!r}"
+        )
+    if piano_raw.shape[1] == 0 or not np.any(active_mask):
+        return None, None
 
     d_rms = _mono_downmix_rms(overlay, active_mask)
     if not math.isfinite(d_rms) or d_rms < DISTRACTOR_SILENCE_FLOOR:
-        return piano_raw.copy(), float("nan")
+        return None, None
 
-    p_rms = _mono_downmix_rms(piano_raw, active_mask)
-    if not math.isfinite(p_rms) or p_rms < PIANO_RMS_FLOOR:
-        p_rms = max(p_rms, _mono_downmix_rms(piano_raw))
-    ref_p_rms = max(p_rms, PIANO_RMS_FLOOR)
+    # Measure unfloored piano RMS on the active interval; fallback to whole-recording only for scaling
+    # if a short burst landed on a musical rest, but reject near-silent piano recordings cleanly.
+    p_rms_active = _mono_downmix_rms(piano_raw, active_mask)
+    p_rms_full = _mono_downmix_rms(piano_raw)
+    if not math.isfinite(p_rms_full) or p_rms_full < PIANO_RMS_FLOOR:
+        return None, None
+    ref_p_rms = p_rms_active if (math.isfinite(p_rms_active) and p_rms_active >= PIANO_RMS_FLOOR) else p_rms_full
 
     scale = (ref_p_rms / d_rms) * (10.0 ** (-float(snr_db) / 20.0))
-    scaled_overlay = (overlay.astype(np.float64) * scale).astype(np.float32)
-    mixed = (piano_raw.astype(np.float64) + scaled_overlay.astype(np.float64)).astype(np.float32)
+    if not math.isfinite(scale) or scale <= 0.0:
+        return None, None
 
-    scaled_d_rms = _mono_downmix_rms(scaled_overlay, active_mask)
-    realized_snr = (
-        float(20.0 * math.log10(ref_p_rms / scaled_d_rms))
-        if scaled_d_rms > 0.0 and ref_p_rms > 0.0
-        else float("nan")
-    )
+    piano_f32 = piano_raw.astype(np.float32, copy=False)
+    mixed = (piano_f32.astype(np.float64) + overlay.astype(np.float64) * scale).astype(np.float32)
+    if not np.all(np.isfinite(mixed)):
+        return None, None
+
+    # Measure realized SNR from the actual float32 audio sent to inference
+    actual_delta = mixed - piano_f32
+    actual_noise_rms = _mono_downmix_rms(actual_delta, active_mask)
+    if not math.isfinite(actual_noise_rms) or actual_noise_rms <= 0.0:
+        return None, None
+
+    realized_snr = float(20.0 * math.log10(ref_p_rms / actual_noise_rms))
+    if not math.isfinite(realized_snr):
+        return None, None
     return mixed, realized_snr
+
+
+def mix_recording_at_snr(
+    piano_raw: np.ndarray,
+    distractor_raw: np.ndarray,
+    *,
+    snr_db: float,
+    mode: str,
+    sample_rate: int,
+    rng: np.random.Generator,
+) -> Tuple[Optional[np.ndarray], Optional[float]]:
+    """Convenience wrapper rendering and mixing a distractor at exact mono-downmix SNR."""
+    overlay, active_mask = render_recording_overlay(
+        piano_raw.shape[1],
+        distractor_raw,
+        mode=mode,
+        sample_rate=sample_rate,
+        rng=rng,
+    )
+    return scale_and_mix_overlay_at_snr(piano_raw, overlay, active_mask, snr_db=snr_db)
 
 
 def _metrics_deltas(
@@ -300,14 +425,13 @@ def run_phone_noise_benchmark(
     seed: int = 42,
     predict_fn: Optional[Callable] = None,
 ) -> Dict[str, object]:
-    """Run all 3 parts of the automated phone-noise benchmark and return a structured dict."""
+    """Run all 3 parts of the automated phone-noise benchmark in O(single piece) RAM."""
     active_decode_config = validate_decode_config(
         decode_config if decode_config is not None else DecodeConfig()
     )
     if decoder not in VALID_DECODERS:
         raise ValueError(f"decoder must be one of {VALID_DECODERS}, got {decoder!r}")
-    if not snr_db_levels:
-        raise ValueError("snr_db_levels must be non-empty")
+    validated_snrs = _validate_snr_levels(snr_db_levels)
 
     resolved_dist_split = (
         distractor_split
@@ -331,33 +455,37 @@ def run_phone_noise_benchmark(
         entries_by_cat[str(e["category"])].append(e)
     active_categories = sorted(entries_by_cat.keys())
 
-    # Cache decoded distractor audio in memory across SNRs / Part 3
-    distractor_audio_cache: Dict[str, np.ndarray] = {}
+    distractor_cache = _BoundedAudioCache(max_bytes=DEFAULT_DISTRACTOR_CACHE_BYTES)
 
     def get_distractor_audio(entry: Dict[str, object]) -> np.ndarray:
-        key = str(entry["path"])
-        cached = distractor_audio_cache.get(key)
-        if cached is not None:
-            return cached
-        arr = _load_plain_stereo(Path(entry["full_path"]), sample_rate)
-        distractor_audio_cache[key] = arr
-        return arr
+        return distractor_cache.get_or_load(
+            str(entry["path"]), Path(entry["full_path"]), sample_rate
+        )
 
     # -----------------------------------------------------------------------
-    # Part 1: Clean MAESTRO gate
+    # Parts 1 & 2 (piece-by-piece streaming so only 1 MAESTRO waveform lives in RAM)
     # -----------------------------------------------------------------------
-    piece_cache: List[Tuple[str, np.ndarray, object]] = []
     clean_per_piece: Dict[str, TranscriptionMetrics] = {}
-    for entry in maestro_entries:
-        piano_raw = load_maestro_audio(entry.audio_path, sample_rate, normalize=False)
+
+    snr_keys = [f"{s:g}" for s in validated_snrs]
+    # Accumulators keyed by (snr_key, category) -> list of (entry_id, noisy_metrics, realized_snr)
+    cat_trials: Dict[Tuple[str, str], List[Tuple[str, TranscriptionMetrics, float]]] = {
+        (sk, cat): [] for sk in snr_keys for cat in active_categories
+    }
+    cat_skipped: Dict[Tuple[str, str], int] = {
+        (sk, cat): 0 for sk in snr_keys for cat in active_categories
+    }
+
+    for piece_idx, entry in enumerate(maestro_entries):
         parsed = parse_midi_file(entry.midi_path)
         ref_notes = parsed.to_note_list(apply_sustain=apply_sustain, include_velocity=True)
-        piece_cache.append((entry.entry_id, piano_raw, ref_notes))
 
+        # Part 1: Clean MAESTRO gate using evaluate.py's exact audio loader seam
+        clean_audio = _load_full_audio_fallback(entry.audio_path, sample_rate)
         clean_metrics = evaluate_audio_array(
             model,
             state,
-            piano_raw,
+            clean_audio,
             ref_notes,
             sample_rate=sample_rate,
             window_duration=window_duration,
@@ -369,40 +497,42 @@ def run_phone_noise_benchmark(
             decode_config=active_decode_config,
             decoder=decoder,
             predict_fn=predict_fn,
-            normalize_audio=True,
+            normalize_audio=False,
         )
         clean_per_piece[entry.entry_id] = clean_metrics
+        del clean_audio
 
-    clean_summary = aggregate_metrics(list(clean_per_piece.values()))
-
-    # -----------------------------------------------------------------------
-    # Part 2: Paired recording-level noise grid (mix raw -> normalize once -> eval)
-    # -----------------------------------------------------------------------
-    snr_grid_report: Dict[str, object] = {}
-    for snr_db in snr_db_levels:
-        snr_key = f"{float(snr_db):g}"
-        all_snr_metrics: List[TranscriptionMetrics] = []
-        per_cat_report: Dict[str, object] = {}
-
+        # Part 2: Load raw unnormalized piano once for this piece, render 1 stimulus per category,
+        # and reuse that exact overlay across all SNR levels before releasing the piece waveform.
+        piano_raw = load_maestro_audio(entry.audio_path, sample_rate, normalize=False)
         for cat in active_categories:
             cat_clips = entries_by_cat[cat]
-            cat_metrics_list: List[TranscriptionMetrics] = []
-            cat_realized_snrs: List[float] = []
+            # Seed strictly from (seed, "noise_grid", cat, entry_id) — independent of SNR!
+            stim_rng = np.random.default_rng(
+                _stable_seed(seed, "noise_grid", cat, entry.entry_id)
+            )
+            clip_entry = cat_clips[
+                (piece_idx + int(stim_rng.integers(0, len(cat_clips)))) % len(cat_clips)
+            ]
+            dist_raw = get_distractor_audio(clip_entry)
+            overlay, active_mask = render_recording_overlay(
+                piano_raw.shape[1],
+                dist_raw,
+                mode=str(clip_entry.get("mode", "continuous")),
+                sample_rate=sample_rate,
+                rng=stim_rng,
+            )
 
-            for piece_idx, (entry_id, piano_raw, ref_notes) in enumerate(piece_cache):
-                rng = np.random.default_rng(_stable_seed(seed, "noise_grid", snr_key, cat, entry_id))
-                clip_entry = cat_clips[(piece_idx + int(rng.integers(0, len(cat_clips)))) % len(cat_clips)]
-                dist_raw = get_distractor_audio(clip_entry)
-                mixed_raw, realized_snr = mix_recording_at_snr(
+            for snr_db, snr_key in zip(validated_snrs, snr_keys):
+                mixed_raw, realized_snr = scale_and_mix_overlay_at_snr(
                     piano_raw,
-                    dist_raw,
-                    snr_db=float(snr_db),
-                    mode=str(clip_entry.get("mode", "continuous")),
-                    sample_rate=sample_rate,
-                    rng=rng,
+                    overlay,
+                    active_mask,
+                    snr_db=snr_db,
                 )
-                if math.isfinite(realized_snr):
-                    cat_realized_snrs.append(realized_snr)
+                if mixed_raw is None or realized_snr is None:
+                    cat_skipped[(snr_key, cat)] += 1
+                    continue
 
                 noisy_metrics = evaluate_audio_array(
                     model,
@@ -421,27 +551,67 @@ def run_phone_noise_benchmark(
                     predict_fn=predict_fn,
                     normalize_audio=True,
                 )
-                cat_metrics_list.append(noisy_metrics)
-                all_snr_metrics.append(noisy_metrics)
+                cat_trials[(snr_key, cat)].append((entry.entry_id, noisy_metrics, realized_snr))
+            del overlay, active_mask
+        del piano_raw
 
-            cat_summary = aggregate_metrics(cat_metrics_list)
-            per_cat_report[cat] = {
-                "num_pieces": len(cat_metrics_list),
-                "mean_realized_snr_db": (
-                    float(np.mean(cat_realized_snrs)) if cat_realized_snrs else None
-                ),
-                "summary": cat_summary.to_dict(),
-                "deltas_vs_clean": _metrics_deltas(cat_summary, clean_summary),
+    clean_summary = aggregate_metrics(list(clean_per_piece.values()))
+
+    snr_grid_report: Dict[str, object] = {}
+    for snr_db, snr_key in zip(validated_snrs, snr_keys):
+        all_noisy_metrics: List[TranscriptionMetrics] = []
+        all_matched_clean_metrics: List[TranscriptionMetrics] = []
+        total_skipped = 0
+        per_cat_report: Dict[str, object] = {}
+
+        for cat in active_categories:
+            trials = cat_trials[(snr_key, cat)]
+            skipped = cat_skipped[(snr_key, cat)]
+            total_skipped += skipped
+            if trials:
+                noisy_list = [m for _, m, _ in trials]
+                matched_clean_list = [clean_per_piece[eid] for eid, _, _ in trials]
+                realized_snrs = [r for _, _, r in trials]
+                cat_summary = aggregate_metrics(noisy_list)
+                matched_clean_summary = aggregate_metrics(matched_clean_list)
+                per_cat_report[cat] = {
+                    "num_pieces": len(trials),
+                    "skipped_trials": skipped,
+                    "mean_realized_snr_db": float(np.mean(realized_snrs)),
+                    "summary": cat_summary.to_dict(),
+                    "deltas_vs_clean": _metrics_deltas(cat_summary, matched_clean_summary),
+                }
+                all_noisy_metrics.extend(noisy_list)
+                all_matched_clean_metrics.extend(matched_clean_list)
+            else:
+                per_cat_report[cat] = {
+                    "num_pieces": 0,
+                    "skipped_trials": skipped,
+                    "mean_realized_snr_db": None,
+                    "summary": None,
+                    "deltas_vs_clean": None,
+                }
+
+        if all_noisy_metrics:
+            overall_snr_summary = aggregate_metrics(all_noisy_metrics)
+            overall_clean_matched = aggregate_metrics(all_matched_clean_metrics)
+            overall_block: Dict[str, object] = {
+                "num_evaluations": len(all_noisy_metrics),
+                "skipped_trials": total_skipped,
+                "summary": overall_snr_summary.to_dict(),
+                "deltas_vs_clean": _metrics_deltas(overall_snr_summary, overall_clean_matched),
+            }
+        else:
+            overall_block = {
+                "num_evaluations": 0,
+                "skipped_trials": total_skipped,
+                "summary": None,
+                "deltas_vs_clean": None,
             }
 
-        overall_snr_summary = aggregate_metrics(all_snr_metrics)
         snr_grid_report[snr_key] = {
             "snr_db": float(snr_db),
-            "overall": {
-                "num_evaluations": len(all_snr_metrics),
-                "summary": overall_snr_summary.to_dict(),
-                "deltas_vs_clean": _metrics_deltas(overall_snr_summary, clean_summary),
-            },
+            "overall": overall_block,
             "by_category": per_cat_report,
         }
 
@@ -450,7 +620,6 @@ def run_phone_noise_benchmark(
     # -----------------------------------------------------------------------
     ghost_candidates = list(distractor_entries)
     if max_ghost_clips is not None and max_ghost_clips < len(ghost_candidates):
-        # Round-robin across categories so every category stays represented
         selected: List[Dict[str, object]] = []
         cat_queues = {cat: list(entries_by_cat[cat]) for cat in active_categories}
         while len(selected) < max_ghost_clips and any(cat_queues.values()):
@@ -462,6 +631,7 @@ def run_phone_noise_benchmark(
     ghost_by_cat_acc: Dict[str, Dict[str, float]] = {
         cat: {
             "num_clips": 0,
+            "skipped_empty_clips": 0,
             "audio_seconds": 0.0,
             "false_notes": 0,
             "false_pedals": 0,
@@ -470,6 +640,8 @@ def run_phone_noise_benchmark(
         for cat in active_categories
     }
 
+    total_evaluated_clips = 0
+    total_skipped_empty = 0
     total_audio_seconds = 0.0
     total_false_notes = 0
     total_false_pedals = 0
@@ -477,8 +649,11 @@ def run_phone_noise_benchmark(
 
     for clip_entry in ghost_candidates:
         cat = str(clip_entry["category"])
+        acc = ghost_by_cat_acc[cat]
         dist_raw = get_distractor_audio(clip_entry)
         if dist_raw.shape[1] == 0:
+            total_skipped_empty += 1
+            acc["skipped_empty_clips"] += 1
             continue
         decoded, _dpf, valid_samples = decode_audio_array(
             model,
@@ -496,13 +671,13 @@ def run_phone_noise_benchmark(
         n_notes = len(decoded.notes)
         n_pedals = len(decoded.pedals)
 
+        total_evaluated_clips += 1
         total_audio_seconds += clip_seconds
         total_false_notes += n_notes
         total_false_pedals += n_pedals
         if n_notes > 0:
             total_clips_with_ghost += 1
 
-        acc = ghost_by_cat_acc[cat]
         acc["num_clips"] += 1
         acc["audio_seconds"] += clip_seconds
         acc["false_notes"] += n_notes
@@ -510,22 +685,33 @@ def run_phone_noise_benchmark(
         if n_notes > 0:
             acc["clips_with_ghost_notes"] += 1
 
-    def _finalize_ghost(num_clips: int, seconds: float, notes: int, pedals: int, with_ghost: int) -> Dict[str, object]:
+    def _finalize_ghost(
+        num_clips: int,
+        skipped_empty: int,
+        seconds: float,
+        notes: int,
+        pedals: int,
+        with_ghost: int,
+    ) -> Dict[str, object]:
         minutes = seconds / 60.0
         return {
             "num_clips": int(num_clips),
+            "skipped_empty_clips": int(skipped_empty),
             "total_audio_seconds": round(float(seconds), 4),
             "total_minutes": round(float(minutes), 6),
             "total_false_notes": int(notes),
-            "ghost_notes_per_minute": float(notes / minutes) if minutes > 0.0 else 0.0,
+            "ghost_notes_per_minute": float(notes / minutes) if minutes > 0.0 else None,
             "total_false_pedals": int(pedals),
-            "false_pedals_per_minute": float(pedals / minutes) if minutes > 0.0 else 0.0,
+            "false_pedals_per_minute": float(pedals / minutes) if minutes > 0.0 else None,
             "clips_with_ghost_notes": int(with_ghost),
-            "fraction_clips_with_ghost_notes": float(with_ghost / num_clips) if num_clips > 0 else 0.0,
+            "fraction_clips_with_ghost_notes": (
+                float(with_ghost / num_clips) if num_clips > 0 else None
+            ),
         }
 
     ghost_overall = _finalize_ghost(
-        len(ghost_candidates),
+        total_evaluated_clips,
+        total_skipped_empty,
         total_audio_seconds,
         total_false_notes,
         total_false_pedals,
@@ -534,13 +720,14 @@ def run_phone_noise_benchmark(
     ghost_by_category = {
         cat: _finalize_ghost(
             int(acc["num_clips"]),
+            int(acc["skipped_empty_clips"]),
             float(acc["audio_seconds"]),
             int(acc["false_notes"]),
             int(acc["false_pedals"]),
             int(acc["clips_with_ghost_notes"]),
         )
         for cat, acc in sorted(ghost_by_cat_acc.items())
-        if int(acc["num_clips"]) > 0
+        if int(acc["num_clips"]) > 0 or int(acc["skipped_empty_clips"]) > 0
     }
 
     return {
@@ -549,9 +736,9 @@ def run_phone_noise_benchmark(
             "maestro_split": maestro_split,
             "distractor_dir": str(distractor_dir),
             "distractor_split": resolved_dist_split,
-            "snr_db_levels": [float(s) for s in snr_db_levels],
+            "snr_db_levels": validated_snrs,
             "categories": active_categories,
-            "num_pieces": len(piece_cache),
+            "num_pieces": len(clean_per_piece),
             "apply_sustain": bool(apply_sustain),
             "include_velocity": bool(include_velocity),
             "overlap": float(overlap),
@@ -592,6 +779,12 @@ def format_markdown_summary(report: Dict[str, object]) -> str:
     def _delta(val: Optional[float]) -> str:
         return "n/a" if val is None else f"{100.0 * float(val):+.2f} pp"
 
+    def _rate(val: Optional[float]) -> str:
+        return "n/a" if val is None else f"{float(val):.2f}"
+
+    def _frac_pct(val: Optional[float]) -> str:
+        return "n/a" if val is None else f"{100.0 * float(val):.1f}%"
+
     lines.append("## Phone-Noise Benchmark Summary")
     lines.append(
         f"- MAESTRO split: `{cfg['maestro_split']}` ({cfg['num_pieces']} piece(s), "
@@ -612,21 +805,27 @@ def format_markdown_summary(report: Dict[str, object]) -> str:
     for snr_key, snr_block in report["paired_noise_grid"].items():
         ov = snr_block["overall"]["summary"]
         dv = snr_block["overall"]["deltas_vs_clean"]
-        lines.append(
-            f"| **All Noise @ {snr_key} dB** | {_pct(ov['note_onset_f1'])} | {_delta(dv['onset_f1_delta'])} | "
-            f"{_pct(ov['note_onset_offset_f1'])} | {_delta(dv['onset_offset_f1_delta'])} | "
-            f"{_pct(ov.get('note_onset_offset_velocity_f1'))} | "
-            f"{_pct(ov['frame_f1'])} | {_delta(dv['frame_f1_delta'])} |"
-        )
+        if ov is not None and dv is not None:
+            lines.append(
+                f"| **All Noise @ {snr_key} dB** | {_pct(ov['note_onset_f1'])} | {_delta(dv['onset_f1_delta'])} | "
+                f"{_pct(ov['note_onset_offset_f1'])} | {_delta(dv['onset_offset_f1_delta'])} | "
+                f"{_pct(ov.get('note_onset_offset_velocity_f1'))} | "
+                f"{_pct(ov['frame_f1'])} | {_delta(dv['frame_f1_delta'])} |"
+            )
+        else:
+            lines.append(f"| **All Noise @ {snr_key} dB** | n/a | n/a | n/a | n/a | n/a | n/a | n/a |")
         for cat, cat_block in snr_block["by_category"].items():
             cs = cat_block["summary"]
             cd = cat_block["deltas_vs_clean"]
-            lines.append(
-                f"| &nbsp;&nbsp;{cat} @ {snr_key} dB | {_pct(cs['note_onset_f1'])} | {_delta(cd['onset_f1_delta'])} | "
-                f"{_pct(cs['note_onset_offset_f1'])} | {_delta(cd['onset_offset_f1_delta'])} | "
-                f"{_pct(cs.get('note_onset_offset_velocity_f1'))} | "
-                f"{_pct(cs['frame_f1'])} | {_delta(cd['frame_f1_delta'])} |"
-            )
+            if cs is not None and cd is not None:
+                lines.append(
+                    f"| &nbsp;&nbsp;{cat} @ {snr_key} dB | {_pct(cs['note_onset_f1'])} | {_delta(cd['onset_f1_delta'])} | "
+                    f"{_pct(cs['note_onset_offset_f1'])} | {_delta(cd['onset_offset_f1_delta'])} | "
+                    f"{_pct(cs.get('note_onset_offset_velocity_f1'))} | "
+                    f"{_pct(cs['frame_f1'])} | {_delta(cd['frame_f1_delta'])} |"
+                )
+            else:
+                lines.append(f"| &nbsp;&nbsp;{cat} @ {snr_key} dB | n/a | n/a | n/a | n/a | n/a | n/a | n/a |")
 
     lines.append("")
     lines.append("### 3. Pure-Distractor Ghost-Note Rate (Zero Piano)")
@@ -636,14 +835,14 @@ def format_markdown_summary(report: Dict[str, object]) -> str:
     ov_g = ghost["overall"]
     lines.append(
         f"| **Overall** | {ov_g['num_clips']} | {ov_g['total_minutes']:.2f} | "
-        f"{ov_g['total_false_notes']} | {ov_g['ghost_notes_per_minute']:.2f} | "
-        f"{ov_g['false_pedals_per_minute']:.2f} | {100.0 * ov_g['fraction_clips_with_ghost_notes']:.1f}% |"
+        f"{ov_g['total_false_notes']} | {_rate(ov_g['ghost_notes_per_minute'])} | "
+        f"{_rate(ov_g['false_pedals_per_minute'])} | {_frac_pct(ov_g['fraction_clips_with_ghost_notes'])} |"
     )
     for cat, cg in ghost["by_category"].items():
         lines.append(
             f"| {cat} | {cg['num_clips']} | {cg['total_minutes']:.2f} | "
-            f"{cg['total_false_notes']} | {cg['ghost_notes_per_minute']:.2f} | "
-            f"{cg['false_pedals_per_minute']:.2f} | {100.0 * cg['fraction_clips_with_ghost_notes']:.1f}% |"
+            f"{cg['total_false_notes']} | {_rate(cg['ghost_notes_per_minute'])} | "
+            f"{_rate(cg['false_pedals_per_minute'])} | {_frac_pct(cg['fraction_clips_with_ghost_notes'])} |"
         )
 
     return "\n".join(lines)
@@ -655,9 +854,14 @@ def _parse_float_list(raw: str) -> List[float]:
         token = part.strip()
         if not token:
             continue
-        v = float(token)
-        if not math.isfinite(v):
-            raise argparse.ArgumentTypeError(f"Non-finite SNR value: {token!r}")
+        try:
+            v = float(token)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(f"Invalid float SNR value: {token!r}") from exc
+        if not math.isfinite(v) or not (MIN_CLI_SNR_DB <= v <= MAX_CLI_SNR_DB):
+            raise argparse.ArgumentTypeError(
+                f"SNR value {token!r} must be finite and in [{MIN_CLI_SNR_DB}, {MAX_CLI_SNR_DB}] dB"
+            )
         vals.append(v)
     if not vals:
         raise argparse.ArgumentTypeError("Expected at least one SNR value")
@@ -709,7 +913,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--snr-db",
         type=_parse_float_list,
         default=[20.0, 15.0, 10.0],
-        help="Comma-separated SNR levels in dB for the paired noise grid (default: 20,15,10).",
+        help=(
+            f"Comma-separated SNR levels in dB within [{MIN_CLI_SNR_DB:g}, {MAX_CLI_SNR_DB:g}] "
+            "for the paired noise grid (default: 20,15,10)."
+        ),
     )
     parser.add_argument(
         "--categories",
