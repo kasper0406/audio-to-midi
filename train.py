@@ -4,6 +4,8 @@ from typing import Callable, Dict, Mapping, Optional, Sequence
 import argparse
 import math
 import os
+import queue
+import threading
 import time
 import sys
 
@@ -72,8 +74,168 @@ BACKWARD_DTYPE = jnp.bfloat16
 
 VALID_AUG_PRESETS = ("mild", "clean", "legacy")
 DEFAULT_AUG_PRESET = "mild"
+DEFAULT_BATCH_SIZE = 64
 DEFAULT_LR_MIN_RATIO = 0.05
 DEFAULT_EMA_DECAY = 0.999
+
+
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True)
+class StepAccumulators:
+    """Device-resident training step accumulators updated inside JIT (zero per-step syncs)."""
+
+    loss_sum: Array                   # (E,) float32
+    head_loss_sums: Dict[str, Array]  # {head: (E,) float32}
+    loss_counts: Array                # (E,) int32
+    valid_step_count: Array           # () int32
+    all_invalid_skip_count: Array     # () int32
+    partial_skip_count: Array         # () int32
+    last_step_valid: Array            # (E,) bool
+    last_step_loss: Array             # (E,) float32
+
+
+def init_step_accumulators(ensemble_size: int) -> StepAccumulators:
+    """Allocate zeroed device accumulators for an ensemble of size ``ensemble_size``."""
+    e = int(ensemble_size)
+    return StepAccumulators(
+        loss_sum=jnp.zeros((e,), dtype=jnp.float32),
+        head_loss_sums={name: jnp.zeros((e,), dtype=jnp.float32) for name in LOSS_HEAD_NAMES},
+        loss_counts=jnp.zeros((e,), dtype=jnp.int32),
+        valid_step_count=jnp.zeros((), dtype=jnp.int32),
+        all_invalid_skip_count=jnp.zeros((), dtype=jnp.int32),
+        partial_skip_count=jnp.zeros((), dtype=jnp.int32),
+        last_step_valid=jnp.zeros((e,), dtype=jnp.bool_),
+        last_step_loss=jnp.zeros((e,), dtype=jnp.float32),
+    )
+
+
+class _DevicePrefetchIterator:
+    """Bounded background-thread H2D prefetcher using ``jax.device_put``."""
+
+    _END = object()
+
+    def __init__(self, iterable, size: int = 2, device=None):
+        self._iterable = iterable
+        self._size = int(size)
+        self._device = device
+        self._closed = False
+        self._finished = False
+        self._stop_event = threading.Event()
+        self._queue: Optional[queue.Queue] = None
+        self._thread: Optional[threading.Thread] = None
+        self._sync_iter = None
+
+        if self._size <= 0:
+            self._sync_iter = iter(iterable)
+        else:
+            self._queue = queue.Queue(maxsize=self._size)
+            self._thread = threading.Thread(
+                target=self._worker,
+                name="jax-h2d-prefetch",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def _put_with_cancel(self, payload) -> bool:
+        assert self._queue is not None
+        while not self._stop_event.is_set():
+            try:
+                self._queue.put(payload, timeout=0.05)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _worker(self) -> None:
+        it = None
+        try:
+            it = iter(self._iterable)
+            for item in it:
+                if self._stop_event.is_set():
+                    return
+                device_item = (
+                    jax.device_put(item)
+                    if self._device is None
+                    else jax.device_put(item, self._device)
+                )
+                if not self._put_with_cancel(("item", device_item)):
+                    return
+        except BaseException as exc:
+            self._put_with_cancel(("error", exc))
+        else:
+            self._put_with_cancel(("end", self._END))
+        finally:
+            if it is not None:
+                close_fn = getattr(it, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._closed or self._finished:
+            raise StopIteration
+        if self._sync_iter is not None:
+            item = next(self._sync_iter)
+            return (
+                jax.device_put(item)
+                if self._device is None
+                else jax.device_put(item, self._device)
+            )
+        assert self._queue is not None
+        kind, payload = self._queue.get()
+        if kind == "item":
+            return payload
+        if kind == "error":
+            self._finished = True
+            self.close()
+            raise payload
+        self._finished = True
+        self.close()
+        raise StopIteration
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._stop_event.set()
+        if self._queue is not None:
+            while True:
+                try:
+                    self._queue.get_nowait()
+                except queue.Empty:
+                    break
+        if self._thread is not None and self._thread is not threading.current_thread():
+            self._thread.join(timeout=2.0)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+    def __del__(self):
+        try:
+            self._stop_event.set()
+        except Exception:
+            pass
+
+
+def prefetch_to_device(iterable, size: int = 2, device=None) -> _DevicePrefetchIterator:
+    """Prefetch batches from ``iterable`` onto a JAX device in a background daemon thread.
+
+    Maintains up to ``size`` in-flight device-resident batches in a bounded queue so H2D
+    transfers overlap with device execution. Worker exceptions propagate cleanly to the
+    consumer; call ``close()`` or use as a context manager to shut down cleanly on early exit.
+    """
+    if size < 0:
+        raise ValueError(f"prefetch size must be >= 0, got {size}")
+    return _DevicePrefetchIterator(iterable, size=size, device=device)
 
 
 def validate_ema_decay(ema_decay: float) -> float:
@@ -387,6 +549,7 @@ def make_loss_fn(
     loss_weights: Optional[Mapping[str, float]] = None,
     *,
     velocity_mask_mode: str = DEFAULT_VELOCITY_MASK_MODE,
+    remat_transformer: bool = False,
 ):
     """Build a JIT-compiled `value_and_grad(has_aux=True)` training loss with static head weights.
 
@@ -396,6 +559,7 @@ def make_loss_fn(
     resolved_vel_mode = validate_velocity_mask_mode(velocity_mask_mode)
     is_custom_weights = loss_weights is not None
     resolved_weights = validate_loss_weights(loss_weights)
+    use_remat = bool(remat_transformer)
     # Keep weights as a static closure of Python floats so JAX JIT compiles without tracing them.
     static_weights = tuple((head, float(resolved_weights[head])) for head in LOSS_HEAD_NAMES)
     weights_dict = dict(static_weights)
@@ -455,9 +619,24 @@ def make_loss_fn(
         batched_keys = jax.random.split(key, num=batch_size)
         model_forward = change_fp_precision(model_back_precision, dtype=FORWARD_DTYPE)
         audio = audio.astype(dtype=FORWARD_DTYPE)
-        (logits, probs), state = jax.vmap(
-            model_forward, in_axes=(0, None, None, 0, None), out_axes=(0, None), axis_name="batch",
-        )(audio, state, rope_freqs, batched_keys, True)
+        if isinstance(model_forward, OutputSequenceGenerator):
+            (logits, probs), state = jax.vmap(
+                lambda a, s, rf, k: model_forward(
+                    a,
+                    s,
+                    rf,
+                    k,
+                    True,
+                    remat_transformer=use_remat,
+                ),
+                in_axes=(0, None, None, 0),
+                out_axes=(0, None),
+                axis_name="batch",
+            )(audio, state, rope_freqs, batched_keys)
+        else:
+            (logits, probs), state = jax.vmap(
+                model_forward, in_axes=(0, None, None, 0, None), out_axes=(0, None), axis_name="batch",
+            )(audio, state, rope_freqs, batched_keys, True)
 
         logits = jax.tree_util.tree_map(lambda x: x.astype(dtype=jnp.float32), logits)  # Calculate the actual losses with float32 precision
         expected_outputs = expected_outputs.astype(dtype=jnp.float32)
@@ -727,16 +906,29 @@ def train(
     ema_params_ensemble=None,
     ema_step_ensemble=None,
     apply_sustain: bool = True,
+    remat_transformer: bool = False,
+    prefetch_size: int = 2,
 ):
     start_time = time.time()
+    if int(minibatch_size) < 1:
+        raise ValueError(f"minibatch_size must be >= 1, got {minibatch_size}")
+    minibatch_size = int(minibatch_size)
     resolved_loss_weights = validate_loss_weights(loss_weights)
     resolved_vel_mode = validate_velocity_mask_mode(velocity_mask_mode)
     ema_decay = validate_ema_decay(ema_decay)
     use_ema = ema_decay > 0.0
     step_compute_loss = (
         _DEFAULT_STEP_LOSS_FN
-        if loss_weights is None and resolved_vel_mode == DEFAULT_VELOCITY_MASK_MODE
-        else make_loss_fn(resolved_loss_weights, velocity_mask_mode=resolved_vel_mode)
+        if (
+            loss_weights is None
+            and resolved_vel_mode == DEFAULT_VELOCITY_MASK_MODE
+            and not remat_transformer
+        )
+        else make_loss_fn(
+            resolved_loss_weights,
+            velocity_mask_mode=resolved_vel_mode,
+            remat_transformer=remat_transformer,
+        )
     )
 
     start_step = (
@@ -753,18 +945,8 @@ def train(
         ),
     )
 
-    @eqx.filter_vmap
-    def make_loss_sum(models):
-        return jnp.array(0.0, dtype=jnp.float32)
-
-    @eqx.filter_vmap
-    def make_head_loss_sum(models):
-        return {name: jnp.array(0.0, dtype=jnp.float32) for name in LOSS_HEAD_NAMES}
-
     ensemble_size = _ensemble_size_from_tree(model_ensemble)
-    loss_sum = make_loss_sum(model_ensemble)
-    head_loss_sums = make_head_loss_sum(model_ensemble)
-    loss_counts = jnp.zeros((ensemble_size,), dtype=jnp.int32)
+    accumulators = init_step_accumulators(ensemble_size)
 
     logger = TrainingMetricsLogger(summary_writer)
     monitoring_config = MonitoringConfig()
@@ -792,12 +974,13 @@ def train(
     flat_model, treedef_model = jax.tree_util.tree_flatten(model_ensemble)
     flat_state, treedef_state = jax.tree_util.tree_flatten(state_ensemble)
     flat_opt_state, treedef_opt_state = jax.tree_util.tree_flatten(opt_state_ensemble)
+    if key is not None:
+        # Copy the initial PRNG key once before entering the donated JIT loop so callers
+        # reusing their key handle after `train()` never hit a donated-buffer error.
+        key = jnp.array(key, copy=True)
 
-    @eqx.filter_jit(donate="all-except-first")
     @eqx.filter_vmap(
-        # TODO: Handle vmap'ed keys
         in_axes=(
-            None,
             eqx.if_array(0),
             eqx.if_array(0),
             eqx.if_array(0),
@@ -815,80 +998,104 @@ def train(
             eqx.if_array(0),
             eqx.if_array(0),
             eqx.if_array(0),
-            None,
             eqx.if_array(0),
         ),
     )
-    def compute_training_step(
-        tx: optax.GradientTransformation,
-        flat_model,
-        flat_state,
-        flat_opt_state,
-        flat_ema_params,
+    def _per_member_step(
+        flat_model_member,
+        flat_state_member,
+        flat_opt_state_member,
+        flat_ema_params_member,
         ema_step,
         audio,
         expected_outputs,
-        key,
+        step_key,
     ):
-        model = jax.tree_util.tree_unflatten(treedef_model, flat_model)
-        state = jax.tree_util.tree_unflatten(treedef_state, flat_state)
-        opt_state = jax.tree_util.tree_unflatten(treedef_opt_state, flat_opt_state)
+        model = jax.tree_util.tree_unflatten(treedef_model, flat_model_member)
+        state = jax.tree_util.tree_unflatten(treedef_state, flat_state_member)
+        opt_state = jax.tree_util.tree_unflatten(treedef_opt_state, flat_opt_state_member)
         ema_params = (
-            jax.tree_util.tree_unflatten(treedef_ema_params, flat_ema_params)
+            jax.tree_util.tree_unflatten(treedef_ema_params, flat_ema_params_member)
             if use_ema
             else None
         )
 
         model_backward_dtype = change_fp_precision(model, dtype=BACKWARD_DTYPE)
-        key, new_key = jax.random.split(key)
-
-        # Scan over mini-batches
-        @partial(jax.checkpoint, policy=jax.checkpoint_policies.dots_with_no_batch_dims_saveable)
-        def minibatch_scan_body(carry, batch):
-            accumulated_grads, state = carry
-            audio_minibatch, expected_outputs_minibatch, minibatch_key = batch
-            audio_minibatch, expected_outputs_minibatch = jax.device_put(
-                (audio_minibatch, expected_outputs_minibatch), batch_sharding
+        batch_size = int(audio.shape[0])
+        if batch_size % minibatch_size != 0:
+            raise ValueError(
+                f"batch_size ({batch_size}) must be divisible by minibatch_size ({minibatch_size})"
             )
 
-            (minibatch_loss, (update_state, minibatch_head_losses)), minibatch_grads = step_compute_loss(
+        if minibatch_size == batch_size:
+            # Direct full-batch path: bypass lax.scan microbatch loop and jax.checkpoint wrapper.
+            audio_sharded, expected_outputs_sharded = jax.device_put(
+                (audio, expected_outputs), batch_sharding
+            )
+            (loss, (update_state, head_losses)), raw_grads = step_compute_loss(
                 model_backward_dtype,
                 state,
-                audio=audio_minibatch,
+                audio=audio_sharded,
                 rope_freqs=jax.tree_util.tree_map(lambda x: x, rope_freqs),
-                expected_outputs=expected_outputs_minibatch,
-                key=minibatch_key,
+                expected_outputs=expected_outputs_sharded,
+                key=step_key,
+            )
+            grads = jax.tree_util.tree_map(
+                lambda g: g.astype(MODEL_DTYPE) if eqx.is_inexact_array(g) else g,
+                raw_grads,
+            )
+        else:
+            # Scan over mini-batches
+            @partial(jax.checkpoint, policy=jax.checkpoint_policies.dots_with_no_batch_dims_saveable)
+            def minibatch_scan_body(carry, mb_batch):
+                accumulated_grads, mb_state = carry
+                audio_minibatch, expected_outputs_minibatch, minibatch_key = mb_batch
+                audio_minibatch, expected_outputs_minibatch = jax.device_put(
+                    (audio_minibatch, expected_outputs_minibatch), batch_sharding
+                )
+
+                (minibatch_loss, (next_mb_state, minibatch_head_losses)), minibatch_grads = step_compute_loss(
+                    model_backward_dtype,
+                    mb_state,
+                    audio=audio_minibatch,
+                    rope_freqs=jax.tree_util.tree_map(lambda x: x, rope_freqs),
+                    expected_outputs=expected_outputs_minibatch,
+                    key=minibatch_key,
+                )
+
+                accumulated_grads = jax.tree_util.tree_map(
+                    lambda grad, acc_grad: acc_grad + grad.astype(acc_grad.dtype),
+                    minibatch_grads,
+                    accumulated_grads,
+                )
+
+                return (accumulated_grads, next_mb_state), (minibatch_loss, minibatch_head_losses)
+
+            # Keep the accumulated grads in the same precision as the fp32 master weights
+            zero_grads = jax.tree_util.tree_map(
+                lambda x: None if x is None else jnp.zeros_like(x, dtype=MODEL_DTYPE),
+                eqx.filter(model, eqx.is_inexact_array),
+            )
+            audio_minibatches = einops.rearrange(audio, "(b m) ... -> b m ...", m=minibatch_size)
+            expected_outputs_minibatches = einops.rearrange(
+                expected_outputs, "(b m) ... -> b m ...", m=minibatch_size
+            )
+            minibatch_steps = audio_minibatches.shape[0]
+            minibatch_keys = jax.random.split(step_key, num=minibatch_steps)
+            (accumulated_grads, update_state), (losses, scanned_head_losses) = jax.lax.scan(
+                minibatch_scan_body,
+                (zero_grads, state),
+                (audio_minibatches, expected_outputs_minibatches, minibatch_keys),
+            )
+            loss = jnp.mean(losses)
+            head_losses = jax.tree_util.tree_map(jnp.mean, scanned_head_losses)
+            grads = jax.tree_util.tree_map(
+                lambda g: g / jnp.float32(minibatch_steps), accumulated_grads
             )
 
-            accumulated_grads = jax.tree_util.tree_map(
-                lambda grad, acc_grad: acc_grad + grad.astype(acc_grad.dtype),
-                minibatch_grads,
-                accumulated_grads,
-            )
-
-            return (accumulated_grads, update_state), (minibatch_loss, minibatch_head_losses)
-
-        # Keep the accumulated grads in the same precision as the fp32 master weights
-        zero_grads = jax.tree_util.tree_map(
-            lambda x: None if x is None else jnp.zeros_like(x, dtype=MODEL_DTYPE),
-            eqx.filter(model, eqx.is_inexact_array)
+        grads_valid = jnp.isfinite(loss) & jnp.all(
+            jnp.array([jnp.all(jnp.isfinite(g)) for g in jax.tree_util.tree_leaves(grads)])
         )
-        audio_minibatches = einops.rearrange(audio, "(b m) ... -> b m ...", m=minibatch_size)
-        expected_outputs_minibatches = einops.rearrange(expected_outputs, "(b m) ... -> b m ...", m=minibatch_size)
-        minibatch_steps = audio_minibatches.shape[0]
-        minibatch_keys = jax.random.split(key, num=minibatch_steps)
-        (accumulated_grads, update_state), (losses, scanned_head_losses) = jax.lax.scan(
-            minibatch_scan_body,
-            (zero_grads, state),
-            (audio_minibatches, expected_outputs_minibatches, minibatch_keys)
-        )
-        loss = jnp.mean(losses)
-        head_losses = jax.tree_util.tree_map(jnp.mean, scanned_head_losses)
-
-        grads = jax.tree_util.tree_map(lambda g: g / jnp.float32(minibatch_steps), accumulated_grads)
-        grads_valid = jnp.isfinite(loss) & jnp.all(jnp.array(
-            [jnp.all(jnp.isfinite(g)) for g in jax.tree_util.tree_leaves(grads)]
-        ))
 
         params, static_model = eqx.partition(model, eqx.is_inexact_array)
 
@@ -924,259 +1131,346 @@ def train(
             update_flat_opt_state,
             update_flat_ema_params,
             update_ema_step,
-            new_key,
             grads_valid,
         )
 
-    for step, batch in zip(range(start_step, num_steps + 1), data_loader):
-        key, noise_key = jax.random.split(key, 2)
-
-        # print(f"Executing step {step}")
-        events, audio = batch
+    @eqx.filter_jit(donate="all-except-first")
+    def compute_training_step(
+        batch,
+        flat_model_arg,
+        flat_state_arg,
+        flat_opt_state_arg,
+        flat_ema_params_arg,
+        ema_step_arg,
+        acc: StepAccumulators,
+        step_rng_key,
+    ):
+        audio, expected_outputs = batch
+        step_key, new_key = jax.random.split(step_rng_key)
         (
             loss,
             head_losses,
-            flat_model,
-            flat_state,
-            flat_opt_state,
-            flat_ema_params,
-            ema_step_ensemble,
-            key,
+            update_flat_model,
+            update_flat_state,
+            update_flat_opt_state,
+            update_flat_ema_params,
+            update_ema_step,
             grads_valid,
-        ) = compute_training_step(
-            tx,
-            flat_model,
-            flat_state,
-            flat_opt_state,
-            flat_ema_params,
-            ema_step_ensemble,
+        ) = _per_member_step(
+            flat_model_arg,
+            flat_state_arg,
+            flat_opt_state_arg,
+            flat_ema_params_arg,
+            ema_step_arg,
             audio,
-            events,
-            key,
+            expected_outputs,
+            step_key,
         )
-        # print(f"Finished executing step {step}")
 
-        valid_mask = np.asarray(grads_valid, dtype=bool).reshape(-1) & np.isfinite(np.asarray(loss)).reshape(-1)
-        if not np.any(valid_mask):
-            print(f"Encountered non-finite loss or gradients at step {step}, loss = {loss}. Skipping step.")
-            continue
-        if not np.all(valid_mask):
-            skipped_members = [int(i) for i in np.flatnonzero(~valid_mask)]
-            print(
-                f"Encountered non-finite loss or gradients at step {step} for ensemble member(s) "
-                f"{skipped_members} (loss = {loss}); skipped update for those member(s) only."
+        # Device-side accumulation & skip tracking (zero per-step host syncs!)
+        valid_mask = grads_valid & jnp.isfinite(loss)
+        any_valid = jnp.any(valid_mask)
+        all_valid = jnp.all(valid_mask)
+        is_all_invalid = ~any_valid
+        is_partial_skip = any_valid & (~all_valid)
+
+        next_acc = StepAccumulators(
+            loss_sum=acc.loss_sum + jnp.where(valid_mask, loss, jnp.zeros_like(loss)),
+            head_loss_sums=jax.tree_util.tree_map(
+                lambda a, b: a + jnp.where(valid_mask, b, jnp.zeros_like(b)),
+                acc.head_loss_sums,
+                head_losses,
+            ),
+            loss_counts=acc.loss_counts + valid_mask.astype(jnp.int32),
+            valid_step_count=acc.valid_step_count + any_valid.astype(jnp.int32),
+            all_invalid_skip_count=acc.all_invalid_skip_count + is_all_invalid.astype(jnp.int32),
+            partial_skip_count=acc.partial_skip_count + is_partial_skip.astype(jnp.int32),
+            last_step_valid=valid_mask,
+            last_step_loss=loss,
+        )
+
+        return (
+            update_flat_model,
+            update_flat_state,
+            update_flat_opt_state,
+            update_flat_ema_params,
+            update_ema_step,
+            next_acc,
+            new_key,
+        )
+
+    prefetch_device = None if len(device_mesh) == 1 else batch_sharding
+    prefetched_loader = prefetch_to_device(
+        data_loader,
+        size=prefetch_size,
+        device=prefetch_device,
+    )
+    try:
+        for step, batch in zip(range(start_step, num_steps + 1), prefetched_loader):
+            events, audio = batch
+            (
+                flat_model,
+                flat_state,
+                flat_opt_state,
+                flat_ema_params,
+                ema_step_ensemble,
+                accumulators,
+                key,
+            ) = compute_training_step(
+                (audio, events),
+                flat_model,
+                flat_state,
+                flat_opt_state,
+                flat_ema_params,
+                ema_step_ensemble,
+                accumulators,
+                key,
             )
 
-        if checkpoint_manager.should_save(step):
-            model_ensemble = jax.tree.unflatten(treedef_model, flat_model)
-            state_ensemble = jax.tree.unflatten(treedef_state, flat_state)
-            filtered_model = eqx.filter(model_ensemble, eqx.is_inexact_array)
-            save_items = {
-                "params": ocp.args.StandardSave(filtered_model),
-                "state": ocp.args.StandardSave(state_ensemble),
-            }
-            if use_ema:
-                ema_params_to_save = jax.tree.unflatten(treedef_ema_params, flat_ema_params)
-                save_items["ema_params"] = ocp.args.StandardSave(ema_params_to_save)
-                save_items["ema_state"] = ocp.args.JsonSave(
-                    {
-                        "ema_decay": float(ema_decay),
-                        "ema_step": [int(x) for x in np.asarray(ema_step_ensemble).reshape(-1)],
+            should_save = checkpoint_manager.should_save(step)
+            should_print = step % print_every == 0 and step != 0
+            should_eval = step % testset_loss_every == 0
+
+            if should_save:
+                last_valid = np.asarray(accumulators.last_step_valid, dtype=bool).reshape(-1)
+                if np.any(last_valid):
+                    model_ensemble = jax.tree.unflatten(treedef_model, flat_model)
+                    state_ensemble = jax.tree.unflatten(treedef_state, flat_state)
+                    filtered_model = eqx.filter(model_ensemble, eqx.is_inexact_array)
+                    save_items = {
+                        "params": ocp.args.StandardSave(filtered_model),
+                        "state": ocp.args.StandardSave(state_ensemble),
                     }
-                )
-            checkpoint_manager.save(
-                step,
-                args=ocp.args.Composite(**save_items),
-            )
-
-        valid_mask_jnp = jnp.asarray(valid_mask, dtype=jnp.bool_)
-        loss_sum = loss_sum + jnp.where(valid_mask_jnp, loss, jnp.zeros_like(loss))
-        head_loss_sums = jax.tree_util.tree_map(
-            lambda a, b: a + jnp.where(valid_mask_jnp, b, jnp.zeros_like(b)),
-            head_loss_sums,
-            head_losses,
-        )
-        loss_counts = loss_counts + valid_mask_jnp.astype(jnp.int32)
-
-        if step % print_every == 0 and step != 0:
-            learning_rate = learning_rate_schedule(step)
-
-            denom = jnp.maximum(loss_counts, jnp.int32(1)).astype(jnp.float32)
-            averaged_loss = loss_sum / denom
-            averaged_head_losses_ensemble = jax.tree_util.tree_map(lambda x: x / denom, head_loss_sums)
-            has_valid = loss_counts > 0
-            best_member_idx = (
-                int(jnp.argmin(jnp.where(has_valid, averaged_loss, jnp.inf)))
-                if bool(jnp.any(has_valid))
-                else 0
-            )
-            averaged_head_losses = {
-                name: float(averaged_head_losses_ensemble[name][best_member_idx])
-                for name in LOSS_HEAD_NAMES
-            }
-
-            print(
-                f"Step {step}/{num_steps}, Loss: {averaged_loss}, LR = {learning_rate} | "
-                f"onset={averaged_head_losses['onset']:.4f}, "
-                f"offset={averaged_head_losses['offset']:.4f}, "
-                f"frame={averaged_head_losses['frame']:.4f}, "
-                f"vel={averaged_head_losses['velocity']:.4f}, "
-                f"pedal={averaged_head_losses['pedal']:.4f}"
-            )
-
-            model_ensemble = jax.tree.unflatten(treedef_model, flat_model)
-            state_ensemble = jax.tree.unflatten(treedef_state, flat_state)
-
-            # Pos/neg loss diagnostic on a small slice of the current batch (inference-only, no effect on training)
-            try:
-                diag_metrics = compute_and_record_diag(
-                    step=step,
-                    model_ensemble=model_ensemble,
-                    state_ensemble=state_ensemble,
-                    audio=audio,
-                    events=events,
-                    rope_freqs=rope_freqs,
-                    monitoring_state=monitoring_state,
-                    config=monitoring_config,
-                    forward_dtype=FORWARD_DTYPE,
-                )
-                logger.log_diag(step, diag_metrics)
-            except Exception as e:
-                print(f"  Diagnostic failed: {e}")
-
-            # Pick the average loss of the best model in the ensemble
-            train_loss = float(averaged_loss[best_member_idx])
-            logger.log_train_step(step, train_loss, float(learning_rate))
-            logger.log_head_losses(step, averaged_head_losses)
-            monitoring_state.train_loss_history.append(train_loss)
-            logger.flush()
-
-            loss_sum = make_loss_sum(model_ensemble)
-            head_loss_sums = make_head_loss_sum(model_ensemble)
-            loss_counts = jnp.zeros((ensemble_size,), dtype=jnp.int32)
-
-        if step % testset_loss_every == 0:
-            model_ensemble = jax.tree.unflatten(treedef_model, flat_model)
-            state_ensemble = jax.tree.unflatten(treedef_state, flat_state)
-
-            print("Evaluating test losses...")
-            testset_losses = []
-            per_domain_metrics: dict[str, DomainMetrics] = {}
-            for (name, testset_dir) in testset_dirs.items():
-                eval_key, key = jax.random.split(key, num=2)
-                eval_result = compute_testset_loss(
-                    model_ensemble,
-                    state_ensemble,
-                    rope_freqs,
-                    testset_dir,
-                    num_model_output_frames,
-                    eval_key,
-                    batch_sharding,
-                    return_detailed=True,
-                    loss_weights=resolved_loss_weights,
-                    velocity_mask_mode=resolved_vel_mode,
-                    apply_sustain=apply_sustain,
-                )
-                if isinstance(eval_result, dict):
-                    testset_loss = eval_result["loss"]
-                    hit_rate = eval_result["hit_rate"]
-                    eventized_diff = eval_result["eventized_diff"]
-                    phantom_note_diff = eval_result.get("phantom_note_diff", np.zeros_like(testset_loss))
-                    missed_note_diff = eval_result.get("missed_note_diff", np.zeros_like(testset_loss))
-                    visualizations = eval_result["visualizations"]
-                    mir_eval_list = eval_result.get("mir_eval")
-                elif len(eval_result) == 6:
-                    testset_loss, hit_rate, eventized_diff, phantom_note_diff, missed_note_diff, visualizations = eval_result
-                    mir_eval_list = None
-                elif len(eval_result) == 5:
-                    testset_loss, hit_rate, eventized_diff, visualizations, mir_eval_list = eval_result
-                    phantom_note_diff = np.zeros_like(testset_loss)
-                    missed_note_diff = np.zeros_like(testset_loss)
-                else:
-                    testset_loss, hit_rate, eventized_diff, visualizations = eval_result
-                    phantom_note_diff = np.zeros_like(testset_loss)
-                    missed_note_diff = np.zeros_like(testset_loss)
-                    mir_eval_list = None
-
-                if mir_eval_list:
-                    primary_metrics = mir_eval_list[0]
-                    print(
-                        f"Validation [{name}] {primary_metrics.format_summary()} | loss={testset_loss} | "
-                        f"eventized_diff={eventized_diff} | phantom_note_diff={phantom_note_diff} | "
-                        f"missed_note_diff={missed_note_diff}"
+                    if use_ema:
+                        ema_params_to_save = jax.tree.unflatten(treedef_ema_params, flat_ema_params)
+                        save_items["ema_params"] = ocp.args.StandardSave(ema_params_to_save)
+                        save_items["ema_state"] = ocp.args.JsonSave(
+                            {
+                                "ema_decay": float(ema_decay),
+                                "ema_step": [int(x) for x in np.asarray(ema_step_ensemble).reshape(-1)],
+                            }
+                        )
+                    checkpoint_manager.save(
+                        step,
+                        args=ocp.args.Composite(**save_items),
                     )
-                    summary_writer.add_scalar(f"val/{name}/note_onset_precision", primary_metrics.note_onset_precision, step)
-                    summary_writer.add_scalar(f"val/{name}/note_onset_recall", primary_metrics.note_onset_recall, step)
-                    summary_writer.add_scalar(f"val/{name}/note_onset_f1", primary_metrics.note_onset_f1, step)
-                    summary_writer.add_scalar(f"val/{name}/note_onset_offset_precision", primary_metrics.note_onset_offset_precision, step)
-                    summary_writer.add_scalar(f"val/{name}/note_onset_offset_recall", primary_metrics.note_onset_offset_recall, step)
-                    summary_writer.add_scalar(f"val/{name}/note_onset_offset_f1", primary_metrics.note_onset_offset_f1, step)
-                    if primary_metrics.note_onset_offset_velocity_f1 is not None:
-                        summary_writer.add_scalar(f"val/{name}/note_onset_offset_velocity_f1", primary_metrics.note_onset_offset_velocity_f1, step)
-                    summary_writer.add_scalar(f"val/{name}/frame_precision", primary_metrics.frame_precision, step)
-                    summary_writer.add_scalar(f"val/{name}/frame_recall", primary_metrics.frame_recall, step)
-                    summary_writer.add_scalar(f"val/{name}/frame_f1", primary_metrics.frame_f1, step)
-                    summary_writer.add_scalar(f"val/{name}/hit_rate", float(hit_rate[0]), step)
                 else:
                     print(
-                        f"Test loss {name}: {testset_loss}, hit_rate = {hit_rate}, eventized_diff = {eventized_diff}, "
-                        f"phantom_note_diff = {phantom_note_diff}, missed_note_diff = {missed_note_diff}"
+                        f"Encountered non-finite loss or gradients at step {step}; "
+                        "skipping scheduled checkpoint save."
                     )
-                testset_losses.append(testset_loss)
 
-                domain_metrics = DomainMetrics(
-                    loss=float(np.mean(testset_loss)),
-                    hit_rate=float(np.mean(hit_rate)),
-                    eventized_diff=float(np.mean(eventized_diff)),
-                    phantom_note_diff=float(np.mean(phantom_note_diff)),
-                    missed_note_diff=float(np.mean(missed_note_diff)),
-                )
-                per_domain_metrics[name] = domain_metrics
-                logger.log_domain_metrics(step, name, domain_metrics, legacy_test_loss=float(testset_loss[0]))
-                logger.log_eval_visualizations(step, name, visualizations)
+            if should_print:
+                acc_host = jax.device_get(accumulators)
+                all_invalid_skips = int(acc_host.all_invalid_skip_count)
+                partial_skips = int(acc_host.partial_skip_count)
+                valid_steps = int(acc_host.valid_step_count)
+                if all_invalid_skips > 0:
+                    print(
+                        f"Encountered non-finite loss or gradients on {all_invalid_skips} step(s) "
+                        f"in window ending at step {step} (last_loss = {acc_host.last_step_loss}). Skipped."
+                    )
+                if partial_skips > 0:
+                    print(
+                        f"Encountered partial non-finite ensemble gradients on {partial_skips} step(s) "
+                        f"in window ending at step {step}; valid member(s) updated."
+                    )
 
-            if per_domain_metrics:
-                generated_vs_real_loss_ratio, generated_vs_yamaha_hit_rate_delta = compute_drift_metrics(
-                    per_domain_metrics, monitoring_config
-                )
-                logger.log_drift(step, generated_vs_real_loss_ratio, generated_vs_yamaha_hit_rate_delta)
-                trend_slopes = update_eval_history_and_compute_slopes(
-                    monitoring_state,
-                    step,
-                    per_domain_metrics,
-                    generated_vs_real_loss_ratio,
-                    monitoring_config,
-                )
-                if trend_slopes is not None:
-                    logger.log_eval_trends(step, trend_slopes[0], trend_slopes[1], trend_slopes[2])
-                alert_flags, warning_messages = compute_alert_flags(
-                    monitoring_state, per_domain_metrics, monitoring_config
-                )
-                for warning_message in warning_messages:
-                    print(warning_message)
-                logger.log_alerts(step, alert_flags)
-            logger.flush()
+                if valid_steps > 0:
+                    learning_rate = learning_rate_schedule(step)
+                    loss_counts_np = np.asarray(acc_host.loss_counts, dtype=np.int32)
+                    denom = np.maximum(loss_counts_np, 1).astype(np.float32)
+                    averaged_loss = np.asarray(acc_host.loss_sum, dtype=np.float32) / denom
+                    has_valid = loss_counts_np > 0
+                    best_member_idx = (
+                        int(np.argmin(np.where(has_valid, averaged_loss, np.inf)))
+                        if bool(np.any(has_valid))
+                        else 0
+                    )
+                    averaged_head_losses = {
+                        name: float(
+                            (np.asarray(acc_host.head_loss_sums[name], dtype=np.float32) / denom)[
+                                best_member_idx
+                            ]
+                        )
+                        for name in LOSS_HEAD_NAMES
+                    }
 
-            # Recombine
-            # TODO(knielsen): Refactor this! 
-            # TODO: Consider sum of testset losses
-            # TODO: Reset optimizer state?
-            if testset_losses:
-                recombination_key, key = jax.random.split(key, num=2)
-                ensemble_testset_losses = np.mean(np.stack(testset_losses), axis=0)
-                print(f"Ensemble scores: {ensemble_testset_losses}")
-                replaced_indices = get_recombination_replaced_indices(ensemble_testset_losses)
-                model_ensemble = evolve_model_ensemble(model_ensemble, ensemble_testset_losses, recombination_key)
-                flat_model, treedef_model = jax.tree_util.tree_flatten(model_ensemble)
-                if use_ema and replaced_indices:
-                    ema_params_ensemble = jax.tree.unflatten(treedef_ema_params, flat_ema_params)
-                    ema_params_ensemble, ema_step_ensemble = reset_ema_for_members(
-                        ema_params_ensemble,
-                        ema_step_ensemble,
+                    print(
+                        f"Step {step}/{num_steps}, Loss: {averaged_loss}, LR = {learning_rate} | "
+                        f"onset={averaged_head_losses['onset']:.4f}, "
+                        f"offset={averaged_head_losses['offset']:.4f}, "
+                        f"frame={averaged_head_losses['frame']:.4f}, "
+                        f"vel={averaged_head_losses['velocity']:.4f}, "
+                        f"pedal={averaged_head_losses['pedal']:.4f}"
+                    )
+
+                    model_ensemble = jax.tree.unflatten(treedef_model, flat_model)
+                    state_ensemble = jax.tree.unflatten(treedef_state, flat_state)
+
+                    # Pos/neg loss diagnostic on a small slice of the current batch (inference-only, no effect on training)
+                    if np.any(np.asarray(acc_host.last_step_valid, dtype=bool)):
+                        try:
+                            diag_metrics = compute_and_record_diag(
+                                step=step,
+                                model_ensemble=model_ensemble,
+                                state_ensemble=state_ensemble,
+                                audio=audio,
+                                events=events,
+                                rope_freqs=rope_freqs,
+                                monitoring_state=monitoring_state,
+                                config=monitoring_config,
+                                forward_dtype=FORWARD_DTYPE,
+                            )
+                            logger.log_diag(step, diag_metrics)
+                        except Exception as e:
+                            print(f"  Diagnostic failed: {e}")
+
+                    # Pick the average loss of the best model in the ensemble
+                    train_loss = float(averaged_loss[best_member_idx])
+                    logger.log_train_step(step, train_loss, float(learning_rate))
+                    logger.log_head_losses(step, averaged_head_losses)
+                    monitoring_state.train_loss_history.append(train_loss)
+                    logger.flush()
+
+                accumulators = init_step_accumulators(ensemble_size)
+
+            if should_eval:
+                model_ensemble = jax.tree.unflatten(treedef_model, flat_model)
+                state_ensemble = jax.tree.unflatten(treedef_state, flat_state)
+
+                print("Evaluating test losses...")
+                testset_losses = []
+                per_domain_metrics: dict[str, DomainMetrics] = {}
+                for (name, testset_dir) in testset_dirs.items():
+                    eval_key, key = jax.random.split(key, num=2)
+                    eval_result = compute_testset_loss(
                         model_ensemble,
-                        replaced_indices,
+                        state_ensemble,
+                        rope_freqs,
+                        testset_dir,
+                        num_model_output_frames,
+                        eval_key,
+                        batch_sharding,
+                        return_detailed=True,
+                        loss_weights=resolved_loss_weights,
+                        velocity_mask_mode=resolved_vel_mode,
+                        apply_sustain=apply_sustain,
                     )
-                    flat_ema_params, treedef_ema_params = jax.tree_util.tree_flatten(ema_params_ensemble)
+                    if isinstance(eval_result, dict):
+                        testset_loss = eval_result["loss"]
+                        hit_rate = eval_result["hit_rate"]
+                        eventized_diff = eval_result["eventized_diff"]
+                        phantom_note_diff = eval_result.get("phantom_note_diff", np.zeros_like(testset_loss))
+                        missed_note_diff = eval_result.get("missed_note_diff", np.zeros_like(testset_loss))
+                        visualizations = eval_result["visualizations"]
+                        mir_eval_list = eval_result.get("mir_eval")
+                    elif len(eval_result) == 6:
+                        testset_loss, hit_rate, eventized_diff, phantom_note_diff, missed_note_diff, visualizations = eval_result
+                        mir_eval_list = None
+                    elif len(eval_result) == 5:
+                        testset_loss, hit_rate, eventized_diff, visualizations, mir_eval_list = eval_result
+                        phantom_note_diff = np.zeros_like(testset_loss)
+                        missed_note_diff = np.zeros_like(testset_loss)
+                    else:
+                        testset_loss, hit_rate, eventized_diff, visualizations = eval_result
+                        phantom_note_diff = np.zeros_like(testset_loss)
+                        missed_note_diff = np.zeros_like(testset_loss)
+                        mir_eval_list = None
+
+                    if mir_eval_list:
+                        primary_metrics = mir_eval_list[0]
+                        print(
+                            f"Validation [{name}] {primary_metrics.format_summary()} | loss={testset_loss} | "
+                            f"eventized_diff={eventized_diff} | phantom_note_diff={phantom_note_diff} | "
+                            f"missed_note_diff={missed_note_diff}"
+                        )
+                        summary_writer.add_scalar(f"val/{name}/note_onset_precision", primary_metrics.note_onset_precision, step)
+                        summary_writer.add_scalar(f"val/{name}/note_onset_recall", primary_metrics.note_onset_recall, step)
+                        summary_writer.add_scalar(f"val/{name}/note_onset_f1", primary_metrics.note_onset_f1, step)
+                        summary_writer.add_scalar(f"val/{name}/note_onset_offset_precision", primary_metrics.note_onset_offset_precision, step)
+                        summary_writer.add_scalar(f"val/{name}/note_onset_offset_recall", primary_metrics.note_onset_offset_recall, step)
+                        summary_writer.add_scalar(f"val/{name}/note_onset_offset_f1", primary_metrics.note_onset_offset_f1, step)
+                        if primary_metrics.note_onset_offset_velocity_f1 is not None:
+                            summary_writer.add_scalar(f"val/{name}/note_onset_offset_velocity_f1", primary_metrics.note_onset_offset_velocity_f1, step)
+                        summary_writer.add_scalar(f"val/{name}/frame_precision", primary_metrics.frame_precision, step)
+                        summary_writer.add_scalar(f"val/{name}/frame_recall", primary_metrics.frame_recall, step)
+                        summary_writer.add_scalar(f"val/{name}/frame_f1", primary_metrics.frame_f1, step)
+                        summary_writer.add_scalar(f"val/{name}/hit_rate", float(hit_rate[0]), step)
+                    else:
+                        print(
+                            f"Test loss {name}: {testset_loss}, hit_rate = {hit_rate}, eventized_diff = {eventized_diff}, "
+                            f"phantom_note_diff = {phantom_note_diff}, missed_note_diff = {missed_note_diff}"
+                        )
+                    testset_losses.append(testset_loss)
+
+                    domain_metrics = DomainMetrics(
+                        loss=float(np.mean(testset_loss)),
+                        hit_rate=float(np.mean(hit_rate)),
+                        eventized_diff=float(np.mean(eventized_diff)),
+                        phantom_note_diff=float(np.mean(phantom_note_diff)),
+                        missed_note_diff=float(np.mean(missed_note_diff)),
+                    )
+                    per_domain_metrics[name] = domain_metrics
+                    logger.log_domain_metrics(step, name, domain_metrics, legacy_test_loss=float(testset_loss[0]))
+                    logger.log_eval_visualizations(step, name, visualizations)
+
+                if per_domain_metrics:
+                    generated_vs_real_loss_ratio, generated_vs_yamaha_hit_rate_delta = compute_drift_metrics(
+                        per_domain_metrics, monitoring_config
+                    )
+                    logger.log_drift(step, generated_vs_real_loss_ratio, generated_vs_yamaha_hit_rate_delta)
+                    trend_slopes = update_eval_history_and_compute_slopes(
+                        monitoring_state,
+                        step,
+                        per_domain_metrics,
+                        generated_vs_real_loss_ratio,
+                        monitoring_config,
+                    )
+                    if trend_slopes is not None:
+                        logger.log_eval_trends(step, trend_slopes[0], trend_slopes[1], trend_slopes[2])
+                    alert_flags, warning_messages = compute_alert_flags(
+                        monitoring_state, per_domain_metrics, monitoring_config
+                    )
+                    for warning_message in warning_messages:
+                        print(warning_message)
+                    logger.log_alerts(step, alert_flags)
+                logger.flush()
+
+                # Recombine
+                # TODO(knielsen): Refactor this! 
+                # TODO: Consider sum of testset losses
+                # TODO: Reset optimizer state?
+                if testset_losses:
+                    recombination_key, key = jax.random.split(key, num=2)
+                    ensemble_testset_losses = np.mean(np.stack(testset_losses), axis=0)
+                    print(f"Ensemble scores: {ensemble_testset_losses}")
+                    replaced_indices = get_recombination_replaced_indices(ensemble_testset_losses)
+                    model_ensemble = evolve_model_ensemble(model_ensemble, ensemble_testset_losses, recombination_key)
+                    flat_model, treedef_model = jax.tree_util.tree_flatten(model_ensemble)
+                    if use_ema and replaced_indices:
+                        ema_params_ensemble = jax.tree.unflatten(treedef_ema_params, flat_ema_params)
+                        ema_params_ensemble, ema_step_ensemble = reset_ema_for_members(
+                            ema_params_ensemble,
+                            ema_step_ensemble,
+                            model_ensemble,
+                            replaced_indices,
+                        )
+                        flat_ema_params, treedef_ema_params = jax.tree_util.tree_flatten(ema_params_ensemble)
+    finally:
+        prefetched_loader.close()
+
+    final_acc = jax.device_get(accumulators)
+    if int(final_acc.all_invalid_skip_count) > 0:
+        print(
+            f"Encountered non-finite loss or gradients on {int(final_acc.all_invalid_skip_count)} step(s) "
+            "after last log. Skipped."
+        )
+    if int(final_acc.partial_skip_count) > 0:
+        print(
+            f"Encountered partial non-finite ensemble gradients on {int(final_acc.partial_skip_count)} step(s) "
+            "after last log; valid member(s) updated."
+        )
 
     model_ensemble = jax.tree.unflatten(treedef_model, flat_model)
     state_ensemble = jax.tree.unflatten(treedef_state, flat_state)
@@ -1630,13 +1924,43 @@ class _TrackExplicitBooleanOptionalAction(argparse.BooleanOptionalAction):
         explicit.add(self.dest)
 
 
-def configure_worker_rayon_threads(num_workers: int) -> Optional[int]:
+def configure_worker_rayon_threads(
+    num_workers: int,
+    *,
+    threads_per_worker: int = 1,
+) -> Optional[int]:
     """Budget ``RAYON_NUM_THREADS`` per Grain worker unless already set in the environment."""
     if num_workers <= 0 or "RAYON_NUM_THREADS" in os.environ:
         return None
-    budget = max(1, (os.cpu_count() or 1) // max(1, int(num_workers)))
+    total_worker_threads = max(1, int(num_workers)) * max(1, int(threads_per_worker))
+    budget = max(1, (os.cpu_count() or 1) // total_worker_threads)
     os.environ["RAYON_NUM_THREADS"] = str(budget)
     return budget
+
+
+def should_mono_downmix_before_resample(
+    active_config: Mapping[str, object],
+    transform_settings: Optional[TransformSettings],
+    *,
+    augment_maestro: bool = True,
+) -> bool:
+    """Return True iff the stem averages stereo to mono AND MAESTRO augmentations have no stereo ops.
+
+    When True, MAESTRO windows can be averaged to mono *before* ``scipy.signal.resample_poly``
+    (2x faster resampling with identical mono output by FIR linearity) without altering any
+    augmentation or model semantics.
+    """
+    stem = str(active_config.get("stem", "dft"))
+    if stem in ("raw", "hybrid"):
+        return False
+    if not bool(active_config.get("stem_mono", True)):
+        return False
+    if not augment_maestro or transform_settings is None:
+        return True
+    return (
+        float(transform_settings.pan_probability) <= 0.0
+        and float(transform_settings.channel_switch_probability) <= 0.0
+    )
 
 
 def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.ArgumentParser:
@@ -1688,6 +2012,18 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         help="Precompute all MAESTRO piece stereo RMS scales in parallel at startup before spawning data workers.",
     )
     parser.add_argument(
+        "--maestro-midi-cache",
+        type=Path,
+        default=None,
+        help="Optional pickle file path to load/save pre-parsed MAESTRO MIDI objects and interval indexes.",
+    )
+    parser.add_argument(
+        "--precompute-maestro-midi",
+        action="store_true",
+        default=False,
+        help="Pre-parse all MAESTRO MIDI files and build interval indexes at startup before spawning data workers.",
+    )
+    parser.add_argument(
         "--allow-stereo-augment-on-mono",
         action="store_true",
         help="Allow pan and channel-switch augmentations on mono-duplicated MAESTRO audio (default: disabled).",
@@ -1710,6 +2046,24 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         type=int,
         default=200_000,
         help="Total number of training steps (default: 200000).",
+    )
+    parser.add_argument(
+        "--minibatch-size",
+        type=int,
+        default=DEFAULT_BATCH_SIZE,
+        help=(
+            f"Microbatch size per gradient accumulation step (default: {DEFAULT_BATCH_SIZE}, "
+            f"matching full batch size to bypass the lax.scan loop). Must divide {DEFAULT_BATCH_SIZE}."
+        ),
+    )
+    parser.add_argument(
+        "--remat-transformer",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Enable jax.checkpoint rematerialization across Transformer layers to reduce VRAM "
+            "(default: disabled; pass --remat-transformer to enable)."
+        ),
     )
     parser.add_argument(
         "--warmup-steps",
@@ -1871,6 +2225,11 @@ def parse_args(
 
     if args.num_steps < 1:
         parser.error("--num-steps must be >= 1")
+    if args.minibatch_size < 1 or args.minibatch_size > DEFAULT_BATCH_SIZE or DEFAULT_BATCH_SIZE % args.minibatch_size != 0:
+        parser.error(
+            f"--minibatch-size must satisfy 1 <= minibatch_size <= {DEFAULT_BATCH_SIZE} "
+            f"and divide {DEFAULT_BATCH_SIZE}, got {args.minibatch_size}"
+        )
     if args.warmup_steps < 0:
         parser.error("--warmup-steps must be >= 0")
     if args.checkpoint_every < 1:
@@ -1940,7 +2299,11 @@ def parse_args(
 def main():
     current_directory = Path(__file__).resolve().parent
     args = parse_args(current_directory=current_directory)
-    configure_worker_rayon_threads(args.num_workers)
+    maestro_active = args.maestro_dir is not None and args.maestro_ratio > 0.0
+    configure_worker_rayon_threads(
+        args.num_workers,
+        threads_per_worker=2 if maestro_active else 1,
+    )
 
     cache_dir = configure_jax_compilation_cache(args.jax_cache_dir)
     if cache_dir is not None:
@@ -1972,8 +2335,12 @@ def main():
 
     num_devices = len(jax.devices())
 
-    batch_size = 64
-    minibatch_size = 8 * num_devices
+    batch_size = DEFAULT_BATCH_SIZE
+    minibatch_size = int(args.minibatch_size)
+    if num_devices > 1 and minibatch_size % num_devices != 0:
+        raise ValueError(
+            f"--minibatch-size ({minibatch_size}) must be divisible by num_devices ({num_devices})"
+        )
     num_steps = args.num_steps
     warmup_steps = args.warmup_steps
     base_learning_rate = 1 * 1e-4
@@ -2024,6 +2391,8 @@ def main():
         for k, v in active_config.items()
     }
     h_params["train/batch_size"] = batch_size
+    h_params["train/minibatch_size"] = minibatch_size
+    h_params["train/remat_transformer"] = bool(args.remat_transformer)
     h_params["train/total_steps"] = num_steps
     h_params["train/warmup_steps"] = warmup_steps
     h_params["train/velocity_mask_mode"] = args.velocity_mask_mode
@@ -2079,7 +2448,7 @@ def main():
 
     sample_rate = AudioToMidiDatasetLoader.SAMPLE_RATE
     audio_duration = MODEL_AUDIO_LENGTH
-    num_model_output_frames = compute_model_output_frames(minibatch_size, sample_rate, audio_duration, audio_to_midi_ensemble, model_states, rope_freqs)
+    num_model_output_frames = compute_model_output_frames(1, sample_rate, audio_duration, audio_to_midi_ensemble, model_states, rope_freqs)
     print(f"Model output frames: {num_model_output_frames}")
 
     # Load latest model
@@ -2151,6 +2520,11 @@ def main():
     opt_state_ensemble = make_opt_states(audio_to_midi_ensemble)
 
     print("Setting up dataset loader...")
+    mono_downmix_before_resample = should_mono_downmix_before_resample(
+        active_config,
+        transform_settings,
+        augment_maestro=args.maestro_augment,
+    )
     if args.maestro_dir is not None:
         bouncer_dir = dataset_dir if args.maestro_ratio < 1.0 else None
         dataset_loader = create_mixed_dataset_loader(
@@ -2169,6 +2543,9 @@ def main():
             apply_sustain=args.maestro_apply_sustain,
             rms_cache_path=args.maestro_rms_cache,
             precompute_rms=args.precompute_maestro_rms,
+            midi_cache_path=args.maestro_midi_cache,
+            precompute_midi=args.precompute_maestro_midi,
+            mono_downmix_before_resample=mono_downmix_before_resample,
         )
     else:
         dataset_loader = create_dataset_loader(
@@ -2189,7 +2566,9 @@ def main():
         f"velocity_mask_mode={args.velocity_mask_mode}, aug_preset={args.aug_preset}, "
         f"label_smoothing={transform_settings.label_smoothing_alpha}, lr_min_ratio={args.lr_min_ratio}, "
         f"ema_decay={args.ema_decay}, conditioned_heads={active_config['conditioned_heads']}, "
-        f"apply_sustain={args.maestro_apply_sustain}"
+        f"apply_sustain={args.maestro_apply_sustain}, minibatch_size={minibatch_size}, "
+        f"remat_transformer={bool(args.remat_transformer)}, "
+        f"mono_downmix_before_resample={mono_downmix_before_resample}"
     )
     audio_to_midi_ensemble, model_states, opt_state = train(
         summary_writer,
@@ -2215,6 +2594,7 @@ def main():
         ema_params_ensemble=ema_params_ensemble,
         ema_step_ensemble=ema_step_ensemble,
         apply_sustain=args.maestro_apply_sustain,
+        remat_transformer=bool(args.remat_transformer),
     )
 
     checkpoint_manager.wait_until_finished()

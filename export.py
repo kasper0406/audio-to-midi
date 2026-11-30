@@ -47,7 +47,14 @@ def export_model_to_stablehlo(
     @jax.jit
     def infer_fn(samples):
         _logits, probs = eqxi.finalise_fn(
-            lambda st, x, rf: export_model.predict(st, x, rf, unroll_transformer=unroll_transformer)
+            lambda st, x, rf: export_model.predict(
+                st,
+                x,
+                rf,
+                unroll_transformer=unroll_transformer,
+                use_fft_stft=False,
+                attention_implementation="xla",
+            )
         )(export_state, samples, rope_freqs)
         return probs
 

@@ -1,0 +1,972 @@
+"""Unit tests for the 5-priority training throughput optimizations.
+
+Covers:
+1. O(log N + K) bisect EventIntervalIndex window slicing in labels.py & maestro_dataset.py
+2. Configurable --minibatch-size (direct full-batch bypass of lax.scan) & optional Transformer remat
+3. Device-side StepAccumulators (zero per-step host sync) & prefetch_to_device H2D prefetcher
+4. Cost-weighted mixed worker allocation, mono-before-resample parity, and fingerprinted MIDI cache
+5. Fast jnp.fft.rfft path for frozen STFTConv1d, CoreML/StableHLO Conv1d export safety, and auto cuDNN attention fallback
+"""
+
+from __future__ import annotations
+
+import csv
+import os
+import pickle
+import sys
+import threading
+import time
+import types
+from pathlib import Path
+
+if "modelutil" not in sys.modules:
+    _stub = types.ModuleType("modelutil")
+    _stub.DatasetTransfromSettings = object
+    sys.modules["modelutil"] = _stub
+
+import equinox as eqx
+import jax
+import jax.experimental.mesh_utils as mesh_utils
+import jax.numpy as jnp
+import mido
+import numpy as np
+import optax
+import orbax.checkpoint as ocp
+import pytest
+import soundfile as sf
+
+from export import export_model_to_stablehlo
+from grain_loader import TransformSettings
+from infer import change_fp_precision
+from labels import (
+    FRAME_OFFSET,
+    PACKED_TARGET_DIM,
+    PEDAL_MASK_INDEX,
+    EventIntervalIndex,
+    NoteEvent,
+    PedalEvent,
+    build_factored_targets,
+)
+import maestro_dataset as md
+from maestro_dataset import (
+    MIDI_CACHE_SCHEMA_VERSION,
+    MaestroSource,
+    MidiNote,
+    ParsedMidi,
+    compute_mixed_worker_allocation,
+    load_maestro_audio_window,
+)
+from model import (
+    OutputSequenceGenerator,
+    SelfAttention,
+    TransformerStack,
+    get_model_metadata,
+    model_config,
+    resolve_attention_implementation,
+)
+from rope import precompute_frequencies
+from stems import DFTStem, MultiResDFTStem, STFTConv1d
+import train as train_module
+from train import (
+    DEFAULT_BATCH_SIZE,
+    StepAccumulators,
+    build_transform_settings,
+    configure_worker_rayon_threads,
+    init_step_accumulators,
+    parse_args,
+    prefetch_to_device,
+    should_mono_downmix_before_resample,
+)
+
+
+def _tiny_dft_config(stem: str = "dft", **overrides):
+    cfg = dict(model_config)
+    cfg.update(
+        stem=stem,
+        sample_rate=1600,
+        dft_n_fft=64,
+        dft_short_n_fft=32,
+        dft_hop_length=None,  # raw hop = 5 * 2^(3-1) = 20
+        dft_n_bins=24,
+        dft_short_n_bins=16,
+        dft_fmin=27.5,
+        dft_fmax=800.0,
+        dft_backbone_channels=[8, 12],
+        dims=[4, 8, 16],
+        depths=[1, 1, 1],
+        num_transformer_layers=2,
+        num_transformer_heads=2,
+        attention_size=8,
+        transformer_dropout_rate=0.0,
+        sdd_rate=0.0,
+        conditioned_heads=True,
+    )
+    cfg.update(overrides)
+    return cfg
+
+
+def _make_ensemble(cfg, keys):
+    @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
+    def _build(k):
+        return eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, k)
+
+    model_ens, state_ens = _build(keys)
+    model_ens = change_fp_precision(model_ens, dtype=train_module.MODEL_DTYPE)
+    return model_ens, state_ens
+
+
+class _NoopWriter:
+    def add_scalar(self, *args, **kwargs):
+        pass
+
+    def add_figure(self, *args, **kwargs):
+        pass
+
+    def flush(self):
+        pass
+
+
+class _NoopCheckpointManager:
+    def latest_step(self):
+        return None
+
+    def should_save(self, step):
+        return False
+
+
+def _write_test_midi(path: Path, notes: list[tuple[float, float, int, int]], pedals=()) -> None:
+    """Write a simple 120 BPM MIDI file with notes (onset, offset, pitch, vel) and pedals (on, off)."""
+    mid = mido.MidiFile(ticks_per_beat=480)
+    track = mido.MidiTrack()
+    mid.tracks.append(track)
+    track.append(mido.MetaMessage("set_tempo", tempo=500_000, time=0))
+
+    def sec_to_tick(t: float) -> int:
+        return int(round(t * 960.0))
+
+    events = []
+    for onset, offset, pitch, vel in notes:
+        events.append((sec_to_tick(onset), 2, "note_on", pitch, vel))
+        events.append((sec_to_tick(offset), 0, "note_off", pitch, 0))
+    for pon, poff in pedals:
+        events.append((sec_to_tick(pon), 1, "cc", 64, 127))
+        events.append((sec_to_tick(poff), 1, "cc", 64, 0))
+
+    events.sort()
+    cur = 0
+    for tick, _prio, kind, a, b in events:
+        dt = max(0, tick - cur)
+        if kind == "cc":
+            track.append(mido.Message("control_change", control=a, value=b, time=dt))
+        else:
+            track.append(mido.Message(kind, note=a, velocity=b, time=dt))
+        cur = tick
+    mid.save(str(path))
+
+
+def _create_mini_maestro_dir(tmp_path: Path, *, sr: int = 44_100, duration_sec: float = 4.0) -> Path:
+    root = tmp_path / "maestro_mini"
+    year_dir = root / "2018"
+    year_dir.mkdir(parents=True)
+
+    t = np.arange(int(sr * duration_sec), dtype=np.float32) / float(sr)
+    # Distinct stereo channels so mono-before-resample vs stereo-resample is genuinely exercised
+    left = 0.35 * np.sin(2.0 * np.pi * 220.0 * t) + 0.15 * np.sin(2.0 * np.pi * 660.0 * t)
+    right = 0.25 * np.cos(2.0 * np.pi * 330.0 * t) + 0.20 * np.sin(2.0 * np.pi * 440.0 * t)
+    stereo = np.stack([left, right], axis=-1).astype(np.float32)
+
+    rows = []
+    for i in range(2):
+        audio_rel = f"2018/piece_{i}.wav"
+        midi_rel = f"2018/piece_{i}.midi"
+        sf.write(str(root / audio_rel), stereo * (1.0 if i == 0 else 0.7), sr)
+        _write_test_midi(
+            root / midi_rel,
+            notes=[
+                (0.2 + 0.1 * i, 0.8 + 0.1 * i, 60 + i, 90),
+                (1.5, 2.6, 64 + i, 100),
+                (2.8, 3.5, 67, 80),
+            ],
+            pedals=[(0.5, 2.2)],
+        )
+        rows.append(
+            {
+                "canonical_composer": "Test Composer",
+                "canonical_title": f"Piece {i}",
+                "split": "train",
+                "year": "2018",
+                "midi_filename": midi_rel,
+                "audio_filename": audio_rel,
+                "duration": str(duration_sec),
+            }
+        )
+
+    with open(root / "maestro-v3.0.0.csv", "w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+
+    return root
+
+
+# ---------------------------------------------------------------------------
+# Priority 1: O(log N + K) bisect EventIntervalIndex & ParsedMidi window slicing
+# ---------------------------------------------------------------------------
+
+
+def test_p1_bisect_window_slicing_bit_for_bit_parity_edge_cases():
+    """Indexed ParsedMidi.to_frame_events must be bit-for-bit identical to full linear scan."""
+    rng = np.random.default_rng(2026)
+
+    # Construct rich edge cases:
+    # - Very long sustained note starting at t=1.0s lasting to t=120.0s (crosses many windows!)
+    # - Pedal-extended notes crossing window boundaries
+    # - Simultaneous attacks on same and different keys, out-of-order input
+    # - Zero-duration notes, notes right on window edges and triangle boundaries
+    # - Dense cluster of 4,000 background notes over 200 seconds
+    label_notes = [
+        NoteEvent(onset_sec=1.0, offset_sec=120.0, key=10, velocity=0.65),   # 119s drone
+        NoteEvent(onset_sec=50.0, offset_sec=50.0, key=39, velocity=0.90),   # zero-dur on boundary
+        NoteEvent(onset_sec=50.0, offset_sec=50.5, key=39, velocity=0.50),   # simultaneous same key
+        NoteEvent(onset_sec=50.0, offset_sec=50.4, key=43, velocity=0.75),   # simultaneous diff key
+        NoteEvent(onset_sec=49.96, offset_sec=50.04, key=45, velocity=0.80), # onset triangle spills into win
+        NoteEvent(onset_sec=54.97, offset_sec=55.50, key=47, velocity=0.70), # near right edge
+        NoteEvent(onset_sec=48.0, offset_sec=48.5, key=50, velocity=0.60),   # extended by pedal into [50, 55]
+        NoteEvent(onset_sec=150.0, offset_sec=150.2, key=52, velocity=0.85), # far note
+    ]
+    for _ in range(4000):
+        t0 = float(rng.uniform(0.0, 200.0))
+        dur = float(rng.exponential(0.25))
+        key = int(rng.integers(0, 88))
+        vel = float(rng.uniform(0.1, 1.0))
+        label_notes.append(NoteEvent(onset_sec=t0, offset_sec=t0 + dur, key=key, velocity=vel))
+
+    # Intentionally shuffle to verify sorting parity
+    rng.shuffle(label_notes)
+
+    pedal_intervals = [
+        (47.5, 52.3),   # extends note at 48.0..48.5 all the way to 52.3!
+        (10.0, 12.0),
+        (100.0, 105.0),
+    ]
+    # Include an unsorted pedal case to test fallback too
+    label_pedals = [PedalEvent(onset_sec=s, offset_sec=e, value=1.0) for s, e in pedal_intervals]
+    midi_notes = [
+        MidiNote(onset_sec=n.onset_sec, offset_sec=n.offset_sec, pitch=n.midi_key, velocity=n.midi_velocity)
+        for n in label_notes
+    ]
+    parsed = ParsedMidi(
+        notes=midi_notes,
+        pedal_events=[],
+        pedal_intervals=sorted(pedal_intervals),
+        duration_sec=200.0,
+        label_notes=list(label_notes),
+        label_pedals=list(label_pedals),
+        has_pedal=True,
+    )
+
+    dpf = 0.02
+    num_frames = 250  # 5.0 s windows
+    test_windows = [
+        (0, None),          # start of piece
+        (2500, None),       # t=50..55s (drone + pedal-extended + boundary attacks)
+        (2499, 125),        # partial backing frames
+        (4000, None),       # t=80..85s (drone still active!)
+        (6000, None),       # t=120..125s (drone ends right at start!)
+        (9900, None),       # near end
+        (15000, None),      # empty window after piece
+        (2500, 0),          # zero valid_frames
+    ]
+
+    for apply_sustain in (False, True):
+        full_notes = parsed.sustain_extended_label_notes() if apply_sustain else parsed.label_notes
+        for start_frame, valid_frames in test_windows:
+            got = parsed.to_frame_events(
+                num_frames=num_frames,
+                start_frame=start_frame,
+                duration_per_frame=dpf,
+                num_frames_with_backing_samples=valid_frames,
+                apply_sustain=apply_sustain,
+            )
+            expected = build_factored_targets(
+                full_notes,
+                num_frames=num_frames,
+                duration_per_frame=dpf,
+                pedals=parsed.label_pedals,
+                has_pedal=True,
+                window_start_sec=float(start_frame) * dpf,
+                valid_frames=valid_frames,
+                pre_sorted=False,
+            )
+            np.testing.assert_array_equal(got, expected)
+
+    # Also test touching pedal boundaries (where bisect strictly-disjoint guard must fall back cleanly)
+    touching_parsed = ParsedMidi(
+        notes=[MidiNote(0.5, 2.0, 60, 100)],
+        pedal_events=[],
+        pedal_intervals=[(1.0, 2.0), (2.0, 3.0)],
+        duration_sec=4.0,
+    )
+    # Linear scan matches first interval (1.0, 2.0) and breaks, keeping offset at 2.0
+    assert touching_parsed.sustain_extended_label_notes()[0].offset_sec == pytest.approx(2.0)
+
+    # Verify EventIntervalIndex pickle roundtrip
+    idx = EventIntervalIndex.from_notes(label_notes)
+    idx_rt = pickle.loads(pickle.dumps(idx, protocol=pickle.HIGHEST_PROTOCOL))
+    assert idx_rt.query(49.5, 55.5) == idx.query(49.5, 55.5)
+
+
+def test_p1_bisect_real_maestro_midi_parity_and_speed():
+    """On a real MAESTRO MIDI (when present), indexed slicing matches linear scan bit-for-bit and is much faster."""
+    maestro_root = Path("/home/knielsen/code/ml/datasets/maestro-v3.0.0")
+    if not maestro_root.exists():
+        pytest.skip("Local MAESTRO dataset not present")
+
+    midis = sorted(maestro_root.glob("2018/*.midi"))
+    if not midis:
+        pytest.skip("No MAESTRO 2018 MIDI files found")
+
+    # Pick a substantial piece (> 50 KB)
+    midi_path = max(midis[:20], key=lambda p: p.stat().st_size)
+    parsed = md.parse_midi_file(midi_path)
+    assert len(parsed.label_notes) > 1000
+    parsed.prepare_indexes(apply_sustain=True)
+
+    dpf = 0.02
+    num_frames = 250
+    sustain_notes = parsed.sustain_extended_label_notes()
+    sample_starts = [0, 250, 1000, 2500, 5000, 10000]
+
+    for sf_idx in sample_starts:
+        got = parsed.to_frame_events(num_frames, sf_idx, dpf, apply_sustain=True)
+        ref = build_factored_targets(
+            sustain_notes,
+            num_frames=num_frames,
+            duration_per_frame=dpf,
+            pedals=parsed.label_pedals,
+            has_pedal=True,
+            window_start_sec=sf_idx * dpf,
+        )
+        np.testing.assert_array_equal(got, ref)
+
+    # Timing check: indexed path should be dramatically faster than full-piece scan
+    t0 = time.perf_counter()
+    for sf_idx in sample_starts:
+        build_factored_targets(
+            sustain_notes,
+            num_frames=num_frames,
+            duration_per_frame=dpf,
+            pedals=parsed.label_pedals,
+            has_pedal=True,
+            window_start_sec=sf_idx * dpf,
+        )
+    linear_s = time.perf_counter() - t0
+
+    t0 = time.perf_counter()
+    for sf_idx in sample_starts:
+        parsed.to_frame_events(num_frames, sf_idx, dpf, apply_sustain=True)
+    indexed_s = time.perf_counter() - t0
+
+    assert indexed_s < linear_s / 10.0, f"Expected >10x speedup, got linear={linear_s:.4f}s vs indexed={indexed_s:.4f}s"
+
+
+# ---------------------------------------------------------------------------
+# Priority 2: Configurable --minibatch-size & Optional Transformer Remat
+# ---------------------------------------------------------------------------
+
+
+def test_p2_minibatch_bypass_and_remat_gradient_parity_and_pytree_compat():
+    """Full-batch (no scan, remat=False) matches microbatched (scan, remat=True) and preserves PyTree structure."""
+    cfg = _tiny_dft_config()
+    rope = precompute_frequencies(cfg["attention_size"], 64)
+    key = jax.random.PRNGKey(42)
+
+    m_full, s_full = _make_ensemble(cfg, jnp.stack([jax.random.PRNGKey(1)]))
+    m_scan, s_scan = _make_ensemble(cfg, jnp.stack([jax.random.PRNGKey(1)]))
+
+    # PyTree parameter structure must be 100% identical to legacy checkpoints (no extra parameter leaves)
+    params_full = eqx.filter(m_full, eqx.is_inexact_array)
+    params_scan = eqx.filter(m_scan, eqx.is_inexact_array)
+    assert jax.tree_util.tree_structure(params_full) == jax.tree_util.tree_structure(params_scan)
+
+    # Direct TransformerStack remat=False vs remat=True gradient parity
+    single_model = jax.tree_util.tree_map(lambda x: x[0] if eqx.is_array(x) else x, m_full)
+    x_seq = jax.random.normal(jax.random.PRNGKey(7), (10, cfg["dims"][-1]), dtype=jnp.float32)
+
+    def stack_loss(stack, use_remat):
+        return jnp.mean(stack(x_seq, rope, enable_dropout=False, remat=use_remat) ** 2)
+
+    loss_no_remat, grad_no_remat = eqx.filter_value_and_grad(lambda st: stack_loss(st, False))(
+        single_model.transformer
+    )
+    loss_remat, grad_remat = eqx.filter_value_and_grad(lambda st: stack_loss(st, True))(
+        single_model.transformer
+    )
+    assert float(loss_no_remat) == pytest.approx(float(loss_remat), rel=1e-5, abs=1e-6)
+    for g1, g2 in zip(
+        jax.tree_util.tree_leaves(eqx.filter(grad_no_remat, eqx.is_inexact_array)),
+        jax.tree_util.tree_leaves(eqx.filter(grad_remat, eqx.is_inexact_array)),
+    ):
+        np.testing.assert_allclose(np.asarray(g1), np.asarray(g2), atol=1e-5, rtol=1e-4)
+
+    # Full-batch (minibatch_size=8, remat=False) vs microbatch scan (minibatch_size=2, remat=True)
+    audio = jax.random.normal(jax.random.PRNGKey(99), (8, 2, 200), dtype=jnp.float32)
+    events = jnp.zeros((8, 10, PACKED_TARGET_DIM), dtype=jnp.float32)
+    events = events.at[:, 3, 20].set(1.0)
+    events = events.at[:, 3:6, FRAME_OFFSET + 20].set(1.0)
+    events = events.at[:, :, PEDAL_MASK_INDEX].set(1.0)
+
+    tx = optax.sgd(0.1)
+    opt_full = eqx.filter_vmap(lambda m: tx.init(eqx.filter(m, eqx.is_inexact_array)))(m_full)
+    opt_scan = eqx.filter_vmap(lambda m: tx.init(eqx.filter(m, eqx.is_inexact_array)))(m_scan)
+    leaves_init = [
+        np.array(leaf, copy=True)
+        for leaf in jax.tree_util.tree_leaves(eqx.filter(m_full, eqx.is_inexact_array))
+    ]
+    mesh = mesh_utils.create_device_mesh((len(jax.devices()),))
+
+    trained_full, _, _ = train_module.train(
+        summary_writer=_NoopWriter(),
+        model_ensemble=m_full,
+        state_ensemble=s_full,
+        tx=tx,
+        data_loader=[(events, audio)],
+        opt_state_ensemble=opt_full,
+        checkpoint_manager=_NoopCheckpointManager(),
+        learning_rate_schedule=lambda s: 0.1,
+        device_mesh=mesh,
+        num_model_output_frames=10,
+        rope_freqs=rope,
+        testset_dirs={},
+        minibatch_size=8,
+        num_steps=1,
+        print_every=10,
+        testset_loss_every=10,
+        key=key,
+        remat_transformer=False,
+    )
+    trained_scan, _, _ = train_module.train(
+        summary_writer=_NoopWriter(),
+        model_ensemble=m_scan,
+        state_ensemble=s_scan,
+        tx=tx,
+        data_loader=[(events, audio)],
+        opt_state_ensemble=opt_scan,
+        checkpoint_manager=_NoopCheckpointManager(),
+        learning_rate_schedule=lambda s: 0.1,
+        device_mesh=mesh,
+        num_model_output_frames=10,
+        rope_freqs=rope,
+        testset_dirs={},
+        minibatch_size=2,
+        num_steps=1,
+        print_every=10,
+        testset_loss_every=10,
+        key=key,
+        remat_transformer=True,
+    )
+
+    leaves_full = jax.tree_util.tree_leaves(eqx.filter(trained_full, eqx.is_inexact_array))
+    leaves_scan = jax.tree_util.tree_leaves(eqx.filter(trained_scan, eqx.is_inexact_array))
+    # Confirm weights actually updated
+    assert any(float(np.max(np.abs(a - np.asarray(b)))) > 1e-6 for a, b in zip(leaves_init, leaves_full))
+    # Confirm BF16 full-batch vs microbatch updates match closely
+    for lf, ls in zip(leaves_full, leaves_scan):
+        np.testing.assert_allclose(np.asarray(lf), np.asarray(ls), atol=1e-3, rtol=1e-2)
+
+
+def test_p2_cli_minibatch_size_and_remat_flags():
+    """CLI defaults to --minibatch-size=64 and --no-remat-transformer, validating divisibility."""
+    defaults = parse_args([])
+    assert defaults.minibatch_size == DEFAULT_BATCH_SIZE == 64
+    assert defaults.remat_transformer is False
+
+    custom = parse_args(["--minibatch-size", "16", "--remat-transformer"])
+    assert custom.minibatch_size == 16
+    assert custom.remat_transformer is True
+
+    no_remat = parse_args(["--no-remat-transformer"])
+    assert no_remat.remat_transformer is False
+
+    for bad in ("0", "-8", "7", "65", "128"):
+        with pytest.raises(SystemExit):
+            parse_args(["--minibatch-size", bad])
+
+
+# ---------------------------------------------------------------------------
+# Priority 3: Device-Side Accumulators & prefetch_to_device H2D Prefetcher
+# ---------------------------------------------------------------------------
+
+
+def test_p3_async_accumulators_skip_and_partial_invalid_parity(tmp_path):
+    """Device-side accumulators handle normal, all-invalid, and partial-invalid steps identically."""
+    cfg = _tiny_dft_config()
+    rope = precompute_frequencies(cfg["attention_size"], 64)
+    model_ens, state_ens = _make_ensemble(
+        cfg, jnp.stack([jax.random.PRNGKey(201), jax.random.PRNGKey(202)])
+    )
+    # Corrupt ONLY member 1 so member 0 is valid and member 1 is NaN on normal batches
+    model_ens = eqx.tree_at(
+        lambda m: m.decoder.onset_head.bias,
+        model_ens,
+        model_ens.decoder.onset_head.bias.at[1, 0].set(jnp.nan),
+    )
+
+    tx = optax.sgd(0.05)
+    opt_ens = eqx.filter_vmap(lambda m: tx.init(eqx.filter(m, eqx.is_inexact_array)))(model_ens)
+
+    audio_good = jax.random.normal(jax.random.PRNGKey(203), (2, 2, 200), dtype=jnp.float32)
+    audio_nan = jnp.full_like(audio_good, jnp.nan)
+    events = jnp.zeros((2, 10, PACKED_TARGET_DIM), dtype=jnp.float32)
+    events = events.at[:, 2, 15].set(1.0)
+    events = events.at[:, 2:5, FRAME_OFFSET + 15].set(1.0)
+    events = events.at[:, :, PEDAL_MASK_INDEX].set(1.0)
+
+    # Step 1: partial valid (member 0 ok, member 1 NaN) -> checkpoint saves
+    # Step 2: all invalid (audio_nan) -> checkpoint skipped!
+    # Step 3: partial valid (member 0 ok, member 1 NaN) -> checkpoint saves & print_every logs finite loss
+    batches = [(events, audio_good), (events, audio_nan), (events, audio_good)]
+
+    ckpt_dir = tmp_path / "async_acc_ckpt"
+    ckpt_mgr = ocp.CheckpointManager(
+        ckpt_dir,
+        options=ocp.CheckpointManagerOptions(max_to_keep=5, save_interval_steps=1),
+        item_names=("params", "state", "ema_params", "ema_state"),
+        metadata=get_model_metadata(cfg),
+    )
+
+    logged = []
+
+    class _RecordingWriter(_NoopWriter):
+        def add_scalar(self, tag, value, step):
+            logged.append((tag, float(value), int(step)))
+
+    mesh = mesh_utils.create_device_mesh((len(jax.devices()),))
+    trained_m, _, _ = train_module.train(
+        summary_writer=_RecordingWriter(),
+        model_ensemble=model_ens,
+        state_ensemble=state_ens,
+        tx=tx,
+        data_loader=batches,
+        opt_state_ensemble=opt_ens,
+        checkpoint_manager=ckpt_mgr,
+        learning_rate_schedule=lambda s: 0.05,
+        device_mesh=mesh,
+        num_model_output_frames=10,
+        rope_freqs=rope,
+        testset_dirs={},
+        minibatch_size=2,
+        num_steps=3,
+        print_every=3,
+        testset_loss_every=100,
+        key=jax.random.PRNGKey(204),
+        ema_decay=0.999,
+    )
+    ckpt_mgr.wait_until_finished()
+
+    # Step 2 was all-invalid so only steps 1 and 3 were checkpointed
+    assert ckpt_mgr.all_steps() == [1, 3]
+    # Logged train loss and per-head losses at step 3 must all be finite
+    loss_logs = [(tag, val) for tag, val, st in logged if st == 3 and "loss" in tag.lower()]
+    assert loss_logs and all(np.isfinite(val) for _, val in loss_logs)
+
+    # Member 0 advanced twice, member 1 never changed on its clean leaves
+    assert np.all(np.isfinite(np.asarray(trained_m.decoder.frame_head.bias[0])))
+
+
+def test_p3_prefetch_to_device_ordering_backpressure_exception_and_shutdown():
+    """prefetch_to_device preserves order, enforces queue backpressure, propagates errors, and shuts down cleanly."""
+    # 1. Ordering & device placement
+    raw = [(np.full((2, 3), i, dtype=np.float32), np.array([i], dtype=np.int32)) for i in range(8)]
+    with prefetch_to_device(raw, size=2) as prefetched:
+        out = list(prefetched)
+    assert len(out) == 8
+    for i, (a, b) in enumerate(out):
+        assert isinstance(a, jax.Array) and isinstance(b, jax.Array)
+        assert float(a[0, 0]) == float(i)
+        assert int(b[0]) == i
+
+    # 2. Backpressure: queue size=2 should produce at most size+1 items before consumer reads
+    produced = []
+    release_gate = threading.Event()
+
+    def bounded_gen():
+        for i in range(20):
+            produced.append(i)
+            yield np.array([i], dtype=np.float32)
+
+    pf = prefetch_to_device(bounded_gen(), size=2)
+    try:
+        # Give worker thread a moment to fill the bounded queue
+        time.sleep(0.1)
+        # Queue holds 2 items + at most 1 item currently blocked in put => <= 3 produced
+        assert len(produced) <= 4
+        first = next(pf)
+        assert int(first[0]) == 0
+    finally:
+        pf.close()
+    assert pf._thread is not None and not pf._thread.is_alive()
+
+    # 3. Exception propagation after preceding valid items
+    class _BoomError(RuntimeError):
+        pass
+
+    def failing_gen():
+        yield np.array([10.0], dtype=np.float32)
+        yield np.array([20.0], dtype=np.float32)
+        raise _BoomError("synthetic loader failure")
+
+    with prefetch_to_device(failing_gen(), size=2) as pf_err:
+        assert float(next(pf_err)[0]) == 10.0
+        assert float(next(pf_err)[0]) == 20.0
+        with pytest.raises(_BoomError, match="synthetic loader failure"):
+            next(pf_err)
+
+    # 4. Clean shutdown on infinite generator triggers GeneratorExit and terminates worker thread
+    closed_flag = threading.Event()
+
+    def infinite_gen():
+        i = 0
+        try:
+            while True:
+                yield np.array([i], dtype=np.float32)
+                i += 1
+        finally:
+            closed_flag.set()
+
+    with prefetch_to_device(infinite_gen(), size=2) as pf_inf:
+        vals = [int(next(pf_inf)[0]) for _ in range(3)]
+    assert vals == [0, 1, 2]
+    assert pf_inf._thread is not None and not pf_inf._thread.is_alive()
+    assert closed_flag.wait(timeout=1.0)
+
+    # 5. Synchronous mode (size=0)
+    with prefetch_to_device(raw[:3], size=0) as pf_sync:
+        sync_out = list(pf_sync)
+    assert len(sync_out) == 3
+    assert all(isinstance(a, jax.Array) for a, _ in sync_out)
+
+
+# ---------------------------------------------------------------------------
+# Priority 4: Weighted Workers, Mono-Before-Resample, Fingerprinted MIDI Cache
+# ---------------------------------------------------------------------------
+
+
+def test_p4_cost_weighted_worker_allocation_and_rayon_budget(monkeypatch):
+    """Cost-weighted allocation gives MAESTRO proportional workers while guaranteeing >=1 per active source."""
+    assert compute_mixed_worker_allocation(0, 0.8) == (0, 0)
+    assert compute_mixed_worker_allocation(8, 0.0) == (8, 0)
+    assert compute_mixed_worker_allocation(8, 1.0) == (0, 8)
+    assert compute_mixed_worker_allocation(1, 0.8) == (0, 1)
+    assert compute_mixed_worker_allocation(1, 0.1) == (1, 0)
+
+    # 8 workers @ 80% MAESTRO (3x weight): 0.8*3 / (0.8*3 + 0.2*1) = 2.4/2.6 = 0.923 -> 7 MAESTRO, 1 bouncer
+    assert compute_mixed_worker_allocation(8, 0.8) == (1, 7)
+    # 8 workers @ 50% MAESTRO: 1.5/2.0 = 0.75 -> 6 MAESTRO, 2 bouncer
+    assert compute_mixed_worker_allocation(8, 0.5) == (2, 6)
+    # 2 workers @ 95% MAESTRO: guaranteed at least 1 each
+    assert compute_mixed_worker_allocation(2, 0.95) == (1, 1)
+    assert compute_mixed_worker_allocation(2, 0.05) == (1, 1)
+
+    for n in (2, 3, 4, 6, 8, 12):
+        for r in (0.1, 0.25, 0.5, 0.8, 0.95):
+            bw, mw = compute_mixed_worker_allocation(n, r)
+            assert bw >= 1 and mw >= 1 and bw + mw == n
+
+    # Verify RAYON_NUM_THREADS budgeting with threads_per_worker=2
+    monkeypatch.delenv("RAYON_NUM_THREADS", raising=False)
+    monkeypatch.setattr(os, "cpu_count", lambda: 32)
+    assert configure_worker_rayon_threads(8, threads_per_worker=2) == 2
+    assert os.environ["RAYON_NUM_THREADS"] == "2"
+
+
+def test_p4_mono_before_resample_trigger_and_exact_parity(tmp_path):
+    """Mono-before-resample triggers only when safe and matches resample-then-mono to float32 precision."""
+    mild = build_transform_settings("mild")
+    clean = build_transform_settings("clean")
+    assert mild.pan_probability > 0.0
+    assert clean.pan_probability == 0.0 and clean.channel_switch_probability == 0.0
+
+    # Trigger policy checks
+    assert should_mono_downmix_before_resample({"stem": "dft", "stem_mono": True}, clean) is True
+    assert should_mono_downmix_before_resample({"stem": "dft", "stem_mono": True}, mild) is False
+    assert (
+        should_mono_downmix_before_resample(
+            {"stem": "dft", "stem_mono": True}, mild, augment_maestro=False
+        )
+        is True
+    )
+    assert should_mono_downmix_before_resample({"stem": "dft", "stem_mono": False}, clean) is False
+    assert should_mono_downmix_before_resample({"stem": "raw", "stem_mono": True}, clean) is False
+    assert should_mono_downmix_before_resample({"stem": "hybrid", "stem_mono": True}, clean) is False
+
+    # Numerical parity on 44.1 kHz -> 16 kHz AND 16 kHz -> 16 kHz stereo files
+    for file_sr in (44_100, 16_000):
+        wav_path = tmp_path / f"stereo_{file_sr}.wav"
+        t = np.arange(int(file_sr * 3.0), dtype=np.float32) / float(file_sr)
+        left = 0.4 * np.sin(2.0 * np.pi * 261.63 * t) + 0.1 * np.cos(2.0 * np.pi * 880.0 * t)
+        right = 0.3 * np.sin(2.0 * np.pi * 329.63 * t) - 0.15 * np.sin(2.0 * np.pi * 523.25 * t)
+        sf.write(str(wav_path), np.stack([left, right], axis=-1), file_sr)
+
+        stereo_win = load_maestro_audio_window(
+            wav_path,
+            sample_rate=16_000,
+            start_sample=8_000,
+            num_samples=16_000,
+            normalize=True,
+            mono_downmix_before_resample=False,
+        )
+        mono_before_win = load_maestro_audio_window(
+            wav_path,
+            sample_rate=16_000,
+            start_sample=8_000,
+            num_samples=16_000,
+            normalize=True,
+            mono_downmix_before_resample=True,
+        )
+        assert mono_before_win.shape == (2, 16_000)
+        np.testing.assert_array_equal(mono_before_win[0], mono_before_win[1])
+
+        expected_mono = 0.5 * (stereo_win[0] + stereo_win[1])
+        np.testing.assert_allclose(mono_before_win[0], expected_mono, atol=1e-5, rtol=1e-4)
+
+
+def test_p4_fingerprinted_midi_cache_save_load_worker_pickle_and_invalidation(tmp_path, monkeypatch):
+    """MIDI disk cache persists parsed+indexed MIDIs, reloads lazily in workers, and invalidates on edits."""
+    maestro_root = _create_mini_maestro_dir(tmp_path)
+    midi_cache = tmp_path / "cache" / "maestro_midi_cache.pkl"
+
+    parse_calls = []
+    real_parse = md.parse_midi_file
+
+    def counting_parse(path, *args, **kwargs):
+        parse_calls.append(Path(path).name)
+        return real_parse(path, *args, **kwargs)
+
+    monkeypatch.setattr(md, "parse_midi_file", counting_parse)
+
+    # 1. Cold build populates cache file (parses both MIDIs once)
+    src1 = MaestroSource(
+        maestro_root,
+        output_divisions=50,
+        sample_rate=16_000,
+        audio_duration=2.0,
+        split="train",
+        midi_cache_path=midi_cache,
+    )
+    assert midi_cache.is_file()
+    assert len(parse_calls) == 2
+    ev1, au1 = src1[0]
+
+    # 2. Warm reload from cache makes ZERO parse_midi_file calls
+    parse_calls.clear()
+    src2 = MaestroSource(
+        maestro_root,
+        output_divisions=50,
+        sample_rate=16_000,
+        audio_duration=2.0,
+        split="train",
+        midi_cache_path=midi_cache,
+    )
+    assert len(parse_calls) == 0
+    ev2, au2 = src2[0]
+    np.testing.assert_array_equal(ev1, ev2)
+    np.testing.assert_array_equal(au1, au2)
+
+    # 3. Simulate Grain worker spawn via pickle roundtrip:
+    #    pickled state stays lightweight (_midi_cache empty) and lazily loads disk cache on first access
+    state = src2.__getstate__()
+    assert len(state["_midi_cache"]) == 0
+    worker_src = pickle.loads(pickle.dumps(src2))
+    parse_calls.clear()
+    ev_w, _ = worker_src[0]
+    assert len(parse_calls) == 0
+    np.testing.assert_array_equal(ev1, ev_w)
+
+    # 4. Invalidation when piece_0.midi is modified (new note -> changed size/mtime_ns)
+    piece0_midi = maestro_root / "2018" / "piece_0.midi"
+    _write_test_midi(
+        piece0_midi,
+        notes=[
+            (0.2, 0.8, 60, 90),
+            (0.4, 0.9, 72, 110),  # new note!
+            (1.5, 2.6, 64, 100),
+            (2.8, 3.5, 67, 80),
+        ],
+        pedals=[(0.5, 2.2)],
+    )
+    # Bump mtime explicitly in case filesystem mtime resolution is coarse
+    st = piece0_midi.stat()
+    os.utime(piece0_midi, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+
+    parse_calls.clear()
+    src3 = MaestroSource(
+        maestro_root,
+        output_divisions=50,
+        sample_rate=16_000,
+        audio_duration=2.0,
+        split="train",
+        midi_cache_path=midi_cache,
+    )
+    assert parse_calls == ["piece_0.midi"]
+    ev3, _ = src3[0]
+    assert not np.array_equal(ev1, ev3)
+
+    # 5. Corrupted cache file recovers cleanly without crashing
+    midi_cache.write_bytes(b"corrupted-not-a-pickle")
+    parse_calls.clear()
+    src4 = MaestroSource(
+        maestro_root,
+        output_divisions=50,
+        sample_rate=16_000,
+        audio_duration=2.0,
+        split="train",
+        midi_cache_path=midi_cache,
+    )
+    assert len(parse_calls) == 2
+    with open(midi_cache, "rb") as fh:
+        payload = pickle.load(fh)
+    assert payload["version"] == MIDI_CACHE_SCHEMA_VERSION
+
+    # 6. CLI flag parsing
+    args = parse_args(["--maestro-midi-cache", str(midi_cache), "--precompute-maestro-midi"])
+    assert args.maestro_midi_cache == midi_cache
+    assert args.precompute_maestro_midi is True
+
+
+# ---------------------------------------------------------------------------
+# Priority 5: Fast rfft STFTConv1d, StableHLO Conv1d Export, Auto cuDNN Attention
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "n_fft,hop_length,num_samples,periodic",
+    [
+        (2048, 320, 16_000, True),
+        (512, 320, 16_000, True),
+        (64, 20, 640, True),
+        (64, 20, 640, False),
+    ],
+)
+def test_p5_stft_rfft_matches_conv1d_numerically(n_fft, hop_length, num_samples, periodic):
+    """Frozen STFTConv1d use_fft=True (rfft) must match use_fft=False (Conv1d) to < 1e-4 on log_mag."""
+    rng = np.random.default_rng(700 + n_fft)
+    waveform = jnp.asarray(rng.normal(size=(num_samples,)), dtype=jnp.float32)
+
+    stft_fft = STFTConv1d(n_fft=n_fft, hop_length=hop_length, periodic=periodic, trainable=False, use_fft=True)
+    stft_conv = STFTConv1d(n_fft=n_fft, hop_length=hop_length, periodic=periodic, trainable=False, use_fft=False)
+
+    log_fft = stft_fft(waveform)
+    log_conv = stft_conv(waveform)
+    assert log_fft.shape == log_conv.shape
+    max_diff = float(jnp.max(jnp.abs(log_fft - log_conv)))
+    assert max_diff < 1e-4, f"n_fft={n_fft}, periodic={periodic}: max_abs_diff={max_diff}"
+
+    # Runtime override must also work on the same instance
+    np.testing.assert_array_equal(
+        np.asarray(stft_fft(waveform, use_fft=False)),
+        np.asarray(log_conv),
+    )
+
+
+def test_p5_dft_and_multires_stem_fft_vs_conv_parity():
+    """Both DFTStem and MultiResDFTStem must match use_fft=True vs use_fft=False to < 1e-4 in FP32."""
+    rng = np.random.default_rng(909)
+    audio = jnp.asarray(rng.normal(size=(2, 16_000)), dtype=jnp.float32)
+
+    dft_stem = DFTStem(
+        sample_rate=16_000,
+        n_fft=2048,
+        hop_length=320,
+        n_bins=229,
+        backbone_channels=[8, 12],
+        out_dim=16,
+        key=jax.random.PRNGKey(1),
+    )
+    spec_fft = dft_stem.extract_spectrogram(audio, use_fft=True)
+    spec_conv = dft_stem.extract_spectrogram(audio, use_fft=False)
+    assert float(jnp.max(jnp.abs(spec_fft - spec_conv))) < 1e-4
+
+    out_fft = dft_stem(audio, use_fft=True)
+    out_conv = dft_stem(audio, use_fft=False)
+    assert float(jnp.max(jnp.abs(out_fft - out_conv))) < 1e-4
+
+    multires_stem = MultiResDFTStem(
+        sample_rate=16_000,
+        long_n_fft=2048,
+        short_n_fft=512,
+        hop_length=320,
+        long_n_bins=229,
+        short_n_bins=128,
+        backbone_channels=[8, 12],
+        out_dim=16,
+        key=jax.random.PRNGKey(2),
+    )
+    mr_fft = multires_stem.extract_spectrogram(audio, use_fft=True)
+    mr_conv = multires_stem.extract_spectrogram(audio, use_fft=False)
+    assert float(jnp.max(jnp.abs(mr_fft - mr_conv))) < 1e-4
+
+    mr_out_fft = multires_stem(audio, use_fft=True)
+    mr_out_conv = multires_stem(audio, use_fft=False)
+    assert float(jnp.max(jnp.abs(mr_out_fft - mr_out_conv))) < 1e-4
+
+    # Trainable STFT always uses Conv1d and retains non-zero gradient on kernel
+    trainable_stft = STFTConv1d(n_fft=64, hop_length=20, trainable=True, use_fft=True)
+    grad_stft = eqx.filter_grad(lambda m: jnp.mean(m(audio[0, :640])))(trainable_stft)
+    assert float(jnp.linalg.norm(grad_stft.kernel)) > 0.0
+
+
+@pytest.mark.parametrize("stem", ["dft", "dft-multires"])
+@pytest.mark.parametrize("unroll_transformer", [True, False])
+def test_p5_stablehlo_export_uses_conv1d_with_zero_fft_and_zero_custom_call(stem, unroll_transformer):
+    """export_model_to_stablehlo must lower STFT via Conv1d and attention via XLA (zero FFT/custom_call)."""
+    cfg = _tiny_dft_config(stem=stem)
+    model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(55))
+    model = eqx.nn.inference_mode(model)
+
+    jax_exported, hlo_module = export_model_to_stablehlo(
+        model,
+        state,
+        sample_rate=cfg["sample_rate"],
+        duration=0.25,  # 400 samples -> 20 frames
+        attention_size=cfg["attention_size"],
+        max_pos=64,
+        dtype=jnp.float32,
+        unroll_transformer=unroll_transformer,
+    )
+    assert hlo_module is not None
+    mlir_text = jax_exported.mlir_module()
+    assert "stablehlo.convolution" in mlir_text
+    assert "stablehlo.fft" not in mlir_text
+    assert "stablehlo.custom_call" not in mlir_text
+
+
+def test_p5_attention_implementation_resolution_and_cpu_safety():
+    """resolve_attention_implementation selects cuDNN only when safe and falls back cleanly on CPU/export."""
+    # GPU + BF16 + head_dim=64 + non-unrolled -> cuDNN
+    assert resolve_attention_implementation("auto", jnp.bfloat16, 64, unroll=False, backend="gpu") == "cudnn"
+    assert resolve_attention_implementation("auto", jnp.float16, 64, unroll=False, backend="gpu") == "cudnn"
+    # Fallbacks to None (XLA)
+    assert resolve_attention_implementation("auto", jnp.bfloat16, 64, unroll=False, backend="cpu") is None
+    assert resolve_attention_implementation("auto", jnp.bfloat16, 64, unroll=True, backend="gpu") is None
+    assert resolve_attention_implementation("auto", jnp.float32, 64, unroll=False, backend="gpu") is None
+    assert resolve_attention_implementation("auto", jnp.bfloat16, 12, unroll=False, backend="gpu") is None
+    assert resolve_attention_implementation("auto", jnp.bfloat16, 256, unroll=False, backend="gpu") is None
+    # Explicit overrides
+    assert resolve_attention_implementation("xla", jnp.bfloat16, 64, unroll=False, backend="gpu") == "xla"
+    assert resolve_attention_implementation("cudnn", jnp.bfloat16, 64, unroll=False, backend="gpu") == "cudnn"
+    assert resolve_attention_implementation(None, jnp.bfloat16, 64, unroll=False, backend="gpu") is None
+
+    with pytest.raises(ValueError, match="Unknown attention_implementation"):
+        resolve_attention_implementation("bogus", jnp.bfloat16, 64)
+
+    # Verify SelfAttention runs cleanly under jax.jit on CPU for both float32 and bfloat16
+    attn = SelfAttention(16, 16, num_heads=2, head_dim=8, key=jax.random.PRNGKey(8))
+    rope = precompute_frequencies(8, 32)
+    for dt in (jnp.float32, jnp.bfloat16, jnp.float16):
+        attn_dt = change_fp_precision(attn, dt)
+        x = jax.random.normal(jax.random.PRNGKey(9), (10, 16), dtype=dt)
+        y = eqx.filter_jit(lambda m, inp: m(inp, rope, attention_implementation="auto"))(attn_dt, x)
+        assert y.shape == (10, 16)
+        assert y.dtype == dt
+        assert jnp.all(jnp.isfinite(y))

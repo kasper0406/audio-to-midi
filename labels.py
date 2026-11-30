@@ -22,6 +22,7 @@ Expected CSV schema for SwiftMidiBouncer:
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 import csv
 import math
 from dataclasses import dataclass
@@ -272,6 +273,149 @@ def _write_triangular_target(
             arr[f, col] = val
 
 
+class EventIntervalIndex:
+    """Sorted interval index for O(log N + K) exact window slicing of note/pedal sequences.
+
+    Stores events in deterministic sorted order along with ``starts`` (``onset_sec``),
+    ``ends`` (``max(offset_sec, onset_sec)``), monotonic ``prefix_max_end``, and per-block
+    ``block_max_end`` so querying all events overlapping ``[start_sec, end_sec]`` — including
+    long sustained notes that started well before ``start_sec`` — preserves exact sorted order
+    and runs in O(log N + K) time.
+    """
+
+    _BLOCK_SIZE: int = 64
+
+    __slots__ = ("events", "starts", "ends", "prefix_max_end", "block_max_end")
+
+    def __init__(self, sorted_events: Tuple[object, ...]) -> None:
+        self.events = sorted_events
+        n = len(sorted_events)
+        starts: List[float] = [0.0] * n
+        ends: List[float] = [0.0] * n
+        prefix_max_end: List[float] = [0.0] * n
+        running_max = -math.inf
+        for i, ev in enumerate(sorted_events):
+            s = float(ev.onset_sec)
+            e = float(ev.offset_sec)
+            if e < s:
+                e = s
+            starts[i] = s
+            ends[i] = e
+            if e > running_max:
+                running_max = e
+            prefix_max_end[i] = running_max
+
+        block_size = self._BLOCK_SIZE
+        num_blocks = (n + block_size - 1) // block_size
+        block_max_end: List[float] = [0.0] * num_blocks
+        for b in range(num_blocks):
+            b_start = b * block_size
+            b_end = min(n, b_start + block_size)
+            block_max_end[b] = max(ends[b_start:b_end])
+
+        self.starts = starts
+        self.ends = ends
+        self.prefix_max_end = prefix_max_end
+        self.block_max_end = block_max_end
+
+    def __len__(self) -> int:
+        return len(self.events)
+
+    @classmethod
+    def from_notes(
+        cls,
+        notes: Sequence[NoteEvent],
+        *,
+        pre_sorted: bool = False,
+    ) -> "EventIntervalIndex":
+        if pre_sorted:
+            sorted_notes = tuple(notes)
+        else:
+            sorted_notes = tuple(sorted(notes, key=lambda n: (n.onset_sec, n.key, n.offset_sec)))
+        return cls(sorted_notes)
+
+    @classmethod
+    def from_pedals(
+        cls,
+        pedals: Sequence[PedalEvent],
+        *,
+        pre_sorted: bool = False,
+    ) -> "EventIntervalIndex":
+        if pre_sorted:
+            sorted_pedals = tuple(pedals)
+        else:
+            sorted_pedals = tuple(sorted(pedals, key=lambda p: (p.onset_sec, p.offset_sec)))
+        return cls(sorted_pedals)
+
+    def query(self, start_sec: float, end_sec: float) -> List[object]:
+        """Return all events with ``onset_sec <= end_sec`` and ``max(offset_sec, onset_sec) >= start_sec``."""
+        events = self.events
+        n = len(events)
+        if n == 0 or end_sec < start_sec:
+            return []
+
+        starts = self.starts
+        hi = bisect_right(starts, end_sec)
+        if hi == 0:
+            return []
+
+        prefix_max_end = self.prefix_max_end
+        if prefix_max_end[hi - 1] < start_sec:
+            return []
+
+        lo = bisect_left(prefix_max_end, start_sec, 0, hi)
+        mid = bisect_left(starts, start_sec, lo, hi)
+
+        if lo >= mid:
+            return list(events[mid:hi])
+
+        result: List[object] = []
+        ends = self.ends
+        block_max_end = self.block_max_end
+        block_size = self._BLOCK_SIZE
+
+        i = lo
+        while i < mid:
+            b = i // block_size
+            b_end = min(mid, (b + 1) * block_size)
+            if block_max_end[b] >= start_sec:
+                for j in range(i, b_end):
+                    if ends[j] >= start_sec:
+                        result.append(events[j])
+            i = b_end
+
+        if mid < hi:
+            result.extend(events[mid:hi])
+        return result
+
+
+def window_event_query_bounds(
+    window_start_sec: float,
+    valid_frames: int,
+    duration_per_frame: float,
+    *,
+    onset_radius_secs: float = DEFAULT_ONSET_RADIUS_SECS,
+    offset_radius_secs: float = DEFAULT_OFFSET_RADIUS_SECS,
+    pedal_radius_secs: float = DEFAULT_PEDAL_RADIUS_SECS,
+) -> Tuple[Tuple[float, float], Tuple[float, float]]:
+    """Return conservative ``((note_lo, note_hi), (pedal_lo, pedal_hi))`` query intervals in seconds.
+
+    Every NoteEvent/PedalEvent that can affect any frame in ``[0, valid_frames)`` of
+    ``build_factored_targets`` is guaranteed to overlap its returned interval.
+    """
+    window_end_sec = window_start_sec + valid_frames * duration_per_frame
+    onset_radius_frames = max(1.0, onset_radius_secs / duration_per_frame)
+    offset_radius_frames = max(1.0, offset_radius_secs / duration_per_frame)
+    pedal_radius_frames = max(1.0, pedal_radius_secs / duration_per_frame)
+
+    note_margin = (max(onset_radius_frames, offset_radius_frames) + 2.0) * duration_per_frame
+    pedal_margin = (pedal_radius_frames + 2.0) * duration_per_frame
+    return (
+        (window_start_sec - note_margin, window_end_sec + note_margin),
+        (window_start_sec - pedal_margin, window_end_sec + pedal_margin),
+    )
+
+
 def build_factored_targets(
     notes: Sequence[NoteEvent],
     num_frames: int,
@@ -284,6 +428,7 @@ def build_factored_targets(
     onset_radius_secs: float = DEFAULT_ONSET_RADIUS_SECS,
     offset_radius_secs: float = DEFAULT_OFFSET_RADIUS_SECS,
     pedal_radius_secs: float = DEFAULT_PEDAL_RADIUS_SECS,
+    pre_sorted: bool = False,
 ) -> np.ndarray:
     """Construct packed `(num_frames, 444)` factored training targets from note and pedal events."""
     if duration_per_frame <= 0.0:
@@ -293,6 +438,9 @@ def build_factored_targets(
     valid_frames = max(0, min(int(valid_frames), int(num_frames)))
 
     targets = np.zeros((num_frames, PACKED_TARGET_DIM), dtype=np.float32)
+    if valid_frames <= 0:
+        return targets
+
     onset = targets[:, ONSET_SLICE]
     offset = targets[:, OFFSET_SLICE]
     frame = targets[:, FRAME_SLICE]
@@ -305,7 +453,11 @@ def build_factored_targets(
     pedal_radius_frames = max(1.0, pedal_radius_secs / duration_per_frame)
     window_end_sec = window_start_sec + valid_frames * duration_per_frame
 
-    sorted_notes = sorted(notes, key=lambda n: (n.onset_sec, n.key, n.offset_sec))
+    sorted_notes = (
+        notes
+        if pre_sorted
+        else sorted(notes, key=lambda n: (n.onset_sec, n.key, n.offset_sec))
+    )
     for note in sorted_notes:
         if not (0 <= note.key < NUM_PIANO_KEYS):
             continue
@@ -337,7 +489,11 @@ def build_factored_targets(
     if has_pedal:
         targets[:valid_frames, PEDAL_MASK_INDEX] = 1.0
         if pedals:
-            sorted_pedals = sorted(pedals, key=lambda p: (p.onset_sec, p.offset_sec))
+            sorted_pedals = (
+                pedals
+                if pre_sorted
+                else sorted(pedals, key=lambda p: (p.onset_sec, p.offset_sec))
+            )
             for ped in sorted_pedals:
                 onset_pos = (ped.onset_sec - window_start_sec) / duration_per_frame
                 raw_offset_pos = (ped.offset_sec - window_start_sec) / duration_per_frame

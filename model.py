@@ -485,6 +485,48 @@ class FeedForwardBlock(eqx.Module):
         return output
 
 
+VALID_ATTENTION_IMPLEMENTATIONS: Tuple[str, ...] = ("auto", "xla", "cudnn")
+
+
+def resolve_attention_implementation(
+    requested: Optional[str],
+    dtype: jnp.dtype,
+    head_dim: int,
+    *,
+    unroll: bool = False,
+    backend: Optional[str] = None,
+) -> Optional[str]:
+    """Resolve ``jax.nn.dot_product_attention`` ``implementation`` safely across backends/export.
+
+    - ``"xla"`` or ``None``: portable XLA lowering (always used for CPU, FP32, and CoreML export).
+    - ``"cudnn"``: explicitly requests cuDNN FlashAttention.
+    - ``"auto"``: selects ``"cudnn"`` only when NOT unrolling/exporting, running on a GPU backend,
+      using ``bfloat16``/``float16``, and ``head_dim`` is a multiple of 8 in ``[8, 128]``; otherwise
+      falls back cleanly to ``None`` (XLA).
+    """
+    if requested is None:
+        return None
+    if requested not in VALID_ATTENTION_IMPLEMENTATIONS:
+        raise ValueError(
+            f"Unknown attention_implementation {requested!r}; "
+            f"expected one of {VALID_ATTENTION_IMPLEMENTATIONS}"
+        )
+    if requested == "xla":
+        return "xla"
+    if requested == "cudnn":
+        return "cudnn"
+    if unroll:
+        return None
+    active_backend = jax.default_backend() if backend is None else backend
+    if active_backend != "gpu":
+        return None
+    if dtype not in (jnp.bfloat16, jnp.float16):
+        return None
+    if not (8 <= int(head_dim) <= 128 and int(head_dim) % 8 == 0):
+        return None
+    return "cudnn"
+
+
 class SelfAttention(eqx.Module, strict=True):
     query_proj: eqx.nn.Linear
     key_proj: eqx.nn.Linear
@@ -545,6 +587,8 @@ class SelfAttention(eqx.Module, strict=True):
         *,
         key: Optional[PRNGKeyArray] = None,
         enable_dropout: bool = False,
+        attention_implementation: Optional[str] = "auto",
+        unroll: bool = False,
     ) -> Float[Array, "q_seq o_size"]:
         query_seq_length, _ = inputs.shape
 
@@ -552,22 +596,49 @@ class SelfAttention(eqx.Module, strict=True):
         key_heads = calculate_rope(self._project(self.key_proj, inputs), rope_freqs)
         value_heads = self._project(self.value_proj, inputs)
 
+        resolved_impl = resolve_attention_implementation(
+            attention_implementation,
+            query_heads.dtype,
+            self.head_dim,
+            unroll=unroll,
+        )
+
         # Upcast float16 Q/K/V to float32 for attention numerical stability and so
         # XLA CPU / portable jax.export don't fail on unsupported F16_F16_F32 dot_general.
         # bfloat16 and float32 pass straight through (preserving native BF16 Flash/cuDNN).
         if query_heads.dtype == jnp.float16:
+            fp32_impl = None if resolved_impl == "cudnn" else resolved_impl
             attn = jax.nn.dot_product_attention(
                 query_heads.astype(jnp.float32),
                 key_heads.astype(jnp.float32),
                 value_heads.astype(jnp.float32),
                 is_causal=False,
+                implementation=fp32_impl,
             ).astype(inputs.dtype)
+        elif resolved_impl == "cudnn" and attention_implementation == "auto":
+            try:
+                attn = jax.nn.dot_product_attention(
+                    query_heads,
+                    key_heads,
+                    value_heads,
+                    is_causal=False,
+                    implementation="cudnn",
+                )
+            except (NotImplementedError, RuntimeError):
+                attn = jax.nn.dot_product_attention(
+                    query_heads,
+                    key_heads,
+                    value_heads,
+                    is_causal=False,
+                    implementation=None,
+                )
         else:
             attn = jax.nn.dot_product_attention(
                 query_heads,
                 key_heads,
                 value_heads,
                 is_causal=False,
+                implementation=resolved_impl,
             )
         attn = attn.reshape(query_seq_length, self.num_heads * self.head_dim)
 
@@ -622,6 +693,9 @@ class TransformerLayer(eqx.Module):
         rope_freqs: RopeFreqs,
         enable_dropout: bool = False,
         key: Optional[jax.random.PRNGKey] = None,
+        *,
+        attention_implementation: Optional[str] = "auto",
+        unroll: bool = False,
     ) -> Float[Array, "seq_len attention_size"]:
         encoder_attention_key, feed_forward_key = _split_key(key, num=2)
 
@@ -630,6 +704,8 @@ class TransformerLayer(eqx.Module):
             rope_freqs=rope_freqs,
             enable_dropout=enable_dropout,
             key=encoder_attention_key,
+            attention_implementation=attention_implementation,
+            unroll=unroll,
         )
 
         h = inputs + r
@@ -684,6 +760,8 @@ class TransformerStack(eqx.Module):
         key: Optional[jax.random.PRNGKey] = None,
         *,
         unroll: bool = False,
+        remat: bool = False,
+        attention_implementation: Optional[str] = "auto",
     ) -> Float[Array, "seq_len attention_size"]:
         dynamic_layers, static_layer = eqx.partition(self.layers, eqx.is_inexact_array)
 
@@ -698,14 +776,39 @@ class TransformerStack(eqx.Module):
                 dynamic_layer = jax.tree_util.tree_map(lambda a: a[i], dynamic_layers)
                 layer_key = None if layer_keys is None else layer_keys[i]
                 layer = eqx.combine(dynamic_layer, static_layer)
-                x = layer(x, rope_freqs=rope_freqs, enable_dropout=enable_dropout, key=layer_key)
+                x = layer(
+                    x,
+                    rope_freqs=rope_freqs,
+                    enable_dropout=enable_dropout,
+                    key=layer_key,
+                    attention_implementation=attention_implementation,
+                    unroll=True,
+                )
             return x
 
-        @partial(jax.checkpoint, policy=jax.checkpoint_policies.dots_with_no_batch_dims_saveable)
-        def f(x, spec):
+        def _scan_body(x, spec):
             dynamic_layer, layer_key = spec
             layer = eqx.combine(dynamic_layer, static_layer)
-            return layer(x, rope_freqs=rope_freqs, enable_dropout=enable_dropout, key=layer_key), None
+            return (
+                layer(
+                    x,
+                    rope_freqs=rope_freqs,
+                    enable_dropout=enable_dropout,
+                    key=layer_key,
+                    attention_implementation=attention_implementation,
+                    unroll=False,
+                ),
+                None,
+            )
+
+        f = (
+            jax.checkpoint(
+                _scan_body,
+                policy=jax.checkpoint_policies.dots_with_no_batch_dims_saveable,
+            )
+            if remat
+            else _scan_body
+        )
 
         output, _ = jax.lax.scan(f, inputs, (dynamic_layers, layer_keys))
 
@@ -905,6 +1008,9 @@ class OutputSequenceGenerator(eqx.Module):
         enable_dropout: bool = False,
         *,
         unroll_transformer: bool = False,
+        remat_transformer: bool = False,
+        use_fft_stft: Optional[bool] = None,
+        attention_implementation: Optional[str] = "auto",
     ):
         # samples = samples.astype(jnp.float16)
 
@@ -916,11 +1022,21 @@ class OutputSequenceGenerator(eqx.Module):
         elif self.stem_type == "hybrid":
             raw_key, dft_key, transformer_key = _split_key(key, 3)
             h_raw = self._run_raw_branch(samples, key=raw_key, enable_dropout=enable_dropout)
-            h_dft = self.dft_stem(samples, enable_dropout=enable_dropout, key=dft_key)
+            h_dft = self.dft_stem(
+                samples,
+                enable_dropout=enable_dropout,
+                key=dft_key,
+                use_fft=use_fft_stft,
+            )
             h = jax.vmap(self.hybrid_fusion)(jnp.concatenate([h_raw, h_dft], axis=-1))
         else:
             dft_key, transformer_key = _split_key(key, 2)
-            h = self.dft_stem(samples, enable_dropout=enable_dropout, key=dft_key)
+            h = self.dft_stem(
+                samples,
+                enable_dropout=enable_dropout,
+                key=dft_key,
+                use_fft=use_fft_stft,
+            )
 
         # Compute Transformer layers
         h = self.transformer(
@@ -929,6 +1045,8 @@ class OutputSequenceGenerator(eqx.Module):
             enable_dropout=enable_dropout,
             key=transformer_key,
             unroll=unroll_transformer,
+            remat=remat_transformer,
+            attention_implementation=attention_implementation,
         )
 
         # Decode the result
@@ -942,6 +1060,8 @@ class OutputSequenceGenerator(eqx.Module):
         rope_freqs: RopeFreqs,
         *,
         unroll_transformer: bool = False,
+        use_fft_stft: Optional[bool] = None,
+        attention_implementation: Optional[str] = "auto",
     ):
         (logits, probs), _state = self(
             samples,
@@ -949,6 +1069,8 @@ class OutputSequenceGenerator(eqx.Module):
             rope_freqs,
             None,
             unroll_transformer=unroll_transformer,
+            use_fft_stft=use_fft_stft,
+            attention_implementation=attention_implementation,
         )
         return logits, probs
 

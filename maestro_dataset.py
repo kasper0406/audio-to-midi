@@ -20,6 +20,7 @@ Supports:
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import csv
@@ -33,6 +34,7 @@ import json
 import math
 import os
 from pathlib import Path
+import pickle
 import tempfile
 import threading
 from typing import Dict, Iterator, List, Optional, Sequence, Set, Tuple
@@ -65,11 +67,13 @@ from labels import (
     VELOCITY_MASK_SLICE,
     VELOCITY_OFFSET,
     VELOCITY_SLICE,
+    EventIntervalIndex,
     NoteEvent as LabelNoteEvent,
     PedalEvent as LabelPedalEvent,
     build_factored_targets,
     normalize_velocity,
     parse_midi_file as labels_parse_midi_file,
+    window_event_query_bounds,
 )
 
 DEFAULT_MIDI_TEMPO_US = 500_000  # 120 BPM
@@ -77,16 +81,20 @@ SUSTAIN_PEDAL_CC = 64
 SUSTAIN_PEDAL_THRESHOLD = 64
 DEFAULT_RMS_CHUNK_SAMPLES = 65_536
 RMS_CACHE_SCHEMA_VERSION = 2
+MIDI_CACHE_SCHEMA_VERSION = 1
 
 
-def _audio_file_fingerprint(audio_path: Path) -> Optional[Tuple[str, int, int]]:
-    """Return ``(resolved_path, size_bytes, mtime_ns)`` for an audio file, or ``None`` if unreadable."""
+def _file_fingerprint(file_path: Path) -> Optional[Tuple[str, int, int]]:
+    """Return ``(resolved_path, size_bytes, mtime_ns)`` for a file, or ``None`` if unreadable."""
     try:
-        resolved = audio_path.resolve()
+        resolved = file_path.resolve()
         st = resolved.stat()
         return str(resolved), int(st.st_size), int(st.st_mtime_ns)
     except OSError:
         return None
+
+
+_audio_file_fingerprint = _file_fingerprint
 
 
 @dataclass(frozen=True)
@@ -135,6 +143,15 @@ class ParsedMidi:
     _sustain_extended_label_notes: Optional[Tuple[LabelNoteEvent, ...]] = field(
         default=None, init=False, repr=False, compare=False
     )
+    _raw_note_index: Optional[EventIntervalIndex] = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _sustain_note_index: Optional[EventIntervalIndex] = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _pedal_index: Optional[EventIntervalIndex] = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         if not self.label_notes and self.notes:
@@ -160,9 +177,24 @@ class ParsedMidi:
             return cached
 
         if not self.label_notes or not self.pedal_intervals:
-            result = tuple(self.label_notes)
+            result = tuple(
+                sorted(self.label_notes, key=lambda n: (n.onset_sec, n.key, n.offset_sec))
+            )
             self._sustain_extended_label_notes = result
             return result
+
+        # Fast O(log P) lookup when pedal intervals are strictly sorted and non-overlapping;
+        # otherwise fall back to exact linear scan preserving first-match semantics.
+        ped_intervals = self.pedal_intervals
+        is_strictly_sorted_disjoint = True
+        prev_end = -math.inf
+        ped_starts: List[float] = []
+        for ps, pe in ped_intervals:
+            if ps <= prev_end or pe < ps:
+                is_strictly_sorted_disjoint = False
+                break
+            ped_starts.append(ps)
+            prev_end = pe
 
         notes_by_key: Dict[int, List[LabelNoteEvent]] = defaultdict(list)
         for n in self.label_notes:
@@ -173,10 +205,17 @@ class ParsedMidi:
             key_notes.sort(key=lambda n: n.onset_sec)
             for idx, note in enumerate(key_notes):
                 new_offset = note.offset_sec
-                for ped_start, ped_end in self.pedal_intervals:
-                    if ped_start <= note.offset_sec <= ped_end:
-                        new_offset = max(new_offset, ped_end)
-                        break
+                if is_strictly_sorted_disjoint:
+                    p_idx = bisect_right(ped_starts, note.offset_sec) - 1
+                    if p_idx >= 0:
+                        ped_start, ped_end = ped_intervals[p_idx]
+                        if ped_start <= note.offset_sec <= ped_end and ped_end > new_offset:
+                            new_offset = ped_end
+                else:
+                    for ped_start, ped_end in ped_intervals:
+                        if ped_start <= note.offset_sec <= ped_end:
+                            new_offset = max(new_offset, ped_end)
+                            break
                 if idx + 1 < len(key_notes):
                     next_onset = key_notes[idx + 1].onset_sec
                     if new_offset > next_onset:
@@ -194,6 +233,32 @@ class ParsedMidi:
         result = tuple(extended)
         self._sustain_extended_label_notes = result
         return result
+
+    def _get_note_index(self, *, apply_sustain: bool) -> EventIntervalIndex:
+        if apply_sustain:
+            idx = getattr(self, "_sustain_note_index", None)
+            if idx is None:
+                sustain_notes = self._get_sustain_extended_label_notes()
+                idx = EventIntervalIndex.from_notes(sustain_notes, pre_sorted=True)
+                self._sustain_note_index = idx
+            return idx
+        idx = getattr(self, "_raw_note_index", None)
+        if idx is None or len(idx) != len(self.label_notes):
+            idx = EventIntervalIndex.from_notes(self.label_notes, pre_sorted=False)
+            self._raw_note_index = idx
+        return idx
+
+    def _get_pedal_index(self) -> EventIntervalIndex:
+        idx = getattr(self, "_pedal_index", None)
+        if idx is None or len(idx) != len(self.label_pedals):
+            idx = EventIntervalIndex.from_pedals(self.label_pedals, pre_sorted=False)
+            self._pedal_index = idx
+        return idx
+
+    def prepare_indexes(self, *, apply_sustain: bool = True) -> None:
+        """Eagerly build sorted interval indexes for fast O(log N + K) window slicing."""
+        self._get_note_index(apply_sustain=apply_sustain)
+        self._get_pedal_index()
 
     def sustain_extended_label_notes(self) -> List[LabelNoteEvent]:
         """Extend ``labels.NoteEvent`` offsets while sustain pedal (CC64 >= 64) is held.
@@ -264,23 +329,41 @@ class ParsedMidi:
     ) -> np.ndarray:
         """Convert parsed notes and sustain pedal into packed ``(num_frames, 444)`` factored targets.
 
-        Delegates to ``labels.build_factored_targets`` so MAESTRO windows produce the exact same
-        packed layout as SwiftMidiBouncer:
+        Delegates to ``labels.build_factored_targets`` after O(log N + K) interval-indexed window
+        slicing so MAESTRO windows produce the exact same bit-for-bit packed layout as full-piece
+        scanning and SwiftMidiBouncer:
             ``[onset(88), offset(88), frame(88), velocity(88), pedal(3), pedal_mask(1), velocity_mask(88)]``
         with ``has_pedal=self.has_pedal`` (``True`` for MAESTRO MIDI files).
         """
         if duration_per_frame <= 0:
             raise ValueError(f"duration_per_frame must be positive, got {duration_per_frame}")
 
-        source_notes = self._get_sustain_extended_label_notes() if apply_sustain else self.label_notes
+        valid_frames = (
+            num_frames
+            if num_frames_with_backing_samples is None
+            else max(0, min(int(num_frames_with_backing_samples), int(num_frames)))
+        )
+        if valid_frames <= 0:
+            return np.zeros((num_frames, PACKED_TARGET_DIM), dtype=np.float32)
+
+        window_start_sec = float(start_frame) * float(duration_per_frame)
+        (note_lo, note_hi), (pedal_lo, pedal_hi) = window_event_query_bounds(
+            window_start_sec,
+            valid_frames,
+            duration_per_frame,
+        )
+        window_notes = self._get_note_index(apply_sustain=apply_sustain).query(note_lo, note_hi)
+        window_pedals = self._get_pedal_index().query(pedal_lo, pedal_hi)
+
         return build_factored_targets(
-            source_notes,
+            window_notes,
             num_frames=num_frames,
             duration_per_frame=duration_per_frame,
-            pedals=self.label_pedals,
+            pedals=window_pedals,
             has_pedal=self.has_pedal,
-            window_start_sec=float(start_frame) * float(duration_per_frame),
-            valid_frames=num_frames_with_backing_samples,
+            window_start_sec=window_start_sec,
+            valid_frames=valid_frames,
+            pre_sorted=True,
         )
 
     def to_pedal_frames(
@@ -626,6 +709,8 @@ def _read_resampled_audio_slice(
     target_sample_rate: int,
     start_sample: int,
     num_samples: int,
+    *,
+    mono_downmix_before_resample: bool = False,
 ) -> np.ndarray:
     """Seek and read ``[start_sample, start_sample + num_samples)`` at ``target_sample_rate``.
 
@@ -634,6 +719,10 @@ def _read_resampled_audio_slice(
     margin exceeding the filter half-length guarantees that the returned segment matches the
     corresponding slice of a full-piece decode and resample (within floating-point precision)
     while keeping memory O(slice) instead of O(piece).
+
+    When ``mono_downmix_before_resample=True``, stereo channels are averaged to mono *before*
+    running ``resample_poly`` (halving resampling cost while producing identical mono output by
+    linearity of FIR filtering) and duplicated back to ``(2, N)`` for downstream shape parity.
     """
     if num_samples <= 0 or total_in_frames <= 0:
         return np.zeros((2, 0), dtype=np.float32)
@@ -646,6 +735,15 @@ def _read_resampled_audio_slice(
             return np.zeros((2, 0), dtype=np.float32)
         fh.seek(read_start)
         data = fh.read(frames=frames_to_read, dtype="float32", always_2d=True)
+        if mono_downmix_before_resample:
+            if data.shape[0] == 0 or data.shape[1] == 0:
+                return np.zeros((2, 0), dtype=np.float32)
+            mono = (
+                data[:, 0]
+                if data.shape[1] == 1
+                else (0.5 * (data[:, 0] + data[:, 1])).astype(np.float32)
+            )
+            return np.stack([mono, mono], axis=0).astype(np.float32)
         return _frames_to_stereo(data)
 
     gcd = math.gcd(sr, target_sr)
@@ -671,15 +769,29 @@ def _read_resampled_audio_slice(
 
     fh.seek(read_start_in)
     data = fh.read(frames=frames_to_read, dtype="float32", always_2d=True)
+    if data.shape[0] == 0 or data.shape[1] == 0:
+        return np.zeros((2, 0), dtype=np.float32)
+
+    seg_out_offset = read_start_block * up
+    rel_start = out_start - seg_out_offset
+    rel_end = rel_start + int(num_samples)
+
+    if mono_downmix_before_resample:
+        mono_in = (
+            data[:, 0]
+            if data.shape[1] == 1
+            else (0.5 * (data[:, 0] + data[:, 1])).astype(np.float32)
+        )
+        mono_out = resample_poly(mono_in, up, down)
+        mono_slice = mono_out[rel_start:rel_end].astype(np.float32)
+        return np.stack([mono_slice, mono_slice], axis=0)
+
     stereo = _frames_to_stereo(data)
     if stereo.shape[1] == 0:
         return np.zeros((2, 0), dtype=np.float32)
 
     left = resample_poly(stereo[0], up, down)
     right = resample_poly(stereo[1], up, down)
-    seg_out_offset = read_start_block * up
-    rel_start = out_start - seg_out_offset
-    rel_end = rel_start + int(num_samples)
     return np.stack([left[rel_start:rel_end], right[rel_start:rel_end]], axis=0).astype(
         np.float32
     )
@@ -814,6 +926,7 @@ def load_maestro_audio_window(
     file_frames: Optional[int] = None,
     normalize: bool = True,
     rms_scale: Optional[float] = None,
+    mono_downmix_before_resample: bool = False,
 ) -> np.ndarray:
     """Seek and decode ONLY the needed window segment plus a polyphase resampler margin.
 
@@ -844,6 +957,7 @@ def load_maestro_audio_window(
             int(sample_rate),
             start_sample,
             num_samples,
+            mono_downmix_before_resample=mono_downmix_before_resample,
         )
         if not normalize or segment.size == 0:
             return segment.astype(np.float32)
@@ -869,6 +983,7 @@ def load_maestro_window(
     rms_scale: Optional[float] = None,
     apply_sustain: bool = True,
     include_pedal: bool = False,
+    mono_downmix_before_resample: bool = False,
 ) -> Tuple[np.ndarray, ...]:
     """Decode and slice a single fixed-duration training window from a MAESTRO performance.
 
@@ -905,6 +1020,7 @@ def load_maestro_window(
         file_frames=file_frames,
         normalize=True,
         rms_scale=rms_scale,
+        mono_downmix_before_resample=mono_downmix_before_resample,
     )
     actual_copy = min(samples_per_window, valid_audio.shape[1])
     window_audio = np.zeros((2, samples_per_window), dtype=np.float32)
@@ -1298,6 +1414,9 @@ class MaestroSource(grain.RandomAccessDataSource):
         seed: int = 0xBEEF,
         rms_cache_path: Optional[Path] = None,
         precompute_rms: bool = False,
+        midi_cache_path: Optional[Path] = None,
+        precompute_midi: bool = False,
+        mono_downmix_before_resample: bool = False,
     ):
         self.maestro_dir = Path(maestro_dir)
         self.output_divisions = output_divisions
@@ -1309,6 +1428,8 @@ class MaestroSource(grain.RandomAccessDataSource):
         self.return_is_mono = return_is_mono
         self.seed = seed
         self.rms_cache_path = Path(rms_cache_path) if rms_cache_path is not None else None
+        self.midi_cache_path = Path(midi_cache_path) if midi_cache_path is not None else None
+        self.mono_downmix_before_resample = bool(mono_downmix_before_resample)
 
         self.entries = load_maestro_metadata(
             self.maestro_dir, split=split, metadata_file=metadata_file
@@ -1318,8 +1439,12 @@ class MaestroSource(grain.RandomAccessDataSource):
             sample_rate=self.sample_rate,
             audio_duration=self.audio_duration,
         )
+        self._midi_cache_maxsize = max(self._MIDI_CACHE_MAXSIZE, len(self.entries))
         self._midi_cache: "OrderedDict[int, ParsedMidi]" = OrderedDict()
         self._midi_cache_lock = threading.Lock()
+        self._midi_disk_load_lock = threading.Lock()
+        self._midi_disk_cache_loaded = False
+        self._keep_in_memory_midi_on_pickle = False
         self._rms_scale_cache: Dict[int, float] = {}
         self._rms_cache_lock = threading.Lock()
         self._rms_entry_locks: Dict[int, threading.Lock] = {}
@@ -1329,13 +1454,26 @@ class MaestroSource(grain.RandomAccessDataSource):
         elif precompute_rms:
             self.precompute_rms_scales()
 
+        if self.midi_cache_path is not None:
+            self.precompute_midi_cache(cache_path=self.midi_cache_path)
+        elif precompute_midi:
+            self.precompute_midi_cache()
+            self._keep_in_memory_midi_on_pickle = True
+
     def __getstate__(self):
         with self._rms_cache_lock:
             rms_cache_copy = dict(self._rms_scale_cache)
+        with self._midi_cache_lock:
+            if self.midi_cache_path is None and getattr(self, "_keep_in_memory_midi_on_pickle", False):
+                midi_cache_copy = OrderedDict(self._midi_cache)
+            else:
+                midi_cache_copy = OrderedDict()
         state = self.__dict__.copy()
-        state["_midi_cache"] = OrderedDict()
+        state["_midi_cache"] = midi_cache_copy
+        state["_midi_disk_cache_loaded"] = False
         state["_rms_scale_cache"] = rms_cache_copy
         state.pop("_midi_cache_lock", None)
+        state.pop("_midi_disk_load_lock", None)
         state.pop("_rms_cache_lock", None)
         state.pop("_rms_entry_locks", None)
         return state
@@ -1344,13 +1482,24 @@ class MaestroSource(grain.RandomAccessDataSource):
         self.__dict__.update(state)
         if "_midi_cache" not in self.__dict__:
             self._midi_cache = OrderedDict()
+        if "_midi_cache_maxsize" not in self.__dict__:
+            self._midi_cache_maxsize = max(self._MIDI_CACHE_MAXSIZE, len(getattr(self, "entries", ())))
+        if "_midi_disk_cache_loaded" not in self.__dict__:
+            self._midi_disk_cache_loaded = False
+        if "_keep_in_memory_midi_on_pickle" not in self.__dict__:
+            self._keep_in_memory_midi_on_pickle = False
         if "_rms_scale_cache" not in self.__dict__ or self._rms_scale_cache is None:
             self._rms_scale_cache = {}
         else:
             self._rms_scale_cache = dict(self._rms_scale_cache)
         if "rms_cache_path" not in self.__dict__:
             self.rms_cache_path = None
+        if "midi_cache_path" not in self.__dict__:
+            self.midi_cache_path = None
+        if "mono_downmix_before_resample" not in self.__dict__:
+            self.mono_downmix_before_resample = False
         self._midi_cache_lock = threading.Lock()
+        self._midi_disk_load_lock = threading.Lock()
         self._rms_cache_lock = threading.Lock()
         self._rms_entry_locks = {}
 
@@ -1545,20 +1694,207 @@ class MaestroSource(grain.RandomAccessDataSource):
 
         return cache_snapshot
 
+    def _load_midi_cache_file(self, cache_path: Path) -> Set[int]:
+        """Load valid fingerprinted pre-parsed MIDI records from a pickle cache file."""
+        matched_on_disk: Set[int] = set()
+        if not cache_path.exists():
+            return matched_on_disk
+        try:
+            with open(cache_path, "rb") as fh:
+                payload = pickle.load(fh)
+        except (OSError, pickle.UnpicklingError, EOFError, AttributeError, ValueError, TypeError):
+            return matched_on_disk
+        if not isinstance(payload, dict):
+            return matched_on_disk
+        version = payload.get("version")
+        if isinstance(version, bool) or version != MIDI_CACHE_SCHEMA_VERSION:
+            return matched_on_disk
+        raw_entries = payload.get("entries")
+        if not isinstance(raw_entries, dict):
+            return matched_on_disk
+
+        validated: List[Tuple[int, ParsedMidi]] = []
+        for entry_idx, entry in enumerate(self.entries):
+            fp = _file_fingerprint(entry.midi_path)
+            if fp is None:
+                continue
+            resolved_key, size, mtime_ns = fp
+            record = raw_entries.get(resolved_key)
+            if not isinstance(record, dict):
+                continue
+            rec_size = record.get("size")
+            rec_mtime = record.get("mtime_ns")
+            if type(rec_size) is not int or type(rec_mtime) is not int:
+                continue
+            if rec_size != size or rec_mtime != mtime_ns:
+                continue
+            parsed = record.get("parsed")
+            if not isinstance(parsed, ParsedMidi):
+                continue
+            validated.append((entry_idx, parsed))
+
+        with self._midi_cache_lock:
+            for entry_idx, parsed in validated:
+                matched_on_disk.add(entry_idx)
+                if entry_idx not in self._midi_cache:
+                    self._midi_cache[entry_idx] = parsed
+            self._midi_disk_cache_loaded = True
+        return matched_on_disk
+
+    def _save_midi_cache_file(self, cache_path: Path) -> None:
+        """Atomically save pre-parsed MIDI records to pickle under an interprocess file lock."""
+        with self._midi_cache_lock:
+            cache_snapshot = dict(self._midi_cache)
+
+        new_records: Dict[str, Dict[str, object]] = {}
+        for entry_idx, parsed in cache_snapshot.items():
+            if not (0 <= entry_idx < len(self.entries)) or not isinstance(parsed, ParsedMidi):
+                continue
+            fp = _file_fingerprint(self.entries[entry_idx].midi_path)
+            if fp is None:
+                continue
+            resolved_key, size, mtime_ns = fp
+            parsed.prepare_indexes(apply_sustain=self.apply_sustain)
+            new_records[resolved_key] = {
+                "size": size,
+                "mtime_ns": mtime_ns,
+                "parsed": parsed,
+            }
+
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = cache_path.with_name(f"{cache_path.name}.lock")
+        with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+            if fcntl is not None:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                existing_entries: Dict[str, Dict[str, object]] = {}
+                if cache_path.exists():
+                    try:
+                        with open(cache_path, "rb") as fh:
+                            existing = pickle.load(fh)
+                        existing_ver = existing.get("version") if isinstance(existing, dict) else None
+                        if (
+                            isinstance(existing, dict)
+                            and not isinstance(existing_ver, bool)
+                            and existing_ver == MIDI_CACHE_SCHEMA_VERSION
+                            and isinstance(existing.get("entries"), dict)
+                        ):
+                            existing_entries = dict(existing["entries"])
+                    except (OSError, pickle.UnpicklingError, EOFError, AttributeError, ValueError, TypeError):
+                        pass
+
+                existing_entries.update(new_records)
+                payload = {
+                    "version": MIDI_CACHE_SCHEMA_VERSION,
+                    "apply_sustain": bool(self.apply_sustain),
+                    "entries": existing_entries,
+                }
+                tmp_path: Optional[Path] = None
+                try:
+                    with tempfile.NamedTemporaryFile(
+                        mode="wb",
+                        dir=str(cache_path.parent),
+                        prefix=f".{cache_path.name}.",
+                        suffix=".tmp",
+                        delete=False,
+                    ) as tmp_fh:
+                        tmp_path = Path(tmp_fh.name)
+                        pickle.dump(payload, tmp_fh, protocol=pickle.HIGHEST_PROTOCOL)
+                    os.replace(tmp_path, cache_path)
+                except Exception:
+                    if tmp_path is not None and tmp_path.exists():
+                        try:
+                            tmp_path.unlink()
+                        except OSError:
+                            pass
+                    raise
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+    def precompute_midi_cache(
+        self,
+        max_workers: Optional[int] = None,
+        cache_path: Optional[Path] = None,
+    ) -> int:
+        """Pre-parse all referenced MAESTRO MIDIs and build interval indexes, optionally persisting to pickle."""
+        default_cache_path = getattr(self, "midi_cache_path", None)
+        target_path = Path(cache_path) if cache_path is not None else default_cache_path
+        matched_on_disk: Set[int] = set()
+        if target_path is not None:
+            matched_on_disk = self._load_midi_cache_file(target_path)
+
+        needed_indices = sorted({spec.entry_idx for spec in self.windows})
+        with self._midi_cache_lock:
+            missing = [idx for idx in needed_indices if idx not in self._midi_cache]
+
+        def _parse_and_index(entry_idx: int) -> Tuple[int, ParsedMidi]:
+            parsed = parse_midi_file(self.entries[entry_idx].midi_path)
+            parsed.prepare_indexes(apply_sustain=self.apply_sustain)
+            return entry_idx, parsed
+
+        if missing:
+            effective_workers = (
+                min(8, max(1, os.cpu_count() or 1), len(missing))
+                if max_workers is None
+                else max(1, min(int(max_workers), len(missing)))
+            )
+            if effective_workers == 1 or len(missing) == 1:
+                parsed_pairs = [_parse_and_index(idx) for idx in missing]
+            else:
+                with ThreadPoolExecutor(max_workers=effective_workers) as pool:
+                    parsed_pairs = list(pool.map(_parse_and_index, missing))
+            with self._midi_cache_lock:
+                for entry_idx, parsed in parsed_pairs:
+                    self._midi_cache[entry_idx] = parsed
+
+        # Ensure any entries loaded from disk also have the active index warm before saving
+        needs_index_save = False
+        with self._midi_cache_lock:
+            cached_items = list(self._midi_cache.items())
+        for _entry_idx, parsed in cached_items:
+            if self.apply_sustain and getattr(parsed, "_sustain_note_index", None) is None:
+                parsed.prepare_indexes(apply_sustain=True)
+                needs_index_save = True
+            elif (not self.apply_sustain) and getattr(parsed, "_raw_note_index", None) is None:
+                parsed.prepare_indexes(apply_sustain=False)
+                needs_index_save = True
+
+        with self._midi_cache_lock:
+            cached_keys = list(self._midi_cache.keys())
+            cached_count = len(self._midi_cache)
+
+        if target_path is not None:
+            has_unsaved = any(idx not in matched_on_disk for idx in cached_keys)
+            if missing or has_unsaved or needs_index_save or not target_path.exists():
+                self._save_midi_cache_file(target_path)
+
+        return cached_count
+
     def _get_parsed_midi(self, entry_idx: int) -> ParsedMidi:
+        midi_cache_path = getattr(self, "midi_cache_path", None)
+        if midi_cache_path is not None and not getattr(self, "_midi_disk_cache_loaded", False):
+            # Lazily load the pre-parsed MIDI pickle once per worker process
+            with self._midi_disk_load_lock:
+                if not getattr(self, "_midi_disk_cache_loaded", False):
+                    self._load_midi_cache_file(midi_cache_path)
+                    with self._midi_cache_lock:
+                        self._midi_disk_cache_loaded = True
         with self._midi_cache_lock:
             cached = self._midi_cache.get(entry_idx)
             if cached is not None:
                 self._midi_cache.move_to_end(entry_idx)
                 return cached
         parsed = parse_midi_file(self.entries[entry_idx].midi_path)
+        parsed.prepare_indexes(apply_sustain=self.apply_sustain)
         with self._midi_cache_lock:
             existing = self._midi_cache.get(entry_idx)
             if existing is not None:
                 self._midi_cache.move_to_end(entry_idx)
                 return existing
             self._midi_cache[entry_idx] = parsed
-            if len(self._midi_cache) > self._MIDI_CACHE_MAXSIZE:
+            maxsize = getattr(self, "_midi_cache_maxsize", self._MIDI_CACHE_MAXSIZE)
+            if len(self._midi_cache) > maxsize:
                 self._midi_cache.popitem(last=False)
         return parsed
 
@@ -1610,6 +1946,7 @@ class MaestroSource(grain.RandomAccessDataSource):
             rms_scale=rms_scale,
             apply_sustain=self.apply_sustain,
             include_pedal=self.include_pedal,
+            mono_downmix_before_resample=getattr(self, "mono_downmix_before_resample", False),
         )
         if self.include_pedal:
             events, audio, pedal = result
@@ -1625,6 +1962,40 @@ class MaestroSource(grain.RandomAccessDataSource):
         if self.return_is_mono:
             return events.astype(np.float16), audio.astype(np.float16), np.bool_(spec.is_mono)
         return events.astype(np.float16), audio.astype(np.float16)
+
+
+def compute_mixed_worker_allocation(
+    num_workers: int,
+    maestro_ratio: float,
+    *,
+    maestro_cost_weight: float = 3.0,
+    bouncer_cost_weight: float = 1.0,
+) -> Tuple[int, int]:
+    """Allocate Grain workers between SwiftMidiBouncer and MAESTRO proportionally to weighted cost.
+
+    Returns ``(bouncer_workers, maestro_workers)``. Guarantees at least 1 worker for each active
+    source when ``num_workers >= 2`` and ``0.0 < maestro_ratio < 1.0``.
+    """
+    n = int(num_workers)
+    if n <= 0:
+        return 0, 0
+    if not (0.0 <= maestro_ratio <= 1.0):
+        raise ValueError(f"maestro_ratio must be in [0.0, 1.0], got {maestro_ratio}")
+    if maestro_ratio <= 0.0:
+        return n, 0
+    if maestro_ratio >= 1.0:
+        return 0, n
+
+    maestro_weight = float(maestro_ratio) * float(maestro_cost_weight)
+    bouncer_weight = (1.0 - float(maestro_ratio)) * float(bouncer_cost_weight)
+    total_weight = maestro_weight + bouncer_weight
+    if n == 1:
+        return (0, 1) if maestro_weight >= bouncer_weight else (1, 0)
+
+    maestro_workers = int(round(n * (maestro_weight / total_weight)))
+    maestro_workers = max(1, min(n - 1, maestro_workers))
+    bouncer_workers = n - maestro_workers
+    return bouncer_workers, maestro_workers
 
 
 def create_maestro_dataset_loader(
@@ -1645,6 +2016,9 @@ def create_maestro_dataset_loader(
     metadata_file: Optional[Path] = None,
     rms_cache_path: Optional[Path] = None,
     precompute_rms: bool = False,
+    midi_cache_path: Optional[Path] = None,
+    precompute_midi: bool = False,
+    mono_downmix_before_resample: bool = False,
 ) -> Iterator[Tuple[np.ndarray, np.ndarray]]:
     """Create a Grain-backed streaming iterator of window-shuffled ``(events, audio)`` MAESTRO batches."""
     if batch_size <= 0:
@@ -1661,6 +2035,9 @@ def create_maestro_dataset_loader(
         return_is_mono=(transform_settings is not None),
         rms_cache_path=rms_cache_path,
         precompute_rms=precompute_rms,
+        midi_cache_path=midi_cache_path,
+        precompute_midi=precompute_midi,
+        mono_downmix_before_resample=mono_downmix_before_resample,
     )
     if len(source) == 0:
         raise ValueError(f"No MAESTRO windows found in {maestro_dir} for split={split!r}")
@@ -1681,9 +2058,12 @@ def create_maestro_dataset_loader(
             )
         )
 
-    iter_dataset = dataset.to_iter_dataset(
-        grain.ReadOptions(num_threads=1, prefetch_buffer_size=4)
+    read_options = (
+        grain.ReadOptions(num_threads=2, prefetch_buffer_size=8)
+        if num_workers > 0
+        else grain.ReadOptions(num_threads=1, prefetch_buffer_size=4)
     )
+    iter_dataset = dataset.to_iter_dataset(read_options)
     if num_workers > 0:
         iter_dataset = iter_dataset.prefetch(
             grain.MultiprocessingOptions(num_workers=num_workers)
@@ -1779,6 +2159,9 @@ def create_mixed_dataset_loader(
     apply_sustain: bool = True,
     rms_cache_path: Optional[Path] = None,
     precompute_rms: bool = False,
+    midi_cache_path: Optional[Path] = None,
+    precompute_midi: bool = False,
+    mono_downmix_before_resample: bool = False,
 ) -> Iterator[Tuple[np.ndarray, np.ndarray]]:
     """Create a training data loader mixing SwiftMidiBouncer and MAESTRO v3.0.0.
 
@@ -1827,10 +2210,12 @@ def create_mixed_dataset_loader(
             apply_sustain=apply_sustain,
             rms_cache_path=rms_cache_path,
             precompute_rms=precompute_rms,
+            midi_cache_path=midi_cache_path,
+            precompute_midi=precompute_midi,
+            mono_downmix_before_resample=mono_downmix_before_resample,
         )
 
-    bouncer_workers = max(0, num_workers // 2) if num_workers > 0 else 0
-    maestro_workers = max(0, num_workers - bouncer_workers) if num_workers > 0 else 0
+    bouncer_workers, maestro_workers = compute_mixed_worker_allocation(num_workers, maestro_ratio)
 
     bouncer_loader = create_dataset_loader(
         dataset_dir=bouncer_dir,
@@ -1862,6 +2247,9 @@ def create_mixed_dataset_loader(
         drop_remainder=False,
         rms_cache_path=rms_cache_path,
         precompute_rms=precompute_rms,
+        midi_cache_path=midi_cache_path,
+        precompute_midi=precompute_midi,
+        mono_downmix_before_resample=mono_downmix_before_resample,
     )
     return mix_batch_iterators(
         bouncer_loader,
