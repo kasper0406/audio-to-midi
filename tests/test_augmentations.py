@@ -250,3 +250,104 @@ def test_eq_filtering_and_full_pipeline_determinism_and_bounds():
         assert np.all(np.isfinite(a1))
         assert np.all(np.isfinite(e1))
         assert float(np.min(e1)) >= 0.0 and float(np.max(e1)) <= 1.0
+
+
+def test_snr_referenced_noise_rust_and_numpy():
+    """Noise scales proportionally to mono-downmix RMS (25-40 dB SNR) and stays tiny on silent windows."""
+    from maestro_dataset import _apply_transformations_numpy
+
+    sr = 16000
+    n = 16000
+    t = np.arange(n, dtype=np.float32) / float(sr)
+    unit_sine = (np.sqrt(2.0) * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+
+    quiet_audio = np.stack([0.1 * unit_sine, 0.1 * unit_sine], axis=0)   # mono RMS = 0.1
+    loud_audio = np.stack([1.0 * unit_sine, 1.0 * unit_sine], axis=0)    # mono RMS = 1.0
+    silent_audio = np.zeros((2, n), dtype=np.float32)                    # mono RMS = 0.0
+
+    audio_batch = np.stack([quiet_audio, loud_audio, silent_audio], axis=0)
+    events_batch = np.zeros((3, 50, MIDI_EVENT_VOCCAB_SIZE), dtype=np.float32)
+    ts = TransformSettings(noise_probability=1.0, seed=1234)
+
+    def _check_snr(orig, aug):
+        for idx, expected_rms in ((0, 0.1), (1, 1.0)):
+            diff = aug[idx].astype(np.float64) - orig[idx].astype(np.float64)
+            noise_rms = float(np.sqrt(np.mean(diff * diff)))
+            snr_db = 20.0 * np.log10(expected_rms / noise_rms)
+            assert 24.0 <= snr_db <= 41.0, f"idx={idx}: expected 25-40 dB SNR, got {snr_db:.2f} dB"
+        # Silent window stays at tiny room-floor noise (<= 1e-3 std)
+        silent_noise_rms = float(np.sqrt(np.mean(aug[2].astype(np.float64) ** 2)))
+        assert silent_noise_rms < 1.2e-3, f"silent window got excessive noise RMS {silent_noise_rms}"
+
+    # 1. NumPy fallback
+    _ev_np, au_np = _apply_transformations_numpy(
+        events_batch,
+        audio_batch,
+        ts,
+        is_mono=[True, True, True],
+        allow_stereo_augment_on_mono=False,
+        rng=np.random.default_rng(1234),
+    )
+    _check_snr(audio_batch, au_np)
+
+    # 2. Compiled Rust extension
+    if HAS_RUST_AUGS:
+        au_rust, _ev_rust = modelutil.transform_events_and_audio(
+            audio_batch,
+            events_batch,
+            ts.to_modelutils(),
+            is_mono=[True, True, True],
+            allow_stereo_augment_on_mono=False,
+            sample_rate=sr,
+        )
+        _check_snr(audio_batch, au_rust)
+
+
+def test_mild_gain_range_and_velocity_mask_under_augmentations():
+    """Verify mild ±3 dB gain bounds and velocity_mask invariants in both Rust and NumPy paths."""
+    from labels import FRAME_OFFSET, ONSET_OFFSET, PEDAL_MASK_INDEX, VELOCITY_MASK_OFFSET, VELOCITY_MASK_SLICE, VELOCITY_OFFSET
+    from maestro_dataset import _apply_transformations_numpy
+
+    sr = 16000
+    n = 4000
+    num_frames = 40
+    base_audio = np.full((8, 2, n), 0.5, dtype=np.float32)
+    base_events = np.zeros((8, num_frames, MIDI_EVENT_VOCCAB_SIZE), dtype=np.float32)
+    base_events[:, 5:15, FRAME_OFFSET + 39] = 1.0
+    base_events[:, 5, ONSET_OFFSET + 39] = 1.0
+    base_events[:, 5:15, VELOCITY_OFFSET + 39] = 0.8
+    base_events[:, 5, VELOCITY_MASK_OFFSET + 39] = 1.0
+    base_events[:, :, PEDAL_MASK_INDEX] = 1.0
+
+    # Mild gain ±3 dB -> scale in [10^(-3/20), 10^(3/20)]
+    min_scale = 10.0 ** (-3.0 / 20.0)
+    max_scale = 10.0 ** (3.0 / 20.0)
+    ts_gain = TransformSettings(gain_probability=1.0, gain_max_db=3.0, label_smoothing_alpha=0.05, seed=77)
+
+    ev_np, au_np = _apply_transformations_numpy(
+        base_events,
+        base_audio,
+        ts_gain,
+        is_mono=[False] * 8,
+        allow_stereo_augment_on_mono=True,
+        rng=np.random.default_rng(77),
+    )
+    scales_np = au_np[:, 0, 0] / 0.5
+    assert np.all((scales_np >= min_scale - 1e-5) & (scales_np <= max_scale + 1e-5))
+    # velocity_mask & pedal_mask must NOT be smoothed by label_smoothing_alpha=0.05
+    np.testing.assert_array_equal(ev_np[:, :, VELOCITY_MASK_SLICE], base_events[:, :, VELOCITY_MASK_SLICE])
+    np.testing.assert_array_equal(ev_np[:, :, PEDAL_MASK_INDEX], base_events[:, :, PEDAL_MASK_INDEX])
+
+    if HAS_RUST_AUGS:
+        au_r, ev_r = modelutil.transform_events_and_audio(
+            base_audio,
+            base_events,
+            ts_gain.to_modelutils(),
+            is_mono=[False] * 8,
+            allow_stereo_augment_on_mono=True,
+            sample_rate=sr,
+        )
+        scales_r = au_r[:, 0, 0] / 0.5
+        assert np.all((scales_r >= min_scale - 1e-5) & (scales_r <= max_scale + 1e-5))
+        np.testing.assert_array_equal(ev_r[:, :, VELOCITY_MASK_SLICE], base_events[:, :, VELOCITY_MASK_SLICE])
+        np.testing.assert_array_equal(ev_r[:, :, PEDAL_MASK_INDEX], base_events[:, :, PEDAL_MASK_INDEX])

@@ -35,6 +35,8 @@ from labels import (
     PEDAL_MASK_INDEX,
     PEDAL_OFFSET,
     PEDAL_SLICE,
+    VELOCITY_MASK_OFFSET,
+    VELOCITY_MASK_SLICE,
     VELOCITY_OFFSET,
     VELOCITY_SLICE,
 )
@@ -229,7 +231,7 @@ def test_parse_midi_multitrack_tempo_vel0_and_cc64(tmp_path):
     # Factored packed frame conversion: 50 fps (dpf = 0.02s), 150 frames (3.0s)
     frames = parsed.to_frame_events(num_frames=150, start_frame=0, duration_per_frame=0.02)
     assert frames.shape == (150, PACKED_TARGET_DIM)
-    assert PACKED_TARGET_DIM == MIDI_EVENT_VOCCAB_SIZE == 356
+    assert PACKED_TARGET_DIM == MIDI_EVENT_VOCCAB_SIZE == 444
 
     # Must match labels.parse_midi_file + labels.build_factored_targets bit-for-bit
     direct_notes, direct_pedals, direct_has_pedal = labels_module.parse_midi_file(midi_path)
@@ -260,11 +262,16 @@ def test_parse_midi_multitrack_tempo_vel0_and_cc64(tmp_path):
     assert frames[75, FRAME_OFFSET + c4_key] == 0.0
     assert np.all(frames[25:50, FRAME_OFFSET + e4_key] == 1.0)
     assert frames[50, FRAME_OFFSET + e4_key] == 0.0
-    # Normalized velocities on active frames
+    # Normalized velocities on active frames & attack-only velocity_mask
     assert frames[0, VELOCITY_OFFSET + c4_key] == pytest.approx(80.0 / 127.0)
     assert frames[25, VELOCITY_OFFSET + c4_key] == pytest.approx(90.0 / 127.0)
     assert frames[25, VELOCITY_OFFSET + e4_key] == pytest.approx(70.0 / 127.0)
     assert frames[50, VELOCITY_OFFSET + e4_key] == 0.0
+    assert frames[0, VELOCITY_MASK_OFFSET + c4_key] == 1.0
+    assert frames[25, VELOCITY_MASK_OFFSET + c4_key] == 1.0
+    assert frames[10, VELOCITY_MASK_OFFSET + c4_key] == 0.0  # sustain tail
+    assert frames[25, VELOCITY_MASK_OFFSET + e4_key] == 1.0
+    assert frames[35, VELOCITY_MASK_OFFSET + e4_key] == 0.0  # sustain tail
     # Sustain pedal packed channels + pedal_mask = 1.0
     assert frames[25, PEDAL_OFFSET] == pytest.approx(1.0)      # pedal_onset at 0.5s
     assert frames[125, PEDAL_OFFSET + 1] == pytest.approx(1.0) # pedal_offset at 2.5s

@@ -2,7 +2,7 @@ use crate::common::{
     build_factored_frame_targets, decode_packed_events, key_to_piano_index, normalize_velocity,
     parse_events_csv_str, DecodeConfig, NoteEvent, ParsedTrackEvents, FRAME_OFFSET,
     NUM_PIANO_KEYS, ONSET_OFFSET, PACKED_HEAD_DIM, PACKED_TARGET_DIM, PEDAL_MASK_INDEX,
-    PEDAL_OFFSET, VELOCITY_OFFSET,
+    PEDAL_OFFSET, VELOCITY_MASK_OFFSET, VELOCITY_OFFSET,
 };
 
 use std::path::Path;
@@ -639,14 +639,17 @@ fn mixup_transformation(events_and_audio: &mut EventsAndAudio, mixup_probability
             for i in 0..num_frames {
                 let num_channels = orig_events[a][i].len().min(orig_events[b][i].len());
                 let is_factored = num_channels >= PACKED_HEAD_DIM;
+                let has_vel_mask = num_channels >= VELOCITY_MASK_OFFSET + NUM_PIANO_KEYS;
                 for event_idx in 0..num_channels {
                     let event_val_a = orig_events[a][i][event_idx];
                     let event_val_b = orig_events[b][i][event_idx];
                     if is_factored && event_idx >= VELOCITY_OFFSET && event_idx < PEDAL_OFFSET {
                         let key = event_idx - VELOCITY_OFFSET;
-                        let active_a = orig_events[a][i][FRAME_OFFSET + key] > 0.5;
-                        let active_b = orig_events[b][i][FRAME_OFFSET + key] > 0.5;
-                        out_events[i][event_idx] = match (active_a, active_b) {
+                        let present_a = orig_events[a][i][FRAME_OFFSET + key] > 0.5
+                            || (has_vel_mask && orig_events[a][i][VELOCITY_MASK_OFFSET + key] > 0.5);
+                        let present_b = orig_events[b][i][FRAME_OFFSET + key] > 0.5
+                            || (has_vel_mask && orig_events[b][i][VELOCITY_MASK_OFFSET + key] > 0.5);
+                        out_events[i][event_idx] = match (present_a, present_b) {
                             (true, true) => lambda * event_val_a + inv_lambda * event_val_b,
                             (true, false) => event_val_a,
                             (false, true) => event_val_b,
@@ -655,6 +658,12 @@ fn mixup_transformation(events_and_audio: &mut EventsAndAudio, mixup_probability
                     } else if is_factored && event_idx == PEDAL_MASK_INDEX {
                         // Only supervise pedal when BOTH mixed clips carried pedal labels
                         out_events[i][event_idx] = event_val_a.min(event_val_b);
+                    } else if has_vel_mask
+                        && event_idx >= VELOCITY_MASK_OFFSET
+                        && event_idx < VELOCITY_MASK_OFFSET + NUM_PIANO_KEYS
+                    {
+                        // Preserve attack velocity validity whenever either track attacks on this key
+                        out_events[i][event_idx] = event_val_a.max(event_val_b);
                     } else {
                         out_events[i][event_idx] = event_val_a.max(event_val_b);
                     }
@@ -764,7 +773,8 @@ fn random_erasing_sample(
     }
 
     // Notes still sounding when the audio resumes at `frame_end` re-enter abruptly, so label
-    // them as a re-attack onset at `frame_end` in the factored layout.
+    // them as a re-attack onset at `frame_end` in the factored layout. Do NOT set velocity_mask
+    // on this synthetic re-attack frame since there is no true hammer strike.
     if frame_start < frame_end && frame_end < num_frames {
         let num_channels = events[frame_end].len();
         if num_channels >= PACKED_HEAD_DIM {
@@ -780,22 +790,44 @@ fn random_erasing_sample(
     }
 }
 
-fn gain_sample(idx: usize, sample: &mut (Vec<f32>, Vec<f32>), gain_probability: f64, rng: &mut impl Rng) {
-    if gain_probability <= 0.0 {
+fn gain_sample(
+    idx: usize,
+    sample: &mut (Vec<f32>, Vec<f32>),
+    gain_probability: f64,
+    gain_max_db: f64,
+    rng: &mut impl Rng,
+) {
+    if gain_probability <= 0.0 || gain_max_db <= 0.0 {
         return;
     }
     if rng.gen::<f64>() >= gain_probability {
         return;
     }
-    let gain_dist = Normal::new(1.0f32, 0.25f32).unwrap();
-    let gain = gain_dist.sample(rng).clamp(0.5f32, 1.5f32);
-    debug!["Gain adjustment for {}: {}", idx, gain];
+    let gain_db = Uniform::new_inclusive(-gain_max_db, gain_max_db).sample(rng);
+    let gain = 10.0f64.powf(gain_db / 20.0) as f32;
+    debug!["Gain adjustment for {}: {:.2} dB (scale={:.4})", idx, gain_db, gain];
 
     let (ref mut left_channel, ref mut right_channel) = sample;
     for i in 0..left_channel.len() {
         left_channel[i] *= gain;
         right_channel[i] *= gain;
     }
+}
+
+fn mono_downmix_rms(left: &[f32], right: &[f32]) -> f64 {
+    let n = left.len().min(right.len());
+    if n == 0 {
+        return 0.0;
+    }
+    let sum_sq: f64 = left[..n]
+        .iter()
+        .zip(right[..n].iter())
+        .map(|(&l, &r)| {
+            let m = 0.5 * ((l as f64) + (r as f64));
+            m * m
+        })
+        .sum();
+    (sum_sq / (n as f64)).sqrt()
 }
 
 fn noise_sample(idx: usize, sample: &mut (Vec<f32>, Vec<f32>), noise_probability: f64, rng: &mut impl Rng) {
@@ -805,9 +837,18 @@ fn noise_sample(idx: usize, sample: &mut (Vec<f32>, Vec<f32>), noise_probability
     if rng.gen::<f64>() >= noise_probability {
         return;
     }
-    let sigma = Uniform::new(0.0f32, 0.25f32).sample(rng);
+    let rms = mono_downmix_rms(&sample.0, &sample.1);
+    let sigma: f32 = if rms > 1e-4 {
+        let snr_db = Uniform::new_inclusive(25.0f64, 40.0f64).sample(rng);
+        (rms * 10.0f64.powf(-snr_db / 20.0)) as f32
+    } else {
+        Uniform::new(0.0f32, 1e-3f32).sample(rng)
+    };
+    if !(sigma > 0.0 && sigma.is_finite()) {
+        return;
+    }
     let noise_distr = Normal::new(0.0f32, sigma).unwrap();
-    debug!["Adding noise for {} with sigma = {}", idx, sigma];
+    debug!["Adding SNR-referenced noise for {} (rms={:.5}, sigma={:.6})", idx, rms, sigma];
 
     let (ref mut left_channel, ref mut right_channel) = sample;
     for i in 0..left_channel.len() {
@@ -1223,12 +1264,15 @@ fn discover_rir_files(rir_dir: &Option<String>) -> Vec<std::path::PathBuf> {
 
 /// Room-impulse-response reverb augmentation for a single sample using synthetic exponential-decay
 /// RIRs or an optional directory of real `.wav` RIR files. Labels are unchanged.
-fn reverb_sample(
+fn reverb_sample<R: Rng>(
     sample: &mut (Vec<f32>, Vec<f32>),
     reverb_probability: f64,
     sample_rate: u32,
     real_rir_files: &[std::path::PathBuf],
-    rng: &mut impl Rng,
+    reverb_min_wet: f32,
+    reverb_max_wet: f32,
+    reverb_max_rt60: f64,
+    rng: &mut R,
 ) {
     if reverb_probability <= 0.0 {
         return;
@@ -1241,26 +1285,42 @@ fn reverb_sample(
         return;
     }
 
+    let min_rt60 = 0.15f64;
+    let max_rt60 = reverb_max_rt60.max(min_rt60);
+    let sample_rt60 = |rng: &mut R| -> f64 {
+        if max_rt60 > min_rt60 {
+            rng.gen_range(min_rt60..=max_rt60)
+        } else {
+            min_rt60
+        }
+    };
+
     let (rir_l, rir_r) = if !real_rir_files.is_empty() {
         let pick = rng.gen_range(0..real_rir_files.len());
         if let Some(real_rir) = read_wav_rir_mono(&real_rir_files[pick], sample_rate) {
             (real_rir.clone(), real_rir)
         } else {
-            let rt60 = rng.gen_range(0.15..1.20);
+            let rt60 = sample_rt60(rng);
             (
                 generate_synthetic_rir(sample_rate, rt60, rng),
                 generate_synthetic_rir(sample_rate, rt60, rng),
             )
         }
     } else {
-        let rt60 = rng.gen_range(0.15..1.20);
+        let rt60 = sample_rt60(rng);
         (
             generate_synthetic_rir(sample_rate, rt60, rng),
             generate_synthetic_rir(sample_rate, rt60, rng),
         )
     };
 
-    let wet = rng.gen_range(0.15f32..0.70f32);
+    let min_wet = reverb_min_wet.clamp(0.0, 1.0);
+    let max_wet = reverb_max_wet.clamp(min_wet, 1.0);
+    let wet = if max_wet > min_wet {
+        rng.gen_range(min_wet..=max_wet)
+    } else {
+        min_wet
+    };
     let dry = 1.0f32 - wet;
     let orig_rms = stereo_rms(&sample.0, &sample.1);
     let orig_peak = stereo_peak(&sample.0, &sample.1);
@@ -1365,10 +1425,11 @@ fn log_uniform(lo: f64, hi: f64, rng: &mut impl Rng) -> f64 {
 fn eq_sample(
     sample: &mut (Vec<f32>, Vec<f32>),
     eq_probability: f64,
+    eq_max_db: f64,
     sample_rate: u32,
     rng: &mut impl Rng,
 ) {
-    if eq_probability <= 0.0 || sample_rate < 400 {
+    if eq_probability <= 0.0 || eq_max_db <= 0.0 || sample_rate < 400 {
         return;
     }
     if rng.gen::<f64>() >= eq_probability {
@@ -1382,12 +1443,12 @@ fn eq_sample(
     let nyquist_margin = 0.45 * sr;
 
     let low_f = log_uniform(80.0, 350.0f64.min(nyquist_margin * 0.5), rng);
-    let low_gain = rng.gen_range(-9.0..9.0);
+    let low_gain = rng.gen_range(-eq_max_db..=eq_max_db);
     let peak_f = log_uniform(350.0f64.min(nyquist_margin * 0.5), 3500.0f64.min(nyquist_margin * 0.85), rng);
-    let peak_gain = rng.gen_range(-8.0..8.0);
+    let peak_gain = rng.gen_range(-eq_max_db..=eq_max_db);
     let peak_q = rng.gen_range(0.7..3.0);
     let high_f = log_uniform(2500.0f64.min(nyquist_margin * 0.7), 7000.0f64.min(nyquist_margin), rng);
-    let high_gain = rng.gen_range(-9.0..9.0);
+    let high_gain = rng.gen_range(-eq_max_db..=eq_max_db);
 
     let filters = [
         BiquadCoeffs::low_shelf(sr, low_f, low_gain, 0.707),
@@ -1416,10 +1477,10 @@ fn label_smoothing_sample(events: &mut [Vec<f32>], alpha: f32) {
         let num_channels = frame.len();
         let is_factored = num_channels >= PACKED_HEAD_DIM;
         for (event_idx, val) in frame.iter_mut().enumerate() {
-            // Never apply binary label smoothing to continuous velocity or pedal validity mask
+            // Never apply binary label smoothing to continuous velocity, pedal_mask, or velocity_mask
             if is_factored
                 && ((event_idx >= VELOCITY_OFFSET && event_idx < PEDAL_OFFSET)
-                    || event_idx == PEDAL_MASK_INDEX)
+                    || event_idx >= PEDAL_MASK_INDEX)
             {
                 continue;
             }
@@ -1466,6 +1527,21 @@ struct DatasetTransfromSettings {
 
     #[pyo3(get, set)]
     seed: Option<u64>,
+
+    #[pyo3(get, set)]
+    gain_max_db: f64,
+
+    #[pyo3(get, set)]
+    eq_max_db: f64,
+
+    #[pyo3(get, set)]
+    reverb_min_wet: f32,
+
+    #[pyo3(get, set)]
+    reverb_max_wet: f32,
+
+    #[pyo3(get, set)]
+    reverb_max_rt60: f64,
 }
 
 #[pymethods]
@@ -1484,7 +1560,13 @@ impl DatasetTransfromSettings {
         eq_probability = 0.0,
         rir_dir = None,
         seed = None,
+        gain_max_db = 3.0,
+        eq_max_db = 3.0,
+        reverb_min_wet = 0.10,
+        reverb_max_wet = 0.35,
+        reverb_max_rt60 = 0.60,
     ))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         pan_probability: f64,
         channel_switch_probability: f64,
@@ -1498,6 +1580,11 @@ impl DatasetTransfromSettings {
         eq_probability: f64,
         rir_dir: Option<String>,
         seed: Option<u64>,
+        gain_max_db: f64,
+        eq_max_db: f64,
+        reverb_min_wet: f32,
+        reverb_max_wet: f32,
+        reverb_max_rt60: f64,
     ) -> Self {
         DatasetTransfromSettings {
             pan_probability,
@@ -1512,6 +1599,11 @@ impl DatasetTransfromSettings {
             eq_probability,
             rir_dir,
             seed,
+            gain_max_db,
+            eq_max_db,
+            reverb_min_wet,
+            reverb_max_wet,
+            reverb_max_rt60,
         }
     }
 
@@ -1529,7 +1621,12 @@ impl DatasetTransfromSettings {
                 reverb_probability={},
                 eq_probability={},
                 rir_dir={:?},
-                seed={:?}
+                seed={:?},
+                gain_max_db={},
+                eq_max_db={},
+                reverb_min_wet={},
+                reverb_max_wet={},
+                reverb_max_rt60={}
             )"#,
             self.pan_probability,
             self.channel_switch_probability,
@@ -1542,7 +1639,12 @@ impl DatasetTransfromSettings {
             self.reverb_probability,
             self.eq_probability,
             self.rir_dir,
-            self.seed
+            self.seed,
+            self.gain_max_db,
+            self.eq_max_db,
+            self.reverb_min_wet,
+            self.reverb_max_wet,
+            self.reverb_max_rt60
         )
     }
 }
@@ -1579,8 +1681,17 @@ fn transform_for_training_with_rng(
             pan_sample(sample, settings.pan_probability, stereo_eligible, &mut sample_rng);
             channel_switch_sample(sample, settings.channel_switch_probability, stereo_eligible, &mut sample_rng);
             tuning_jitter_sample(idx, sample, events, settings.tuning_jitter_probability, 30.0, &mut sample_rng);
-            reverb_sample(sample, settings.reverb_probability, sample_rate, &real_rir_files, &mut sample_rng);
-            eq_sample(sample, settings.eq_probability, sample_rate, &mut sample_rng);
+            reverb_sample(
+                sample,
+                settings.reverb_probability,
+                sample_rate,
+                &real_rir_files,
+                settings.reverb_min_wet,
+                settings.reverb_max_wet,
+                settings.reverb_max_rt60,
+                &mut sample_rng,
+            );
+            eq_sample(sample, settings.eq_probability, settings.eq_max_db, sample_rate, &mut sample_rng);
             random_erasing_sample(idx, sample, events, settings.random_erasing_probability, &mut sample_rng);
         });
 
@@ -1596,7 +1707,7 @@ fn transform_for_training_with_rng(
         .enumerate()
         .for_each(|(idx, (sample, events))| {
             let mut sample_rng = StdRng::seed_from_u64(post_seeds[idx]);
-            gain_sample(idx, sample, settings.gain_probability, &mut sample_rng);
+            gain_sample(idx, sample, settings.gain_probability, settings.gain_max_db, &mut sample_rng);
             noise_sample(idx, sample, settings.noise_probability, &mut sample_rng);
             label_smoothing_sample(events, settings.label_smoothing_alpha);
         });
@@ -2067,7 +2178,10 @@ mod tests {
     }
 
     fn zero_settings(seed: Option<u64>) -> DatasetTransfromSettings {
-        DatasetTransfromSettings::new(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None, seed)
+        DatasetTransfromSettings::new(
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None, seed,
+            3.0, 3.0, 0.10, 0.35, 0.60,
+        )
     }
 
     fn assert_finite_and_bounded(batch: &EventsAndAudio, max_abs: f32) {
@@ -2429,6 +2543,11 @@ mod tests {
             0.7,   // eq
             None,
             Some(2026),
+            3.0,   // gain_max_db
+            3.0,   // eq_max_db
+            0.10,  // reverb_min_wet
+            0.35,  // reverb_max_wet
+            0.60,  // reverb_max_rt60
         );
         let is_mono: Vec<bool> = (0..16).map(|i| i % 3 == 0).collect();
 
@@ -2448,5 +2567,155 @@ mod tests {
         assert_eq!(b_single.samples, b_multi.samples);
         assert_eq!(b_single.events, b_multi.events);
         assert_finite_and_bounded(&b_multi, 5.0);
+    }
+
+    #[test]
+    fn snr_referenced_noise_scales_with_rms_and_keeps_silence_quiet() {
+        let mut settings = zero_settings(Some(2027));
+        settings.noise_probability = 1.0;
+
+        let n = 16_000usize;
+        // 3 windows: loud (mono RMS ~ 1.0), quiet (mono RMS ~ 0.1), silent (RMS = 0.0)
+        let make_const_tone = |amp: f32| -> (Vec<f32>, Vec<f32>) {
+            let sig: Vec<f32> = (0..n)
+                .map(|i| amp * (2.0 * PI * 440.0 * (i as f64) / 16000.0).sin() as f32 * std::f32::consts::SQRT_2)
+                .collect();
+            (sig.clone(), sig)
+        };
+        let orig_loud = make_const_tone(1.0);
+        let orig_quiet = make_const_tone(0.1);
+        let orig_silent = (vec![0.0f32; n], vec![0.0f32; n]);
+
+        let mut batch = EventsAndAudio {
+            samples: vec![orig_loud.clone(), orig_quiet.clone(), orig_silent.clone()],
+            events: vec![vec![vec![0.0; NUM_EVENT_TYPES]; 10]; 3],
+            sample_names: vec!["loud".into(), "quiet".into(), "silent".into()],
+        };
+        transform_for_training(&mut batch, 16000, &settings);
+
+        let noise_rms = |orig: &(Vec<f32>, Vec<f32>), aug: &(Vec<f32>, Vec<f32>)| -> f64 {
+            let mut sq = 0.0f64;
+            for i in 0..n {
+                let dl = (aug.0[i] - orig.0[i]) as f64;
+                let dr = (aug.1[i] - orig.1[i]) as f64;
+                sq += dl * dl + dr * dr;
+            }
+            (sq / (2 * n) as f64).sqrt()
+        };
+
+        let loud_sig_rms = mono_downmix_rms(&orig_loud.0, &orig_loud.1);
+        let loud_n_rms = noise_rms(&orig_loud, &batch.samples[0]);
+        let loud_snr_db = 20.0 * (loud_sig_rms / loud_n_rms).log10();
+        assert!(
+            (24.0..=41.0).contains(&loud_snr_db),
+            "expected loud SNR in [25, 40] dB, got {:.2} dB",
+            loud_snr_db
+        );
+
+        let quiet_sig_rms = mono_downmix_rms(&orig_quiet.0, &orig_quiet.1);
+        let quiet_n_rms = noise_rms(&orig_quiet, &batch.samples[1]);
+        let quiet_snr_db = 20.0 * (quiet_sig_rms / quiet_n_rms).log10();
+        assert!(
+            (24.0..=41.0).contains(&quiet_snr_db),
+            "expected quiet SNR in [25, 40] dB, got {:.2} dB",
+            quiet_snr_db
+        );
+
+        let silent_n_rms = noise_rms(&orig_silent, &batch.samples[2]);
+        assert!(
+            silent_n_rms < 1.2e-3,
+            "silent window noise RMS must stay <= 1e-3 room floor, got {}",
+            silent_n_rms
+        );
+    }
+
+    #[test]
+    fn velocity_mask_is_preserved_across_label_smoothing_erasing_mixup_and_tuning_jitter() {
+        // 1. Label smoothing must NEVER touch velocity_mask, velocity, or pedal_mask
+        let mut settings = zero_settings(Some(10));
+        settings.label_smoothing_alpha = 0.05;
+        let mut batch = make_sine_batch(1, 800, 20, 16000, 440.0);
+        batch.events[0][2][VELOCITY_MASK_OFFSET + 39] = 1.0;
+        batch.events[0][5][PEDAL_MASK_INDEX] = 1.0;
+        let orig_vel_mask: Vec<Vec<f32>> = batch.events[0]
+            .iter()
+            .map(|r| r[VELOCITY_MASK_OFFSET..PACKED_TARGET_DIM].to_vec())
+            .collect();
+        transform_for_training(&mut batch, 16000, &settings);
+        for f in 0..20 {
+            assert_eq!(
+                &batch.events[0][f][VELOCITY_MASK_OFFSET..PACKED_TARGET_DIM],
+                &orig_vel_mask[f][..]
+            );
+        }
+        assert_eq!(batch.events[0][5][PEDAL_MASK_INDEX], 1.0);
+        assert_eq!(batch.events[0][0][PEDAL_MASK_INDEX], 0.0);
+
+        // 2. Random erasing zeros velocity_mask inside erased range and does NOT set it on synthetic re-attack
+        let mut erase_settings = zero_settings(Some(5));
+        erase_settings.random_erasing_probability = 1.0;
+        let mut e_batch = make_sine_batch(1, 4000, 100, 16000, 440.0);
+        // Set velocity_mask on every frame inside [0..100) except clear it on synthetic re-attack check:
+        // Specifically set velocity_mask=1 only at frame 0 (the true attack), 0 on sustain frames.
+        e_batch.events[0][0][VELOCITY_MASK_OFFSET + 39] = 1.0;
+        transform_for_training(&mut e_batch, 16000, &erase_settings);
+        let frame_vals: Vec<f32> = (0..100).map(|f| e_batch.events[0][f][FRAME_OFFSET + 39]).collect();
+        let start = frame_vals.iter().position(|&v| v == 0.0).unwrap();
+        let end = start + frame_vals[start..].iter().position(|&v| v > 0.5).unwrap();
+        for f in start..end {
+            assert_eq!(e_batch.events[0][f][VELOCITY_MASK_OFFSET + 39], 0.0);
+        }
+        assert_eq!(e_batch.events[0][end][ONSET_OFFSET + 39], 1.0);
+        assert_eq!(
+            e_batch.events[0][end][VELOCITY_MASK_OFFSET + 39],
+            0.0,
+            "synthetic re-attack frame after erasing must NOT set velocity_mask=1.0"
+        );
+
+        // 3. MixUp combines velocity_mask cleanly (both attack -> blend, one attack -> take that track's velocity if other inactive)
+        let mut mix_settings = zero_settings(Some(42));
+        mix_settings.mixup_probability = 1.0;
+        let mut m_batch = make_sine_batch(2, 800, 20, 16000, 440.0);
+        for idx in 0..2 {
+            for f in 0..20 {
+                m_batch.events[idx][f].fill(0.0);
+            }
+        }
+        // Frame 4, key 39: BOTH attack (0.9 vs 0.3) -> blended velocity, mask=1
+        m_batch.events[0][4][FRAME_OFFSET + 39] = 1.0;
+        m_batch.events[0][4][VELOCITY_OFFSET + 39] = 0.9;
+        m_batch.events[0][4][VELOCITY_MASK_OFFSET + 39] = 1.0;
+        m_batch.events[1][4][FRAME_OFFSET + 39] = 1.0;
+        m_batch.events[1][4][VELOCITY_OFFSET + 39] = 0.3;
+        m_batch.events[1][4][VELOCITY_MASK_OFFSET + 39] = 1.0;
+        // Frame 4, key 41: ONLY sample 0 attacks (0.8), sample 1 inactive -> vel=0.8, mask=1
+        m_batch.events[0][4][FRAME_OFFSET + 41] = 1.0;
+        m_batch.events[0][4][VELOCITY_OFFSET + 41] = 0.8;
+        m_batch.events[0][4][VELOCITY_MASK_OFFSET + 41] = 1.0;
+        // Frame 6, key 39: sustain only (frame=1, vel_mask=0) -> vel_mask stays 0
+        m_batch.events[0][6][FRAME_OFFSET + 39] = 1.0;
+        m_batch.events[0][6][VELOCITY_OFFSET + 39] = 0.9;
+
+        transform_for_training(&mut m_batch, 16000, &mix_settings);
+        for idx in 0..2 {
+            assert_eq!(m_batch.events[idx][4][VELOCITY_MASK_OFFSET + 39], 1.0);
+            let v39 = m_batch.events[idx][4][VELOCITY_OFFSET + 39];
+            assert!((0.44..=0.76).contains(&v39), "got {}", v39);
+            assert_eq!(m_batch.events[idx][4][VELOCITY_MASK_OFFSET + 41], 1.0);
+            assert!((m_batch.events[idx][4][VELOCITY_OFFSET + 41] - 0.8).abs() < 1e-6);
+            assert_eq!(m_batch.events[idx][6][VELOCITY_MASK_OFFSET + 39], 0.0);
+        }
+
+        // 4. Tuning jitter warps all 444 channels consistently (including velocity_mask)
+        let mut tj_settings = zero_settings(Some(99));
+        tj_settings.tuning_jitter_probability = 1.0;
+        let mut t_batch = make_sine_batch(1, 4000, 100, 16000, 440.0);
+        t_batch.events[0][50][VELOCITY_MASK_OFFSET + 39] = 1.0;
+        transform_for_training(&mut t_batch, 16000, &tj_settings);
+        let mask_frames: Vec<usize> = (0..100)
+            .filter(|&f| t_batch.events[0][f][VELOCITY_MASK_OFFSET + 39] > 0.5)
+            .collect();
+        assert!(!mask_frames.is_empty());
+        assert!(mask_frames.iter().all(|&f| (45..=55).contains(&f)));
     }
 }

@@ -1,12 +1,13 @@
 """Factored piano transcription labels (Kong et al. 2021 / Onsets & Frames lineage) and decoding.
 
 Packed target/prediction channel layout along the last axis:
-    [0:88]    onset       - Kong-style continuous triangular regression target in [0, 1]
-    [88:176]  offset      - Kong-style continuous triangular regression target in [0, 1]
-    [176:264] frame       - Binary active-key indicator in {0, 1}
-    [264:352] velocity    - Normalized MIDI velocity in [0, 1] on active frames (0 elsewhere)
-    [352:355] pedal       - Sustain pedal (CC64): [pedal_onset, pedal_offset, pedal_frame]
-    [355]     pedal_mask  - Target-only validity flag (1.0 when pedal labels exist, 0.0 when absent)
+    [0:88]    onset         - Kong-style continuous triangular regression target in [0, 1]
+    [88:176]  offset        - Kong-style continuous triangular regression target in [0, 1]
+    [176:264] frame         - Binary active-key indicator in {0, 1}
+    [264:352] velocity      - Normalized MIDI velocity in [0, 1] on active frames (0 elsewhere)
+    [352:355] pedal         - Sustain pedal (CC64): [pedal_onset, pedal_offset, pedal_frame]
+    [355]     pedal_mask    - Target-only validity flag (1.0 when pedal labels exist, 0.0 when absent)
+    [356:444] velocity_mask - Target-only attack-frame velocity mask (1.0 on in-window note attacks, 0.0 elsewhere)
 
 Expected CSV schema for SwiftMidiBouncer:
     Legacy 4-column note-only CSV (supported; sets pedal_mask = 0.0):
@@ -40,15 +41,18 @@ FRAME_OFFSET: int = 2 * NUM_PIANO_KEYS
 VELOCITY_OFFSET: int = 3 * NUM_PIANO_KEYS
 PEDAL_OFFSET: int = 4 * NUM_PIANO_KEYS
 PEDAL_MASK_INDEX: int = PEDAL_OFFSET + NUM_PEDAL_CHANNELS
+VELOCITY_MASK_OFFSET: int = PEDAL_MASK_INDEX + 1  # 356
 
 ONSET_SLICE = slice(ONSET_OFFSET, OFFSET_OFFSET)
 OFFSET_SLICE = slice(OFFSET_OFFSET, FRAME_OFFSET)
 FRAME_SLICE = slice(FRAME_OFFSET, VELOCITY_OFFSET)
 VELOCITY_SLICE = slice(VELOCITY_OFFSET, PEDAL_OFFSET)
 PEDAL_SLICE = slice(PEDAL_OFFSET, PEDAL_MASK_INDEX)
+VELOCITY_MASK_SLICE = slice(VELOCITY_MASK_OFFSET, VELOCITY_MASK_OFFSET + NUM_PIANO_KEYS)  # 356:444
 
-PACKED_HEAD_DIM: int = PEDAL_MASK_INDEX  # 355 = 4 * 88 + 3
-PACKED_TARGET_DIM: int = PACKED_HEAD_DIM + 1  # 356 = 355 + pedal_mask
+PACKED_HEAD_DIM: int = PEDAL_MASK_INDEX  # 355 = 4 * 88 + 3 (unchanged model output width)
+LEGACY_PACKED_TARGET_DIM: int = PACKED_HEAD_DIM + 1  # 356 = 355 + pedal_mask
+PACKED_TARGET_DIM: int = VELOCITY_MASK_OFFSET + NUM_PIANO_KEYS  # 444 = 356 + velocity_mask(88)
 
 DEFAULT_ONSET_RADIUS_SECS: float = 0.05  # 50 ms (Kong et al. J=5 @ 10 ms)
 DEFAULT_OFFSET_RADIUS_SECS: float = 0.05
@@ -156,7 +160,7 @@ def build_factored_targets(
     offset_radius_secs: float = DEFAULT_OFFSET_RADIUS_SECS,
     pedal_radius_secs: float = DEFAULT_PEDAL_RADIUS_SECS,
 ) -> np.ndarray:
-    """Construct packed `(num_frames, 356)` factored training targets from note and pedal events."""
+    """Construct packed `(num_frames, 444)` factored training targets from note and pedal events."""
     if duration_per_frame <= 0.0:
         raise ValueError(f"duration_per_frame must be positive, got {duration_per_frame}")
     if valid_frames is None:
@@ -169,10 +173,12 @@ def build_factored_targets(
     frame = targets[:, FRAME_SLICE]
     velocity = targets[:, VELOCITY_SLICE]
     pedal = targets[:, PEDAL_SLICE]
+    velocity_mask = targets[:, VELOCITY_MASK_SLICE]
 
     onset_radius_frames = max(1.0, onset_radius_secs / duration_per_frame)
     offset_radius_frames = max(1.0, offset_radius_secs / duration_per_frame)
     pedal_radius_frames = max(1.0, pedal_radius_secs / duration_per_frame)
+    window_end_sec = window_start_sec + valid_frames * duration_per_frame
 
     sorted_notes = sorted(notes, key=lambda n: (n.onset_sec, n.key, n.offset_sec))
     for note in sorted_notes:
@@ -194,6 +200,11 @@ def build_factored_targets(
         if active_start < active_end:
             frame[active_start:active_end, note.key] = 1.0
             velocity[active_start:active_end, note.key] = vel_norm
+
+        if valid_frames > 0 and window_start_sec <= note.onset_sec < window_end_sec:
+            onset_idx = min(max(frame_start, 0), valid_frames - 1)
+            velocity_mask[onset_idx, note.key] = 1.0
+            velocity[onset_idx, note.key] = vel_norm
 
     if has_pedal is None:
         has_pedal = pedals is not None
@@ -408,7 +419,7 @@ def decode_packed_probs(
     duration_per_frame: float = 0.02,
     config: DecodeConfig = DecodeConfig(),
 ) -> DecodedTranscription:
-    """Decode a packed `(T, 355)` or `(T, 356)` probability array into note and pedal events."""
+    """Decode a packed `(T, 355)`, `(T, 356)`, or `(T, 444)` probability array into note and pedal events."""
     arr = np.asarray(packed, dtype=np.float32)
     if arr.ndim != 2 or arr.shape[1] < VELOCITY_OFFSET + NUM_PIANO_KEYS:
         raise ValueError(

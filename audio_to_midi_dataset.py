@@ -30,7 +30,7 @@ from labels import (
     PACKED_TARGET_DIM,
 )
 
-# Packed target channel count: 88*4 (onset/offset/frame/velocity) + 3 (pedal) + 1 (pedal_mask)
+# Packed target channel count: 88*4 (onset/offset/frame/velocity) + 3 (pedal) + 1 (pedal_mask) + 88 (velocity_mask)
 MIDI_EVENT_VOCCAB_SIZE = PACKED_TARGET_DIM
 
 MODEL_AUDIO_LENGTH = 5.0

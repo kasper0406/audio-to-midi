@@ -26,6 +26,11 @@ class TransformSettings:
     eq_probability: float = 0.0
     rir_dir: Optional[str] = None
     seed: Optional[int] = None
+    gain_max_db: float = 3.0
+    eq_max_db: float = 3.0
+    reverb_min_wet: float = 0.10
+    reverb_max_wet: float = 0.35
+    reverb_max_rt60: float = 0.60
 
     def to_modelutils(self):
         return modelutil.DatasetTransfromSettings(
@@ -41,6 +46,11 @@ class TransformSettings:
             eq_probability=self.eq_probability,
             rir_dir=self.rir_dir,
             seed=self.seed,
+            gain_max_db=self.gain_max_db,
+            eq_max_db=self.eq_max_db,
+            reverb_min_wet=self.reverb_min_wet,
+            reverb_max_wet=self.reverb_max_wet,
+            reverb_max_rt60=self.reverb_max_rt60,
         )
 
 

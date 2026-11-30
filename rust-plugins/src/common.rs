@@ -23,11 +23,14 @@ pub const FRAME_OFFSET: usize = 2 * NUM_PIANO_KEYS;
 pub const VELOCITY_OFFSET: usize = 3 * NUM_PIANO_KEYS;
 pub const PEDAL_OFFSET: usize = 4 * NUM_PIANO_KEYS;
 pub const PEDAL_MASK_INDEX: usize = PEDAL_OFFSET + NUM_PEDAL_CHANNELS;
+pub const VELOCITY_MASK_OFFSET: usize = PEDAL_MASK_INDEX + 1;
 
-/// Model prediction width: 4 * 88 + 3 = 355.
+/// Model prediction width: 4 * 88 + 3 = 355 (unchanged).
 pub const PACKED_HEAD_DIM: usize = PEDAL_MASK_INDEX;
-/// Training target width: 355 + 1 (pedal_mask) = 356.
-pub const PACKED_TARGET_DIM: usize = PACKED_HEAD_DIM + 1;
+/// Legacy training target width: 355 + 1 (pedal_mask) = 356.
+pub const LEGACY_PACKED_TARGET_DIM: usize = PACKED_HEAD_DIM + 1;
+/// Training target width: 356 + 88 (attack-only velocity_mask) = 444.
+pub const PACKED_TARGET_DIM: usize = VELOCITY_MASK_OFFSET + NUM_PIANO_KEYS;
 
 /// Kong et al. (2021) triangular regression radius (50 ms -> J=5 @ 10 ms, J=2.5 @ 20 ms).
 pub const DEFAULT_ONSET_RADIUS_SECS: f32 = 0.05;
@@ -293,7 +296,7 @@ fn write_triangular_target(
     }
 }
 
-/// Construct packed `(num_frames, 356)` factored targets matching `labels.build_factored_targets`.
+/// Construct packed `(num_frames, 444)` factored targets matching `labels.build_factored_targets`.
 pub fn build_factored_frame_targets(
     notes: &[NoteEvent],
     pedals: &[PedalEvent],
@@ -312,6 +315,8 @@ pub fn build_factored_frame_targets(
     let onset_radius_frames = (DEFAULT_ONSET_RADIUS_SECS / duration_per_frame).max(1.0);
     let offset_radius_frames = (DEFAULT_OFFSET_RADIUS_SECS / duration_per_frame).max(1.0);
     let pedal_radius_frames = (DEFAULT_PEDAL_RADIUS_SECS / duration_per_frame).max(1.0);
+    let window_start_f64 = window_start_sec as f64;
+    let window_end_f64 = window_start_f64 + (valid_frames as f64) * (duration_per_frame as f64);
 
     let mut sorted_notes = notes.to_vec();
     sorted_notes.sort_by(|a, b| {
@@ -342,6 +347,13 @@ pub fn build_factored_frame_targets(
         for f in active_start..active_end {
             frames[f][FRAME_OFFSET + k] = 1.0;
             frames[f][VELOCITY_OFFSET + k] = vel_norm;
+        }
+
+        let note_onset_f64 = note.onset_sec as f64;
+        if note_onset_f64 >= window_start_f64 && note_onset_f64 < window_end_f64 {
+            let onset_idx = frame_start.clamp(0, (valid_frames as i32) - 1) as usize;
+            frames[onset_idx][VELOCITY_MASK_OFFSET + k] = 1.0;
+            frames[onset_idx][VELOCITY_OFFSET + k] = vel_norm;
         }
     }
 
@@ -629,7 +641,7 @@ where
     DecodedEvents { notes, pedals }
 }
 
-/// Decode a packed `(T, 355)` or `(T, 356)` array into factored note and pedal events.
+/// Decode a packed `(T, 355)`, `(T, 356)`, or `(T, 444)` array into factored note and pedal events.
 pub fn decode_packed_events<T>(packed: &ArrayView2<T>, config: &DecodeConfig) -> Option<DecodedEvents>
 where
     T: AsPrimitive<f32>,
@@ -658,7 +670,7 @@ where
 }
 
 /// Convenience helper returning note tuples `(onset_frame, key, duration_frames, midi_velocity)`
-/// for packed `(T, 355|356)` inputs.
+/// for packed `(T, 355|356|444)` inputs.
 pub fn extract_events<T>(packed_probs: &ArrayView2<T>) -> MidiEvents
 where
     T: AsPrimitive<f32>,
@@ -906,5 +918,72 @@ mod tests {
         assert!(parsed_sidecar.has_pedal);
         assert_eq!(parsed_sidecar.notes.len(), 2);
         assert_eq!(parsed_sidecar.pedals.len(), 1);
+    }
+
+    #[test]
+    fn attack_only_velocity_mask_handles_attacks_tails_carryin_repeats_and_padding() {
+        let dpf = 0.02f32;
+        let num_frames = 100usize;
+        let valid_frames = 80usize; // backed window: [1.0, 1.0 + 80*0.02) = [1.0, 2.6)
+        let window_start = 1.0f32;
+        let notes = vec![
+            // Carry-in note (started before window_start)
+            NoteEvent { onset_sec: 0.50, offset_sec: 1.40, key: 10, velocity: 0.30 },
+            // In-window note with sustain tail (onset at frame 10 = 1.20s, offset at frame 30 = 1.60s)
+            NoteEvent { onset_sec: 1.20, offset_sec: 1.60, key: 20, velocity: 0.70 },
+            // Repeated attack on same key: first at frame 20 (1.40s), second at frame 25 (1.50s)
+            NoteEvent { onset_sec: 1.40, offset_sec: 1.50, key: 30, velocity: 0.40 },
+            NoteEvent { onset_sec: 1.50, offset_sec: 1.80, key: 30, velocity: 0.90 },
+            // Near end of valid window (2.598s -> onset_pos=79.9 -> round=80 -> clamped to 79)
+            NoteEvent { onset_sec: 2.598, offset_sec: 2.80, key: 40, velocity: 0.65 },
+            // Note starting in padded region (>= valid_frames * dpf = 2.60s)
+            NoteEvent { onset_sec: 2.60, offset_sec: 2.90, key: 50, velocity: 0.80 },
+        ];
+        let targets = build_factored_frame_targets(
+            &notes,
+            &[],
+            true,
+            num_frames,
+            window_start,
+            dpf,
+            valid_frames,
+        );
+        assert_eq!(targets[0].len(), PACKED_TARGET_DIM);
+        assert_eq!(PACKED_HEAD_DIM, 355);
+        assert_eq!(PACKED_TARGET_DIM, 444);
+
+        // Carry-in note: frame & velocity populated on [0..20), but velocity_mask == 0 everywhere
+        assert_eq!(targets[0][FRAME_OFFSET + 10], 1.0);
+        assert!((targets[0][VELOCITY_OFFSET + 10] - 0.30).abs() < 1e-6);
+        for f in 0..num_frames {
+            assert_eq!(targets[f][VELOCITY_MASK_OFFSET + 10], 0.0);
+        }
+
+        // In-window note on key 20: velocity_mask == 1 ONLY at frame 10; 0 on sustain tail 11..30
+        for f in 0..num_frames {
+            let expected_mask = if f == 10 { 1.0 } else { 0.0 };
+            assert_eq!(targets[f][VELOCITY_MASK_OFFSET + 20], expected_mask, "key 20 frame {}", f);
+        }
+        assert!((targets[10][VELOCITY_OFFSET + 20] - 0.70).abs() < 1e-6);
+        assert!((targets[15][VELOCITY_OFFSET + 20] - 0.70).abs() < 1e-6);
+
+        // Repeated attacks on key 30: velocity_mask == 1 at frames 20 and 25 only, with each attack's velocity
+        for f in 0..num_frames {
+            let expected_mask = if f == 20 || f == 25 { 1.0 } else { 0.0 };
+            assert_eq!(targets[f][VELOCITY_MASK_OFFSET + 30], expected_mask, "key 30 frame {}", f);
+        }
+        assert!((targets[20][VELOCITY_OFFSET + 30] - 0.40).abs() < 1e-6);
+        assert!((targets[25][VELOCITY_OFFSET + 30] - 0.90).abs() < 1e-6);
+
+        // Near-end attack clamped to valid_frames - 1 = 79
+        assert_eq!(targets[79][VELOCITY_MASK_OFFSET + 40], 1.0);
+        assert!((targets[79][VELOCITY_OFFSET + 40] - 0.65).abs() < 1e-6);
+
+        // Padded frames (>= 80): all velocity_mask == 0.0
+        for f in valid_frames..num_frames {
+            for k in 0..NUM_PIANO_KEYS {
+                assert_eq!(targets[f][VELOCITY_MASK_OFFSET + k], 0.0);
+            }
+        }
     }
 }

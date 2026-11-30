@@ -17,7 +17,9 @@ import pytest
 import infer
 from export import COREML_OUTPUT_NAMES, export_model_to_stablehlo
 from labels import (
+    FRAME_OFFSET,
     FRAME_SLICE,
+    LEGACY_PACKED_TARGET_DIM,
     NUM_PEDAL_CHANNELS,
     NUM_PIANO_KEYS,
     OFFSET_SLICE,
@@ -26,6 +28,9 @@ from labels import (
     PACKED_TARGET_DIM,
     PEDAL_MASK_INDEX,
     PEDAL_SLICE,
+    VELOCITY_MASK_OFFSET,
+    VELOCITY_MASK_SLICE,
+    VELOCITY_OFFSET,
     VELOCITY_SLICE,
     DecodeConfig,
     NoteEvent,
@@ -211,9 +216,10 @@ def test_midi_write_and_parse_roundtrip_with_velocity_and_sustain_pedal(tmp_path
 
 def test_velocity_loss_is_strictly_masked_to_active_notes_and_pedal_mask_gates_pedal_loss():
     targets = jnp.zeros((8, PACKED_TARGET_DIM), dtype=jnp.float32)
-    # Single active note: frames 2..5, key 10, velocity 0.8
-    targets = targets.at[2:5, 176 + 10].set(1.0)
-    targets = targets.at[2:5, 264 + 10].set(0.8)
+    # Single active note: attack at frame 2, sustain frames 3..4, key 10, velocity 0.8
+    targets = targets.at[2:5, FRAME_OFFSET + 10].set(1.0)
+    targets = targets.at[2:5, VELOCITY_OFFSET + 10].set(0.8)
+    targets = targets.at[2, VELOCITY_MASK_OFFSET + 10].set(1.0)
     # pedal_mask = 0 (missing pedal annotations)
     targets = targets.at[:, PEDAL_MASK_INDEX].set(0.0)
 
@@ -226,18 +232,28 @@ def test_velocity_loss_is_strictly_masked_to_active_notes_and_pedal_mask_gates_p
     )
 
     breakdown = compute_factored_loss_breakdown(logits, targets)
-    # Active velocity MSE: (sigmoid(0) - 0.8)^2 = (0.5 - 0.8)^2 = 0.09
+    # Attack-only velocity MSE: (sigmoid(0) - 0.8)^2 = (0.5 - 0.8)^2 = 0.09
     assert float(breakdown.velocity) == pytest.approx(0.09, abs=1e-6)
     # Pedal mask is 0 -> pedal loss is strictly 0.0
     assert float(breakdown.pedal) == pytest.approx(0.0, abs=1e-6)
 
-    # Gradient w.r.t. velocity logits must be EXACTLY zero everywhere notes are inactive,
-    # and gradient w.r.t. pedal logits must be EXACTLY zero when pedal_mask == 0
-    grads = jax.grad(lambda l: compute_transcription_loss(l, targets))(logits)
+    # Default 'attack' mode: velocity gradient is non-zero ONLY at attack frame (frame 2, key 10),
+    # and EXACTLY 0.0 on sustain-tail frames (frames 3..4) and all inactive cells!
+    grads_attack = jax.grad(lambda l: compute_transcription_loss(l, targets))(logits)
+    attack_mask = targets[:, VELOCITY_MASK_SLICE] > 0.5
+    assert jnp.all(grads_attack.velocity[~attack_mask] == 0.0)
+    assert jnp.all(grads_attack.velocity[attack_mask] != 0.0)
+    assert float(grads_attack.velocity[3, 10]) == 0.0
+    assert float(grads_attack.velocity[4, 10]) == 0.0
+    assert jnp.all(grads_attack.pedal == 0.0)
+
+    # 'frame' mode: velocity gradient is non-zero on all active frames (2..4, key 10)
+    grads_frame = jax.grad(
+        lambda l: compute_transcription_loss(l, targets, velocity_mask_mode="frame")
+    )(logits)
     active_mask = targets[:, FRAME_SLICE] > 0.5
-    assert jnp.all(grads.velocity[~active_mask] == 0.0)
-    assert jnp.all(grads.velocity[active_mask] != 0.0)
-    assert jnp.all(grads.pedal == 0.0)
+    assert jnp.all(grads_frame.velocity[~active_mask] == 0.0)
+    assert jnp.all(grads_frame.velocity[active_mask] != 0.0)
 
     # Silent window (zero active notes): velocity loss == 0.0 and all gradients finite
     silent_targets = jnp.zeros((8, PACKED_TARGET_DIM), dtype=jnp.float32)
@@ -344,3 +360,116 @@ def test_decode_ignores_triangle_tails_of_events_outside_window():
     keys = sorted(n.key for n in decoded.notes)
     assert keys == [36, 40]
     assert decoded.pedals == []
+
+
+def test_python_vs_rust_build_factored_targets_444_channel_parity(tmp_path):
+    """Python labels.build_factored_targets and Rust build_factored_frame_targets match across all 444 channels."""
+    import soundfile as sf
+
+    try:
+        import modelutil
+    except ImportError:
+        pytest.skip("Compiled modelutil extension not available")
+    if not hasattr(modelutil, "load_events_and_audio"):
+        pytest.skip("Compiled modelutil extension not available")
+
+    assert PACKED_HEAD_DIM == 355
+    assert LEGACY_PACKED_TARGET_DIM == 356
+    assert PACKED_TARGET_DIM == 444
+
+    # 8.5s audio at 16 kHz -> window 0: [0.0, 5.0) full 250 frames;
+    # window 1: [5.0, 10.0) backed by 3.5s = 175 valid frames + 75 padded frames!
+    sr = 16000
+    dur_total = 8.5
+    t = np.arange(int(sr * dur_total), dtype=np.float32) / float(sr)
+    audio = np.stack([0.4 * np.sin(2 * np.pi * 440.0 * t), 0.3 * np.sin(2 * np.pi * 440.0 * t)], axis=1)
+    sf.write(str(tmp_path / "parity.wav"), audio, sr)
+
+    # Notes covering:
+    # - normal attack + sustain tail in window 0 (C4 at 0.40..1.20)
+    # - fast repeated attacks on same key in window 0 (D4 at 1.00..1.04 vel=0.35, 1.04..1.30 vel=0.95)
+    # - carry-in note from window 0 into window 1 (E4 at 4.60..5.80 vel=0.60)
+    # - in-window attack in window 1 (F4 at 5.50..6.50 vel=0.80)
+    # - near-boundary attack in window 1 at 8.495s (onset_pos=174.75 -> clamped to 174 = valid_frames - 1)
+    # - note starting in padded region of window 1 (8.60s >= 8.50s -> velocity_mask must be 0!)
+    csv_text = (
+        "time,duration,key,velocity,event_type\n"
+        "0.40,0.80,60,0.70,note\n"
+        "1.00,0.04,62,0.35,note\n"
+        "1.04,0.26,62,0.95,note\n"
+        "4.60,1.20,64,0.60,note\n"
+        "5.50,1.00,65,0.80,note\n"
+        "8.495,0.20,67,0.55,note\n"
+        "8.60,0.30,69,0.90,note\n"
+        "0.30,1.50,64,1.00,pedal\n"
+        "5.20,2.00,64,1.00,pedal\n"
+    )
+    csv_path = tmp_path / "parity.csv"
+    csv_path.write_text(csv_text)
+
+    num_frames = 250
+    model_duration = 5.0
+    dpf = model_duration / num_frames
+
+    _rust_audio, rust_events, rust_names = modelutil.load_events_and_audio(
+        str(tmp_path), ["parity"], sr, model_duration, num_frames, True
+    )
+    assert len(rust_events) == 2
+
+    notes, pedals, has_pedal = parse_events_csv(csv_path)
+    assert has_pedal is True
+
+    # Window 0: [0.0, 5.0), valid_frames = 250
+    py_win0 = build_factored_targets(
+        notes,
+        num_frames=num_frames,
+        duration_per_frame=dpf,
+        pedals=pedals,
+        has_pedal=has_pedal,
+        window_start_sec=0.0,
+        valid_frames=250,
+    )
+    # Window 1: [5.0, 10.0), valid_frames = ceil((3.5 / 5.0) * 250) = 175
+    py_win1 = build_factored_targets(
+        notes,
+        num_frames=num_frames,
+        duration_per_frame=dpf,
+        pedals=pedals,
+        has_pedal=has_pedal,
+        window_start_sec=5.0,
+        valid_frames=175,
+    )
+
+    for win_idx, (rust_ev, py_ev) in enumerate(zip(rust_events, [py_win0, py_win1])):
+        assert rust_ev.shape == (num_frames, PACKED_TARGET_DIM)
+        assert py_ev.shape == (num_frames, PACKED_TARGET_DIM)
+        np.testing.assert_allclose(rust_ev, py_ev, atol=1e-5, err_msg=f"window {win_idx} mismatch")
+        # Exact bit-for-bit equality on discrete masks & frame roll
+        np.testing.assert_array_equal(rust_ev[:, FRAME_SLICE], py_ev[:, FRAME_SLICE])
+        np.testing.assert_array_equal(rust_ev[:, PEDAL_MASK_INDEX], py_ev[:, PEDAL_MASK_INDEX])
+        np.testing.assert_array_equal(rust_ev[:, VELOCITY_MASK_SLICE], py_ev[:, VELOCITY_MASK_SLICE])
+
+    # Explicit structural assertions on velocity_mask
+    c4, d4, e4, f4, g4, a4 = 60 - 21, 62 - 21, 64 - 21, 65 - 21, 67 - 21, 69 - 21
+    # Window 0: C4 attack only at frame 20 (0.40 / 0.02), 0 on sustain frames 21..59
+    assert py_win0[20, VELOCITY_MASK_OFFSET + c4] == 1.0
+    assert np.all(py_win0[:20, VELOCITY_MASK_OFFSET + c4] == 0.0)
+    assert np.all(py_win0[21:, VELOCITY_MASK_OFFSET + c4] == 0.0)
+    # Window 0: D4 repeated attacks at frames 50 and 52 with distinct velocities
+    assert py_win0[50, VELOCITY_MASK_OFFSET + d4] == 1.0
+    assert py_win0[52, VELOCITY_MASK_OFFSET + d4] == 1.0
+    assert py_win0[51, VELOCITY_MASK_OFFSET + d4] == 0.0
+    assert py_win0[50, VELOCITY_OFFSET + d4] == pytest.approx(0.35, abs=1e-6)
+    assert py_win0[52, VELOCITY_OFFSET + d4] == pytest.approx(0.95, abs=1e-6)
+    # Window 1: E4 carry-in note has frame=1 on [0..40) but velocity_mask == 0 everywhere!
+    assert np.all(py_win1[:40, FRAME_OFFSET + e4] == 1.0)
+    assert np.all(py_win1[:, VELOCITY_MASK_OFFSET + e4] == 0.0)
+    # Window 1: F4 attack at frame 25 only
+    assert py_win1[25, VELOCITY_MASK_OFFSET + f4] == 1.0
+    assert np.sum(py_win1[:, VELOCITY_MASK_OFFSET + f4]) == 1.0
+    # Window 1: G4 near-boundary attack clamped to frame 174 (valid_frames - 1)
+    assert py_win1[174, VELOCITY_MASK_OFFSET + g4] == 1.0
+    assert py_win1[174, VELOCITY_OFFSET + g4] == pytest.approx(0.55, abs=1e-6)
+    # Window 1: padded frames [175..250) and A4 starting in padded region have velocity_mask == 0
+    assert np.all(py_win1[175:, VELOCITY_MASK_SLICE] == 0.0)
+    assert np.all(py_win1[:, VELOCITY_MASK_OFFSET + a4] == 0.0)

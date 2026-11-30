@@ -10,6 +10,7 @@ from jaxtyping import Array
 
 from labels import (
     FRAME_SLICE,
+    LEGACY_PACKED_TARGET_DIM,
     NUM_PEDAL_CHANNELS,
     NUM_PIANO_KEYS,
     OFFSET_SLICE,
@@ -18,6 +19,7 @@ from labels import (
     PACKED_TARGET_DIM,
     PEDAL_MASK_INDEX,
     PEDAL_SLICE,
+    VELOCITY_MASK_SLICE,
     VELOCITY_SLICE,
 )
 
@@ -47,6 +49,17 @@ DEFAULT_LOSS_WEIGHTS: Dict[str, float] = {
     "pedal": 1.0,
 }
 LOSS_HEAD_NAMES: Tuple[str, ...] = tuple(DEFAULT_LOSS_WEIGHTS.keys())
+VALID_VELOCITY_MASK_MODES: Tuple[str, ...] = ("attack", "frame")
+DEFAULT_VELOCITY_MASK_MODE: str = "attack"
+
+
+def validate_velocity_mask_mode(velocity_mask_mode: str) -> str:
+    """Validate velocity loss masking mode ('attack' or 'frame')."""
+    if velocity_mask_mode not in VALID_VELOCITY_MASK_MODES:
+        raise ValueError(
+            f"velocity_mask_mode must be one of {VALID_VELOCITY_MASK_MODES}, got {velocity_mask_mode!r}"
+        )
+    return velocity_mask_mode
 
 
 def _is_bool_like(value) -> bool:
@@ -181,23 +194,34 @@ def estimate_class_prior(
 
 def unpack_packed_targets(
     packed: Array,
-) -> Tuple[Array, Array, Array, Array, Array, Array]:
-    """Unpack `(..., T, 355|356)` target tensor into `(onset, offset, frame, velocity, pedal, pedal_mask)`."""
+) -> Tuple[Array, Array, Array, Array, Array, Array, Array]:
+    """Unpack `(..., T, 355|356|444)` target tensor into `(onset, offset, frame, velocity, pedal, pedal_mask, velocity_mask)`.
+
+    Backward compatibility:
+    - `355` (`PACKED_HEAD_DIM`): heads only; `pedal_mask = 1`, `velocity_mask = (frame > 0.5)`.
+    - `356` (`LEGACY_PACKED_TARGET_DIM`): heads + `pedal_mask`; `velocity_mask = (frame > 0.5)`.
+    - `444` (`PACKED_TARGET_DIM`): heads + `pedal_mask` + explicit attack-only `velocity_mask`.
+    """
     last_dim = packed.shape[-1]
-    if last_dim not in (PACKED_HEAD_DIM, PACKED_TARGET_DIM):
+    if last_dim not in (PACKED_HEAD_DIM, LEGACY_PACKED_TARGET_DIM, PACKED_TARGET_DIM):
         raise ValueError(
-            f"Expected packed targets with last dim {PACKED_HEAD_DIM} or {PACKED_TARGET_DIM}, got {packed.shape}"
+            f"Expected packed targets with last dim {PACKED_HEAD_DIM}, {LEGACY_PACKED_TARGET_DIM}, "
+            f"or {PACKED_TARGET_DIM}, got {packed.shape}"
         )
     onset = packed[..., ONSET_SLICE]
     offset = packed[..., OFFSET_SLICE]
     frame = packed[..., FRAME_SLICE]
     velocity = packed[..., VELOCITY_SLICE]
     pedal = packed[..., PEDAL_SLICE]
-    if last_dim == PACKED_TARGET_DIM:
+    if last_dim >= LEGACY_PACKED_TARGET_DIM:
         pedal_mask = packed[..., PEDAL_MASK_INDEX : PEDAL_MASK_INDEX + 1]
     else:
         pedal_mask = jnp.ones(packed.shape[:-1] + (1,), dtype=packed.dtype)
-    return onset, offset, frame, velocity, pedal, pedal_mask
+    if last_dim == PACKED_TARGET_DIM:
+        velocity_mask = packed[..., VELOCITY_MASK_SLICE]
+    else:
+        velocity_mask = (frame > 0.5).astype(packed.dtype)
+    return onset, offset, frame, velocity, pedal, pedal_mask, velocity_mask
 
 
 def compute_factored_loss_breakdown(
@@ -205,6 +229,7 @@ def compute_factored_loss_breakdown(
     expected_output,
     *,
     weights: Optional[Mapping[str, float]] = None,
+    velocity_mask_mode: str = DEFAULT_VELOCITY_MASK_MODE,
 ) -> LossBreakdown:
     """Compute per-element normalized factored transcription loss across all 5 heads in float32.
 
@@ -214,10 +239,13 @@ def compute_factored_loss_breakdown(
     ~29.3x per element relative to the 88-channel key heads):
     - onset, offset: unweighted mean BCE over `(..., T, 88)` against Kong-style triangular targets
     - frame: unweighted mean BCE over `(..., T, 88)` against binary active-key targets
-    - velocity: masked MSE on `sigmoid(velocity_logits)` strictly where notes are active (`frame > 0.5`)
+    - velocity: masked MSE on `sigmoid(velocity_logits)` over `velocity_mask > 0.5` when
+      `velocity_mask_mode == "attack"` (with 444-wide packed targets) or `frame > 0.5` when
+      `velocity_mask_mode == "frame"` (or when legacy 355/356 targets lack `velocity_mask`)
     - pedal: masked BCE over `[pedal_onset, pedal_offset, pedal_frame]` weighted by `pedal_mask`
       and normalized by `(valid_frames * NUM_PIANO_KEYS)` (zero loss & gradient when unannotated)
     """
+    validate_velocity_mask_mode(velocity_mask_mode)
     w = _resolve_loss_weights(weights)
 
     # Unpack predictions (either TranscriptionHeads or packed array)
@@ -228,19 +256,22 @@ def compute_factored_loss_breakdown(
         pred_velocity = logits.velocity.astype(jnp.float32)
         pred_pedal = logits.pedal.astype(jnp.float32)
     else:
-        pred_onset, pred_offset, pred_frame, pred_velocity, pred_pedal, _ = unpack_packed_targets(
+        pred_onset, pred_offset, pred_frame, pred_velocity, pred_pedal, _, _ = unpack_packed_targets(
             logits.astype(jnp.float32)
         )
 
-    # Unpack targets (packed array, TranscriptionHeads, or (TranscriptionHeads, pedal_mask))
-    if isinstance(expected_output, tuple) and len(expected_output) == 2:
-        target_heads, pedal_mask = expected_output
+    # Unpack targets (packed array, TranscriptionHeads, or (TranscriptionHeads, pedal_mask[, velocity_mask]))
+    tgt_velocity_mask = None
+    if isinstance(expected_output, tuple) and len(expected_output) in (2, 3):
+        target_heads = expected_output[0]
+        pedal_mask = expected_output[1].astype(jnp.float32)
         tgt_onset = target_heads.onset.astype(jnp.float32)
         tgt_offset = target_heads.offset.astype(jnp.float32)
         tgt_frame = target_heads.frame.astype(jnp.float32)
         tgt_velocity = target_heads.velocity.astype(jnp.float32)
         tgt_pedal = target_heads.pedal.astype(jnp.float32)
-        pedal_mask = pedal_mask.astype(jnp.float32)
+        if len(expected_output) == 3 and expected_output[2] is not None:
+            tgt_velocity_mask = expected_output[2].astype(jnp.float32)
     elif hasattr(expected_output, "onset") and hasattr(expected_output, "frame"):
         tgt_onset = expected_output.onset.astype(jnp.float32)
         tgt_offset = expected_output.offset.astype(jnp.float32)
@@ -249,19 +280,29 @@ def compute_factored_loss_breakdown(
         tgt_pedal = expected_output.pedal.astype(jnp.float32)
         pedal_mask = jnp.ones(tgt_pedal.shape[:-1] + (1,), dtype=jnp.float32)
     else:
-        tgt_onset, tgt_offset, tgt_frame, tgt_velocity, tgt_pedal, pedal_mask = unpack_packed_targets(
-            expected_output.astype(jnp.float32)
-        )
+        (
+            tgt_onset,
+            tgt_offset,
+            tgt_frame,
+            tgt_velocity,
+            tgt_pedal,
+            pedal_mask,
+            tgt_velocity_mask,
+        ) = unpack_packed_targets(expected_output.astype(jnp.float32))
 
     loss_onset = jnp.mean(optax.losses.sigmoid_binary_cross_entropy(pred_onset, tgt_onset))
     loss_offset = jnp.mean(optax.losses.sigmoid_binary_cross_entropy(pred_offset, tgt_offset))
     loss_frame = jnp.mean(optax.losses.sigmoid_binary_cross_entropy(pred_frame, tgt_frame))
 
-    # Masked velocity regression strictly where notes are active
+    # Masked velocity regression: attack-only when explicit velocity_mask is present & mode=="attack",
+    # otherwise active-frame masked ("frame" mode or legacy 355/356 targets).
     vel_pred = jax.nn.sigmoid(pred_velocity)
-    active_mask = (tgt_frame > 0.5).astype(jnp.float32)
-    vel_sq_err = jnp.square(vel_pred - tgt_velocity) * active_mask
-    loss_velocity = jnp.sum(vel_sq_err) / jnp.maximum(jnp.sum(active_mask), 1.0)
+    if velocity_mask_mode == "attack" and tgt_velocity_mask is not None:
+        vel_mask = (tgt_velocity_mask > 0.5).astype(jnp.float32)
+    else:
+        vel_mask = (tgt_frame > 0.5).astype(jnp.float32)
+    vel_sq_err = jnp.square(vel_pred - tgt_velocity) * vel_mask
+    loss_velocity = jnp.sum(vel_sq_err) / jnp.maximum(jnp.sum(vel_mask), 1.0)
 
     # Masked sustain-pedal BCE normalized per (T * K) element (K = NUM_PIANO_KEYS = 88), matching
     # onset/offset/frame per-element scaling so 3 pedal channels are not over-weighted ~29.3x.
@@ -295,6 +336,12 @@ def compute_transcription_loss(
     expected_output,
     *,
     weights: Optional[Mapping[str, float]] = None,
+    velocity_mask_mode: str = DEFAULT_VELOCITY_MASK_MODE,
 ) -> Array:
     """Unified mean-normalized factored loss used identically for train, val, and test."""
-    return compute_factored_loss_breakdown(logits, expected_output, weights=weights).total
+    return compute_factored_loss_breakdown(
+        logits,
+        expected_output,
+        weights=weights,
+        velocity_mask_mode=velocity_mask_mode,
+    ).total
