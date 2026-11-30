@@ -41,12 +41,20 @@ from losses import (
     validate_loss_weights,
     validate_velocity_mask_mode,
 )
-from model import OutputSequenceGenerator, model_config, get_model_metadata, SelfAttention
+from model import (
+    OutputSequenceGenerator,
+    SelfAttention,
+    VALID_ATTENTION_IMPLEMENTATIONS,
+    get_model_metadata,
+    model_config,
+    resolve_training_attention_implementation,
+)
 from stems import DEFAULT_DFT_LR_SCALE, VALID_STEMS, is_dft_frontend_path
 from infer import (
     change_fp_precision,
     checkpoint_has_item,
     detailed_event_loss,
+    get_model_attention_size,
     infer_checkpoint_ensemble_size,
     make_sharded_restore_target,
     resolve_checkpoint_model_config,
@@ -113,6 +121,7 @@ class _DevicePrefetchIterator:
     """Bounded background-thread H2D prefetcher using ``jax.device_put``."""
 
     _END = object()
+    _CLOSED = object()
 
     def __init__(self, iterable, size: int = 2, device=None):
         self._iterable = iterable
@@ -187,15 +196,23 @@ class _DevicePrefetchIterator:
                 else jax.device_put(item, self._device)
             )
         assert self._queue is not None
-        kind, payload = self._queue.get()
-        if kind == "item":
-            return payload
-        if kind == "error":
+        while not self._closed and not self._finished:
+            try:
+                kind, payload = self._queue.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if kind == "item":
+                if self._closed:
+                    raise StopIteration
+                return payload
+            if kind == "error":
+                self._finished = True
+                self.close()
+                raise payload
+            # "end" or "closed"
             self._finished = True
             self.close()
-            raise payload
-        self._finished = True
-        self.close()
+            raise StopIteration
         raise StopIteration
 
     def close(self) -> None:
@@ -203,12 +220,27 @@ class _DevicePrefetchIterator:
             return
         self._closed = True
         self._stop_event.set()
-        if self._queue is not None:
-            while True:
+        if self._sync_iter is not None:
+            close_fn = getattr(self._sync_iter, "close", None)
+            if callable(close_fn):
                 try:
-                    self._queue.get_nowait()
-                except queue.Empty:
+                    close_fn()
+                except Exception:
+                    pass
+        if self._queue is not None:
+            # Drain buffered items and push a non-blocking closed sentinel so any consumer
+            # currently blocked in queue.get() wakes immediately and raises StopIteration.
+            for _ in range(4):
+                while True:
+                    try:
+                        self._queue.get_nowait()
+                    except queue.Empty:
+                        break
+                try:
+                    self._queue.put_nowait(("closed", self._CLOSED))
                     break
+                except queue.Full:
+                    continue
         if self._thread is not None and self._thread is not threading.current_thread():
             self._thread.join(timeout=2.0)
 
@@ -550,6 +582,7 @@ def make_loss_fn(
     *,
     velocity_mask_mode: str = DEFAULT_VELOCITY_MASK_MODE,
     remat_transformer: bool = False,
+    attention_implementation: Optional[str] = "auto",
 ):
     """Build a JIT-compiled `value_and_grad(has_aux=True)` training loss with static head weights.
 
@@ -560,6 +593,15 @@ def make_loss_fn(
     is_custom_weights = loss_weights is not None
     resolved_weights = validate_loss_weights(loss_weights)
     use_remat = bool(remat_transformer)
+    if (
+        attention_implementation is not None
+        and attention_implementation not in VALID_ATTENTION_IMPLEMENTATIONS
+    ):
+        raise ValueError(
+            f"Unknown attention_implementation {attention_implementation!r}; "
+            f"expected one of {VALID_ATTENTION_IMPLEMENTATIONS}"
+        )
+    attn_impl = attention_implementation
     # Keep weights as a static closure of Python floats so JAX JIT compiles without tracing them.
     static_weights = tuple((head, float(resolved_weights[head])) for head in LOSS_HEAD_NAMES)
     weights_dict = dict(static_weights)
@@ -628,6 +670,7 @@ def make_loss_fn(
                     k,
                     True,
                     remat_transformer=use_remat,
+                    attention_implementation=attn_impl,
                 ),
                 in_axes=(0, None, None, 0),
                 out_axes=(0, None),
@@ -908,6 +951,7 @@ def train(
     apply_sustain: bool = True,
     remat_transformer: bool = False,
     prefetch_size: int = 2,
+    attention_implementation: str = "auto",
 ):
     start_time = time.time()
     if int(minibatch_size) < 1:
@@ -917,18 +961,16 @@ def train(
     resolved_vel_mode = validate_velocity_mask_mode(velocity_mask_mode)
     ema_decay = validate_ema_decay(ema_decay)
     use_ema = ema_decay > 0.0
-    step_compute_loss = (
-        _DEFAULT_STEP_LOSS_FN
-        if (
-            loss_weights is None
-            and resolved_vel_mode == DEFAULT_VELOCITY_MASK_MODE
-            and not remat_transformer
-        )
-        else make_loss_fn(
-            resolved_loss_weights,
-            velocity_mask_mode=resolved_vel_mode,
-            remat_transformer=remat_transformer,
-        )
+    resolved_attn_impl = resolve_training_attention_implementation(
+        attention_implementation,
+        FORWARD_DTYPE,
+        get_model_attention_size(model_ensemble),
+    )
+    step_compute_loss = make_loss_fn(
+        resolved_loss_weights if loss_weights is not None else None,
+        velocity_mask_mode=resolved_vel_mode,
+        remat_transformer=remat_transformer,
+        attention_implementation=resolved_attn_impl,
     )
 
     start_step = (
@@ -1231,9 +1273,13 @@ def train(
             should_print = step % print_every == 0 and step != 0
             should_eval = step % testset_loss_every == 0
 
-            if should_save:
+            last_step_any_valid: Optional[bool] = None
+            if should_save or should_eval:
                 last_valid = np.asarray(accumulators.last_step_valid, dtype=bool).reshape(-1)
-                if np.any(last_valid):
+                last_step_any_valid = bool(np.any(last_valid))
+
+            if should_save:
+                if last_step_any_valid:
                     model_ensemble = jax.tree.unflatten(treedef_model, flat_model)
                     state_ensemble = jax.tree.unflatten(treedef_state, flat_state)
                     filtered_model = eqx.filter(model_ensemble, eqx.is_inexact_array)
@@ -1335,7 +1381,12 @@ def train(
 
                 accumulators = init_step_accumulators(ensemble_size)
 
-            if should_eval:
+            if should_eval and not last_step_any_valid:
+                print(
+                    f"Encountered non-finite loss or gradients at step {step}; "
+                    "skipping scheduled validation and ensemble recombination."
+                )
+            elif should_eval:
                 model_ensemble = jax.tree.unflatten(treedef_model, flat_model)
                 state_ensemble = jax.tree.unflatten(treedef_state, flat_state)
 
@@ -1924,6 +1975,19 @@ class _TrackExplicitBooleanOptionalAction(argparse.BooleanOptionalAction):
         explicit.add(self.dest)
 
 
+def _available_cpu_count() -> int:
+    """Return process-available CPU count, honoring ``os.sched_getaffinity(0)`` when supported."""
+    sched_getaffinity = getattr(os, "sched_getaffinity", None)
+    if callable(sched_getaffinity):
+        try:
+            affinity = sched_getaffinity(0)
+            if affinity:
+                return len(affinity)
+        except OSError:
+            pass
+    return os.cpu_count() or 1
+
+
 def configure_worker_rayon_threads(
     num_workers: int,
     *,
@@ -1933,7 +1997,7 @@ def configure_worker_rayon_threads(
     if num_workers <= 0 or "RAYON_NUM_THREADS" in os.environ:
         return None
     total_worker_threads = max(1, int(num_workers)) * max(1, int(threads_per_worker))
-    budget = max(1, (os.cpu_count() or 1) // total_worker_threads)
+    budget = max(1, _available_cpu_count() // total_worker_threads)
     os.environ["RAYON_NUM_THREADS"] = str(budget)
     return budget
 
@@ -1944,11 +2008,12 @@ def should_mono_downmix_before_resample(
     *,
     augment_maestro: bool = True,
 ) -> bool:
-    """Return True iff the stem averages stereo to mono AND MAESTRO augmentations have no stereo ops.
+    """Return True iff the stem averages stereo to mono AND all stereo-sensitive MAESTRO augmentations are disabled.
 
-    When True, MAESTRO windows can be averaged to mono *before* ``scipy.signal.resample_poly``
-    (2x faster resampling with identical mono output by FIR linearity) without altering any
-    augmentation or model semantics.
+    Stereo-sensitive augmentations include pan, channel_switch, reverb (independent L/R impulse
+    responses), and EQ (gain normalization depends on stereo RMS/peak). When all four are
+    disabled (or ``augment_maestro=False``), MAESTRO windows can be averaged to mono *before*
+    ``scipy.signal.resample_poly`` without altering augmentation semantics.
     """
     stem = str(active_config.get("stem", "dft"))
     if stem in ("raw", "hybrid"):
@@ -1960,6 +2025,8 @@ def should_mono_downmix_before_resample(
     return (
         float(transform_settings.pan_probability) <= 0.0
         and float(transform_settings.channel_switch_probability) <= 0.0
+        and float(transform_settings.reverb_probability) <= 0.0
+        and float(transform_settings.eq_probability) <= 0.0
     )
 
 
@@ -2015,7 +2082,7 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         "--maestro-midi-cache",
         type=Path,
         default=None,
-        help="Optional pickle file path to load/save pre-parsed MAESTRO MIDI objects and interval indexes.",
+        help="Optional compressed NPZ file path to load/save pre-parsed MAESTRO MIDI data (non-pickle).",
     )
     parser.add_argument(
         "--precompute-maestro-midi",
@@ -2063,6 +2130,15 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         help=(
             "Enable jax.checkpoint rematerialization across Transformer layers to reduce VRAM "
             "(default: disabled; pass --remat-transformer to enable)."
+        ),
+    )
+    parser.add_argument(
+        "--attention-impl",
+        choices=VALID_ATTENTION_IMPLEMENTATIONS,
+        default="auto",
+        help=(
+            "Attention backend for Transformer layers: 'auto' (probe cuDNN FlashAttention on GPU BF16 "
+            "with automatic XLA fallback), 'xla', or 'cudnn' (default: auto)."
         ),
     )
     parser.add_argument(
@@ -2393,6 +2469,7 @@ def main():
     h_params["train/batch_size"] = batch_size
     h_params["train/minibatch_size"] = minibatch_size
     h_params["train/remat_transformer"] = bool(args.remat_transformer)
+    h_params["train/attention_impl"] = str(args.attention_impl)
     h_params["train/total_steps"] = num_steps
     h_params["train/warmup_steps"] = warmup_steps
     h_params["train/velocity_mask_mode"] = args.velocity_mask_mode
@@ -2568,6 +2645,7 @@ def main():
         f"ema_decay={args.ema_decay}, conditioned_heads={active_config['conditioned_heads']}, "
         f"apply_sustain={args.maestro_apply_sustain}, minibatch_size={minibatch_size}, "
         f"remat_transformer={bool(args.remat_transformer)}, "
+        f"attention_impl={args.attention_impl}, "
         f"mono_downmix_before_resample={mono_downmix_before_resample}"
     )
     audio_to_midi_ensemble, model_states, opt_state = train(
@@ -2595,6 +2673,7 @@ def main():
         ema_step_ensemble=ema_step_ensemble,
         apply_sustain=args.maestro_apply_sustain,
         remat_transformer=bool(args.remat_transformer),
+        attention_implementation=str(args.attention_impl),
     )
 
     checkpoint_manager.wait_until_finished()

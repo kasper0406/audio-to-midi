@@ -527,6 +527,75 @@ def resolve_attention_implementation(
     return "cudnn"
 
 
+def probe_cudnn_attention_available(
+    head_dim: int = 64,
+    dtype: jnp.dtype = jnp.bfloat16,
+    *,
+    backend: Optional[str] = None,
+) -> bool:
+    """Compile a tiny forward+backward cuDNN attention probe to verify backend/driver support.
+
+    Returns ``False`` (logging a clear warning on lowering/compile failure) so callers using
+    ``attention_implementation="auto"`` can safely fall back to ``"xla"`` before compiling
+    the full training graph.
+    """
+    resolved = resolve_attention_implementation(
+        "auto", dtype, head_dim, unroll=False, backend=backend
+    )
+    if resolved != "cudnn":
+        return False
+
+    q = jax.ShapeDtypeStruct((1, 16, 1, int(head_dim)), dtype)
+    k = jax.ShapeDtypeStruct((1, 16, 1, int(head_dim)), dtype)
+    v = jax.ShapeDtypeStruct((1, 16, 1, int(head_dim)), dtype)
+
+    @jax.jit
+    def _probe_fwd_bwd(q_in, k_in, v_in):
+        def _loss(qq, kk, vv):
+            out = jax.nn.dot_product_attention(
+                qq, kk, vv, is_causal=False, implementation="cudnn"
+            )
+            return jnp.sum(out.astype(jnp.float32))
+
+        return jax.value_and_grad(_loss, argnums=(0, 1, 2))(q_in, k_in, v_in)
+
+    try:
+        _probe_fwd_bwd.lower(q, k, v).compile()
+        return True
+    except Exception as exc:
+        print(
+            f"WARNING: cuDNN FlashAttention lowering/compilation probe failed "
+            f"(dtype={dtype}, head_dim={head_dim}): {exc}. Falling back to XLA attention."
+        )
+        return False
+
+
+def resolve_training_attention_implementation(
+    requested: Optional[str],
+    dtype: jnp.dtype,
+    head_dim: int,
+    *,
+    backend: Optional[str] = None,
+) -> str:
+    """Resolve training attention implementation (``'auto'``, ``'xla'``, or ``'cudnn'``) to a concrete backend.
+
+    When ``requested == 'auto'``, probes actual cuDNN forward+backward lowering/compilation so
+    unsupported GPU/CUDA/cuDNN environments cleanly fall back to ``'xla'`` instead of crashing.
+    """
+    if requested is None or requested == "xla":
+        return "xla"
+    if requested not in VALID_ATTENTION_IMPLEMENTATIONS:
+        raise ValueError(
+            f"Unknown attention_implementation {requested!r}; "
+            f"expected one of {VALID_ATTENTION_IMPLEMENTATIONS}"
+        )
+    if requested == "cudnn":
+        return "cudnn"
+    if probe_cudnn_attention_available(head_dim=head_dim, dtype=dtype, backend=backend):
+        return "cudnn"
+    return "xla"
+
+
 class SelfAttention(eqx.Module, strict=True):
     query_proj: eqx.nn.Linear
     key_proj: eqx.nn.Linear

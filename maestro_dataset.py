@@ -34,10 +34,10 @@ import json
 import math
 import os
 from pathlib import Path
-import pickle
 import tempfile
 import threading
 from typing import Dict, Iterator, List, Optional, Sequence, Set, Tuple
+import zipfile
 
 import grain.python as grain
 import modelutil
@@ -81,7 +81,7 @@ SUSTAIN_PEDAL_CC = 64
 SUSTAIN_PEDAL_THRESHOLD = 64
 DEFAULT_RMS_CHUNK_SAMPLES = 65_536
 RMS_CACHE_SCHEMA_VERSION = 2
-MIDI_CACHE_SCHEMA_VERSION = 1
+MIDI_CACHE_SCHEMA_VERSION = 2
 
 
 def _file_fingerprint(file_path: Path) -> Optional[Tuple[str, int, int]]:
@@ -135,27 +135,39 @@ class ParsedMidi:
 
     notes: List[MidiNote]
     pedal_events: List[PedalEvent]
-    pedal_intervals: List[Tuple[float, float]]
+    pedal_intervals: Sequence[Tuple[float, float]]
     duration_sec: float
-    label_notes: List[LabelNoteEvent] = field(default_factory=list)
-    label_pedals: List[LabelPedalEvent] = field(default_factory=list)
+    label_notes: Sequence[LabelNoteEvent] = field(default_factory=tuple)
+    label_pedals: Sequence[LabelPedalEvent] = field(default_factory=tuple)
     has_pedal: bool = True
     _sustain_extended_label_notes: Optional[Tuple[LabelNoteEvent, ...]] = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _sustain_source: Optional[Tuple[Tuple[LabelNoteEvent, ...], Tuple[Tuple[float, float], ...]]] = field(
         default=None, init=False, repr=False, compare=False
     )
     _raw_note_index: Optional[EventIntervalIndex] = field(
         default=None, init=False, repr=False, compare=False
     )
+    _raw_note_index_source: Optional[Tuple[LabelNoteEvent, ...]] = field(
+        default=None, init=False, repr=False, compare=False
+    )
     _sustain_note_index: Optional[EventIntervalIndex] = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _sustain_note_index_source: Optional[Tuple[LabelNoteEvent, ...]] = field(
         default=None, init=False, repr=False, compare=False
     )
     _pedal_index: Optional[EventIntervalIndex] = field(
         default=None, init=False, repr=False, compare=False
     )
+    _pedal_index_source: Optional[Tuple[LabelPedalEvent, ...]] = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         if not self.label_notes and self.notes:
-            self.label_notes = [
+            self.label_notes = tuple(
                 LabelNoteEvent(
                     onset_sec=n.onset_sec,
                     offset_sec=n.offset_sec,
@@ -164,32 +176,59 @@ class ParsedMidi:
                 )
                 for n in self.notes
                 if PIANO_MIN_MIDI <= n.pitch <= PIANO_MAX_MIDI
-            ]
+            )
+        else:
+            self.label_notes = tuple(self.label_notes)
+
+        self.pedal_intervals = tuple((float(s), float(e)) for s, e in self.pedal_intervals)
+
         if not self.label_pedals and self.pedal_intervals:
-            self.label_pedals = [
+            self.label_pedals = tuple(
                 LabelPedalEvent(onset_sec=start, offset_sec=end, value=1.0)
                 for start, end in self.pedal_intervals
-            ]
+            )
+        else:
+            self.label_pedals = tuple(self.label_pedals)
 
     def _get_sustain_extended_label_notes(self) -> Tuple[LabelNoteEvent, ...]:
         cached = getattr(self, "_sustain_extended_label_notes", None)
-        if cached is not None:
+        sustain_src = getattr(self, "_sustain_source", None)
+        if (
+            cached is not None
+            and sustain_src is not None
+            and isinstance(self.label_notes, tuple)
+            and isinstance(self.pedal_intervals, tuple)
+            and sustain_src[0] is self.label_notes
+            and sustain_src[1] is self.pedal_intervals
+        ):
             return cached
 
-        if not self.label_notes or not self.pedal_intervals:
+        notes_tuple = self.label_notes if isinstance(self.label_notes, tuple) else tuple(self.label_notes)
+        pedals_tuple = (
+            self.pedal_intervals
+            if isinstance(self.pedal_intervals, tuple)
+            else tuple(self.pedal_intervals)
+        )
+        if cached is not None and sustain_src is not None:
+            if sustain_src[0] == notes_tuple and sustain_src[1] == pedals_tuple:
+                return cached
+
+        if not notes_tuple or not pedals_tuple:
             result = tuple(
-                sorted(self.label_notes, key=lambda n: (n.onset_sec, n.key, n.offset_sec))
+                sorted(notes_tuple, key=lambda n: (n.onset_sec, n.key, n.offset_sec))
             )
             self._sustain_extended_label_notes = result
+            self._sustain_source = (notes_tuple, pedals_tuple)
+            self._sustain_note_index = None
+            self._sustain_note_index_source = None
             return result
 
         # Fast O(log P) lookup when pedal intervals are strictly sorted and non-overlapping;
         # otherwise fall back to exact linear scan preserving first-match semantics.
-        ped_intervals = self.pedal_intervals
         is_strictly_sorted_disjoint = True
         prev_end = -math.inf
         ped_starts: List[float] = []
-        for ps, pe in ped_intervals:
+        for ps, pe in pedals_tuple:
             if ps <= prev_end or pe < ps:
                 is_strictly_sorted_disjoint = False
                 break
@@ -197,7 +236,7 @@ class ParsedMidi:
             prev_end = pe
 
         notes_by_key: Dict[int, List[LabelNoteEvent]] = defaultdict(list)
-        for n in self.label_notes:
+        for n in notes_tuple:
             notes_by_key[n.key].append(n)
 
         extended: List[LabelNoteEvent] = []
@@ -208,11 +247,11 @@ class ParsedMidi:
                 if is_strictly_sorted_disjoint:
                     p_idx = bisect_right(ped_starts, note.offset_sec) - 1
                     if p_idx >= 0:
-                        ped_start, ped_end = ped_intervals[p_idx]
+                        ped_start, ped_end = pedals_tuple[p_idx]
                         if ped_start <= note.offset_sec <= ped_end and ped_end > new_offset:
                             new_offset = ped_end
                 else:
-                    for ped_start, ped_end in ped_intervals:
+                    for ped_start, ped_end in pedals_tuple:
                         if ped_start <= note.offset_sec <= ped_end:
                             new_offset = max(new_offset, ped_end)
                             break
@@ -232,31 +271,52 @@ class ParsedMidi:
         extended.sort(key=lambda n: (n.onset_sec, n.key, n.offset_sec))
         result = tuple(extended)
         self._sustain_extended_label_notes = result
+        self._sustain_source = (notes_tuple, pedals_tuple)
+        self._sustain_note_index = None
+        self._sustain_note_index_source = None
         return result
 
     def _get_note_index(self, *, apply_sustain: bool) -> EventIntervalIndex:
         if apply_sustain:
+            sustain_notes = self._get_sustain_extended_label_notes()
             idx = getattr(self, "_sustain_note_index", None)
-            if idx is None:
-                sustain_notes = self._get_sustain_extended_label_notes()
-                idx = EventIntervalIndex.from_notes(sustain_notes, pre_sorted=True)
-                self._sustain_note_index = idx
+            src = getattr(self, "_sustain_note_index_source", None)
+            if idx is not None and src is sustain_notes:
+                return idx
+            idx = EventIntervalIndex.from_notes(sustain_notes, pre_sorted=True)
+            self._sustain_note_index = idx
+            self._sustain_note_index_source = sustain_notes
             return idx
+
         idx = getattr(self, "_raw_note_index", None)
-        if idx is None or len(idx) != len(self.label_notes):
-            idx = EventIntervalIndex.from_notes(self.label_notes, pre_sorted=False)
-            self._raw_note_index = idx
+        src = getattr(self, "_raw_note_index_source", None)
+        if idx is not None and isinstance(self.label_notes, tuple) and src is self.label_notes:
+            return idx
+        notes_tuple = self.label_notes if isinstance(self.label_notes, tuple) else tuple(self.label_notes)
+        if idx is not None and src is not None and src == notes_tuple:
+            return idx
+        idx = EventIntervalIndex.from_notes(notes_tuple, pre_sorted=False)
+        self._raw_note_index = idx
+        self._raw_note_index_source = notes_tuple
         return idx
 
     def _get_pedal_index(self) -> EventIntervalIndex:
         idx = getattr(self, "_pedal_index", None)
-        if idx is None or len(idx) != len(self.label_pedals):
-            idx = EventIntervalIndex.from_pedals(self.label_pedals, pre_sorted=False)
-            self._pedal_index = idx
+        src = getattr(self, "_pedal_index_source", None)
+        if idx is not None and isinstance(self.label_pedals, tuple) and src is self.label_pedals:
+            return idx
+        pedals_tuple = (
+            self.label_pedals if isinstance(self.label_pedals, tuple) else tuple(self.label_pedals)
+        )
+        if idx is not None and src is not None and src == pedals_tuple:
+            return idx
+        idx = EventIntervalIndex.from_pedals(pedals_tuple, pre_sorted=False)
+        self._pedal_index = idx
+        self._pedal_index_source = pedals_tuple
         return idx
 
     def prepare_indexes(self, *, apply_sustain: bool = True) -> None:
-        """Eagerly build sorted interval indexes for fast O(log N + K) window slicing."""
+        """Eagerly build sorted interval indexes for fast exact window slicing."""
         self._get_note_index(apply_sustain=apply_sustain)
         self._get_pedal_index()
 
@@ -407,22 +467,12 @@ class ParsedMidi:
         return pedal
 
 
-def parse_midi_file(
-    midi_path: Path | str,
-    *,
-    pedal_threshold: int = SUSTAIN_PEDAL_THRESHOLD,
+def _build_parsed_midi_from_labels(
+    label_notes: Sequence[LabelNoteEvent],
+    label_pedals: Sequence[LabelPedalEvent],
+    has_pedal: bool,
 ) -> ParsedMidi:
-    """Parse a MIDI file using ``labels.parse_midi_file`` for factored targets and evaluation.
-
-    Delegates MIDI track merging, tempo-map integration, velocity-0 note-off handling,
-    88-key range filtering (MIDI 21..108), and CC64 sustain pedal interval extraction
-    to ``labels.parse_midi_file`` so MAESTRO labels share the exact same parser as the
-    rest of the factored-head pipeline.
-    """
-    label_notes, label_pedals, has_pedal = labels_parse_midi_file(
-        midi_path, pedal_threshold=pedal_threshold
-    )
-
+    """Construct a canonical ``ParsedMidi`` from normalized ``labels`` note & pedal sequences."""
     notes = [
         MidiNote(
             onset_sec=n.onset_sec,
@@ -448,10 +498,271 @@ def parse_midi_file(
         pedal_events=pedal_events,
         pedal_intervals=pedal_intervals,
         duration_sec=duration_sec,
-        label_notes=label_notes,
-        label_pedals=label_pedals,
-        has_pedal=has_pedal,
+        label_notes=tuple(label_notes),
+        label_pedals=tuple(label_pedals),
+        has_pedal=bool(has_pedal),
     )
+
+
+def parse_midi_file(
+    midi_path: Path | str,
+    *,
+    pedal_threshold: int = SUSTAIN_PEDAL_THRESHOLD,
+) -> ParsedMidi:
+    """Parse a MIDI file using ``labels.parse_midi_file`` for factored targets and evaluation.
+
+    Delegates MIDI track merging, tempo-map integration, velocity-0 note-off handling,
+    88-key range filtering (MIDI 21..108), and CC64 sustain pedal interval extraction
+    to ``labels.parse_midi_file`` so MAESTRO labels share the exact same parser as the
+    rest of the factored-head pipeline.
+    """
+    label_notes, label_pedals, has_pedal = labels_parse_midi_file(
+        midi_path, pedal_threshold=pedal_threshold
+    )
+    return _build_parsed_midi_from_labels(label_notes, label_pedals, has_pedal)
+
+
+def _parse_midi_with_fingerprint(
+    midi_path: Path,
+) -> Tuple[Optional[Tuple[str, int, int]], ParsedMidi]:
+    """Parse ``midi_path`` while verifying its ``(resolved_path, size, mtime_ns)`` is stable across the read."""
+    for _ in range(3):
+        fp_before = _file_fingerprint(midi_path)
+        parsed = parse_midi_file(midi_path)
+        fp_after = _file_fingerprint(midi_path)
+        if fp_before is not None and fp_before == fp_after:
+            return fp_after, parsed
+        if fp_before is None and fp_after is None:
+            return None, parsed
+    return None, parse_midi_file(midi_path)
+
+
+def _parsed_midi_to_cache_record(
+    fp: Tuple[str, int, int],
+    parsed: ParsedMidi,
+) -> Dict[str, object]:
+    """Convert a ``(fingerprint, ParsedMidi)`` pair into plain numeric arrays for non-pickle storage."""
+    _resolved_key, size, mtime_ns = fp
+    notes_seq = parsed.label_notes
+    if notes_seq:
+        notes_arr = np.array(
+            [[n.onset_sec, n.offset_sec, float(n.key), n.velocity] for n in notes_seq],
+            dtype=np.float64,
+        )
+    else:
+        notes_arr = np.zeros((0, 4), dtype=np.float64)
+
+    pedals_seq = parsed.label_pedals
+    if pedals_seq:
+        pedals_arr = np.array(
+            [[p.onset_sec, p.offset_sec, p.value] for p in pedals_seq],
+            dtype=np.float64,
+        )
+    else:
+        pedals_arr = np.zeros((0, 3), dtype=np.float64)
+
+    return {
+        "size": int(size),
+        "mtime_ns": int(mtime_ns),
+        "has_pedal": bool(parsed.has_pedal),
+        "notes": notes_arr,
+        "pedals": pedals_arr,
+    }
+
+
+def _parsed_midi_from_cache_record(record: Dict[str, object]) -> Optional[ParsedMidi]:
+    """Reconstruct ``ParsedMidi`` from a validated non-pickle numeric cache record."""
+    notes_arr = record.get("notes")
+    pedals_arr = record.get("pedals")
+    has_pedal = record.get("has_pedal")
+    if (
+        not isinstance(has_pedal, bool)
+        or not isinstance(notes_arr, np.ndarray)
+        or not isinstance(pedals_arr, np.ndarray)
+        or notes_arr.ndim != 2
+        or notes_arr.shape[1] != 4
+        or pedals_arr.ndim != 2
+        or pedals_arr.shape[1] != 3
+    ):
+        return None
+    if notes_arr.size > 0 and not np.all(np.isfinite(notes_arr)):
+        return None
+    if pedals_arr.size > 0 and not np.all(np.isfinite(pedals_arr)):
+        return None
+
+    label_notes: List[LabelNoteEvent] = []
+    for onset, offset, key_f, vel in notes_arr.tolist():
+        key = int(round(key_f))
+        if not (0 <= key < NUM_PIANO_KEYS):
+            continue
+        label_notes.append(
+            LabelNoteEvent(
+                onset_sec=float(onset),
+                offset_sec=float(offset),
+                key=key,
+                velocity=float(vel),
+            )
+        )
+
+    label_pedals = [
+        LabelPedalEvent(onset_sec=float(onset), offset_sec=float(offset), value=float(val))
+        for onset, offset, val in pedals_arr.tolist()
+    ]
+    return _build_parsed_midi_from_labels(label_notes, label_pedals, has_pedal)
+
+
+def _read_midi_cache_payload(cache_path: Path) -> Dict[str, Dict[str, object]]:
+    """Load validated MIDI cache records from a non-executable NPZ archive (``allow_pickle=False``)."""
+    if not cache_path.exists():
+        return {}
+    try:
+        with np.load(str(cache_path), allow_pickle=False) as npz:
+            if not isinstance(npz, np.lib.npyio.NpzFile):
+                return {}
+            if "meta_json" not in npz or "notes" not in npz or "pedals" not in npz:
+                return {}
+            meta_bytes = npz["meta_json"]
+            notes_all = npz["notes"]
+            pedals_all = npz["pedals"]
+            if (
+                meta_bytes.dtype != np.uint8
+                or notes_all.dtype != np.float64
+                or notes_all.ndim != 2
+                or notes_all.shape[1] != 4
+                or pedals_all.dtype != np.float64
+                or pedals_all.ndim != 2
+                or pedals_all.shape[1] != 3
+            ):
+                return {}
+            meta = json.loads(meta_bytes.tobytes().decode("utf-8"))
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        EOFError,
+        zipfile.BadZipFile,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+    ):
+        return {}
+
+    if not isinstance(meta, dict):
+        return {}
+    version = meta.get("version")
+    if isinstance(version, bool) or version != MIDI_CACHE_SCHEMA_VERSION:
+        return {}
+    raw_entries = meta.get("entries")
+    if not isinstance(raw_entries, dict):
+        return {}
+
+    total_notes = int(notes_all.shape[0])
+    total_pedals = int(pedals_all.shape[0])
+    records: Dict[str, Dict[str, object]] = {}
+    for resolved_key, rec in raw_entries.items():
+        if not isinstance(resolved_key, str) or not isinstance(rec, dict):
+            continue
+        size = rec.get("size")
+        mtime_ns = rec.get("mtime_ns")
+        has_pedal = rec.get("has_pedal")
+        n0 = rec.get("note_start")
+        n1 = rec.get("note_end")
+        p0 = rec.get("pedal_start")
+        p1 = rec.get("pedal_end")
+        if (
+            type(size) is not int
+            or type(mtime_ns) is not int
+            or type(has_pedal) is not bool
+            or type(n0) is not int
+            or type(n1) is not int
+            or type(p0) is not int
+            or type(p1) is not int
+        ):
+            continue
+        if not (0 <= n0 <= n1 <= total_notes and 0 <= p0 <= p1 <= total_pedals):
+            continue
+        records[resolved_key] = {
+            "size": size,
+            "mtime_ns": mtime_ns,
+            "has_pedal": has_pedal,
+            "notes": np.array(notes_all[n0:n1], dtype=np.float64, copy=True),
+            "pedals": np.array(pedals_all[p0:p1], dtype=np.float64, copy=True),
+        }
+    return records
+
+
+def _write_midi_cache_payload(
+    cache_path: Path,
+    records: Dict[str, Dict[str, object]],
+) -> None:
+    """Atomically write validated MIDI cache records to a compressed non-pickle NPZ archive."""
+    meta_entries: Dict[str, Dict[str, object]] = {}
+    note_chunks: List[np.ndarray] = []
+    pedal_chunks: List[np.ndarray] = []
+    note_cursor = 0
+    pedal_cursor = 0
+
+    for resolved_key in sorted(records.keys()):
+        rec = records[resolved_key]
+        notes_arr = np.asarray(rec["notes"], dtype=np.float64).reshape(-1, 4)
+        pedals_arr = np.asarray(rec["pedals"], dtype=np.float64).reshape(-1, 3)
+        n_count = int(notes_arr.shape[0])
+        p_count = int(pedals_arr.shape[0])
+        if n_count > 0:
+            note_chunks.append(notes_arr)
+        if p_count > 0:
+            pedal_chunks.append(pedals_arr)
+        meta_entries[resolved_key] = {
+            "size": int(rec["size"]),
+            "mtime_ns": int(rec["mtime_ns"]),
+            "has_pedal": bool(rec["has_pedal"]),
+            "note_start": note_cursor,
+            "note_end": note_cursor + n_count,
+            "pedal_start": pedal_cursor,
+            "pedal_end": pedal_cursor + p_count,
+        }
+        note_cursor += n_count
+        pedal_cursor += p_count
+
+    notes_all = (
+        np.concatenate(note_chunks, axis=0) if note_chunks else np.zeros((0, 4), dtype=np.float64)
+    )
+    pedals_all = (
+        np.concatenate(pedal_chunks, axis=0) if pedal_chunks else np.zeros((0, 3), dtype=np.float64)
+    )
+    meta_payload = {
+        "version": MIDI_CACHE_SCHEMA_VERSION,
+        "entries": meta_entries,
+    }
+    meta_bytes = np.frombuffer(
+        json.dumps(meta_payload, separators=(",", ":"), sort_keys=True).encode("utf-8"),
+        dtype=np.uint8,
+    )
+
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(cache_path.parent),
+            prefix=f".{cache_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_fh:
+            tmp_path = Path(tmp_fh.name)
+            np.savez_compressed(
+                tmp_fh,
+                meta_json=meta_bytes,
+                notes=notes_all,
+                pedals=pedals_all,
+            )
+        os.replace(tmp_path, cache_path)
+    except Exception:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
 
 
 def _resolve_maestro_audio_path(maestro_dir: Path, rel_audio: str) -> Path:
@@ -1440,7 +1751,9 @@ class MaestroSource(grain.RandomAccessDataSource):
             audio_duration=self.audio_duration,
         )
         self._midi_cache_maxsize = max(self._MIDI_CACHE_MAXSIZE, len(self.entries))
-        self._midi_cache: "OrderedDict[int, ParsedMidi]" = OrderedDict()
+        # Stores (pre_parse_fingerprint, ParsedMidi) so stale entries can never be stamped with a fresh stat.
+        self._midi_cache: "OrderedDict[int, Tuple[Optional[Tuple[str, int, int]], ParsedMidi]]" = OrderedDict()
+        self._midi_disk_records: Dict[int, Tuple[Tuple[str, int, int], Dict[str, object]]] = {}
         self._midi_cache_lock = threading.Lock()
         self._midi_disk_load_lock = threading.Lock()
         self._midi_disk_cache_loaded = False
@@ -1470,6 +1783,7 @@ class MaestroSource(grain.RandomAccessDataSource):
                 midi_cache_copy = OrderedDict()
         state = self.__dict__.copy()
         state["_midi_cache"] = midi_cache_copy
+        state["_midi_disk_records"] = {}
         state["_midi_disk_cache_loaded"] = False
         state["_rms_scale_cache"] = rms_cache_copy
         state.pop("_midi_cache_lock", None)
@@ -1482,6 +1796,8 @@ class MaestroSource(grain.RandomAccessDataSource):
         self.__dict__.update(state)
         if "_midi_cache" not in self.__dict__:
             self._midi_cache = OrderedDict()
+        if "_midi_disk_records" not in self.__dict__:
+            self._midi_disk_records = {}
         if "_midi_cache_maxsize" not in self.__dict__:
             self._midi_cache_maxsize = max(self._MIDI_CACHE_MAXSIZE, len(getattr(self, "entries", ())))
         if "_midi_disk_cache_loaded" not in self.__dict__:
@@ -1694,26 +2010,20 @@ class MaestroSource(grain.RandomAccessDataSource):
 
         return cache_snapshot
 
-    def _load_midi_cache_file(self, cache_path: Path) -> Set[int]:
-        """Load valid fingerprinted pre-parsed MIDI records from a pickle cache file."""
-        matched_on_disk: Set[int] = set()
-        if not cache_path.exists():
-            return matched_on_disk
-        try:
-            with open(cache_path, "rb") as fh:
-                payload = pickle.load(fh)
-        except (OSError, pickle.UnpicklingError, EOFError, AttributeError, ValueError, TypeError):
-            return matched_on_disk
-        if not isinstance(payload, dict):
-            return matched_on_disk
-        version = payload.get("version")
-        if isinstance(version, bool) or version != MIDI_CACHE_SCHEMA_VERSION:
-            return matched_on_disk
-        raw_entries = payload.get("entries")
-        if not isinstance(raw_entries, dict):
+    def _load_midi_cache_file(self, cache_path: Path) -> Dict[int, Tuple[str, int, int]]:
+        """Load valid fingerprinted MIDI records from a non-executable NPZ cache (``allow_pickle=False``).
+
+        Returns a dict mapping each matched ``entry_idx`` to its validated ``(resolved_path, size, mtime_ns)``
+        fingerprint.
+        """
+        matched_on_disk: Dict[int, Tuple[str, int, int]] = {}
+        raw_entries = _read_midi_cache_payload(cache_path)
+        if not raw_entries:
+            with self._midi_cache_lock:
+                self._midi_disk_cache_loaded = True
             return matched_on_disk
 
-        validated: List[Tuple[int, ParsedMidi]] = []
+        validated: List[Tuple[int, Tuple[str, int, int], Dict[str, object]]] = []
         for entry_idx, entry in enumerate(self.entries):
             fp = _file_fingerprint(entry.midi_path)
             if fp is None:
@@ -1722,44 +2032,56 @@ class MaestroSource(grain.RandomAccessDataSource):
             record = raw_entries.get(resolved_key)
             if not isinstance(record, dict):
                 continue
-            rec_size = record.get("size")
-            rec_mtime = record.get("mtime_ns")
-            if type(rec_size) is not int or type(rec_mtime) is not int:
+            if record.get("size") != size or record.get("mtime_ns") != mtime_ns:
                 continue
-            if rec_size != size or rec_mtime != mtime_ns:
-                continue
-            parsed = record.get("parsed")
-            if not isinstance(parsed, ParsedMidi):
-                continue
-            validated.append((entry_idx, parsed))
+            validated.append((entry_idx, fp, record))
 
         with self._midi_cache_lock:
-            for entry_idx, parsed in validated:
-                matched_on_disk.add(entry_idx)
-                if entry_idx not in self._midi_cache:
-                    self._midi_cache[entry_idx] = parsed
+            for entry_idx, fp, record in validated:
+                matched_on_disk[entry_idx] = fp
+                self._midi_disk_records[entry_idx] = (fp, record)
+                # Drop any stale in-memory entry whose fingerprint no longer matches disk
+                existing = self._midi_cache.get(entry_idx)
+                if existing is not None and existing[0] != fp:
+                    self._midi_cache.pop(entry_idx, None)
             self._midi_disk_cache_loaded = True
         return matched_on_disk
 
     def _save_midi_cache_file(self, cache_path: Path) -> None:
-        """Atomically save pre-parsed MIDI records to pickle under an interprocess file lock."""
+        """Atomically save fingerprinted MIDI records to compressed NPZ under an interprocess file lock.
+
+        Never stamps a fresh ``stat()`` onto an older in-memory ``ParsedMidi``: only records whose
+        stored pre-parse fingerprint still matches the file on disk are persisted.
+        """
         with self._midi_cache_lock:
-            cache_snapshot = dict(self._midi_cache)
+            midi_snapshot = dict(self._midi_cache)
+            disk_snapshot = dict(self._midi_disk_records)
 
         new_records: Dict[str, Dict[str, object]] = {}
-        for entry_idx, parsed in cache_snapshot.items():
-            if not (0 <= entry_idx < len(self.entries)) or not isinstance(parsed, ParsedMidi):
+        for entry_idx, (cached_fp, parsed) in midi_snapshot.items():
+            if (
+                not (0 <= entry_idx < len(self.entries))
+                or cached_fp is None
+                or not isinstance(parsed, ParsedMidi)
+            ):
                 continue
-            fp = _file_fingerprint(self.entries[entry_idx].midi_path)
-            if fp is None:
+            current_fp = _file_fingerprint(self.entries[entry_idx].midi_path)
+            if current_fp is None or current_fp != cached_fp:
+                # Refuse to stamp a changed file's fingerprint onto an older parse
                 continue
-            resolved_key, size, mtime_ns = fp
-            parsed.prepare_indexes(apply_sustain=self.apply_sustain)
-            new_records[resolved_key] = {
-                "size": size,
-                "mtime_ns": mtime_ns,
-                "parsed": parsed,
-            }
+            resolved_key = cached_fp[0]
+            new_records[resolved_key] = _parsed_midi_to_cache_record(cached_fp, parsed)
+
+        for entry_idx, (disk_fp, rec) in disk_snapshot.items():
+            if not (0 <= entry_idx < len(self.entries)):
+                continue
+            resolved_key = disk_fp[0]
+            if resolved_key in new_records:
+                continue
+            current_fp = _file_fingerprint(self.entries[entry_idx].midi_path)
+            if current_fp is None or current_fp != disk_fp:
+                continue
+            new_records[resolved_key] = rec
 
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         lock_path = cache_path.with_name(f"{cache_path.name}.lock")
@@ -1767,47 +2089,9 @@ class MaestroSource(grain.RandomAccessDataSource):
             if fcntl is not None:
                 fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
             try:
-                existing_entries: Dict[str, Dict[str, object]] = {}
-                if cache_path.exists():
-                    try:
-                        with open(cache_path, "rb") as fh:
-                            existing = pickle.load(fh)
-                        existing_ver = existing.get("version") if isinstance(existing, dict) else None
-                        if (
-                            isinstance(existing, dict)
-                            and not isinstance(existing_ver, bool)
-                            and existing_ver == MIDI_CACHE_SCHEMA_VERSION
-                            and isinstance(existing.get("entries"), dict)
-                        ):
-                            existing_entries = dict(existing["entries"])
-                    except (OSError, pickle.UnpicklingError, EOFError, AttributeError, ValueError, TypeError):
-                        pass
-
+                existing_entries = _read_midi_cache_payload(cache_path)
                 existing_entries.update(new_records)
-                payload = {
-                    "version": MIDI_CACHE_SCHEMA_VERSION,
-                    "apply_sustain": bool(self.apply_sustain),
-                    "entries": existing_entries,
-                }
-                tmp_path: Optional[Path] = None
-                try:
-                    with tempfile.NamedTemporaryFile(
-                        mode="wb",
-                        dir=str(cache_path.parent),
-                        prefix=f".{cache_path.name}.",
-                        suffix=".tmp",
-                        delete=False,
-                    ) as tmp_fh:
-                        tmp_path = Path(tmp_fh.name)
-                        pickle.dump(payload, tmp_fh, protocol=pickle.HIGHEST_PROTOCOL)
-                    os.replace(tmp_path, cache_path)
-                except Exception:
-                    if tmp_path is not None and tmp_path.exists():
-                        try:
-                            tmp_path.unlink()
-                        except OSError:
-                            pass
-                    raise
+                _write_midi_cache_payload(cache_path, existing_entries)
             finally:
                 if fcntl is not None:
                     fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
@@ -1817,21 +2101,43 @@ class MaestroSource(grain.RandomAccessDataSource):
         max_workers: Optional[int] = None,
         cache_path: Optional[Path] = None,
     ) -> int:
-        """Pre-parse all referenced MAESTRO MIDIs and build interval indexes, optionally persisting to pickle."""
+        """Pre-parse all missing or stale MAESTRO MIDIs, optionally persisting to a non-pickle NPZ cache."""
         default_cache_path = getattr(self, "midi_cache_path", None)
         target_path = Path(cache_path) if cache_path is not None else default_cache_path
-        matched_on_disk: Set[int] = set()
+        matched_on_disk: Dict[int, Tuple[str, int, int]] = {}
         if target_path is not None:
             matched_on_disk = self._load_midi_cache_file(target_path)
 
         needed_indices = sorted({spec.entry_idx for spec in self.windows})
+        missing: List[int] = []
         with self._midi_cache_lock:
-            missing = [idx for idx in needed_indices if idx not in self._midi_cache]
+            for idx in needed_indices:
+                current_fp = _file_fingerprint(self.entries[idx].midi_path)
+                mem_entry = self._midi_cache.get(idx)
+                disk_entry = self._midi_disk_records.get(idx)
+                mem_valid = (
+                    mem_entry is not None
+                    and current_fp is not None
+                    and mem_entry[0] == current_fp
+                )
+                disk_valid = (
+                    disk_entry is not None
+                    and current_fp is not None
+                    and disk_entry[0] == current_fp
+                )
+                if not mem_valid and mem_entry is not None:
+                    self._midi_cache.pop(idx, None)
+                if not disk_valid and disk_entry is not None:
+                    self._midi_disk_records.pop(idx, None)
+                if not mem_valid and not disk_valid:
+                    missing.append(idx)
 
-        def _parse_and_index(entry_idx: int) -> Tuple[int, ParsedMidi]:
-            parsed = parse_midi_file(self.entries[entry_idx].midi_path)
+        def _parse_and_index(
+            entry_idx: int,
+        ) -> Tuple[int, Optional[Tuple[str, int, int]], ParsedMidi]:
+            fp, parsed = _parse_midi_with_fingerprint(self.entries[entry_idx].midi_path)
             parsed.prepare_indexes(apply_sustain=self.apply_sustain)
-            return entry_idx, parsed
+            return entry_idx, fp, parsed
 
         if missing:
             effective_workers = (
@@ -1840,33 +2146,23 @@ class MaestroSource(grain.RandomAccessDataSource):
                 else max(1, min(int(max_workers), len(missing)))
             )
             if effective_workers == 1 or len(missing) == 1:
-                parsed_pairs = [_parse_and_index(idx) for idx in missing]
+                parsed_triples = [_parse_and_index(idx) for idx in missing]
             else:
                 with ThreadPoolExecutor(max_workers=effective_workers) as pool:
-                    parsed_pairs = list(pool.map(_parse_and_index, missing))
+                    parsed_triples = list(pool.map(_parse_and_index, missing))
             with self._midi_cache_lock:
-                for entry_idx, parsed in parsed_pairs:
-                    self._midi_cache[entry_idx] = parsed
-
-        # Ensure any entries loaded from disk also have the active index warm before saving
-        needs_index_save = False
-        with self._midi_cache_lock:
-            cached_items = list(self._midi_cache.items())
-        for _entry_idx, parsed in cached_items:
-            if self.apply_sustain and getattr(parsed, "_sustain_note_index", None) is None:
-                parsed.prepare_indexes(apply_sustain=True)
-                needs_index_save = True
-            elif (not self.apply_sustain) and getattr(parsed, "_raw_note_index", None) is None:
-                parsed.prepare_indexes(apply_sustain=False)
-                needs_index_save = True
+                for entry_idx, fp, parsed in parsed_triples:
+                    self._midi_cache[entry_idx] = (fp, parsed)
 
         with self._midi_cache_lock:
-            cached_keys = list(self._midi_cache.keys())
-            cached_count = len(self._midi_cache)
+            mem_fps = {idx: fp for idx, (fp, _p) in self._midi_cache.items() if fp is not None}
+            cached_count = len(set(self._midi_cache.keys()) | set(self._midi_disk_records.keys()))
 
         if target_path is not None:
-            has_unsaved = any(idx not in matched_on_disk for idx in cached_keys)
-            if missing or has_unsaved or needs_index_save or not target_path.exists():
+            has_unsaved = any(
+                matched_on_disk.get(idx) != fp for idx, fp in mem_fps.items()
+            )
+            if missing or has_unsaved or not target_path.exists():
                 self._save_midi_cache_file(target_path)
 
         return cached_count
@@ -1874,7 +2170,7 @@ class MaestroSource(grain.RandomAccessDataSource):
     def _get_parsed_midi(self, entry_idx: int) -> ParsedMidi:
         midi_cache_path = getattr(self, "midi_cache_path", None)
         if midi_cache_path is not None and not getattr(self, "_midi_disk_cache_loaded", False):
-            # Lazily load the pre-parsed MIDI pickle once per worker process
+            # Lazily load the pre-parsed non-pickle MIDI cache once per worker process
             with self._midi_disk_load_lock:
                 if not getattr(self, "_midi_disk_cache_loaded", False):
                     self._load_midi_cache_file(midi_cache_path)
@@ -1884,15 +2180,33 @@ class MaestroSource(grain.RandomAccessDataSource):
             cached = self._midi_cache.get(entry_idx)
             if cached is not None:
                 self._midi_cache.move_to_end(entry_idx)
-                return cached
-        parsed = parse_midi_file(self.entries[entry_idx].midi_path)
+                return cached[1]
+            disk_entry = self._midi_disk_records.get(entry_idx)
+
+        if disk_entry is not None:
+            disk_fp, rec = disk_entry
+            parsed = _parsed_midi_from_cache_record(rec)
+            if parsed is not None:
+                parsed.prepare_indexes(apply_sustain=self.apply_sustain)
+                with self._midi_cache_lock:
+                    existing = self._midi_cache.get(entry_idx)
+                    if existing is not None:
+                        self._midi_cache.move_to_end(entry_idx)
+                        return existing[1]
+                    self._midi_cache[entry_idx] = (disk_fp, parsed)
+                    maxsize = getattr(self, "_midi_cache_maxsize", self._MIDI_CACHE_MAXSIZE)
+                    if len(self._midi_cache) > maxsize:
+                        self._midi_cache.popitem(last=False)
+                return parsed
+
+        fp, parsed = _parse_midi_with_fingerprint(self.entries[entry_idx].midi_path)
         parsed.prepare_indexes(apply_sustain=self.apply_sustain)
         with self._midi_cache_lock:
             existing = self._midi_cache.get(entry_idx)
             if existing is not None:
                 self._midi_cache.move_to_end(entry_idx)
-                return existing
-            self._midi_cache[entry_idx] = parsed
+                return existing[1]
+            self._midi_cache[entry_idx] = (fp, parsed)
             maxsize = getattr(self, "_midi_cache_maxsize", self._MIDI_CACHE_MAXSIZE)
             if len(self._midi_cache) > maxsize:
                 self._midi_cache.popitem(last=False)

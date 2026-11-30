@@ -11,6 +11,7 @@ Covers:
 from __future__ import annotations
 
 import csv
+import json
 import os
 import pickle
 import sys
@@ -62,7 +63,9 @@ from model import (
     TransformerStack,
     get_model_metadata,
     model_config,
+    probe_cudnn_attention_available,
     resolve_attention_implementation,
+    resolve_training_attention_implementation,
 )
 from rope import precompute_frequencies
 from stems import DFTStem, MultiResDFTStem, STFTConv1d
@@ -673,11 +676,23 @@ def test_p4_cost_weighted_worker_allocation_and_rayon_budget(monkeypatch):
             bw, mw = compute_mixed_worker_allocation(n, r)
             assert bw >= 1 and mw >= 1 and bw + mw == n
 
-    # Verify RAYON_NUM_THREADS budgeting with threads_per_worker=2
+    # Verify RAYON_NUM_THREADS budgeting with threads_per_worker=2 and sched_getaffinity
     monkeypatch.delenv("RAYON_NUM_THREADS", raising=False)
     monkeypatch.setattr(os, "cpu_count", lambda: 32)
+    if hasattr(os, "sched_getaffinity"):
+        monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: set(range(32)))
     assert configure_worker_rayon_threads(8, threads_per_worker=2) == 2
     assert os.environ["RAYON_NUM_THREADS"] == "2"
+
+    # P2-3: Affinity-restricted process (4 CPUs on a 32-core host) must not oversubscribe
+    if hasattr(os, "sched_getaffinity"):
+        monkeypatch.delenv("RAYON_NUM_THREADS", raising=False)
+        monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: {0, 1, 2, 3})
+        assert configure_worker_rayon_threads(2, threads_per_worker=1) == 2
+        assert os.environ["RAYON_NUM_THREADS"] == "2"
+        monkeypatch.delenv("RAYON_NUM_THREADS", raising=False)
+        assert configure_worker_rayon_threads(2, threads_per_worker=2) == 1
+        assert os.environ["RAYON_NUM_THREADS"] == "1"
 
 
 def test_p4_mono_before_resample_trigger_and_exact_parity(tmp_path):
@@ -687,9 +702,30 @@ def test_p4_mono_before_resample_trigger_and_exact_parity(tmp_path):
     assert mild.pan_probability > 0.0
     assert clean.pan_probability == 0.0 and clean.channel_switch_probability == 0.0
 
-    # Trigger policy checks
+    # Trigger policy checks (P1-5: pan, channel_switch, reverb, and eq all disable mono-before-resample)
     assert should_mono_downmix_before_resample({"stem": "dft", "stem_mono": True}, clean) is True
     assert should_mono_downmix_before_resample({"stem": "dft", "stem_mono": True}, mild) is False
+    assert (
+        should_mono_downmix_before_resample(
+            {"stem": "dft", "stem_mono": True},
+            TransformSettings(reverb_probability=0.2),
+        )
+        is False
+    )
+    assert (
+        should_mono_downmix_before_resample(
+            {"stem": "dft", "stem_mono": True},
+            TransformSettings(eq_probability=0.25),
+        )
+        is False
+    )
+    assert (
+        should_mono_downmix_before_resample(
+            {"stem": "dft", "stem_mono": True},
+            TransformSettings(gain_probability=0.5, noise_probability=0.5),
+        )
+        is True
+    )
     assert (
         should_mono_downmix_before_resample(
             {"stem": "dft", "stem_mono": True}, mild, augment_maestro=False
@@ -813,7 +849,7 @@ def test_p4_fingerprinted_midi_cache_save_load_worker_pickle_and_invalidation(tm
     assert not np.array_equal(ev1, ev3)
 
     # 5. Corrupted cache file recovers cleanly without crashing
-    midi_cache.write_bytes(b"corrupted-not-a-pickle")
+    midi_cache.write_bytes(b"corrupted-not-a-valid-npz")
     parse_calls.clear()
     src4 = MaestroSource(
         maestro_root,
@@ -824,9 +860,9 @@ def test_p4_fingerprinted_midi_cache_save_load_worker_pickle_and_invalidation(tm
         midi_cache_path=midi_cache,
     )
     assert len(parse_calls) == 2
-    with open(midi_cache, "rb") as fh:
-        payload = pickle.load(fh)
-    assert payload["version"] == MIDI_CACHE_SCHEMA_VERSION
+    with np.load(str(midi_cache), allow_pickle=False) as npz:
+        meta = json.loads(npz["meta_json"].tobytes().decode("utf-8"))
+    assert meta["version"] == MIDI_CACHE_SCHEMA_VERSION
 
     # 6. CLI flag parsing
     args = parse_args(["--maestro-midi-cache", str(midi_cache), "--precompute-maestro-midi"])
@@ -970,3 +1006,364 @@ def test_p5_attention_implementation_resolution_and_cpu_safety():
         assert y.shape == (10, 16)
         assert y.dtype == dt
         assert jnp.all(jnp.isfinite(y))
+
+
+# ---------------------------------------------------------------------------
+# Review Follow-up Regressions (P1-1..P1-5 & P2-1..P2-3)
+# ---------------------------------------------------------------------------
+
+
+def test_review_p1_1_midi_cache_rejects_malicious_pickle_without_execution(tmp_path):
+    """P1-1: Non-pickle NPZ MIDI cache never executes pickle payloads (raw pickle or object-array npz)."""
+    maestro_root = _create_mini_maestro_dir(tmp_path)
+    midi_cache = tmp_path / "cache" / "evil_midi_cache.npz"
+    midi_cache.parent.mkdir(parents=True, exist_ok=True)
+    pwned_marker = tmp_path / "pwned_marker.txt"
+
+    class _EvilReduce:
+        def __reduce__(self):
+            return (Path.write_text, (pwned_marker, "executed"))
+
+    # 1. Raw pickle file placed at cache path
+    midi_cache.write_bytes(pickle.dumps(_EvilReduce()))
+    src = MaestroSource(
+        maestro_root,
+        output_divisions=50,
+        sample_rate=16_000,
+        audio_duration=2.0,
+        split="train",
+        midi_cache_path=midi_cache,
+    )
+    assert not pwned_marker.exists(), "Raw pickle payload must NEVER be executed"
+    assert len(src) > 0
+
+    # 2. NPZ archive containing an object array with a pickled payload
+    evil_obj_arr = np.empty((1,), dtype=object)
+    evil_obj_arr[0] = _EvilReduce()
+    np.savez(str(midi_cache), meta_json=evil_obj_arr, notes=np.zeros((0, 4)), pedals=np.zeros((0, 3)))
+    src2 = MaestroSource(
+        maestro_root,
+        output_divisions=50,
+        sample_rate=16_000,
+        audio_duration=2.0,
+        split="train",
+        midi_cache_path=midi_cache,
+    )
+    assert not pwned_marker.exists(), "Object-array NPZ payload must NEVER be executed"
+    assert len(src2) > 0
+
+
+def test_review_p1_2_midi_cache_never_stamps_stale_parse_with_new_fingerprint(tmp_path):
+    """P1-2: Editing a MIDI after in-memory caching must never stamp the new stat onto old notes."""
+    maestro_root = _create_mini_maestro_dir(tmp_path)
+    midi_cache = tmp_path / "cache" / "midi_cache.npz"
+    piece0_midi = maestro_root / "2018" / "piece_0.midi"
+
+    # Initial parse: piece_0 has 3 notes
+    src1 = MaestroSource(
+        maestro_root,
+        output_divisions=50,
+        sample_rate=16_000,
+        audio_duration=2.0,
+        split="train",
+        midi_cache_path=midi_cache,
+    )
+    parsed_v1 = src1._get_parsed_midi(0)
+    assert len(parsed_v1.label_notes) == 3
+
+    # Edit piece_0.midi on disk to contain ONLY 2 notes and bump mtime
+    _write_test_midi(
+        piece0_midi,
+        notes=[
+            (0.2, 0.8, 60, 90),
+            (1.5, 2.6, 64, 100),
+        ],
+        pedals=[(0.5, 2.2)],
+    )
+    st = piece0_midi.stat()
+    os.utime(piece0_midi, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+
+    # Direct _save_midi_cache_file on stale src1 must NOT stamp the new stat onto the old 3-note parse
+    src1._save_midi_cache_file(midi_cache)
+    fresh_after_save = MaestroSource(
+        maestro_root,
+        output_divisions=50,
+        sample_rate=16_000,
+        audio_duration=2.0,
+        split="train",
+        midi_cache_path=midi_cache,
+    )
+    assert len(fresh_after_save._get_parsed_midi(0).label_notes) == 2
+
+    # Also test precompute_midi_cache() on src1 (which still holds the stale 3-note entry in memory):
+    # it MUST detect cached_fp != current_fp, re-parse the 2-note file, and persist the 2-note parse!
+    src1.precompute_midi_cache(cache_path=midi_cache)
+    assert len(src1._get_parsed_midi(0).label_notes) == 2
+
+    fresh_after_precompute = MaestroSource(
+        maestro_root,
+        output_divisions=50,
+        sample_rate=16_000,
+        audio_duration=2.0,
+        split="train",
+        midi_cache_path=midi_cache,
+    )
+    assert len(fresh_after_precompute._get_parsed_midi(0).label_notes) == 2
+
+
+def test_review_p1_3_all_invalid_step_skips_eval_and_recombination(tmp_path, monkeypatch):
+    """P1-3: An all-invalid step on testset_loss_every must skip validation, recombination, and weight/EMA edits."""
+    cfg = _tiny_dft_config()
+    rope = precompute_frequencies(cfg["attention_size"], 64)
+    keys = jnp.stack([jax.random.PRNGKey(301 + i) for i in range(4)])
+    model_ens, state_ens = _make_ensemble(cfg, keys)
+
+    # Give each of the 4 ensemble members a distinct sentinel onset bias [1, 2, 3, 4]
+    distinct_bias = jnp.stack(
+        [jnp.full_like(model_ens.decoder.onset_head.bias[0], float(i + 1)) for i in range(4)],
+        axis=0,
+    )
+    model_ens = eqx.tree_at(lambda m: m.decoder.onset_head.bias, model_ens, distinct_bias)
+    init_bias = np.array(model_ens.decoder.onset_head.bias, copy=True)
+
+    ema_params_init = train_module.init_ema_params(model_ens)
+    ema_step_init = jnp.zeros((4,), dtype=jnp.int32)
+
+    eval_calls = []
+    evolve_calls = []
+
+    def fail_if_called_eval(*args, **kwargs):
+        eval_calls.append(1)
+        return {
+            "loss": np.array([0.1, 0.2, 0.9, 1.0]),
+            "hit_rate": np.zeros(4),
+            "eventized_diff": np.zeros(4),
+            "phantom_note_diff": np.zeros(4),
+            "missed_note_diff": np.zeros(4),
+            "visualizations": [],
+            "mir_eval": [None] * 4,
+        }
+
+    def fail_if_called_evolve(m, scores, k):
+        evolve_calls.append(1)
+        return m
+
+    monkeypatch.setattr(train_module, "compute_testset_loss", fail_if_called_eval)
+    monkeypatch.setattr(train_module, "evolve_model_ensemble", fail_if_called_evolve)
+
+    tx = optax.sgd(0.05)
+    opt_ens = eqx.filter_vmap(lambda m: tx.init(eqx.filter(m, eqx.is_inexact_array)))(model_ens)
+    audio_nan = jnp.full((2, 2, 200), jnp.nan, dtype=jnp.float32)
+    events = jnp.zeros((2, 10, PACKED_TARGET_DIM), dtype=jnp.float32)
+
+    ckpt_dir = tmp_path / "skip_eval_ckpt"
+    ckpt_mgr = ocp.CheckpointManager(
+        ckpt_dir,
+        options=ocp.CheckpointManagerOptions(max_to_keep=5, save_interval_steps=1),
+        item_names=("params", "state", "ema_params", "ema_state"),
+        metadata=get_model_metadata(cfg),
+    )
+
+    trained_m, _, _ = train_module.train(
+        summary_writer=_NoopWriter(),
+        model_ensemble=model_ens,
+        state_ensemble=state_ens,
+        tx=tx,
+        data_loader=[(events, audio_nan)],
+        opt_state_ensemble=opt_ens,
+        checkpoint_manager=ckpt_mgr,
+        learning_rate_schedule=lambda s: 0.05,
+        device_mesh=mesh_utils.create_device_mesh((len(jax.devices()),)),
+        num_model_output_frames=10,
+        rope_freqs=rope,
+        testset_dirs={"val": tmp_path},
+        minibatch_size=2,
+        num_steps=1,
+        print_every=10,
+        testset_loss_every=1,
+        key=jax.random.PRNGKey(310),
+        ema_decay=0.999,
+        ema_params_ensemble=ema_params_init,
+        ema_step_ensemble=ema_step_init,
+    )
+    ckpt_mgr.wait_until_finished()
+
+    assert eval_calls == [], "Validation must be skipped on an all-invalid step"
+    assert evolve_calls == [], "Ensemble recombination must be skipped on an all-invalid step"
+    assert ckpt_mgr.all_steps() == [], "Checkpoint save must be skipped on an all-invalid step"
+    np.testing.assert_array_equal(np.asarray(trained_m.decoder.onset_head.bias), init_bias)
+
+
+def test_review_p1_4_attention_impl_cli_and_compile_probe_fallback(monkeypatch, capsys):
+    """P1-4: --attention-impl CLI works and 'auto' probes cuDNN lowering/compile, falling back cleanly to 'xla'."""
+    assert parse_args([]).attention_impl == "auto"
+    assert parse_args(["--attention-impl", "xla"]).attention_impl == "xla"
+    assert parse_args(["--attention-impl", "cudnn"]).attention_impl == "cudnn"
+    with pytest.raises(SystemExit):
+        parse_args(["--attention-impl", "invalid"])
+
+    # Simulate GPU backend where cuDNN dot_product_attention fails during lowering/compilation
+    # (on CPU backend, passing implementation="cudnn" with backend="gpu" triggers real cuDNN
+    # lowering failure because cuDNN/CUDA is unavailable on CPU — exercising actual compile fallback!)
+    assert probe_cudnn_attention_available(head_dim=64, dtype=jnp.bfloat16, backend="gpu") is False
+    captured = capsys.readouterr()
+    assert "Falling back to XLA attention" in captured.out
+
+    assert (
+        resolve_training_attention_implementation("auto", jnp.bfloat16, 64, backend="gpu") == "xla"
+    )
+    assert (
+        resolve_training_attention_implementation("xla", jnp.bfloat16, 64, backend="gpu") == "xla"
+    )
+    assert (
+        resolve_training_attention_implementation("cudnn", jnp.bfloat16, 64, backend="gpu") == "cudnn"
+    )
+
+    # End-to-end train() with mocked GPU backend + attention_implementation="auto" falls back to XLA cleanly
+    monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
+    cfg = _tiny_dft_config(attention_size=8)
+    rope = precompute_frequencies(cfg["attention_size"], 64)
+    m_ens, s_ens = _make_ensemble(cfg, jnp.stack([jax.random.PRNGKey(401)]))
+    tx = optax.sgd(0.01)
+    opt_ens = eqx.filter_vmap(lambda m: tx.init(eqx.filter(m, eqx.is_inexact_array)))(m_ens)
+    audio = jax.random.normal(jax.random.PRNGKey(402), (2, 2, 200), dtype=jnp.float32)
+    events = jnp.zeros((2, 10, PACKED_TARGET_DIM), dtype=jnp.float32)
+
+    trained_m, _, _ = train_module.train(
+        summary_writer=_NoopWriter(),
+        model_ensemble=m_ens,
+        state_ensemble=s_ens,
+        tx=tx,
+        data_loader=[(events, audio)],
+        opt_state_ensemble=opt_ens,
+        checkpoint_manager=_NoopCheckpointManager(),
+        learning_rate_schedule=lambda s: 0.01,
+        device_mesh=mesh_utils.create_device_mesh((len(jax.devices()),)),
+        num_model_output_frames=10,
+        rope_freqs=rope,
+        testset_dirs={},
+        minibatch_size=2,
+        num_steps=1,
+        print_every=10,
+        testset_loss_every=10,
+        key=jax.random.PRNGKey(403),
+        attention_implementation="auto",
+    )
+    assert all(
+        jnp.all(jnp.isfinite(leaf))
+        for leaf in jax.tree_util.tree_leaves(eqx.filter(trained_m, eqx.is_inexact_array))
+    )
+
+
+def test_review_p2_1_prefetch_close_wakes_blocked_consumer_and_closes_size0():
+    """P2-1: close() wakes a consumer blocked in __next__ immediately, and size=0 forwards close()."""
+    # 1. Blocked consumer thread wakes up when close() is called while upstream producer is stalled
+    release_producer = threading.Event()
+    consumer_done = threading.Event()
+    consumer_result = []
+
+    def stalled_gen():
+        release_producer.wait(timeout=5.0)
+        yield np.array([1.0], dtype=np.float32)
+
+    pf = prefetch_to_device(stalled_gen(), size=2)
+
+    def _consumer():
+        try:
+            next(pf)
+            consumer_result.append("item")
+        except StopIteration:
+            consumer_result.append("stopped")
+        finally:
+            consumer_done.set()
+
+    t = threading.Thread(target=_consumer, daemon=True)
+    t.start()
+    time.sleep(0.05)  # let consumer block in queue.get()
+    pf.close()
+    try:
+        assert consumer_done.wait(timeout=1.0), "Blocked consumer must wake immediately on close()"
+        assert consumer_result == ["stopped"]
+    finally:
+        release_producer.set()
+        t.join(timeout=1.0)
+
+    # 2. size=0 forwards close() / __exit__() to the underlying generator
+    closed_flag = threading.Event()
+
+    def gen_size0():
+        try:
+            yield np.array([1.0], dtype=np.float32)
+            yield np.array([2.0], dtype=np.float32)
+        finally:
+            closed_flag.set()
+
+    with prefetch_to_device(gen_size0(), size=0) as pf0:
+        first = next(pf0)
+        assert float(first[0]) == 1.0
+    assert closed_flag.is_set(), "size=0 prefetcher must forward close() to underlying iterator"
+
+
+def test_review_p2_2_parsed_midi_immutability_and_same_length_mutation_invalidation():
+    """P2-2: ParsedMidi freezes notes/pedals as tuples and catches same-length replacements if reassigned."""
+    notes = [
+        NoteEvent(onset_sec=0.5, offset_sec=1.0, key=39, velocity=0.8),
+        NoteEvent(onset_sec=1.2, offset_sec=1.8, key=43, velocity=0.7),
+    ]
+    pedals = [PedalEvent(onset_sec=0.4, offset_sec=1.5, value=1.0)]
+    parsed = ParsedMidi(
+        notes=[MidiNote(n.onset_sec, n.offset_sec, n.midi_key, n.midi_velocity) for n in notes],
+        pedal_events=[],
+        pedal_intervals=[(0.4, 1.5)],
+        duration_sec=2.0,
+        label_notes=notes,
+        label_pedals=pedals,
+        has_pedal=True,
+    )
+
+    # Stored as immutable tuples
+    assert isinstance(parsed.label_notes, tuple)
+    assert isinstance(parsed.label_pedals, tuple)
+    assert isinstance(parsed.pedal_intervals, tuple)
+    with pytest.raises(TypeError):
+        parsed.label_notes[0] = NoteEvent(0.5, 1.0, 50, 0.8)  # type: ignore[index]
+
+    # Build initial cached indexes
+    before_raw = parsed.to_frame_events(100, 0, 0.02, apply_sustain=False)
+    before_sus = parsed.to_frame_events(100, 0, 0.02, apply_sustain=True)
+
+    # Even if a caller replaces label_notes with a mutable list and mutates it in-place with same length,
+    # cached raw/sustain/pedal indexes must invalidate and match linear build_factored_targets bit-for-bit!
+    mut_notes = list(parsed.label_notes)
+    parsed.label_notes = mut_notes
+    _ = parsed.to_frame_events(100, 0, 0.02, apply_sustain=False)
+    mut_notes[0] = NoteEvent(onset_sec=0.5, offset_sec=1.0, key=60, velocity=0.9)  # same length, different key!
+
+    after_raw = parsed.to_frame_events(100, 0, 0.02, apply_sustain=False)
+    expected_raw = build_factored_targets(
+        mut_notes, num_frames=100, duration_per_frame=0.02, pedals=parsed.label_pedals, has_pedal=True
+    )
+    assert not np.array_equal(before_raw, after_raw)
+    np.testing.assert_array_equal(after_raw, expected_raw)
+
+    after_sus = parsed.to_frame_events(100, 0, 0.02, apply_sustain=True)
+    expected_sus = build_factored_targets(
+        parsed.sustain_extended_label_notes(),
+        num_frames=100,
+        duration_per_frame=0.02,
+        pedals=parsed.label_pedals,
+        has_pedal=True,
+    )
+    assert not np.array_equal(before_sus, after_sus)
+    np.testing.assert_array_equal(after_sus, expected_sus)
+
+    # Same-length in-place pedal mutation
+    mut_pedals = list(parsed.label_pedals)
+    parsed.label_pedals = mut_pedals
+    _ = parsed.to_frame_events(100, 0, 0.02, apply_sustain=False)
+    mut_pedals[0] = PedalEvent(onset_sec=0.8, offset_sec=1.9, value=1.0)
+    after_ped = parsed.to_frame_events(100, 0, 0.02, apply_sustain=False)
+    expected_ped = build_factored_targets(
+        mut_notes, num_frames=100, duration_per_frame=0.02, pedals=mut_pedals, has_pedal=True
+    )
+    np.testing.assert_array_equal(after_ped, expected_ped)

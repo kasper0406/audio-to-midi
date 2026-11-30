@@ -274,13 +274,15 @@ def _write_triangular_target(
 
 
 class EventIntervalIndex:
-    """Sorted interval index for O(log N + K) exact window slicing of note/pedal sequences.
+    """Sorted interval index for fast exact window slicing of note/pedal sequences.
 
     Stores events in deterministic sorted order along with ``starts`` (``onset_sec``),
-    ``ends`` (``max(offset_sec, onset_sec)``), monotonic ``prefix_max_end``, and per-block
-    ``block_max_end`` so querying all events overlapping ``[start_sec, end_sec]`` — including
-    long sustained notes that started well before ``start_sec`` — preserves exact sorted order
-    and runs in O(log N + K) time.
+    ``ends`` (``max(offset_sec, onset_sec)``), monotonic ``prefix_max_end``, and 64-event
+    ``block_max_end`` maxima. Querying ``[start_sec, end_sec]`` binary-searches ``starts``
+    and ``prefix_max_end`` and skips non-overlapping 64-event blocks in ``[lo, mid)`` via
+    ``block_max_end``, preserving exact sorted order. Runs in O(log N + K) for typical
+    bounded-duration music (worst-case O(log N + K + N / 64) when a single event spans
+    most of the piece and pins ``lo`` far before ``mid``).
     """
 
     _BLOCK_SIZE: int = 64
