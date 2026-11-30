@@ -125,7 +125,7 @@ pub fn velocity_norm_to_midi(velocity_norm: f32) -> u8 {
 }
 
 #[inline]
-fn round_half_up(x: f32) -> i32 {
+fn round_half_up(x: f64) -> i32 {
     (x + 0.5).floor() as i32
 }
 
@@ -275,8 +275,8 @@ pub fn parse_events_csv_str(csv_contents: &str, pedal_csv_contents: Option<&str>
 fn write_triangular_target(
     frames: &mut [Vec<f32>],
     col: usize,
-    center_frame: f32,
-    radius_frames: f32,
+    center_frame: f64,
+    radius_frames: f64,
     valid_frames: usize,
 ) {
     if valid_frames == 0 {
@@ -289,21 +289,23 @@ fn write_triangular_target(
         return;
     }
     for f in start..=(end as usize) {
-        let val = 1.0 - ((f as f32) - center_frame).abs() / radius_frames;
+        let val = (1.0 - ((f as f64) - center_frame).abs() / radius_frames) as f32;
         if val > frames[f][col] {
             frames[f][col] = val;
         }
     }
 }
 
-/// Construct packed `(num_frames, 444)` factored targets matching `labels.build_factored_targets`.
-pub fn build_factored_frame_targets(
+/// Construct packed `(num_frames, 444)` factored targets with explicit `f64` window bounds
+/// `[window_start_sec, window_end_sec)` so adjacent windows form an exact half-open partition.
+pub fn build_factored_frame_targets_with_bounds(
     notes: &[NoteEvent],
     pedals: &[PedalEvent],
     has_pedal: bool,
     num_frames: usize,
-    window_start_sec: f32,
-    duration_per_frame: f32,
+    window_start_sec: f64,
+    window_end_sec: f64,
+    duration_per_frame: f64,
     valid_frames: usize,
 ) -> Vec<Vec<f32>> {
     let mut frames = vec![vec![0.0f32; PACKED_TARGET_DIM]; num_frames];
@@ -312,11 +314,9 @@ pub fn build_factored_frame_targets(
         return frames;
     }
 
-    let onset_radius_frames = (DEFAULT_ONSET_RADIUS_SECS / duration_per_frame).max(1.0);
-    let offset_radius_frames = (DEFAULT_OFFSET_RADIUS_SECS / duration_per_frame).max(1.0);
-    let pedal_radius_frames = (DEFAULT_PEDAL_RADIUS_SECS / duration_per_frame).max(1.0);
-    let window_start_f64 = window_start_sec as f64;
-    let window_end_f64 = window_start_f64 + (valid_frames as f64) * (duration_per_frame as f64);
+    let onset_radius_frames = ((DEFAULT_ONSET_RADIUS_SECS as f64) / duration_per_frame).max(1.0);
+    let offset_radius_frames = ((DEFAULT_OFFSET_RADIUS_SECS as f64) / duration_per_frame).max(1.0);
+    let pedal_radius_frames = ((DEFAULT_PEDAL_RADIUS_SECS as f64) / duration_per_frame).max(1.0);
 
     let mut sorted_notes = notes.to_vec();
     sorted_notes.sort_by(|a, b| {
@@ -331,8 +331,10 @@ pub fn build_factored_frame_targets(
         if k >= NUM_PIANO_KEYS {
             continue;
         }
-        let onset_pos = (note.onset_sec - window_start_sec) / duration_per_frame;
-        let raw_offset_pos = (note.offset_sec - window_start_sec) / duration_per_frame;
+        let note_onset_f64 = note.onset_sec as f64;
+        let note_offset_f64 = note.offset_sec as f64;
+        let onset_pos = (note_onset_f64 - window_start_sec) / duration_per_frame;
+        let raw_offset_pos = (note_offset_f64 - window_start_sec) / duration_per_frame;
         let offset_pos = raw_offset_pos.max(onset_pos + 1.0);
 
         let frame_start = round_half_up(onset_pos);
@@ -349,8 +351,7 @@ pub fn build_factored_frame_targets(
             frames[f][VELOCITY_OFFSET + k] = vel_norm;
         }
 
-        let note_onset_f64 = note.onset_sec as f64;
-        if note_onset_f64 >= window_start_f64 && note_onset_f64 < window_end_f64 {
+        if note_onset_f64 >= window_start_sec && note_onset_f64 < window_end_sec {
             let onset_idx = frame_start.clamp(0, (valid_frames as i32) - 1) as usize;
             frames[onset_idx][VELOCITY_MASK_OFFSET + k] = 1.0;
             frames[onset_idx][VELOCITY_OFFSET + k] = vel_norm;
@@ -368,8 +369,8 @@ pub fn build_factored_frame_targets(
                 .then_with(|| a.offset_sec.total_cmp(&b.offset_sec))
         });
         for ped in &sorted_pedals {
-            let onset_pos = (ped.onset_sec - window_start_sec) / duration_per_frame;
-            let raw_offset_pos = (ped.offset_sec - window_start_sec) / duration_per_frame;
+            let onset_pos = ((ped.onset_sec as f64) - window_start_sec) / duration_per_frame;
+            let raw_offset_pos = ((ped.offset_sec as f64) - window_start_sec) / duration_per_frame;
             let offset_pos = raw_offset_pos.max(onset_pos + 1.0);
 
             let frame_start = round_half_up(onset_pos);
@@ -387,6 +388,30 @@ pub fn build_factored_frame_targets(
     }
 
     frames
+}
+
+/// Construct packed `(num_frames, 444)` factored targets matching `labels.build_factored_targets`.
+pub fn build_factored_frame_targets(
+    notes: &[NoteEvent],
+    pedals: &[PedalEvent],
+    has_pedal: bool,
+    num_frames: usize,
+    window_start_sec: f64,
+    duration_per_frame: f64,
+    valid_frames: usize,
+) -> Vec<Vec<f32>> {
+    let valid_clamped = valid_frames.min(num_frames);
+    let window_end_sec = window_start_sec + (valid_clamped as f64) * duration_per_frame;
+    build_factored_frame_targets_with_bounds(
+        notes,
+        pedals,
+        has_pedal,
+        num_frames,
+        window_start_sec,
+        window_end_sec,
+        duration_per_frame,
+        valid_clamped,
+    )
 }
 
 pub fn stitch_probs<'a, T>(all_probs: &ArrayView3<'a, T>, overlap: f64, duration_per_frame: f64) -> Array2<f32>
@@ -837,7 +862,7 @@ mod tests {
             PedalEvent { onset_sec: 1.50, offset_sec: 2.50, value: 1.0 },
         ];
 
-        let targets = build_factored_frame_targets(&notes, &pedals, true, num_frames, 0.0, dpf, num_frames);
+        let targets = build_factored_frame_targets(&notes, &pedals, true, num_frames, 0.0, dpf as f64, num_frames);
         let arr = vec2_to_array2(&targets);
         assert_eq!(arr.shape(), &[num_frames, PACKED_TARGET_DIM]);
         assert!(arr.slice(s![.., PEDAL_MASK_INDEX]).iter().all(|&m| m == 1.0));
@@ -884,7 +909,7 @@ mod tests {
             NoteEvent { onset_sec: 2.0, offset_sec: 2.5, key: 40, velocity: 0.60 },
         ];
         let pedals = vec![PedalEvent { onset_sec: 5.004, offset_sec: 6.0, value: 1.0 }];
-        let targets = build_factored_frame_targets(&notes, &pedals, true, num_frames, 0.0, dpf, num_frames);
+        let targets = build_factored_frame_targets(&notes, &pedals, true, num_frames, 0.0, dpf as f64, num_frames);
         let arr = vec2_to_array2(&targets);
         let decoded = decode_packed_events(&arr.view(), &DecodeConfig::default()).unwrap();
         assert!(decoded.notes.iter().all(|n| n.key != 35), "phantom note from onset tail at last frame");
@@ -922,10 +947,10 @@ mod tests {
 
     #[test]
     fn attack_only_velocity_mask_handles_attacks_tails_carryin_repeats_and_padding() {
-        let dpf = 0.02f32;
+        let dpf = 0.02f64;
         let num_frames = 100usize;
         let valid_frames = 80usize; // backed window: [1.0, 1.0 + 80*0.02) = [1.0, 2.6)
-        let window_start = 1.0f32;
+        let window_start = 1.0f64;
         let notes = vec![
             // Carry-in note (started before window_start)
             NoteEvent { onset_sec: 0.50, offset_sec: 1.40, key: 10, velocity: 0.30 },
@@ -983,6 +1008,44 @@ mod tests {
         for f in valid_frames..num_frames {
             for k in 0..NUM_PIANO_KEYS {
                 assert_eq!(targets[f][VELOCITY_MASK_OFFSET + k], 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn exact_window_boundary_attack_is_never_duplicated_across_adjacent_windows() {
+        for &num_frames in &[200usize, 250, 300, 313] {
+            let dpf = 5.0f64 / (num_frames as f64);
+            let notes = vec![NoteEvent {
+                onset_sec: 5.0,
+                offset_sec: 5.5,
+                key: 39,
+                velocity: 0.75,
+            }];
+            let w0_start = 0.0f64;
+            let w0_end = (num_frames as f64) * dpf;
+            let w1_start = (num_frames as f64) * dpf;
+            let w1_end = ((2 * num_frames) as f64) * dpf;
+
+            let win0 = build_factored_frame_targets_with_bounds(
+                &notes, &[], true, num_frames, w0_start, w0_end, dpf, num_frames,
+            );
+            let win1 = build_factored_frame_targets_with_bounds(
+                &notes, &[], true, num_frames, w1_start, w1_end, dpf, num_frames,
+            );
+
+            // Window 0 must have ZERO velocity_mask on all frames (specifically frame num_frames - 1)
+            for f in 0..num_frames {
+                assert_eq!(
+                    win0[f][VELOCITY_MASK_OFFSET + 39], 0.0,
+                    "n={}: boundary note at 5.0s leaked into window 0 frame {}", num_frames, f
+                );
+            }
+            // Window 1 must have velocity_mask == 1.0 strictly at frame 0
+            assert_eq!(win1[0][VELOCITY_MASK_OFFSET + 39], 1.0);
+            assert!((win1[0][VELOCITY_OFFSET + 39] - 0.75).abs() < 1e-6);
+            for f in 1..num_frames {
+                assert_eq!(win1[f][VELOCITY_MASK_OFFSET + 39], 0.0);
             }
         }
     }

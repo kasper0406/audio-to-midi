@@ -1109,19 +1109,23 @@ def _apply_transformations_numpy(
                 mixed = np.maximum(orig_events[a], orig_events[b])
                 active_a = orig_events[a, :, FRAME_SLICE] > 0.5
                 active_b = orig_events[b, :, FRAME_SLICE] > 0.5
-                if has_vel_mask:
-                    present_a = active_a | (orig_events[a, :, VELOCITY_MASK_SLICE] > 0.5)
-                    present_b = active_b | (orig_events[b, :, VELOCITY_MASK_SLICE] > 0.5)
-                else:
-                    present_a = active_a
-                    present_b = active_b
                 vel_a = orig_events[a, :, VELOCITY_SLICE]
                 vel_b = orig_events[b, :, VELOCITY_SLICE]
-                mixed[:, VELOCITY_SLICE] = np.where(
-                    present_a & present_b,
+                frame_vel = np.where(
+                    active_a & active_b,
                     lam * vel_a + (1.0 - lam) * vel_b,
-                    np.where(present_a, vel_a, np.where(present_b, vel_b, 0.0)),
+                    np.where(active_a, vel_a, np.where(active_b, vel_b, 0.0)),
                 )
+                if has_vel_mask:
+                    mask_a = orig_events[a, :, VELOCITY_MASK_SLICE] > 0.5
+                    mask_b = orig_events[b, :, VELOCITY_MASK_SLICE] > 0.5
+                    mixed[:, VELOCITY_SLICE] = np.where(
+                        mask_a & mask_b,
+                        lam * vel_a + (1.0 - lam) * vel_b,
+                        np.where(mask_a, vel_a, np.where(mask_b, vel_b, frame_vel)),
+                    )
+                else:
+                    mixed[:, VELOCITY_SLICE] = frame_vel
                 if num_channels > PEDAL_MASK_INDEX:
                     mixed[:, PEDAL_MASK_INDEX] = np.minimum(
                         orig_events[a, :, PEDAL_MASK_INDEX],
@@ -1141,18 +1145,15 @@ def _apply_transformations_numpy(
             gain = 10.0 ** (gain_db / 20.0)
             aug_audio[idx] *= gain
 
-    # 6. Noise (SNR-referenced to sample mono-downmix RMS)
+    # 6. Noise (continuous SNR-referenced to sample mono-downmix RMS with 1e-4 floor)
     if settings.noise_probability > 0.0:
         for idx in range(size):
             if float(rng.random()) >= settings.noise_probability:
                 continue
             mono = 0.5 * (aug_audio[idx, 0].astype(np.float64) + aug_audio[idx, 1].astype(np.float64))
             rms = float(np.sqrt(np.mean(mono * mono))) if mono.size > 0 else 0.0
-            if rms > 1e-4:
-                snr_db = float(rng.uniform(25.0, 40.0))
-                sigma = rms * (10.0 ** (-snr_db / 20.0))
-            else:
-                sigma = float(rng.uniform(0.0, 1e-3))
+            snr_db = float(rng.uniform(25.0, 40.0))
+            sigma = max(rms, 1e-4) * (10.0 ** (-snr_db / 20.0))
             if sigma > 0.0:
                 aug_audio[idx] += rng.normal(0.0, sigma, size=aug_audio[idx].shape).astype(np.float32)
 

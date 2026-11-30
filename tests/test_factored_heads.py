@@ -473,3 +473,58 @@ def test_python_vs_rust_build_factored_targets_444_channel_parity(tmp_path):
     # Window 1: padded frames [175..250) and A4 starting in padded region have velocity_mask == 0
     assert np.all(py_win1[175:, VELOCITY_MASK_SLICE] == 0.0)
     assert np.all(py_win1[:, VELOCITY_MASK_OFFSET + a4] == 0.0)
+
+
+def test_exact_5s_boundary_200_frames_not_duplicated_across_adjacent_windows(tmp_path):
+    """Regression test: exact 5.0s attack at 200 frames/window lands strictly in window 1 (never frame 199 of window 0)."""
+    import soundfile as sf
+
+    try:
+        import modelutil
+    except ImportError:
+        pytest.skip("Compiled modelutil extension not available")
+    if not hasattr(modelutil, "load_events_and_audio"):
+        pytest.skip("Compiled modelutil extension not available")
+
+    sr = 16000
+    dur_total = 10.0  # 2 full 5.0s windows
+    t = np.arange(int(sr * dur_total), dtype=np.float32) / float(sr)
+    audio = np.stack([0.4 * np.sin(2 * np.pi * 440.0 * t), 0.4 * np.sin(2 * np.pi * 440.0 * t)], axis=1)
+    sf.write(str(tmp_path / "boundary.wav"), audio, sr)
+
+    csv_path = tmp_path / "boundary.csv"
+    csv_path.write_text(
+        "time,duration,key,velocity,event_type\n"
+        "5.0,0.5,60,0.85,note\n"
+    )
+
+    num_frames = 200
+    model_duration = 5.0
+    dpf = model_duration / num_frames  # 0.025 (rounds UP in f32!)
+
+    _rust_audio, rust_events, _names = modelutil.load_events_and_audio(
+        str(tmp_path), ["boundary"], sr, model_duration, num_frames, True
+    )
+    assert len(rust_events) == 2
+
+    notes, pedals, has_pedal = parse_events_csv(csv_path)
+    py_win0 = build_factored_targets(
+        notes, num_frames=num_frames, duration_per_frame=dpf,
+        pedals=pedals, has_pedal=has_pedal, window_start_sec=0.0, valid_frames=num_frames,
+    )
+    py_win1 = build_factored_targets(
+        notes, num_frames=num_frames, duration_per_frame=dpf,
+        pedals=pedals, has_pedal=has_pedal, window_start_sec=5.0, valid_frames=num_frames,
+    )
+
+    c4 = 60 - 21
+    for ev_w0 in (rust_events[0], py_win0):
+        assert np.all(ev_w0[:, VELOCITY_MASK_OFFSET + c4] == 0.0)
+        assert ev_w0[num_frames - 1, VELOCITY_MASK_OFFSET + c4] == 0.0
+    for ev_w1 in (rust_events[1], py_win1):
+        assert ev_w1[0, VELOCITY_MASK_OFFSET + c4] == 1.0
+        assert ev_w1[0, VELOCITY_OFFSET + c4] == pytest.approx(0.85, abs=1e-6)
+        assert np.all(ev_w1[1:, VELOCITY_MASK_OFFSET + c4] == 0.0)
+
+    np.testing.assert_array_equal(rust_events[0][:, VELOCITY_MASK_SLICE], py_win0[:, VELOCITY_MASK_SLICE])
+    np.testing.assert_array_equal(rust_events[1][:, VELOCITY_MASK_SLICE], py_win1[:, VELOCITY_MASK_SLICE])

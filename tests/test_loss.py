@@ -851,11 +851,16 @@ def test_train_cli_phase1_presets_velocity_mode_label_smoothing_and_lr_min_ratio
     assert legacy_ts.reverb_max_wet == pytest.approx(0.70)
     assert legacy_ts.reverb_max_rt60 == pytest.approx(1.20)
 
-    # Explicit --label-smoothing override
+    # Explicit --label-smoothing override (including upper boundary 0.25)
     overridden = train_module.build_transform_settings("mild", label_smoothing=0.01)
     assert overridden.label_smoothing_alpha == pytest.approx(0.01)
+    at_max = train_module.build_transform_settings("mild", label_smoothing=0.25)
+    assert at_max.label_smoothing_alpha == pytest.approx(0.25)
     legacy_zero = train_module.build_transform_settings("legacy", label_smoothing=0.0)
     assert legacy_zero.label_smoothing_alpha == 0.0
+    for bad_ls in (-0.01, 0.25001, 0.49999, 0.5, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            train_module.build_transform_settings("mild", label_smoothing=bad_ls)
 
     # CLI flags parse cleanly
     parsed = train_module.parse_args([
@@ -874,6 +879,8 @@ def test_train_cli_phase1_presets_velocity_mode_label_smoothing_and_lr_min_ratio
         ["--aug-preset", "extreme"],
         ["--velocity-mask-mode", "sustain"],
         ["--label-smoothing", "-0.01"],
+        ["--label-smoothing", "0.25001"],
+        ["--label-smoothing", "0.49999"],
         ["--label-smoothing", "0.5"],
         ["--label-smoothing", "nan"],
         ["--lr-min-ratio", "-0.01"],

@@ -129,8 +129,8 @@ def build_transform_settings(
 
     if label_smoothing is not None:
         alpha = float(label_smoothing)
-        if not math.isfinite(alpha) or not (0.0 <= alpha < 0.5):
-            raise ValueError(f"label_smoothing must be finite and in [0.0, 0.5), got {label_smoothing}")
+        if not math.isfinite(alpha) or not (0.0 <= alpha <= 0.25):
+            raise ValueError(f"label_smoothing must be finite and in [0.0, 0.25], got {label_smoothing}")
         settings = replace(settings, label_smoothing_alpha=alpha)
 
     return settings
@@ -1416,7 +1416,7 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         "--label-smoothing",
         type=float,
         default=None,
-        help="Optional override for label smoothing alpha in [0.0, 0.5) (default: use --aug-preset value).",
+        help="Optional override for label smoothing alpha in [0.0, 0.25] (default: use --aug-preset value).",
     )
     parser.add_argument(
         "--lr-min-ratio",
@@ -1449,8 +1449,8 @@ def parse_args(
     if not (0.0 <= args.maestro_ratio <= 1.0):
         parser.error("--maestro-ratio must be in [0.0, 1.0]")
     if args.label_smoothing is not None:
-        if not math.isfinite(args.label_smoothing) or not (0.0 <= args.label_smoothing < 0.5):
-            parser.error("--label-smoothing must be finite and in [0.0, 0.5)")
+        if not math.isfinite(args.label_smoothing) or not (0.0 <= args.label_smoothing <= 0.25):
+            parser.error("--label-smoothing must be finite and in [0.0, 0.25]")
     if not math.isfinite(args.lr_min_ratio) or not (0.0 <= args.lr_min_ratio <= 1.0):
         parser.error("--lr-min-ratio must be finite and in [0.0, 1.0]")
 
