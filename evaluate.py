@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import inspect
 import json
 import math
 from pathlib import Path
@@ -37,8 +38,19 @@ from eval_metrics import (
     load_notes_from_csv,
     notes_to_frame_roll,
 )
-from infer import load_newest_checkpoint, stitch_output_probs
-from labels import DecodeConfig, PACKED_HEAD_DIM, decode_packed_probs
+from infer import compute_stitch_layout, load_newest_checkpoint, stitch_output_probs
+from labels import (
+    DecodeConfig,
+    DecodedTranscription,
+    NUM_PIANO_KEYS,
+    NoteEvent,
+    PACKED_HEAD_DIM,
+    PedalEvent,
+    VALID_VELOCITY_READOUTS,
+    VELOCITY_OFFSET,
+    decode_packed_probs,
+    validate_decode_config,
+)
 from maestro_dataset import is_maestro_dir, load_maestro_metadata, parse_midi_file
 from model import model_config
 from rope import precompute_frequencies
@@ -46,6 +58,7 @@ import modelutil
 
 SUPPORTED_AUDIO_EXTENSIONS = (".aif", ".aac", ".wav", ".flac")
 DEFAULT_EVAL_BATCH_SIZE = 8
+VALID_DECODERS = ("python", "rust")
 
 
 @eqx.filter_jit
@@ -60,6 +73,9 @@ def predict_and_stitch(
     window_duration: float,
     overlap: float = 0.0,
     batch_size: int = DEFAULT_EVAL_BATCH_SIZE,
+    *,
+    valid_samples: Optional[int] = None,
+    sample_rate: Optional[int] = None,
 ):
     """Batched variant of ``infer.predict_and_stitch`` returning ``(probs, stitched_probs, dpf)``.
 
@@ -83,7 +99,27 @@ def predict_and_stitch(
         chunks.append(np.asarray(packed_probs, dtype=np.float32)[:num_valid])
     probs = np.concatenate(chunks, axis=0)
     duration_per_frame = window_duration / probs.shape[1]
-    return probs, stitch_output_probs(probs, duration_per_frame, overlap), duration_per_frame
+    if valid_samples is not None:
+        window_samples = int(windows.shape[-1])
+        sr = int(sample_rate) if sample_rate is not None else int(round(window_samples / window_duration))
+        overlap_samples = int(round(overlap * sr))
+        window_frame_starts, valid_frames = compute_stitch_layout(
+            num_windows=int(probs.shape[0]),
+            frames_per_window=int(probs.shape[1]),
+            window_samples=window_samples,
+            overlap_samples=overlap_samples,
+            valid_samples=valid_samples,
+        )
+        stitched = stitch_output_probs(
+            probs,
+            duration_per_frame,
+            overlap,
+            valid_frames=valid_frames,
+            window_frame_starts=window_frame_starts,
+        )
+    else:
+        stitched = stitch_output_probs(probs, duration_per_frame, overlap)
+    return probs, stitched, duration_per_frame
 
 
 def discover_dataset_samples(dataset_dir: Path) -> List[Tuple[str, Path, Path]]:
@@ -219,26 +255,63 @@ def _events_to_quick_notes(
 
 
 def _validate_decode_config(cfg: DecodeConfig) -> DecodeConfig:
-    """Validate that all probability thresholds in ``DecodeConfig`` are finite and in ``(0.0, 1.0)``."""
-    for field_name in (
-        "onset_threshold",
-        "offset_threshold",
-        "frame_threshold",
-        "pedal_onset_threshold",
-        "pedal_offset_threshold",
-        "pedal_frame_threshold",
-    ):
-        raw_val = getattr(cfg, field_name)
-        if isinstance(raw_val, (bool, np.bool_)):
-            raise ValueError(
-                f"DecodeConfig.{field_name} must be finite and in (0.0, 1.0), got bool {raw_val!r}"
-            )
-        val = float(raw_val)
-        if not math.isfinite(val) or not (0.0 < val < 1.0):
-            raise ValueError(
-                f"DecodeConfig.{field_name} must be finite and in (0.0, 1.0), got {raw_val}"
-            )
-    return cfg
+    """Validate all thresholds and decoder options in ``DecodeConfig``."""
+    return validate_decode_config(cfg)
+
+
+def _validate_decoder(decoder: str) -> str:
+    if decoder not in VALID_DECODERS:
+        raise ValueError(f"decoder must be one of {VALID_DECODERS}, got {decoder!r}")
+    return decoder
+
+
+def _decode_packed_with_backend(
+    stitched_probs_np: np.ndarray,
+    *,
+    duration_per_frame: float,
+    config: DecodeConfig,
+    decoder: str,
+) -> DecodedTranscription:
+    if decoder == "python":
+        return decode_packed_probs(
+            stitched_probs_np,
+            duration_per_frame=duration_per_frame,
+            config=config,
+        )
+    if not hasattr(modelutil, "decode_factored_events_rust"):
+        raise RuntimeError(
+            "decoder='rust' requested, but compiled modelutil.decode_factored_events_rust is unavailable"
+        )
+    raw_notes, raw_pedals = modelutil.decode_factored_events_rust(
+        np.ascontiguousarray(stitched_probs_np, dtype=np.float32),
+        duration_per_frame=float(duration_per_frame),
+        onset_threshold=float(config.onset_threshold),
+        offset_threshold=float(config.offset_threshold),
+        frame_threshold=float(config.frame_threshold),
+        pedal_onset_threshold=float(config.pedal_onset_threshold),
+        pedal_offset_threshold=float(config.pedal_offset_threshold),
+        pedal_frame_threshold=float(config.pedal_frame_threshold),
+        min_gap_frames=int(config.min_gap_frames),
+        velocity_readout=str(config.velocity_readout),
+        pedal_extend_threshold=(
+            None if config.pedal_extend_threshold is None else float(config.pedal_extend_threshold)
+        ),
+    )
+    return DecodedTranscription(
+        notes=[
+            NoteEvent(onset_sec=float(on), offset_sec=float(off), key=int(k), velocity=float(v))
+            for on, off, k, v in raw_notes
+        ],
+        pedals=[PedalEvent(onset_sec=float(on), offset_sec=float(off)) for on, off in raw_pedals],
+    )
+
+
+def _runner_accepts_kwarg(fn: Callable, kwarg: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return kwarg in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def evaluate_sample(
@@ -255,6 +328,7 @@ def evaluate_sample(
     offset_ratio: float = DEFAULT_OFFSET_RATIO,
     offset_min_tolerance: float = DEFAULT_OFFSET_MIN_TOLERANCE,
     decode_config: Optional[DecodeConfig] = None,
+    decoder: str = "python",
     predict_fn: Optional[Callable] = None,
     extract_events_fn: Optional[Callable] = None,
 ) -> TranscriptionMetrics:
@@ -262,22 +336,41 @@ def evaluate_sample(
     active_decode_config = _validate_decode_config(
         decode_config if decode_config is not None else DecodeConfig()
     )
+    active_decoder = _validate_decoder(decoder)
     audio = _load_full_audio_fallback(audio_path, sample_rate)
+    valid_samples = int(audio.shape[1])
     windows, win_dur = slice_audio_windows(audio, sample_rate, window_duration=window_duration, overlap=overlap)
 
     runner = predict_fn or predict_and_stitch
-    _individual_probs, stitched_probs, duration_per_frame = runner(
-        model, state, windows, win_dur, overlap=overlap
-    )
+    if _runner_accepts_kwarg(runner, "valid_samples"):
+        _individual_probs, stitched_probs, duration_per_frame = runner(
+            model,
+            state,
+            windows,
+            win_dur,
+            overlap=overlap,
+            valid_samples=valid_samples,
+            sample_rate=sample_rate,
+        )
+    else:
+        _individual_probs, stitched_probs, duration_per_frame = runner(
+            model, state, windows, win_dur, overlap=overlap
+        )
     stitched_probs_np = np.asarray(stitched_probs, dtype=np.float32)
-    num_frames = int(stitched_probs_np.shape[0])
     dpf = float(duration_per_frame)
+    if valid_samples > 0 and dpf > 0.0 and sample_rate > 0:
+        hop_samples = dpf * float(sample_rate)
+        valid_frames = max(1, int(math.floor(valid_samples / hop_samples + 0.5)))
+        if stitched_probs_np.shape[0] > valid_frames:
+            stitched_probs_np = stitched_probs_np[:valid_frames]
+    num_frames = int(stitched_probs_np.shape[0])
 
-    if extract_events_fn is None and stitched_probs_np.shape[-1] >= PACKED_HEAD_DIM:
-        decoded = decode_packed_probs(
+    if extract_events_fn is None and stitched_probs_np.shape[-1] >= VELOCITY_OFFSET + NUM_PIANO_KEYS:
+        decoded = _decode_packed_with_backend(
             stitched_probs_np,
             duration_per_frame=dpf,
             config=active_decode_config,
+            decoder=active_decoder,
         )
         est_notes = factored_notes_to_note_list(decoded.notes, include_velocity=include_velocity)
         ref_roll = notes_to_frame_roll(ref_notes, frame_hop=dpf, num_frames=num_frames)
@@ -337,12 +430,14 @@ def evaluate_dataset(
     offset_ratio: float = DEFAULT_OFFSET_RATIO,
     offset_min_tolerance: float = DEFAULT_OFFSET_MIN_TOLERANCE,
     decode_config: Optional[DecodeConfig] = None,
+    decoder: str = "python",
     predict_fn: Optional[Callable] = None,
     extract_events_fn: Optional[Callable] = None,
 ) -> Tuple[TranscriptionMetrics, Dict[str, TranscriptionMetrics]]:
     """Evaluate a checkpoint over a SwiftMidiBouncer-layout dataset directory."""
     if decode_config is not None:
         _validate_decode_config(decode_config)
+    _validate_decoder(decoder)
     samples = discover_dataset_samples(dataset_dir)
     if max_samples is not None:
         samples = samples[:max_samples]
@@ -361,6 +456,7 @@ def evaluate_dataset(
             offset_ratio=offset_ratio,
             offset_min_tolerance=offset_min_tolerance,
             decode_config=decode_config,
+            decoder=decoder,
             predict_fn=predict_fn,
             extract_events_fn=extract_events_fn,
         )
@@ -384,6 +480,7 @@ def evaluate_maestro_split(
     offset_ratio: float = DEFAULT_OFFSET_RATIO,
     offset_min_tolerance: float = DEFAULT_OFFSET_MIN_TOLERANCE,
     decode_config: Optional[DecodeConfig] = None,
+    decoder: str = "python",
     metadata_file: Optional[Path] = None,
     predict_fn: Optional[Callable] = None,
     extract_events_fn: Optional[Callable] = None,
@@ -396,6 +493,7 @@ def evaluate_maestro_split(
     """
     if decode_config is not None:
         _validate_decode_config(decode_config)
+    _validate_decoder(decoder)
     entries = load_maestro_metadata(maestro_dir, split=split, metadata_file=metadata_file)
     if max_samples is not None:
         entries = entries[:max_samples]
@@ -415,6 +513,7 @@ def evaluate_maestro_split(
             offset_ratio=offset_ratio,
             offset_min_tolerance=offset_min_tolerance,
             decode_config=decode_config,
+            decoder=decoder,
             predict_fn=predict_fn,
             extract_events_fn=extract_events_fn,
         )
@@ -519,6 +618,39 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--min-gap-frames",
+        type=int,
+        default=None,
+        help=(
+            f"Consecutive below-threshold frames required before closing a note via frame drop "
+            f"(default: {DecodeConfig.min_gap_frames})."
+        ),
+    )
+    parser.add_argument(
+        "--velocity-readout",
+        choices=VALID_VELOCITY_READOUTS,
+        default=None,
+        help=(
+            f"Velocity readout mode for factored decoding "
+            f"(default: {DecodeConfig.velocity_readout})."
+        ),
+    )
+    parser.add_argument(
+        "--pedal-extend-threshold",
+        type=float,
+        default=None,
+        help=(
+            "Optional sustain-pedal frame threshold in (0, 1) to extend note offsets "
+            "ending inside a pedal hold to pedal release (default: disabled)."
+        ),
+    )
+    parser.add_argument(
+        "--decoder",
+        choices=VALID_DECODERS,
+        default="python",
+        help="Factored decoder backend to use (default: python; rust uses modelutil.decode_factored_events_rust).",
+    )
+    parser.add_argument(
         "--max-samples",
         type=int,
         default=None,
@@ -545,10 +677,13 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         ("--onset-threshold", "onset_threshold"),
         ("--offset-threshold", "offset_threshold"),
         ("--frame-threshold", "frame_threshold"),
+        ("--pedal-extend-threshold", "pedal_extend_threshold"),
     ):
         value = getattr(args, attr)
         if value is not None and (not math.isfinite(value) or not (0.0 < value < 1.0)):
             parser.error(f"{flag} must be finite and in (0.0, 1.0), got {value}")
+    if args.min_gap_frames is not None and args.min_gap_frames < 0:
+        parser.error(f"--min-gap-frames must be >= 0, got {args.min_gap_frames}")
     return args
 
 
@@ -564,6 +699,21 @@ def build_decode_config(args: argparse.Namespace) -> DecodeConfig:
             ),
             frame_threshold=(
                 defaults.frame_threshold if args.frame_threshold is None else float(args.frame_threshold)
+            ),
+            min_gap_frames=(
+                defaults.min_gap_frames
+                if getattr(args, "min_gap_frames", None) is None
+                else int(args.min_gap_frames)
+            ),
+            velocity_readout=(
+                defaults.velocity_readout
+                if getattr(args, "velocity_readout", None) is None
+                else str(args.velocity_readout)
+            ),
+            pedal_extend_threshold=(
+                defaults.pedal_extend_threshold
+                if getattr(args, "pedal_extend_threshold", None) is None
+                else float(args.pedal_extend_threshold)
             ),
         )
     )
@@ -593,6 +743,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             offset_ratio=args.offset_ratio,
             offset_min_tolerance=args.offset_min_tolerance,
             decode_config=decode_config,
+            decoder=args.decoder,
         )
     else:
         summary, per_sample = evaluate_dataset(
@@ -606,6 +757,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             offset_ratio=args.offset_ratio,
             offset_min_tolerance=args.offset_min_tolerance,
             decode_config=decode_config,
+            decoder=args.decoder,
         )
 
     if args.individual:
@@ -633,10 +785,14 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 if use_maestro
                 else "raw_csv"
             ),
+            "decoder": args.decoder,
             "decode_config": {
                 "onset_threshold": decode_config.onset_threshold,
                 "offset_threshold": decode_config.offset_threshold,
                 "frame_threshold": decode_config.frame_threshold,
+                "min_gap_frames": decode_config.min_gap_frames,
+                "velocity_readout": decode_config.velocity_readout,
+                "pedal_extend_threshold": decode_config.pedal_extend_threshold,
             },
             "num_samples": len(per_sample),
             "summary": summary.to_dict(),

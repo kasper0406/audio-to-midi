@@ -1,8 +1,9 @@
 use crate::common::{
     build_factored_frame_targets_with_bounds, decode_packed_events, key_to_piano_index,
-    normalize_velocity, parse_events_csv_str, DecodeConfig, NoteEvent, ParsedTrackEvents,
-    FRAME_OFFSET, NUM_PIANO_KEYS, ONSET_OFFSET, PACKED_HEAD_DIM, PACKED_TARGET_DIM,
-    PEDAL_MASK_INDEX, PEDAL_OFFSET, VELOCITY_MASK_OFFSET, VELOCITY_OFFSET,
+    normalize_velocity, parse_events_csv_str, try_stitch_probs_with_starts, DecodeConfig,
+    NoteEvent, ParsedTrackEvents, VelocityReadout, FRAME_OFFSET, NUM_PIANO_KEYS, ONSET_OFFSET,
+    PACKED_HEAD_DIM, PACKED_TARGET_DIM, PEDAL_MASK_INDEX, PEDAL_OFFSET, VELOCITY_MASK_OFFSET,
+    VELOCITY_OFFSET,
 };
 
 use std::path::Path;
@@ -11,7 +12,7 @@ use std::str::EncodeUtf16;
 use std::env;
 
 use ndarray::Array3;
-use numpy::{ PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray2, PyReadonlyArray3 };
+use numpy::{ PyArray, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray2, PyReadonlyArray3, PyUntypedArrayMethods };
 use numpy::IntoPyArray;
 use pyo3::prelude::*;
 use pyo3::wrap_pyfunction;
@@ -2122,20 +2123,139 @@ fn load_events_and_audio(py: Python, dataset_dir: String, sample_names: &Bound<'
     audio_and_samples_to_python(py, events_and_audio)
 }
 
+fn parse_nonneg_usize_opt(val: Option<i64>, name: &str) -> PyResult<Option<usize>> {
+    match val {
+        None => Ok(None),
+        Some(v) if v >= 0 => Ok(Some(v as usize)),
+        Some(v) => Err(PyValueError::new_err(format!("{name} must be >= 0, got {v}"))),
+    }
+}
+
+fn parse_window_starts(starts: Vec<i64>) -> PyResult<Vec<usize>> {
+    let mut out = Vec::with_capacity(starts.len());
+    for (idx, s) in starts.into_iter().enumerate() {
+        if s < 0 {
+            return Err(PyValueError::new_err(format!(
+                "window_frame_starts[{idx}] must be >= 0, got {s}"
+            )));
+        }
+        out.push(s as usize);
+    }
+    Ok(out)
+}
+
+/// Ensure a Python array-like object is a properly 4-byte-aligned `f32` NumPy array with
+/// non-negative, element-multiple byte strides before constructing an `ndarray::ArrayView`.
+///
+/// Fast path: already-aligned `f32` `PyArray` with element-aligned non-negative strides (zero-copy).
+/// Fallback: materializes a fresh aligned C-contiguous `float32` copy via `numpy.ascontiguousarray`.
+fn ensure_aligned_f32_array<'py, D: ndarray::Dimension>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+    expected_ndim: usize,
+) -> PyResult<Bound<'py, PyArray<f32, D>>> {
+    let align = std::mem::align_of::<f32>();
+    let elem_size = std::mem::size_of::<f32>() as isize;
+
+    if let Ok(arr) = obj.downcast::<PyArray<f32, D>>() {
+        let ptr = arr.data() as usize;
+        let strides_ok = arr.strides().iter().all(|&s| s >= 0 && s % elem_size == 0);
+        if ptr != 0 && ptr % align == 0 && strides_ok {
+            return Ok(arr.clone());
+        }
+    }
+
+    let np_mod = py.import("numpy")?;
+    let f32_dtype = np_mod.getattr("float32")?;
+    let kwargs = pyo3::types::PyDict::new(py);
+    kwargs.set_item("dtype", f32_dtype)?;
+    kwargs.set_item("order", "C")?;
+    kwargs.set_item("copy", true)?;
+    let contig = np_mod.call_method("array", (obj,), Some(&kwargs))?;
+    let ndim: usize = contig.getattr("ndim")?.extract()?;
+    if ndim != expected_ndim {
+        return Err(PyValueError::new_err(format!(
+            "Expected {expected_ndim}D float32 array, got {ndim}D"
+        )));
+    }
+    let arr = contig.downcast_into::<PyArray<f32, D>>().map_err(|_| {
+        PyValueError::new_err(format!("Expected {expected_ndim}D float32 numpy array"))
+    })?;
+    let ptr = arr.data() as usize;
+    let strides_ok = arr.strides().iter().all(|&s| s >= 0 && s % elem_size == 0);
+    if ptr == 0 || ptr % align != 0 || !strides_ok {
+        return Err(PyValueError::new_err(
+            "Failed to materialize an aligned C-contiguous float32 array",
+        ));
+    }
+    Ok(arr)
+}
+
 #[pyfunction]
-fn stitch_probs(py: Python, py_probs: Py<PyArray3<f32>>, overlap: f64, duration_per_frame: f64) -> PyResult<Py<PyArray2<f32>>> {
-    let bound = py_probs.bind(py);
-    let array = bound.readonly();
+#[pyo3(signature = (py_probs, overlap, duration_per_frame, valid_frames=None, window_frame_starts=None))]
+fn stitch_probs(
+    py: Python,
+    py_probs: &Bound<'_, PyAny>,
+    overlap: f64,
+    duration_per_frame: f64,
+    valid_frames: Option<i64>,
+    window_frame_starts: Option<Vec<i64>>,
+) -> PyResult<Py<PyArray2<f32>>> {
+    let valid_opt = parse_nonneg_usize_opt(valid_frames, "valid_frames")?;
+    let aligned = ensure_aligned_f32_array::<ndarray::Ix3>(py, py_probs, 3)?;
+    let array = aligned.readonly();
     let probs = array.as_array();
 
-    let stitched_probs = crate::common::stitch_probs(&probs, overlap, duration_per_frame);
+    let stitched_probs = if let Some(raw_starts) = window_frame_starts {
+        let starts = parse_window_starts(raw_starts)?;
+        try_stitch_probs_with_starts(&probs, &starts, valid_opt)
+            .map_err(PyValueError::new_err)?
+    } else if let Some(v) = valid_opt {
+        let [num_windows, frames_per_window, _] = *probs.shape() else {
+            return Err(PyValueError::new_err(
+                "Expected 3D probs array (num_windows, frames_per_window, channels)",
+            ));
+        };
+        let overlapping_frames = if duration_per_frame > 0.0 && overlap > 0.0 {
+            (overlap / duration_per_frame).clamp(0.0, frames_per_window.saturating_sub(1) as f64)
+        } else {
+            0.0
+        };
+        let step = (frames_per_window as f64) - overlapping_frames;
+        let window_bases: Vec<usize> = (0..num_windows)
+            .map(|w| ((w as f64) * step) as usize)
+            .collect();
+        try_stitch_probs_with_starts(&probs, &window_bases, Some(v))
+            .map_err(PyValueError::new_err)?
+    } else {
+        crate::common::stitch_probs(&probs, overlap, duration_per_frame)
+    };
     Ok(stitched_probs.into_pyarray(py).unbind())
 }
 
 #[pyfunction]
-fn extract_events(py: Python, py_probs: Py<PyArray2<f32>>) -> PyResult<Py<PyList>> {
-    let bound = py_probs.bind(py);
-    let array = bound.readonly();
+#[pyo3(signature = (py_probs, window_frame_starts, valid_frames=None))]
+fn stitch_probs_with_starts(
+    py: Python,
+    py_probs: &Bound<'_, PyAny>,
+    window_frame_starts: Vec<i64>,
+    valid_frames: Option<i64>,
+) -> PyResult<Py<PyArray2<f32>>> {
+    let starts = parse_window_starts(window_frame_starts)?;
+    let valid_opt = parse_nonneg_usize_opt(valid_frames, "valid_frames")?;
+    let aligned = ensure_aligned_f32_array::<ndarray::Ix3>(py, py_probs, 3)?;
+    let array = aligned.readonly();
+    let probs = array.as_array();
+
+    let stitched = try_stitch_probs_with_starts(&probs, &starts, valid_opt)
+        .map_err(PyValueError::new_err)?;
+    Ok(stitched.into_pyarray(py).unbind())
+}
+
+#[pyfunction]
+fn extract_events(py: Python, py_probs: &Bound<'_, PyAny>) -> PyResult<Py<PyList>> {
+    let aligned = ensure_aligned_f32_array::<ndarray::Ix2>(py, py_probs, 2)?;
+    let array = aligned.readonly();
     let probs = array.as_array();
 
     let events = crate::common::extract_events(&probs);
@@ -2143,9 +2263,9 @@ fn extract_events(py: Python, py_probs: Py<PyArray2<f32>>) -> PyResult<Py<PyList
 }
 
 #[pyfunction]
-fn extract_factored_events(py: Python, py_probs: Py<PyArray2<f32>>) -> PyResult<(Py<PyList>, Py<PyList>)> {
-    let bound = py_probs.bind(py);
-    let array = bound.readonly();
+fn extract_factored_events(py: Python, py_probs: &Bound<'_, PyAny>) -> PyResult<(Py<PyList>, Py<PyList>)> {
+    let aligned = ensure_aligned_f32_array::<ndarray::Ix2>(py, py_probs, 2)?;
+    let array = aligned.readonly();
     let probs = array.as_array();
 
     let decoded = decode_packed_events(&probs, &DecodeConfig::default()).unwrap_or(
@@ -2166,6 +2286,108 @@ fn extract_factored_events(py: Python, py_probs: Py<PyArray2<f32>>) -> PyResult<
         .pedals
         .into_iter()
         .map(|p| (p.onset_frame, p.offset_frame))
+        .collect();
+    Ok((PyList::new(py, &notes)?.unbind(), PyList::new(py, &pedals)?.unbind()))
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    py_probs,
+    duration_per_frame = 0.02,
+    onset_threshold = 0.3,
+    offset_threshold = 0.3,
+    frame_threshold = 0.3,
+    pedal_onset_threshold = 0.3,
+    pedal_offset_threshold = 0.3,
+    pedal_frame_threshold = 0.3,
+    min_gap_frames = 0,
+    velocity_readout = "peak",
+    pedal_extend_threshold = None,
+))]
+#[allow(clippy::too_many_arguments)]
+fn decode_factored_events_rust(
+    py: Python,
+    py_probs: &Bound<'_, PyAny>,
+    duration_per_frame: f64,
+    onset_threshold: f64,
+    offset_threshold: f64,
+    frame_threshold: f64,
+    pedal_onset_threshold: f64,
+    pedal_offset_threshold: f64,
+    pedal_frame_threshold: f64,
+    min_gap_frames: i64,
+    velocity_readout: &str,
+    pedal_extend_threshold: Option<f64>,
+) -> PyResult<(Py<PyList>, Py<PyList>)> {
+    if !duration_per_frame.is_finite() || duration_per_frame <= 0.0 {
+        return Err(PyValueError::new_err(format!(
+            "duration_per_frame must be finite and positive, got {duration_per_frame}"
+        )));
+    }
+    if min_gap_frames < 0 {
+        return Err(PyValueError::new_err(format!(
+            "min_gap_frames must be >= 0, got {min_gap_frames}"
+        )));
+    }
+    let vel_mode = match velocity_readout {
+        "peak" => VelocityReadout::Peak,
+        "attack_window" => VelocityReadout::AttackWindow,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "velocity_readout must be 'peak' or 'attack_window', got {other:?}"
+            )));
+        }
+    };
+    let config = DecodeConfig {
+        onset_threshold,
+        offset_threshold,
+        frame_threshold,
+        pedal_onset_threshold,
+        pedal_offset_threshold,
+        pedal_frame_threshold,
+        min_gap_frames: min_gap_frames as usize,
+        velocity_readout: vel_mode,
+        pedal_extend_threshold,
+    };
+    config.validate().map_err(PyValueError::new_err)?;
+
+    let aligned = ensure_aligned_f32_array::<ndarray::Ix2>(py, py_probs, 2)?;
+    let array = aligned.readonly();
+    let probs = array.as_array();
+    if probs.ncols() < VELOCITY_OFFSET + NUM_PIANO_KEYS {
+        return Err(PyValueError::new_err(format!(
+            "Expected packed probs of shape (T, >={}), got ({}, {})",
+            VELOCITY_OFFSET + NUM_PIANO_KEYS,
+            probs.nrows(),
+            probs.ncols()
+        )));
+    }
+
+    let decoded = decode_packed_events(&probs, &config).ok_or_else(|| {
+        PyValueError::new_err("Failed to decode packed probs array")
+    })?;
+
+    let notes: Vec<(f64, f64, u8, f32)> = decoded
+        .notes
+        .into_iter()
+        .map(|n| {
+            (
+                n.onset_time_frames * duration_per_frame,
+                n.offset_time_frames * duration_per_frame,
+                n.key,
+                n.velocity_norm,
+            )
+        })
+        .collect();
+    let pedals: Vec<(f64, f64)> = decoded
+        .pedals
+        .into_iter()
+        .map(|p| {
+            (
+                p.onset_time_frames * duration_per_frame,
+                p.offset_time_frames * duration_per_frame,
+            )
+        })
         .collect();
     Ok((PyList::new(py, &notes)?.unbind(), PyList::new(py, &pedals)?.unbind()))
 }
@@ -2220,8 +2442,10 @@ fn modelutil(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(apply_augmentations, m)?)?;
     m.add_function(wrap_pyfunction!(transform_events_and_audio, m)?)?;
     m.add_function(wrap_pyfunction!(stitch_probs, m)?)?;
+    m.add_function(wrap_pyfunction!(stitch_probs_with_starts, m)?)?;
     m.add_function(wrap_pyfunction!(extract_events, m)?)?;
     m.add_function(wrap_pyfunction!(extract_factored_events, m)?)?;
+    m.add_function(wrap_pyfunction!(decode_factored_events_rust, m)?)?;
     m.add_function(wrap_pyfunction!(to_frame_events, m)?)?;
     Ok(())
 }
