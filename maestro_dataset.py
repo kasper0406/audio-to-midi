@@ -389,9 +389,9 @@ class ParsedMidi:
     ) -> np.ndarray:
         """Convert parsed notes and sustain pedal into packed ``(num_frames, 444)`` factored targets.
 
-        Delegates to ``labels.build_factored_targets`` after O(log N + K) interval-indexed window
-        slicing so MAESTRO windows produce the exact same bit-for-bit packed layout as full-piece
-        scanning and SwiftMidiBouncer:
+        Delegates to ``labels.build_factored_targets`` after interval-indexed window slicing
+        (via ``labels.EventIntervalIndex``) so MAESTRO windows produce the exact same bit-for-bit
+        packed layout as full-piece scanning and SwiftMidiBouncer:
             ``[onset(88), offset(88), frame(88), velocity(88), pedal(3), pedal_mask(1), velocity_mask(88)]``
         with ``has_pedal=self.has_pedal`` (``True`` for MAESTRO MIDI files).
         """

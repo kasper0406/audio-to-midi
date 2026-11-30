@@ -2,6 +2,7 @@ from functools import partial, lru_cache
 from pathlib import Path
 from typing import Callable, Dict, Mapping, Optional, Sequence
 import argparse
+import inspect
 import math
 import os
 import queue
@@ -132,10 +133,11 @@ class _DevicePrefetchIterator:
         self._stop_event = threading.Event()
         self._queue: Optional[queue.Queue] = None
         self._thread: Optional[threading.Thread] = None
+        self._source_iter = iter(iterable)
         self._sync_iter = None
 
         if self._size <= 0:
-            self._sync_iter = iter(iterable)
+            self._sync_iter = self._source_iter
         else:
             self._queue = queue.Queue(maxsize=self._size)
             self._thread = threading.Thread(
@@ -156,9 +158,8 @@ class _DevicePrefetchIterator:
         return False
 
     def _worker(self) -> None:
-        it = None
+        it = self._source_iter
         try:
-            it = iter(self._iterable)
             for item in it:
                 if self._stop_event.is_set():
                     return
@@ -170,17 +171,17 @@ class _DevicePrefetchIterator:
                 if not self._put_with_cancel(("item", device_item)):
                     return
         except BaseException as exc:
-            self._put_with_cancel(("error", exc))
+            if not self._stop_event.is_set():
+                self._put_with_cancel(("error", exc))
         else:
             self._put_with_cancel(("end", self._END))
         finally:
-            if it is not None:
-                close_fn = getattr(it, "close", None)
-                if callable(close_fn):
-                    try:
-                        close_fn()
-                    except Exception:
-                        pass
+            close_fn = getattr(it, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
     def __iter__(self):
         return self
@@ -220,13 +221,6 @@ class _DevicePrefetchIterator:
             return
         self._closed = True
         self._stop_event.set()
-        if self._sync_iter is not None:
-            close_fn = getattr(self._sync_iter, "close", None)
-            if callable(close_fn):
-                try:
-                    close_fn()
-                except Exception:
-                    pass
         if self._queue is not None:
             # Drain buffered items and push a non-blocking closed sentinel so any consumer
             # currently blocked in queue.get() wakes immediately and raises StopIteration.
@@ -241,6 +235,14 @@ class _DevicePrefetchIterator:
                     break
                 except queue.Full:
                     continue
+        # Close the upstream iterator before joining so a worker blocked in upstream next() unblocks.
+        for candidate in (self._source_iter, self._iterable):
+            close_fn = getattr(candidate, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
         if self._thread is not None and self._thread is not threading.current_thread():
             self._thread.join(timeout=2.0)
 
@@ -743,6 +745,7 @@ def compute_testset_loss_individual(
     loss_weights: Optional[Mapping[str, float]] = None,
     velocity_mask_mode: str = DEFAULT_VELOCITY_MASK_MODE,
     apply_sustain: bool = True,
+    attention_implementation: Optional[str] = None,
 ):
     resolved_loss_weights = None if loss_weights is None else validate_loss_weights(loss_weights)
     resolved_vel_mode = validate_velocity_mask_mode(velocity_mask_mode)
@@ -780,7 +783,19 @@ def compute_testset_loss_individual(
         pretend_batch_midi_events = jnp.zeros((1, *midi_events.shape), dtype=MODEL_DTYPE)
         pretend_batch_midi_events = pretend_batch_midi_events.at[0, ...].set(midi_events.astype(MODEL_DTYPE))
 
-        (logits, probs), _new_state = jax.vmap(inference_model, in_axes=(0, None, None), out_axes=(0, None), axis_name="batch")(pretend_batch_audio, state, rope_freqs)
+        if isinstance(inference_model, OutputSequenceGenerator) and attention_implementation is not None:
+            (logits, probs), _new_state = jax.vmap(
+                lambda a, s, rf: inference_model(
+                    a, s, rf, attention_implementation=attention_implementation
+                ),
+                in_axes=(0, None, None),
+                out_axes=(0, None),
+                axis_name="batch",
+            )(pretend_batch_audio, state, rope_freqs)
+        else:
+            (logits, probs), _new_state = jax.vmap(
+                inference_model, in_axes=(0, None, None), out_axes=(0, None), axis_name="batch"
+            )(pretend_batch_audio, state, rope_freqs)
         logits = jax.tree_util.tree_map(lambda x: x.astype(MODEL_DTYPE), logits)
         probs = jax.tree_util.tree_map(lambda x: x.astype(MODEL_DTYPE), probs)
         test_losses = jax.vmap(testset_loss_function)(logits, pretend_batch_midi_events)
@@ -876,6 +891,7 @@ def compute_testset_loss(
     loss_weights: Optional[Mapping[str, float]] = None,
     velocity_mask_mode: str = DEFAULT_VELOCITY_MASK_MODE,
     apply_sustain: bool = True,
+    attention_implementation: Optional[str] = None,
 ):
     per_sample_map = compute_testset_loss_individual(
         model_ensemble,
@@ -889,6 +905,7 @@ def compute_testset_loss(
         loss_weights=loss_weights,
         velocity_mask_mode=velocity_mask_mode,
         apply_sustain=apply_sustain,
+        attention_implementation=attention_implementation,
     )
 
     first_entry = list(per_sample_map.values())[0]
@@ -1023,6 +1040,7 @@ def train(
 
     @eqx.filter_vmap(
         in_axes=(
+            None,
             eqx.if_array(0),
             eqx.if_array(0),
             eqx.if_array(0),
@@ -1044,6 +1062,7 @@ def train(
         ),
     )
     def _per_member_step(
+        active_loss_fn,
         flat_model_member,
         flat_state_member,
         flat_opt_state_member,
@@ -1074,7 +1093,7 @@ def train(
             audio_sharded, expected_outputs_sharded = jax.device_put(
                 (audio, expected_outputs), batch_sharding
             )
-            (loss, (update_state, head_losses)), raw_grads = step_compute_loss(
+            (loss, (update_state, head_losses)), raw_grads = active_loss_fn(
                 model_backward_dtype,
                 state,
                 audio=audio_sharded,
@@ -1096,7 +1115,7 @@ def train(
                     (audio_minibatch, expected_outputs_minibatch), batch_sharding
                 )
 
-                (minibatch_loss, (next_mb_state, minibatch_head_losses)), minibatch_grads = step_compute_loss(
+                (minibatch_loss, (next_mb_state, minibatch_head_losses)), minibatch_grads = active_loss_fn(
                     model_backward_dtype,
                     mb_state,
                     audio=audio_minibatch,
@@ -1176,70 +1195,77 @@ def train(
             grads_valid,
         )
 
-    @eqx.filter_jit(donate="all-except-first")
-    def compute_training_step(
-        batch,
-        flat_model_arg,
-        flat_state_arg,
-        flat_opt_state_arg,
-        flat_ema_params_arg,
-        ema_step_arg,
-        acc: StepAccumulators,
-        step_rng_key,
-    ):
-        audio, expected_outputs = batch
-        step_key, new_key = jax.random.split(step_rng_key)
-        (
-            loss,
-            head_losses,
-            update_flat_model,
-            update_flat_state,
-            update_flat_opt_state,
-            update_flat_ema_params,
-            update_ema_step,
-            grads_valid,
-        ) = _per_member_step(
+    def _build_training_step(active_loss_fn):
+        @eqx.filter_jit(donate="all-except-first")
+        def _compiled_training_step(
+            batch,
             flat_model_arg,
             flat_state_arg,
             flat_opt_state_arg,
             flat_ema_params_arg,
             ema_step_arg,
-            audio,
-            expected_outputs,
-            step_key,
-        )
-
-        # Device-side accumulation & skip tracking (zero per-step host syncs!)
-        valid_mask = grads_valid & jnp.isfinite(loss)
-        any_valid = jnp.any(valid_mask)
-        all_valid = jnp.all(valid_mask)
-        is_all_invalid = ~any_valid
-        is_partial_skip = any_valid & (~all_valid)
-
-        next_acc = StepAccumulators(
-            loss_sum=acc.loss_sum + jnp.where(valid_mask, loss, jnp.zeros_like(loss)),
-            head_loss_sums=jax.tree_util.tree_map(
-                lambda a, b: a + jnp.where(valid_mask, b, jnp.zeros_like(b)),
-                acc.head_loss_sums,
+            acc: StepAccumulators,
+            step_rng_key,
+        ):
+            audio, expected_outputs = batch
+            step_key, new_key = jax.random.split(step_rng_key)
+            (
+                loss,
                 head_losses,
-            ),
-            loss_counts=acc.loss_counts + valid_mask.astype(jnp.int32),
-            valid_step_count=acc.valid_step_count + any_valid.astype(jnp.int32),
-            all_invalid_skip_count=acc.all_invalid_skip_count + is_all_invalid.astype(jnp.int32),
-            partial_skip_count=acc.partial_skip_count + is_partial_skip.astype(jnp.int32),
-            last_step_valid=valid_mask,
-            last_step_loss=loss,
-        )
+                update_flat_model,
+                update_flat_state,
+                update_flat_opt_state,
+                update_flat_ema_params,
+                update_ema_step,
+                grads_valid,
+            ) = _per_member_step(
+                active_loss_fn,
+                flat_model_arg,
+                flat_state_arg,
+                flat_opt_state_arg,
+                flat_ema_params_arg,
+                ema_step_arg,
+                audio,
+                expected_outputs,
+                step_key,
+            )
 
-        return (
-            update_flat_model,
-            update_flat_state,
-            update_flat_opt_state,
-            update_flat_ema_params,
-            update_ema_step,
-            next_acc,
-            new_key,
-        )
+            # Device-side accumulation & skip tracking (zero per-step host syncs!)
+            valid_mask = grads_valid & jnp.isfinite(loss)
+            any_valid = jnp.any(valid_mask)
+            all_valid = jnp.all(valid_mask)
+            is_all_invalid = ~any_valid
+            is_partial_skip = any_valid & (~all_valid)
+
+            next_acc = StepAccumulators(
+                loss_sum=acc.loss_sum + jnp.where(valid_mask, loss, jnp.zeros_like(loss)),
+                head_loss_sums=jax.tree_util.tree_map(
+                    lambda a, b: a + jnp.where(valid_mask, b, jnp.zeros_like(b)),
+                    acc.head_loss_sums,
+                    head_losses,
+                ),
+                loss_counts=acc.loss_counts + valid_mask.astype(jnp.int32),
+                valid_step_count=acc.valid_step_count + any_valid.astype(jnp.int32),
+                all_invalid_skip_count=acc.all_invalid_skip_count + is_all_invalid.astype(jnp.int32),
+                partial_skip_count=acc.partial_skip_count + is_partial_skip.astype(jnp.int32),
+                last_step_valid=valid_mask,
+                last_step_loss=loss,
+            )
+
+            return (
+                update_flat_model,
+                update_flat_state,
+                update_flat_opt_state,
+                update_flat_ema_params,
+                update_ema_step,
+                next_acc,
+                new_key,
+            )
+
+        return _compiled_training_step
+
+    compute_training_step = _build_training_step(step_compute_loss)
+    step_compiled = False
 
     prefetch_device = None if len(device_mesh) == 1 else batch_sharding
     prefetched_loader = prefetch_to_device(
@@ -1250,24 +1276,64 @@ def train(
     try:
         for step, batch in zip(range(start_step, num_steps + 1), prefetched_loader):
             events, audio = batch
-            (
-                flat_model,
-                flat_state,
-                flat_opt_state,
-                flat_ema_params,
-                ema_step_ensemble,
-                accumulators,
-                key,
-            ) = compute_training_step(
-                (audio, events),
-                flat_model,
-                flat_state,
-                flat_opt_state,
-                flat_ema_params,
-                ema_step_ensemble,
-                accumulators,
-                key,
-            )
+            try:
+                (
+                    flat_model,
+                    flat_state,
+                    flat_opt_state,
+                    flat_ema_params,
+                    ema_step_ensemble,
+                    accumulators,
+                    key,
+                ) = compute_training_step(
+                    (audio, events),
+                    flat_model,
+                    flat_state,
+                    flat_opt_state,
+                    flat_ema_params,
+                    ema_step_ensemble,
+                    accumulators,
+                    key,
+                )
+            except Exception as exc:
+                if (
+                    not step_compiled
+                    and attention_implementation == "auto"
+                    and resolved_attn_impl == "cudnn"
+                ):
+                    print(
+                        f"WARNING: Full-step cuDNN FlashAttention compilation failed ({exc}); "
+                        "re-binding training step and validation with XLA attention."
+                    )
+                    resolved_attn_impl = "xla"
+                    step_compute_loss = make_loss_fn(
+                        resolved_loss_weights if loss_weights is not None else None,
+                        velocity_mask_mode=resolved_vel_mode,
+                        remat_transformer=remat_transformer,
+                        attention_implementation="xla",
+                    )
+                    compute_training_step = _build_training_step(step_compute_loss)
+                    (
+                        flat_model,
+                        flat_state,
+                        flat_opt_state,
+                        flat_ema_params,
+                        ema_step_ensemble,
+                        accumulators,
+                        key,
+                    ) = compute_training_step(
+                        (audio, events),
+                        flat_model,
+                        flat_state,
+                        flat_opt_state,
+                        flat_ema_params,
+                        ema_step_ensemble,
+                        accumulators,
+                        key,
+                    )
+                else:
+                    raise
+            step_compiled = True
 
             should_save = checkpoint_manager.should_save(step)
             should_print = step % print_every == 0 and step != 0
@@ -1393,8 +1459,24 @@ def train(
                 print("Evaluating test losses...")
                 testset_losses = []
                 per_domain_metrics: dict[str, DomainMetrics] = {}
+                eval_sig = inspect.signature(compute_testset_loss)
+                eval_accepts_attn = (
+                    "attention_implementation" in eval_sig.parameters
+                    or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in eval_sig.parameters.values()
+                    )
+                )
                 for (name, testset_dir) in testset_dirs.items():
                     eval_key, key = jax.random.split(key, num=2)
+                    eval_kwargs = dict(
+                        return_detailed=True,
+                        loss_weights=resolved_loss_weights,
+                        velocity_mask_mode=resolved_vel_mode,
+                        apply_sustain=apply_sustain,
+                    )
+                    if eval_accepts_attn:
+                        eval_kwargs["attention_implementation"] = resolved_attn_impl
                     eval_result = compute_testset_loss(
                         model_ensemble,
                         state_ensemble,
@@ -1403,10 +1485,7 @@ def train(
                         num_model_output_frames,
                         eval_key,
                         batch_sharding,
-                        return_detailed=True,
-                        loss_weights=resolved_loss_weights,
-                        velocity_mask_mode=resolved_vel_mode,
-                        apply_sustain=apply_sustain,
+                        **eval_kwargs,
                     )
                     if isinstance(eval_result, dict):
                         testset_loss = eval_result["loss"]
@@ -2004,30 +2083,22 @@ def configure_worker_rayon_threads(
 
 def should_mono_downmix_before_resample(
     active_config: Mapping[str, object],
-    transform_settings: Optional[TransformSettings],
+    transform_settings: Optional[TransformSettings] = None,
     *,
     augment_maestro: bool = True,
 ) -> bool:
-    """Return True iff the stem averages stereo to mono AND all stereo-sensitive MAESTRO augmentations are disabled.
+    """Return True iff the stem averages stereo to mono AND MAESTRO augmentation is disabled.
 
-    Stereo-sensitive augmentations include pan, channel_switch, reverb (independent L/R impulse
-    responses), and EQ (gain normalization depends on stereo RMS/peak). When all four are
-    disabled (or ``augment_maestro=False``), MAESTRO windows can be averaged to mono *before*
-    ``scipy.signal.resample_poly`` without altering augmentation semantics.
+    Restricted strictly to unaugmented MAESTRO (``not augment_maestro`` or
+    ``transform_settings is None``) so stereo-dependent augmentations (pan, channel switch,
+    reverb, EQ, tuning jitter, and audio-hash seeding) never diverge when augmentation is enabled.
     """
     stem = str(active_config.get("stem", "dft"))
     if stem in ("raw", "hybrid"):
         return False
     if not bool(active_config.get("stem_mono", True)):
         return False
-    if not augment_maestro or transform_settings is None:
-        return True
-    return (
-        float(transform_settings.pan_probability) <= 0.0
-        and float(transform_settings.channel_switch_probability) <= 0.0
-        and float(transform_settings.reverb_probability) <= 0.0
-        and float(transform_settings.eq_probability) <= 0.0
-    )
+    return (not augment_maestro) or (transform_settings is None)
 
 
 def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.ArgumentParser:

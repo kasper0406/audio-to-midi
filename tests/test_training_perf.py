@@ -702,27 +702,22 @@ def test_p4_mono_before_resample_trigger_and_exact_parity(tmp_path):
     assert mild.pan_probability > 0.0
     assert clean.pan_probability == 0.0 and clean.channel_switch_probability == 0.0
 
-    # Trigger policy checks (P1-5: pan, channel_switch, reverb, and eq all disable mono-before-resample)
-    assert should_mono_downmix_before_resample({"stem": "dft", "stem_mono": True}, clean) is True
-    assert should_mono_downmix_before_resample({"stem": "dft", "stem_mono": True}, mild) is False
+    # Trigger policy checks: strictly unaugmented MAESTRO (not augment_maestro or transform_settings=None)
     assert (
         should_mono_downmix_before_resample(
-            {"stem": "dft", "stem_mono": True},
-            TransformSettings(reverb_probability=0.2),
+            {"stem": "dft", "stem_mono": True}, clean, augment_maestro=True
         )
         is False
     )
     assert (
         should_mono_downmix_before_resample(
-            {"stem": "dft", "stem_mono": True},
-            TransformSettings(eq_probability=0.25),
+            {"stem": "dft", "stem_mono": True}, mild, augment_maestro=True
         )
         is False
     )
     assert (
         should_mono_downmix_before_resample(
-            {"stem": "dft", "stem_mono": True},
-            TransformSettings(gain_probability=0.5, noise_probability=0.5),
+            {"stem": "dft", "stem_mono": True}, None, augment_maestro=True
         )
         is True
     )
@@ -732,9 +727,24 @@ def test_p4_mono_before_resample_trigger_and_exact_parity(tmp_path):
         )
         is True
     )
-    assert should_mono_downmix_before_resample({"stem": "dft", "stem_mono": False}, clean) is False
-    assert should_mono_downmix_before_resample({"stem": "raw", "stem_mono": True}, clean) is False
-    assert should_mono_downmix_before_resample({"stem": "hybrid", "stem_mono": True}, clean) is False
+    assert (
+        should_mono_downmix_before_resample(
+            {"stem": "dft", "stem_mono": False}, None, augment_maestro=False
+        )
+        is False
+    )
+    assert (
+        should_mono_downmix_before_resample(
+            {"stem": "raw", "stem_mono": True}, None, augment_maestro=False
+        )
+        is False
+    )
+    assert (
+        should_mono_downmix_before_resample(
+            {"stem": "hybrid", "stem_mono": True}, None, augment_maestro=False
+        )
+        is False
+    )
 
     # Numerical parity on 44.1 kHz -> 16 kHz AND 16 kHz -> 16 kHz stereo files
     for file_sr in (44_100, 16_000):
@@ -1255,8 +1265,68 @@ def test_review_p1_4_attention_impl_cli_and_compile_probe_fallback(monkeypatch, 
     )
 
 
+    # Full-step compile fallback: simulate probe returning "cudnn" while full-step cuDNN compilation
+    # fails on CPU; train() must warn, re-bind with "xla", not lose batch 1, and pass "xla" to validation!
+    monkeypatch.setattr(
+        train_module,
+        "resolve_training_attention_implementation",
+        lambda req, dt, hd, **kw: "cudnn" if req == "auto" else req,
+    )
+    val_attn_impls = []
+
+    def fake_testset_loss(*args, attention_implementation=None, **kwargs):
+        val_attn_impls.append(attention_implementation)
+        return {
+            "loss": np.array([0.5], dtype=np.float32),
+            "hit_rate": np.array([0.5], dtype=np.float32),
+            "eventized_diff": np.array([0.0], dtype=np.float32),
+            "phantom_note_diff": np.array([0.0], dtype=np.float32),
+            "missed_note_diff": np.array([0.0], dtype=np.float32),
+            "visualizations": [],
+            "mir_eval": None,
+        }
+
+    monkeypatch.setattr(train_module, "compute_testset_loss", fake_testset_loss)
+
+    m_ens2, s_ens2 = _make_ensemble(cfg, jnp.stack([jax.random.PRNGKey(404)]))
+    init_leaves2 = [
+        np.array(leaf, copy=True)
+        for leaf in jax.tree_util.tree_leaves(eqx.filter(m_ens2, eqx.is_inexact_array))
+    ]
+    opt_ens2 = eqx.filter_vmap(lambda m: tx.init(eqx.filter(m, eqx.is_inexact_array)))(m_ens2)
+
+    trained_m2, _, _ = train_module.train(
+        summary_writer=_NoopWriter(),
+        model_ensemble=m_ens2,
+        state_ensemble=s_ens2,
+        tx=tx,
+        data_loader=[(events, audio)],
+        opt_state_ensemble=opt_ens2,
+        checkpoint_manager=_NoopCheckpointManager(),
+        learning_rate_schedule=lambda s: 0.01,
+        device_mesh=mesh_utils.create_device_mesh((len(jax.devices()),)),
+        num_model_output_frames=10,
+        rope_freqs=rope,
+        testset_dirs={"val": Path("/unused")},
+        minibatch_size=2,
+        num_steps=1,
+        print_every=10,
+        testset_loss_every=1,
+        key=jax.random.PRNGKey(405),
+        attention_implementation="auto",
+    )
+    fb_out = capsys.readouterr().out
+    assert "re-binding training step and validation with XLA attention" in fb_out
+    assert val_attn_impls == ["xla"]
+    # Batch 1 was NOT lost: weights updated cleanly after XLA fallback
+    final_leaves2 = jax.tree_util.tree_leaves(eqx.filter(trained_m2, eqx.is_inexact_array))
+    assert any(
+        float(np.max(np.abs(a - np.asarray(b)))) > 1e-6 for a, b in zip(init_leaves2, final_leaves2)
+    )
+
+
 def test_review_p2_1_prefetch_close_wakes_blocked_consumer_and_closes_size0():
-    """P2-1: close() wakes a consumer blocked in __next__ immediately, and size=0 forwards close()."""
+    """P2-1: close() wakes blocked consumers, closes blocking upstream iterators before join, and closes size=0."""
     # 1. Blocked consumer thread wakes up when close() is called while upstream producer is stalled
     release_producer = threading.Event()
     consumer_done = threading.Event()
@@ -1288,7 +1358,34 @@ def test_review_p2_1_prefetch_close_wakes_blocked_consumer_and_closes_size0():
         release_producer.set()
         t.join(timeout=1.0)
 
-    # 2. size=0 forwards close() / __exit__() to the underlying generator
+    # 2. Worker blocked in upstream next() unblocks promptly when close() calls source.close()
+    class _BlockingCloseableSource:
+        def __init__(self):
+            self.closed_ev = threading.Event()
+            self.entered_next = threading.Event()
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            self.entered_next.set()
+            self.closed_ev.wait(timeout=5.0)
+            raise StopIteration
+
+        def close(self):
+            self.closed_ev.set()
+
+    src = _BlockingCloseableSource()
+    pf_blk = prefetch_to_device(src, size=2)
+    assert src.entered_next.wait(timeout=1.0)
+    t0 = time.perf_counter()
+    pf_blk.close()
+    elapsed = time.perf_counter() - t0
+    assert src.closed_ev.is_set()
+    assert pf_blk._thread is not None and not pf_blk._thread.is_alive()
+    assert elapsed < 1.0, f"close() should unblock worker immediately via source.close(), took {elapsed:.2f}s"
+
+    # 3. size=0 forwards close() / __exit__() to the underlying generator
     closed_flag = threading.Event()
 
     def gen_size0():
