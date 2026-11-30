@@ -271,86 +271,35 @@ def load_notes_from_csv(
 ) -> NoteList:
     """Load ground-truth note events from a SwiftMidiBouncer ``.csv`` annotation file.
 
-    Matches the parsing semantics of ``rust-plugins/src/python.rs::get_events_from_file``:
-    ignores ``%``-prefixed comment lines, skips the header row, reads
-    ``(time, duration, key, velocity[, event_type])``, and keeps 88-key piano pitches
-    (MIDI 21..108). When ``apply_sustain=True``, also loads inline pedal rows or a
-    companion ``<stem>.pedal.csv`` and extends note offsets while CC64 >= 64 is held,
+    Matches the parsing semantics of ``rust-plugins/src/common.rs::parse_events_csv_str``:
+    ignores ``%``-prefixed comment lines, auto-detects optional headers (never dropping a
+    numeric row 0 on headerless CSVs), reads ``(time, duration, key, velocity[, event_type])``,
+    and keeps 88-key piano pitches (MIDI 21..108). When ``apply_sustain=True``, also loads
+    inline pedal rows or a companion ``<stem>.pedal.csv`` and extends note offsets while
+    CC64 >= 64 is held (preserving zero-duration reattacks during sustain extension),
     matching Rust frame target generation and MAESTRO sustain evaluation.
     """
-    if apply_sustain:
-        from labels import parse_events_csv, sustain_extend_notes
+    from labels import parse_events_csv, sustain_extend_notes
 
-        parsed_notes, parsed_pedals, _has_pedal = parse_events_csv(csv_path)
-        valid_notes = [n for n in parsed_notes if n.offset_sec > n.onset_sec]
-        extended_notes = sustain_extend_notes(valid_notes, parsed_pedals)
-
-        intervals: List[List[float]] = []
-        midi_pitches: List[float] = []
-        velocities: List[float] = []
-        for note in extended_notes:
-            onset = float(note.onset_sec)
-            offset = float(note.offset_sec)
-            if max_duration_sec is not None:
-                if onset >= max_duration_sec:
-                    continue
-                offset = min(offset, max_duration_sec)
-            if offset <= onset:
-                continue
-            intervals.append([onset, offset])
-            midi_pitches.append(float(note.midi_key))
-            if include_velocity:
-                velocities.append(float(np.clip(float(note.velocity) * 127.0, 0.0, 127.0)))
-
-        if not intervals:
-            return NoteList.empty(with_velocity=include_velocity)
-
-        order = np.argsort([iv[0] for iv in intervals], kind="stable")
-        intervals_arr = np.asarray(intervals, dtype=np.float64)[order]
-        pitches_arr = np.asarray(midi_pitches, dtype=np.float64)[order]
-        vels_arr = np.asarray(velocities, dtype=np.float64)[order] if include_velocity else None
-        return NoteList.from_midi_notes(intervals_arr, pitches_arr, vels_arr)
+    parsed_notes, parsed_pedals, _has_pedal = parse_events_csv(csv_path)
+    source_notes = sustain_extend_notes(parsed_notes, parsed_pedals) if apply_sustain else parsed_notes
 
     intervals: List[List[float]] = []
     midi_pitches: List[float] = []
     velocities: List[float] = []
-
-    with open(csv_path, "r", encoding="utf-8") as fh:
-        non_comment_lines = (
-            line for line in fh if line.strip() and not line.lstrip().startswith("%")
-        )
-        reader = csv.reader(non_comment_lines)
-        # Skip header row
-        next(reader, None)
-        for row in reader:
-            if len(row) < 4:
+    for note in source_notes:
+        onset = float(note.onset_sec)
+        offset = float(note.offset_sec)
+        if max_duration_sec is not None:
+            if onset >= max_duration_sec:
                 continue
-            if len(row) >= 5 and row[4].strip().lower() in ("pedal", "sustain", "cc64"):
-                continue
-            try:
-                onset = float(row[0].strip())
-                duration = float(row[1].strip())
-                midi_key = int(float(row[2].strip()))
-                raw_vel = float(row[3].strip())
-            except ValueError:
-                continue
-            if midi_key < PIANO_MIN_MIDI or midi_key > PIANO_MAX_MIDI:
-                continue
-            if duration <= 0.0:
-                continue
-            if max_duration_sec is not None and onset >= max_duration_sec:
-                continue
-            offset = onset + duration
-            if max_duration_sec is not None:
-                offset = min(offset, max_duration_sec)
-            if offset <= onset:
-                continue
-
-            intervals.append([onset, offset])
-            midi_pitches.append(float(midi_key))
-            if include_velocity:
-                vel_midi = raw_vel * 127.0 if raw_vel <= 1.0 else raw_vel
-                velocities.append(float(np.clip(vel_midi, 0.0, 127.0)))
+            offset = min(offset, max_duration_sec)
+        if offset <= onset:
+            continue
+        intervals.append([onset, offset])
+        midi_pitches.append(float(note.midi_key))
+        if include_velocity:
+            velocities.append(float(np.clip(float(note.velocity) * 127.0, 0.0, 127.0)))
 
     if not intervals:
         return NoteList.empty(with_velocity=include_velocity)

@@ -1512,3 +1512,89 @@ def test_p2_4_stale_modelutil_fallback_direction(monkeypatch, tmp_path):
         dataset_module.AudioToMidiDatasetLoader.load_samples(
             tmp_path, 10, ["s1"], 16000, 1.0, apply_sustain=False
         )
+
+
+def test_codex_v2_p2_headerless_csv_and_zero_duration_reattack_sustain_parity(tmp_path):
+    """Codex v2 P2: load_notes_from_csv auto-detects headerless CSVs (never drops numeric row 0)
+    and preserves zero-duration reattack notes before sustain_extend_notes(), matching Rust frame targets."""
+    modelutil = _require_modelutil()
+    from eval_metrics import load_notes_from_csv
+
+    # Headerless CSV (no header line!) with:
+    # - Row 0 (numeric!): C4 (60) 0.10..0.40 inside pedal [0.00..2.00]
+    # - Row 1: zero-duration C4 reattack at 1.00 (dur=0.0) -> must cap row 0 at 1.00 AND extend itself to 2.00!
+    # - Row 2: E4 (64) 0.20..0.50 outside pedal? No, also inside pedal -> extends to 2.00
+    headerless_csv = (
+        "0.10,0.30,60,0.75\n"
+        "1.00,0.00,60,0.85\n"
+        "0.20,0.30,64,0.60\n"
+    )
+    pedal_csv = (
+        "0.00,2.00,1.0\n"
+    )
+    csv_path = tmp_path / "headerless.csv"
+    ped_path = tmp_path / "headerless.pedal.csv"
+    csv_path.write_text(headerless_csv, encoding="utf-8")
+    ped_path.write_text(pedal_csv, encoding="utf-8")
+
+    # apply_sustain=False: row 0 MUST be kept (not skipped as a header!); zero-dur row 1 filtered out
+    raw_notes = load_notes_from_csv(csv_path, apply_sustain=False)
+    assert len(raw_notes) == 2
+    np.testing.assert_allclose(raw_notes.intervals[0], [0.10, 0.40], atol=1e-6)
+    np.testing.assert_allclose(raw_notes.intervals[1], [0.20, 0.50], atol=1e-6)
+
+    # apply_sustain=True: zero-duration reattack at 1.00 caps row 0 at 1.00 AND extends itself to 2.00!
+    sus_notes = load_notes_from_csv(csv_path, apply_sustain=True)
+    assert len(sus_notes) == 3
+    np.testing.assert_allclose(sus_notes.intervals[0], [0.10, 1.00], atol=1e-6)  # C4 #1 capped at reattack!
+    np.testing.assert_allclose(sus_notes.intervals[1], [0.20, 2.00], atol=1e-6)  # E4 extended to pedal end
+    np.testing.assert_allclose(sus_notes.intervals[2], [1.00, 2.00], atol=1e-6)  # C4 #2 extended from 0-dur to 2.00!
+
+    # Verify exact agreement with Rust build_csv_frame_targets on the same headerless CSV + pedal
+    dpf = 0.02
+    rust_targets = modelutil.build_csv_frame_targets(
+        headerless_csv, 120, 0.0, dpf, pedal_csv_contents=pedal_csv, apply_sustain=True
+    )
+    c4 = 60 - 21
+    # Row 0 onset at frame 5 (0.10s), offset peak at frame 50 (1.00s), reattack onset at frame 50 (1.00s),
+    # extended offset peak at frame 100 (2.00s)
+    assert rust_targets[5, ONSET_OFFSET + c4] == pytest.approx(1.0, abs=1e-6)
+    assert rust_targets[50, OFFSET_OFFSET + c4] == pytest.approx(1.0, abs=1e-6)
+    assert rust_targets[50, ONSET_OFFSET + c4] == pytest.approx(1.0, abs=1e-6)
+    assert rust_targets[100, OFFSET_OFFSET + c4] == pytest.approx(1.0, abs=1e-6)
+    assert np.all(rust_targets[5:100, FRAME_OFFSET + c4] == 1.0)
+
+
+def test_codex_v2_p2_dataset_loader_surfaces_worker_exception_without_hanging(monkeypatch, tmp_path):
+    """Codex v2 P2: Background worker exceptions in AudioToMidiDatasetLoader propagate immediately
+    to the consumer iterator instead of hanging on an empty queue."""
+    import audio_to_midi_dataset as dataset_module
+
+    monkeypatch.setattr(
+        dataset_module.AudioToMidiDatasetLoader,
+        "load_sample_names",
+        classmethod(lambda cls, d: ["sample_0", "sample_1"]),
+    )
+
+    def legacy_load_without_sustain(dataset_dir, samples, sr, dur, num_frames, skip_cache):
+        return [], [], []
+
+    fake_mod = types.SimpleNamespace(
+        load_events_and_audio=legacy_load_without_sustain,
+        load_events_and_audio_with_transformations=legacy_load_without_sustain,
+    )
+    monkeypatch.setattr(dataset_module, "modelutil", fake_mod)
+
+    # Worker fails immediately on stale modelutil with apply_sustain=True -> consumer gets RuntimeError promptly
+    with dataset_module.AudioToMidiDatasetLoader(
+        dataset_dir=tmp_path,
+        num_model_output_frames=10,
+        batch_size=1,
+        prefetch_count=2,
+        key=jax.random.PRNGKey(0),
+        num_workers=1,
+        epochs=2,
+        apply_sustain=True,
+    ) as loader:
+        with pytest.raises(RuntimeError, match="apply_sustain"):
+            next(iter(loader))
