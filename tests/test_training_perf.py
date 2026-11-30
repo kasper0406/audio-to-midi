@@ -29,6 +29,7 @@ import equinox as eqx
 import jax
 import jax.experimental.mesh_utils as mesh_utils
 import jax.numpy as jnp
+from jax.sharding import Mesh, NamedSharding, PartitionSpec
 import mido
 import numpy as np
 import optax
@@ -73,8 +74,10 @@ import train as train_module
 from train import (
     DEFAULT_BATCH_SIZE,
     StepAccumulators,
+    _place_replicated,
     build_transform_settings,
     configure_worker_rayon_threads,
+    create_training_shardings,
     init_step_accumulators,
     parse_args,
     prefetch_to_device,
@@ -1464,3 +1467,141 @@ def test_review_p2_2_parsed_midi_immutability_and_same_length_mutation_invalidat
         mut_notes, num_frames=100, duration_per_frame=0.02, pedals=mut_pedals, has_pedal=True
     )
     np.testing.assert_array_equal(after_ped, expected_ped)
+
+
+# ---------------------------------------------------------------------------
+# GPU Sharding & Single-Trace JIT Regressions
+# ---------------------------------------------------------------------------
+
+
+def test_unified_training_mesh_and_replicated_placement():
+    """replicate_everywhere and batch_sharding must share the exact same ('batch',) Mesh."""
+    device_mesh = mesh_utils.create_device_mesh((len(jax.devices()),))
+    batch_mesh, replicate_everywhere, batch_sharding = create_training_shardings(device_mesh)
+
+    assert batch_mesh.axis_names == ("batch",)
+    assert replicate_everywhere.mesh == batch_sharding.mesh
+    assert replicate_everywhere.mesh is batch_sharding.mesh
+    assert replicate_everywhere.spec == PartitionSpec()
+    assert batch_sharding.spec == PartitionSpec("batch",)
+
+    # init_step_accumulators places every leaf on replicate_everywhere when sharding is provided
+    acc = init_step_accumulators(2, sharding=replicate_everywhere)
+    for leaf in jax.tree_util.tree_leaves(acc):
+        assert isinstance(leaf, jax.Array)
+        assert leaf.sharding == replicate_everywhere
+
+    # _place_replicated moves arrays onto replicate_everywhere without touching non-array leaves
+    sentinel_fn = lambda x: x
+    mixed_tree = {
+        "arr": jnp.ones((2, 3), dtype=jnp.float32),
+        "np_arr": np.zeros((2,), dtype=np.int32),
+        "py_float": 0.1,
+        "py_bool": True,
+        "none_val": None,
+        "fn": sentinel_fn,
+    }
+    placed = _place_replicated(mixed_tree, replicate_everywhere)
+    assert placed["arr"].sharding == replicate_everywhere
+    assert placed["np_arr"].sharding == replicate_everywhere
+    assert type(placed["py_float"]) is float and placed["py_float"] == 0.1
+    assert type(placed["py_bool"]) is bool and placed["py_bool"] is True
+    assert placed["none_val"] is None
+    assert placed["fn"] is sentinel_fn
+
+    # Verify train.py main() no longer constructs a mismatched ('_',) mesh
+    train_source = Path(train_module.__file__).read_text(encoding="utf-8")
+    assert 'axis_names=("_",)' not in train_source
+    assert "axis_names=('_',)" not in train_source
+
+
+@pytest.mark.parametrize("minibatch_size", [4, 2])
+def test_compute_training_step_traces_once_across_print_every_resets(monkeypatch, minibatch_size):
+    """compute_training_step must trace/compile EXACTLY ONCE across Step 1, Step 2, print_every resets, and eval."""
+    cfg = _tiny_dft_config()
+    rope = precompute_frequencies(cfg["attention_size"], 64)
+    model_ens, state_ens = _make_ensemble(cfg, jnp.stack([jax.random.PRNGKey(501)]))
+    tx = optax.adamw(1e-3)
+    opt_ens = eqx.filter_vmap(lambda m: tx.init(eqx.filter(m, eqx.is_inexact_array)))(model_ens)
+
+    # Deliberately start model/state on a mismatched ('_',) mesh (legacy caller/checkpoint)
+    # and leave opt_state/key/rope on default SingleDeviceSharding to verify train() unifies all inputs.
+    device_mesh = mesh_utils.create_device_mesh((len(jax.devices()),))
+    legacy_sharding = NamedSharding(Mesh(device_mesh, axis_names=("_",)), PartitionSpec())
+    model_ens = _place_replicated(model_ens, legacy_sharding)
+    state_ens = _place_replicated(state_ens, legacy_sharding)
+
+    trace_calls = [0]
+    real_make_loss_fn = train_module.make_loss_fn
+
+    def counting_make_loss_fn(*args, **kwargs):
+        real_loss_fn = real_make_loss_fn(*args, **kwargs)
+
+        def traced_loss_fn(*l_args, **l_kwargs):
+            trace_calls[0] += 1
+            return real_loss_fn(*l_args, **l_kwargs)
+
+        return traced_loss_fn
+
+    monkeypatch.setattr(train_module, "make_loss_fn", counting_make_loss_fn)
+
+    eval_calls = []
+
+    def stub_testset_loss(*args, **kwargs):
+        eval_calls.append(1)
+        return {
+            "loss": np.array([0.4], dtype=np.float32),
+            "hit_rate": np.array([0.5], dtype=np.float32),
+            "eventized_diff": np.array([0.0], dtype=np.float32),
+            "phantom_note_diff": np.array([0.0], dtype=np.float32),
+            "missed_note_diff": np.array([0.0], dtype=np.float32),
+            "visualizations": [],
+            "mir_eval": None,
+        }
+
+    monkeypatch.setattr(train_module, "compute_testset_loss", stub_testset_loss)
+
+    rng = np.random.default_rng(502)
+    batches = []
+    for _ in range(6):
+        audio = rng.normal(size=(4, 2, 200)).astype(np.float32)
+        events = np.zeros((4, 10, PACKED_TARGET_DIM), dtype=np.float32)
+        events[:, 3, 20] = 1.0
+        events[:, 3:6, FRAME_OFFSET + 20] = 1.0
+        events[:, :, PEDAL_MASK_INDEX] = 1.0
+        batches.append((events, audio))
+
+    trained_m, _, _ = train_module.train(
+        summary_writer=_NoopWriter(),
+        model_ensemble=model_ens,
+        state_ensemble=state_ens,
+        tx=tx,
+        data_loader=batches,
+        opt_state_ensemble=opt_ens,
+        checkpoint_manager=_NoopCheckpointManager(),
+        learning_rate_schedule=lambda s: 1e-3,
+        device_mesh=device_mesh,
+        num_model_output_frames=10,
+        rope_freqs=rope,
+        testset_dirs={"val": Path("/unused")},
+        minibatch_size=minibatch_size,
+        num_steps=6,
+        print_every=2,          # resets accumulators after steps 2, 4, 6
+        testset_loss_every=3,   # splits key & runs eval/recombine after steps 3, 6
+        key=jax.random.PRNGKey(503),
+        ema_decay=0.999,
+        prefetch_size=2,
+    )
+
+    # Step 1 traces once; Steps 2..6 (including after print_every resets at 2 & 4 and eval at 3)
+    # must hit the compiled JIT cache with ZERO re-traces!
+    assert trace_calls[0] == 1, (
+        f"Expected compute_training_step to trace exactly once across 6 steps with "
+        f"print_every=2 and testset_loss_every=3 (minibatch_size={minibatch_size}), "
+        f"but traced {trace_calls[0]} times."
+    )
+    assert len(eval_calls) == 2
+    assert all(
+        jnp.all(jnp.isfinite(leaf))
+        for leaf in jax.tree_util.tree_leaves(eqx.filter(trained_m, eqx.is_inexact_array))
+    )

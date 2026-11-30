@@ -103,10 +103,35 @@ class StepAccumulators:
     last_step_loss: Array             # (E,) float32
 
 
-def init_step_accumulators(ensemble_size: int) -> StepAccumulators:
+def create_training_shardings(device_mesh) -> tuple[Mesh, NamedSharding, NamedSharding]:
+    """Create unified mesh and shardings (replicated + batch-sharded) sharing a single Mesh."""
+    batch_mesh = Mesh(device_mesh, axis_names=("batch",))
+    replicate_everywhere = NamedSharding(batch_mesh, PartitionSpec())
+    batch_sharding = NamedSharding(batch_mesh, PartitionSpec("batch",))
+    return batch_mesh, replicate_everywhere, batch_sharding
+
+
+def _place_replicated(tree, sharding: NamedSharding):
+    """Place all array leaves of ``tree`` onto ``sharding`` while leaving non-array leaves untouched."""
+    return jax.tree_util.tree_map(
+        lambda x: (
+            x
+            if (isinstance(x, jax.Array) and x.sharding == sharding)
+            else jax.device_put(x, sharding)
+        )
+        if eqx.is_array(x)
+        else x,
+        tree,
+    )
+
+
+def init_step_accumulators(
+    ensemble_size: int,
+    sharding: Optional[NamedSharding] = None,
+) -> StepAccumulators:
     """Allocate zeroed device accumulators for an ensemble of size ``ensemble_size``."""
     e = int(ensemble_size)
-    return StepAccumulators(
+    acc = StepAccumulators(
         loss_sum=jnp.zeros((e,), dtype=jnp.float32),
         head_loss_sums={name: jnp.zeros((e,), dtype=jnp.float32) for name in LOSS_HEAD_NAMES},
         loss_counts=jnp.zeros((e,), dtype=jnp.int32),
@@ -116,6 +141,9 @@ def init_step_accumulators(ensemble_size: int) -> StepAccumulators:
         last_step_valid=jnp.zeros((e,), dtype=jnp.bool_),
         last_step_loss=jnp.zeros((e,), dtype=jnp.float32),
     )
+    if sharding is not None:
+        acc = _place_replicated(acc, sharding)
+    return acc
 
 
 class _DevicePrefetchIterator:
@@ -996,16 +1024,11 @@ def train(
         else 1
     )
 
-    batch_mesh = Mesh(device_mesh, ("batch",))
-    batch_sharding = NamedSharding(
-        batch_mesh,
-        PartitionSpec(
-            "batch",
-        ),
-    )
+    batch_mesh, replicate_everywhere, batch_sharding = create_training_shardings(device_mesh)
+    rope_freqs = _place_replicated(rope_freqs, replicate_everywhere)
 
     ensemble_size = _ensemble_size_from_tree(model_ensemble)
-    accumulators = init_step_accumulators(ensemble_size)
+    accumulators = init_step_accumulators(ensemble_size, sharding=replicate_everywhere)
 
     logger = TrainingMetricsLogger(summary_writer)
     monitoring_config = MonitoringConfig()
@@ -1033,10 +1056,16 @@ def train(
     flat_model, treedef_model = jax.tree_util.tree_flatten(model_ensemble)
     flat_state, treedef_state = jax.tree_util.tree_flatten(state_ensemble)
     flat_opt_state, treedef_opt_state = jax.tree_util.tree_flatten(opt_state_ensemble)
+
+    flat_model = _place_replicated(flat_model, replicate_everywhere)
+    flat_state = _place_replicated(flat_state, replicate_everywhere)
+    flat_opt_state = _place_replicated(flat_opt_state, replicate_everywhere)
+    flat_ema_params = _place_replicated(flat_ema_params, replicate_everywhere)
+    ema_step_ensemble = _place_replicated(ema_step_ensemble, replicate_everywhere)
     if key is not None:
         # Copy the initial PRNG key once before entering the donated JIT loop so callers
         # reusing their key handle after `train()` never hit a donated-buffer error.
-        key = jnp.array(key, copy=True)
+        key = _place_replicated(jnp.array(key, copy=True), replicate_everywhere)
 
     @eqx.filter_vmap(
         in_axes=(
@@ -1267,7 +1296,7 @@ def train(
     compute_training_step = _build_training_step(step_compute_loss)
     step_compiled = False
 
-    prefetch_device = None if len(device_mesh) == 1 else batch_sharding
+    prefetch_device = batch_sharding
     prefetched_loader = prefetch_to_device(
         data_loader,
         size=prefetch_size,
@@ -1445,7 +1474,7 @@ def train(
                     monitoring_state.train_loss_history.append(train_loss)
                     logger.flush()
 
-                accumulators = init_step_accumulators(ensemble_size)
+                accumulators = init_step_accumulators(ensemble_size, sharding=replicate_everywhere)
 
             if should_eval and not last_step_any_valid:
                 print(
@@ -1578,6 +1607,7 @@ def train(
                     replaced_indices = get_recombination_replaced_indices(ensemble_testset_losses)
                     model_ensemble = evolve_model_ensemble(model_ensemble, ensemble_testset_losses, recombination_key)
                     flat_model, treedef_model = jax.tree_util.tree_flatten(model_ensemble)
+                    flat_model = _place_replicated(flat_model, replicate_everywhere)
                     if use_ema and replaced_indices:
                         ema_params_ensemble = jax.tree.unflatten(treedef_ema_params, flat_ema_params)
                         ema_params_ensemble, ema_step_ensemble = reset_ema_for_members(
@@ -1587,6 +1617,9 @@ def train(
                             replaced_indices,
                         )
                         flat_ema_params, treedef_ema_params = jax.tree_util.tree_flatten(ema_params_ensemble)
+                        flat_ema_params = _place_replicated(flat_ema_params, replicate_everywhere)
+                        ema_step_ensemble = _place_replicated(ema_step_ensemble, replicate_everywhere)
+                key = _place_replicated(key, replicate_everywhere)
     finally:
         prefetched_loader.close()
 
@@ -2589,10 +2622,9 @@ def main():
         metadata=get_model_metadata(active_config),
     )
 
-    # Replicate the model on all JAX devices
+    # Unify replicated and batch shardings on a single Mesh so XLA/cuDNN sees one mesh program-wide.
     device_mesh = mesh_utils.create_device_mesh((num_devices,))
-    mesh_replicate_everywhere = Mesh(device_mesh, axis_names=("_",))
-    replicate_everywhere = NamedSharding(mesh_replicate_everywhere, PartitionSpec())
+    _batch_mesh, replicate_everywhere, _batch_sharding = create_training_shardings(device_mesh)
 
     sample_rate = AudioToMidiDatasetLoader.SAMPLE_RATE
     audio_duration = MODEL_AUDIO_LENGTH
@@ -2640,15 +2672,13 @@ def main():
             ema_params_ensemble = init_ema_params(audio_to_midi_ensemble)
             ema_step_ensemble = jnp.zeros((_ensemble_size_from_tree(audio_to_midi_ensemble),), dtype=jnp.int32)
 
-    # TODO(knielsen): Refactor to a function?
-    model_params, static_model = eqx.partition(audio_to_midi_ensemble, eqx.is_inexact_array)
-    model_params = jax.device_put(model_params, replicate_everywhere)
-    audio_to_midi_ensemble = eqx.combine(model_params, static_model)
-    model_states = jax.device_put(model_states, replicate_everywhere)
+    rope_freqs = _place_replicated(rope_freqs, replicate_everywhere)
+    audio_to_midi_ensemble = _place_replicated(audio_to_midi_ensemble, replicate_everywhere)
+    model_states = _place_replicated(model_states, replicate_everywhere)
     if ema_params_ensemble is not None:
-        ema_params_ensemble = jax.device_put(ema_params_ensemble, replicate_everywhere)
+        ema_params_ensemble = _place_replicated(ema_params_ensemble, replicate_everywhere)
     if ema_step_ensemble is not None:
-        ema_step_ensemble = jax.device_put(ema_step_ensemble, replicate_everywhere)
+        ema_step_ensemble = _place_replicated(ema_step_ensemble, replicate_everywhere)
 
     print("Setting up optimizers...")
     tx, base_learning_rate_schedule = setup_optimizers(
@@ -2665,7 +2695,8 @@ def main():
     def make_opt_states(model):
         # The filtering is necessary to have the opt-state flattening working
         return tx.init(eqx.filter(model, eqx.is_inexact_array))
-    opt_state_ensemble = make_opt_states(audio_to_midi_ensemble)
+    opt_state_ensemble = _place_replicated(make_opt_states(audio_to_midi_ensemble), replicate_everywhere)
+    training_key = _place_replicated(training_key, replicate_everywhere)
 
     print("Setting up dataset loader...")
     mono_downmix_before_resample = should_mono_downmix_before_resample(
