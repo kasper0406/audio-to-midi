@@ -43,8 +43,8 @@ struct Manifest {
 
 #[derive(Deserialize)]
 struct ManifestEntry {
-    path: String,
-    category: String,
+    path: Option<String>,
+    category: Option<String>,
     #[serde(default = "training_split")]
     split: String,
     mode: Option<String>,
@@ -818,6 +818,20 @@ impl DistractorBank {
         cache_max_bytes: usize,
     ) -> Result<Self, String> {
         validate_sample_rate(target_sample_rate, "target")?;
+        let meta = std::fs::metadata(manifest_path).map_err(|e| {
+            format!(
+                "Failed to read distractor manifest '{}': {}",
+                manifest_path.display(),
+                e
+            )
+        })?;
+        if meta.len() > 16 * 1024 * 1024 {
+            return Err(format!(
+                "Distractor manifest '{}' exceeds 16 MiB cap ({} bytes)",
+                manifest_path.display(),
+                meta.len()
+            ));
+        }
         let raw = std::fs::read_to_string(manifest_path).map_err(|e| {
             format!(
                 "Failed to read distractor manifest '{}': {}",
@@ -846,16 +860,17 @@ impl DistractorBank {
 
         let mut entries = Vec::new();
         for (i, entry) in manifest.entries.into_iter().enumerate() {
-            if !matches!(entry.split.as_str(), "train" | "val" | "test") {
-                return Err(format!("Manifest entries[{}] has invalid split '{}'", i, entry.split));
-            }
             if entry.split != split {
                 continue;
             }
 
-            let rel_path = entry.path;
+            let rel_path = entry.path.ok_or_else(|| {
+                format!("Manifest entries[{}] is missing required 'path'", i)
+            })?;
             resolve_confined_path(canonical_dir, &rel_path)?;
-            let category = entry.category;
+            let category = entry.category.ok_or_else(|| {
+                format!("Manifest entries[{}] is missing required 'category'", i)
+            })?;
             if category.trim().is_empty() {
                 return Err(format!("Manifest entries[{}] has empty 'category'", i));
             }

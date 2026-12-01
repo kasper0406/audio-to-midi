@@ -1112,13 +1112,13 @@ where
     DecodedEvents { notes, pedals }
 }
 
-/// Decode a packed `(T, 355)`, `(T, 356)`, or `(T, 444)` array into factored note and pedal events.
+/// Decode a packed `(T, 352)`, `(T, 355)`, or `(T, 444)` array into factored note and pedal events.
 pub fn decode_packed_events<T>(packed: &ArrayView2<T>, config: &DecodeConfig) -> Option<DecodedEvents>
 where
     T: AsPrimitive<f32>,
 {
     let cols = packed.ncols();
-    if cols < VELOCITY_OFFSET + NUM_PIANO_KEYS {
+    if !matches!(cols, PEDAL_OFFSET | PACKED_HEAD_DIM | PACKED_TARGET_DIM) {
         return None;
     }
     let onset = packed.slice(s![.., ONSET_OFFSET..OFFSET_OFFSET]);

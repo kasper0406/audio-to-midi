@@ -561,10 +561,12 @@ def restore_training_checkpoint(
     filtered_model_restore = make_sharded_restore_target(filtered_model, sharding)
     model_states_restore = make_sharded_restore_target(model_states, sharding)
 
-    has_ema_params = use_ema and checkpoint_has_item(checkpoint_path, step_to_restore, "ema_params")
-    has_ema_state = has_ema_params and checkpoint_has_item(checkpoint_path, step_to_restore, "ema_state")
+    step_prefix = getattr(getattr(checkpoint_manager, "_options", None), "step_prefix", None)
+    step_name = f"{step_prefix}_{step_to_restore}" if step_prefix else str(step_to_restore)
+    step_dir = Path(checkpoint_path) / step_name
+    has_ema_params = use_ema and (step_dir / "ema_params").exists()
+    has_ema_state = has_ema_params and (step_dir / "ema_state").exists()
 
-    step_dir = Path(checkpoint_path) / str(step_to_restore)
     restored_params = restore_model_parameters(step_dir / "params", filtered_model_restore)
     restore_args = {}
     if jax.tree.leaves(model_states):
