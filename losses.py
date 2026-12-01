@@ -152,6 +152,69 @@ def _resolve_loss_weights(
 
 
 @dataclass(frozen=True)
+class LossOptions:
+    velocity_corr_weight: float = 0.0   # >= 0.0 (recommended: 0.02)
+    held_key_onset_weight: float = 1.0  # > 0.0 (recommended: 2.5)
+    soft_onset_boost: float = 0.0       # >= 0.0 (recommended: 1.0)
+    pedal_edge_weight: float = 1.0      # > 0.0 (recommended: 2.0)
+
+
+DEFAULT_LOSS_OPTIONS: LossOptions = LossOptions()
+
+
+def _validate_loss_option_float(name: str, raw_value, *, strictly_positive: bool) -> float:
+    bound_desc = "> 0.0" if strictly_positive else ">= 0.0"
+    if _is_bool_like(raw_value):
+        raise ValueError(
+            f"LossOptions.{name} must be a finite float {bound_desc}, got bool {raw_value!r}"
+        )
+    value = float(raw_value)
+    if not math.isfinite(value) or value > _FLOAT32_MAX:
+        raise ValueError(
+            f"LossOptions.{name} must be finite in float32 and {bound_desc}, got {raw_value}"
+        )
+    if strictly_positive:
+        if value <= 0.0 or float(np.float32(value)) <= 0.0:
+            raise ValueError(
+                f"LossOptions.{name} must be > 0.0 in float32, got {raw_value}"
+            )
+    else:
+        if value < 0.0:
+            raise ValueError(
+                f"LossOptions.{name} must be >= 0.0, got {raw_value}"
+            )
+    if not np.isfinite(np.float32(value)):
+        raise ValueError(
+            f"LossOptions.{name} overflows float32: {raw_value}"
+        )
+    return value
+
+
+def validate_loss_options(options: Optional[LossOptions]) -> LossOptions:
+    """Validate and normalize ``LossOptions`` into float32-safe Python floats."""
+    if options is None:
+        return DEFAULT_LOSS_OPTIONS
+    if not isinstance(options, LossOptions):
+        raise TypeError(
+            f"loss_options must be a LossOptions instance or None, got {type(options).__name__}"
+        )
+    return LossOptions(
+        velocity_corr_weight=_validate_loss_option_float(
+            "velocity_corr_weight", options.velocity_corr_weight, strictly_positive=False
+        ),
+        held_key_onset_weight=_validate_loss_option_float(
+            "held_key_onset_weight", options.held_key_onset_weight, strictly_positive=True
+        ),
+        soft_onset_boost=_validate_loss_option_float(
+            "soft_onset_boost", options.soft_onset_boost, strictly_positive=False
+        ),
+        pedal_edge_weight=_validate_loss_option_float(
+            "pedal_edge_weight", options.pedal_edge_weight, strictly_positive=True
+        ),
+    )
+
+
+@dataclass(frozen=True)
 class LossBreakdown:
     total: Array
     onset: Array
@@ -230,6 +293,7 @@ def compute_factored_loss_breakdown(
     *,
     weights: Optional[Mapping[str, float]] = None,
     velocity_mask_mode: str = DEFAULT_VELOCITY_MASK_MODE,
+    loss_options: Optional[LossOptions] = None,
 ) -> LossBreakdown:
     """Compute per-element normalized factored transcription loss across all 5 heads in float32.
 
@@ -238,15 +302,19 @@ def compute_factored_loss_breakdown(
     under default weights `1.0` each (preventing the 3-channel pedal head from being weighted
     ~29.3x per element relative to the 88-channel key heads):
     - onset, offset: unweighted mean BCE over `(..., T, 88)` against Kong-style triangular targets
+      (with optional held-key negative weighting and soft-attack boosting via `loss_options`)
     - frame: unweighted mean BCE over `(..., T, 88)` against binary active-key targets
     - velocity: masked MSE on `sigmoid(velocity_logits)` over `velocity_mask > 0.5` when
       `velocity_mask_mode == "attack"` (with 444-wide packed targets) or `frame > 0.5` when
-      `velocity_mask_mode == "frame"` (or when legacy 355/356 targets lack `velocity_mask`)
+      `velocity_mask_mode == "frame"` (or when legacy 355/356 targets lack `velocity_mask`),
+      plus optional within-window Pearson correlation term via `loss_options.velocity_corr_weight`
     - pedal: masked BCE over `[pedal_onset, pedal_offset, pedal_frame]` weighted by `pedal_mask`
-      and normalized by `(valid_frames * NUM_PIANO_KEYS)` (zero loss & gradient when unannotated)
+      (and optional edge channel weight via `loss_options.pedal_edge_weight`) and normalized by
+      `(valid_frames * NUM_PIANO_KEYS)` (zero loss & gradient when unannotated)
     """
     validate_velocity_mask_mode(velocity_mask_mode)
     w = _resolve_loss_weights(weights)
+    opts = validate_loss_options(loss_options)
 
     # Unpack predictions (either TranscriptionHeads or packed array)
     if hasattr(logits, "onset") and hasattr(logits, "frame"):
@@ -287,10 +355,38 @@ def compute_factored_loss_breakdown(
             tgt_velocity,
             tgt_pedal,
             pedal_mask,
-            tgt_velocity_mask,
+            unpacked_velocity_mask,
         ) = unpack_packed_targets(expected_output.astype(jnp.float32))
+        if expected_output.shape[-1] == PACKED_TARGET_DIM:
+            tgt_velocity_mask = unpacked_velocity_mask
 
-    loss_onset = jnp.mean(optax.losses.sigmoid_binary_cross_entropy(pred_onset, tgt_onset))
+    onset_bce = optax.losses.sigmoid_binary_cross_entropy(pred_onset, tgt_onset)
+    if opts.held_key_onset_weight != 1.0 or opts.soft_onset_boost > 0.0:
+        onset_weight = jnp.ones_like(onset_bce)
+        if opts.held_key_onset_weight != 1.0:
+            held_neg_mask = (tgt_frame > 0.5) & (tgt_onset <= 0.05)
+            if tgt_velocity_mask is not None:
+                held_neg_mask = held_neg_mask & (tgt_velocity_mask <= 0.5)
+            onset_weight = onset_weight + (
+                jnp.float32(opts.held_key_onset_weight) - jnp.float32(1.0)
+            ) * held_neg_mask.astype(jnp.float32)
+        if opts.soft_onset_boost > 0.0:
+            if tgt_velocity_mask is not None:
+                soft_pos_mask = (tgt_velocity_mask > 0.5) & (tgt_onset > 0.05)
+            else:
+                soft_pos_mask = (tgt_frame > 0.5) & (tgt_onset > 0.5)
+            softness = jnp.clip(
+                (jnp.float32(0.5) - tgt_velocity) / jnp.float32(0.5), 0.0, 1.0
+            )
+            onset_weight = onset_weight + (
+                jnp.float32(opts.soft_onset_boost)
+                * softness
+                * soft_pos_mask.astype(jnp.float32)
+            )
+        loss_onset = jnp.mean(onset_bce * onset_weight)
+    else:
+        loss_onset = jnp.mean(onset_bce)
+
     loss_offset = jnp.mean(optax.losses.sigmoid_binary_cross_entropy(pred_offset, tgt_offset))
     loss_frame = jnp.mean(optax.losses.sigmoid_binary_cross_entropy(pred_frame, tgt_frame))
 
@@ -303,11 +399,35 @@ def compute_factored_loss_breakdown(
         vel_mask = (tgt_frame > 0.5).astype(jnp.float32)
     vel_sq_err = jnp.square(vel_pred - tgt_velocity) * vel_mask
     loss_velocity = jnp.sum(vel_sq_err) / jnp.maximum(jnp.sum(vel_mask), 1.0)
+    if opts.velocity_corr_weight > 0.0:
+        count = jnp.sum(vel_mask, axis=(-2, -1), keepdims=True)
+        safe_count = jnp.maximum(count, jnp.float32(1.0))
+        mean_p = jnp.sum(vel_pred * vel_mask, axis=(-2, -1), keepdims=True) / safe_count
+        mean_t = jnp.sum(tgt_velocity * vel_mask, axis=(-2, -1), keepdims=True) / safe_count
+        dp = (vel_pred - mean_p) * vel_mask
+        dt = (tgt_velocity - mean_t) * vel_mask
+        count_sq = jnp.squeeze(safe_count, axis=(-2, -1))
+        var_p = jnp.sum(dp * dp, axis=(-2, -1)) / count_sq
+        var_t = jnp.sum(dt * dt, axis=(-2, -1)) / count_sq
+        cov = jnp.sum(dp * dt, axis=(-2, -1)) / count_sq
+        valid_win = (jnp.squeeze(count, axis=(-2, -1)) >= 2.0) & (var_t >= 4e-4)
+        eps = jnp.float32(1e-3)
+        corr = jnp.clip(cov / jnp.sqrt((var_p + eps) * (var_t + eps)), -1.0, 1.0)
+        per_win_loss = jnp.where(valid_win, jnp.float32(1.0) - corr, jnp.float32(0.0))
+        loss_vel_corr = jnp.sum(per_win_loss) / jnp.maximum(
+            jnp.sum(valid_win.astype(jnp.float32)), jnp.float32(1.0)
+        )
+        loss_velocity = loss_velocity + jnp.float32(opts.velocity_corr_weight) * loss_vel_corr
 
     # Masked sustain-pedal BCE normalized per (T * K) element (K = NUM_PIANO_KEYS = 88), matching
     # onset/offset/frame per-element scaling so 3 pedal channels are not over-weighted ~29.3x.
     # Zero loss & zero gradient when dataset lacks pedal annotations (pedal_mask == 0).
     pedal_bce = optax.losses.sigmoid_binary_cross_entropy(pred_pedal, tgt_pedal)
+    if opts.pedal_edge_weight != 1.0:
+        pedal_ch_weight = jnp.array(
+            [opts.pedal_edge_weight, opts.pedal_edge_weight, 1.0], dtype=jnp.float32
+        )
+        pedal_bce = pedal_bce * pedal_ch_weight
     pedal_weight = jnp.broadcast_to(pedal_mask, pedal_bce.shape)
     valid_pedal_frames = jnp.sum(pedal_mask)
     loss_pedal = jnp.sum(pedal_bce * pedal_weight) / jnp.maximum(
@@ -337,6 +457,7 @@ def compute_transcription_loss(
     *,
     weights: Optional[Mapping[str, float]] = None,
     velocity_mask_mode: str = DEFAULT_VELOCITY_MASK_MODE,
+    loss_options: Optional[LossOptions] = None,
 ) -> Array:
     """Unified mean-normalized factored loss used identically for train, val, and test."""
     return compute_factored_loss_breakdown(
@@ -344,4 +465,5 @@ def compute_transcription_loss(
         expected_output,
         weights=weights,
         velocity_mask_mode=velocity_mask_mode,
+        loss_options=loss_options,
     ).total
