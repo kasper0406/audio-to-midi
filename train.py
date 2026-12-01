@@ -388,7 +388,11 @@ def reset_ema_for_members(
     return new_ema_params, new_ema_step
 
 
-def clear_stale_root_metadata_if_empty(checkpoint_path: Path) -> bool:
+def clear_stale_root_metadata_if_empty(
+    checkpoint_path: Path,
+    *,
+    step_prefix: Optional[str] = None,
+) -> bool:
     """Remove stale Orbax root metadata in a checkpoint dir that has NO saved steps.
 
     Orbax writes ``<ckpt_dir>/metadata/_ROOT_METADATA`` at CheckpointManager init time
@@ -403,15 +407,22 @@ def clear_stale_root_metadata_if_empty(checkpoint_path: Path) -> bool:
 
     probe_mgr = ocp.CheckpointManager(
         ckpt_dir,
-        options=ocp.CheckpointManagerOptions(read_only=True),
+        options=ocp.CheckpointManagerOptions(read_only=True, step_prefix=step_prefix),
     )
     if probe_mgr.latest_step() is not None or len(probe_mgr.all_steps()) > 0:
         return False
 
-    # Belt-and-suspenders guard: never clear metadata if any numeric step dir exists on disk.
+    # Belt-and-suspenders guard: never clear metadata if any step dir exists on disk.
+    prefix_token = f"{step_prefix}_" if step_prefix else None
     for child in ckpt_dir.iterdir():
-        if child.is_dir() and child.name.isdigit():
+        if not child.is_dir():
+            continue
+        if child.name.isdigit():
             return False
+        if prefix_token is not None and child.name.startswith(prefix_token):
+            suffix = child.name[len(prefix_token):]
+            if suffix.isdigit():
+                return False
 
     removed = False
     meta_dir = ckpt_dir / "metadata"
@@ -440,7 +451,10 @@ def create_training_checkpoint_manager(
 ) -> ocp.CheckpointManager:
     """Create the training Orbax CheckpointManager, clearing stale root metadata when empty."""
     if existing_step is None:
-        clear_stale_root_metadata_if_empty(checkpoint_path)
+        clear_stale_root_metadata_if_empty(
+            checkpoint_path,
+            step_prefix=getattr(options, "step_prefix", None),
+        )
     return ocp.CheckpointManager(
         checkpoint_path,
         options=options,
@@ -2763,7 +2777,13 @@ def main():
         h_params[f"train/weight_{head_name}"] = float(loss_weights[head_name])
     summary_writer.add_hparams(h_params, {})
 
-    rope_freqs = precompute_frequencies(resolve_config_attention_size(active_config), 512)
+    sample_rate = AudioToMidiDatasetLoader.SAMPLE_RATE
+    audio_duration = MODEL_AUDIO_LENGTH
+    rope_max_len = max(
+        512,
+        int(math.ceil(sample_rate * audio_duration / max(1, int(active_config.get("dft_hop_length", 320))))) + 16,
+    )
+    rope_freqs = precompute_frequencies(resolve_config_attention_size(active_config), rope_max_len)
 
     @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
     def make_ensemble(key):

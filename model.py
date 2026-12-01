@@ -548,6 +548,8 @@ class DualAxisDecoder(eqx.Module):
         pedal_frame_prior: float = DEFAULT_PEDAL_FRAME_PRIOR,
         key: Optional[jax.random.PRNGKey] = None,
     ):
+        if key is None:
+            key = jax.random.PRNGKey(0)
         onset_key, offset_key, frame_key, velocity_key, pedal_key, pedal_conv_key = _split_key(key, 6)
 
         self.onset_head = _linear_with_bias(
@@ -652,6 +654,8 @@ class DualAxisConditionedDecoder(eqx.Module):
         pedal_frame_prior: float = DEFAULT_PEDAL_FRAME_PRIOR,
         key: Optional[jax.random.PRNGKey] = None,
     ):
+        if key is None:
+            key = jax.random.PRNGKey(0)
         (
             onset_key,
             offset_key,
@@ -1614,6 +1618,8 @@ class OutputSequenceGenerator(eqx.Module):
         key: Optional[jax.random.PRNGKey] = None,
     ):
         validate_model_config(conf)
+        if key is None:
+            key = jax.random.PRNGKey(0)
         self.backbone_type = str(conf.get("backbone", "transformer"))
         dft_cfg = resolve_dft_config(conf)
         self.stem_type = dft_cfg["stem"]

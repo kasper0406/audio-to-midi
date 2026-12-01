@@ -151,6 +151,39 @@ def _predict_window_batch(model, state, windows, rope_freqs):
     return jax.vmap(model.predict, in_axes=(None, 0, None))(state, windows, rope_freqs)
 
 
+def get_model_sample_rate(model, default: int = AudioToMidiDatasetLoader.SAMPLE_RATE) -> int:
+    """Resolve the model's expected audio sample rate from its DFT stem when available."""
+    dft_stem = getattr(model, "dft_stem", None)
+    sr = getattr(dft_stem, "sample_rate", None)
+    if sr is not None and int(sr) > 0:
+        return int(sr)
+    return int(default)
+
+
+def get_model_rope_length(
+    model,
+    window_samples: Optional[int] = None,
+    *,
+    min_length: int = 512,
+) -> int:
+    """Compute a safe RoPE table length covering any configured stem hop length."""
+    target_len = int(min_length)
+    dft_stem = getattr(model, "dft_stem", None)
+    hop = None
+    if dft_stem is not None:
+        stft = getattr(dft_stem, "stft", None) or getattr(dft_stem, "long_stft", None)
+        hop = getattr(stft, "hop_length", None)
+    if window_samples is None:
+        sr = get_model_sample_rate(model)
+        window_samples = int(round(MODEL_AUDIO_LENGTH * sr))
+    if hop is not None and int(hop) > 0:
+        est_frames = int(math.ceil(int(window_samples) / int(hop))) + 16
+        target_len = max(target_len, est_frames)
+    elif window_samples is not None and int(window_samples) > 0:
+        target_len = max(target_len, int(math.ceil(int(window_samples) / 128)) + 16)
+    return target_len
+
+
 def predict_and_stitch(
     model,
     state,
@@ -168,7 +201,8 @@ def predict_and_stitch(
     if int(batch_size) < 1:
         raise ValueError(f"batch_size must be >= 1, got {batch_size}")
 
-    rope_freqs = precompute_frequencies(get_model_attention_size(model), 512)
+    rope_len = get_model_rope_length(model, window_samples=int(samples_arr.shape[-1]))
+    rope_freqs = precompute_frequencies(get_model_attention_size(model), rope_len)
     chunk_size = max(1, min(int(batch_size), int(samples_arr.shape[0])))
     chunks = []
     for start in range(0, int(samples_arr.shape[0]), chunk_size):
@@ -708,7 +742,10 @@ def main(argv: Optional[Sequence[str]] = None):
     if args.validation:
         # Calculate and report the validation loss for the directory
         print(f"Calculating validation loss for {input_file}")
-        rope_freqs = precompute_frequencies(get_model_attention_size(model), 512)
+        rope_freqs = precompute_frequencies(
+            get_model_attention_size(model),
+            get_model_rope_length(model),
+        )
         window_size = int(MODEL_AUDIO_LENGTH * AudioToMidiDatasetLoader.SAMPLE_RATE)
         pred_probs = model.predict(state, jnp.zeros((2, window_size), jnp.float32), rope_freqs)[1]
         num_model_output_frames = pred_probs.frame.shape[0] if hasattr(pred_probs, "frame") else pred_probs.shape[0]
@@ -730,7 +767,7 @@ def main(argv: Optional[Sequence[str]] = None):
 
     # Infer a single file using hop-aligned overlap (0.5 s = 25 frames at 50 fps) and exact tail trimming
     overlap = 0.5
-    sample_rate = AudioToMidiDatasetLoader.SAMPLE_RATE
+    sample_rate = get_model_sample_rate(model)
     audio_samples = modelutil.load_full_audio(str(input_file), sample_rate)
     valid_samples = int(audio_samples.shape[1])
     window_size = round(MODEL_AUDIO_LENGTH * sample_rate)

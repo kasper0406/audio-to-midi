@@ -987,9 +987,89 @@ def test_key_none_safe_construction():
 
 
 def test_audio_to_midi_validation_rope_length_at_least_512():
-    """P2-3: audio_to_midi.py uses RoPE max_pos >= 512 (not legacy 300 cap)."""
+    """P2-3: audio_to_midi.py sizes RoPE dynamically via get_model_rope_length (>= 512)."""
     src = (Path(__file__).resolve().parent.parent / "audio_to_midi.py").read_text(encoding="utf-8")
-    assert "precompute_frequencies(get_model_attention_size(audio_to_midi), 512)" in src
+    assert "get_model_rope_length(audio_to_midi)" in src
+
+
+def test_key_none_full_dual_axis_model_and_components():
+    """R2 P2: key=None works on MultiResDFTStem, DualAxis decoders, and full OutputSequenceGenerator."""
+    stem = MultiResDFTStem(
+        sample_rate=16000,
+        long_n_fft=256,
+        short_n_fft=128,
+        hop_length=128,
+        long_n_bins=32,
+        short_n_bins=32,
+        backbone_channels=[8, 12],
+        out_dim=16,
+        fuse_channels=True,
+        preserve_freq=True,
+        out_freq_tokens=88,
+        key=None,
+    )
+    dec_plain = DualAxisDecoder(dim=16, key=None)
+    dec_cond = DualAxisConditionedDecoder(dim=16, key=None)
+    x_feat = jnp.zeros((6, 88, 16), dtype=jnp.float32)
+    assert jnp.all(jnp.isfinite(dec_plain(x_feat)[1].to_packed()))
+    assert jnp.all(jnp.isfinite(dec_cond(x_feat)[1].to_packed()))
+
+    cfg = _small_dual_axis_config(
+        "dft-multires",
+        sample_rate=16000,
+        dft_hop_length=128,
+        dft_n_fft=256,
+        dft_short_n_fft=128,
+    )
+    model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, key=None)
+    model = eqx.nn.inference_mode(model)
+    assert stem is not None
+    assert infer_module.get_model_rope_length(model, window_samples=80000) >= 625
+    assert infer_module.get_model_sample_rate(model) == 16000
+    # Exercise predict_and_stitch with >512 frames (520 frames at hop=128)
+    audio = np.zeros((1, 2, 128 * 520), dtype=np.float32)
+    orig_stitch = infer_module.stitch_output_probs
+    try:
+        if not hasattr(infer_module.modelutil, "stitch_probs"):
+            infer_module.stitch_output_probs = (
+                lambda all_probs, dpf, overlap, valid_frames=None, window_frame_starts=None: np.concatenate(
+                    list(all_probs), axis=0
+                )[:valid_frames]
+            )
+        _, stitched, _ = infer_module.predict_and_stitch(
+            model, state, audio, window_duration=520 * 128 / 16000.0, overlap=0.0
+        )
+    finally:
+        infer_module.stitch_output_probs = orig_stitch
+    assert stitched.shape == (520, PACKED_HEAD_DIM)
+    assert np.all(np.isfinite(stitched))
+
+
+def test_clear_stale_root_metadata_respects_custom_step_prefix(tmp_path):
+    """R2 P2: custom step_prefix checkpoints are never treated as empty by metadata cleanup."""
+    ckpt_dir = tmp_path / "prefixed_ckpt"
+    opts = ocp.CheckpointManagerOptions(step_prefix="step")
+    raw_cfg = {**model_config, "stem": "raw"}
+    mgr1 = ocp.CheckpointManager(
+        ckpt_dir,
+        options=opts,
+        item_names=("params",),
+        metadata=get_model_metadata(raw_cfg),
+    )
+    mgr1.save(1, args=ocp.args.Composite(params=ocp.args.StandardSave({"w": jnp.ones((2,))})))
+    mgr1.wait_until_finished()
+
+    dft_cfg = {**model_config, "stem": "dft"}
+    mgr2 = train_module.create_training_checkpoint_manager(
+        ckpt_dir,
+        active_config=dft_cfg,
+        options=opts,
+        item_names=("params",),
+        existing_step=None,
+    )
+    saved_meta = getattr(mgr2.metadata(), "custom_metadata", mgr2.metadata())
+    assert saved_meta["model"]["stem"] == "raw"
+    assert mgr2.latest_step() == 1
 
 
 def test_estimate_model_macs_covers_raw_and_hybrid_stems():

@@ -942,6 +942,8 @@ class DFTStem(eqx.Module):
         max_freq_downsamples: int = 2,
         key: Optional[PRNGKeyArray] = None,
     ):
+        if key is None:
+            key = jax.random.PRNGKey(0)
         self.sample_rate = int(sample_rate)
         self.mono = bool(mono)
         self.trainable_frontend = bool(trainable_frontend)
@@ -1054,6 +1056,8 @@ class MultiResDFTStem(eqx.Module):
         max_freq_downsamples: int = 2,
         key: Optional[PRNGKeyArray] = None,
     ):
+        if key is None:
+            key = jax.random.PRNGKey(0)
         self.sample_rate = int(sample_rate)
         self.mono = bool(mono)
         self.trainable_frontend = bool(trainable_frontend)
