@@ -753,25 +753,22 @@ class FreqToKeyProjection(eqx.Module):
         *,
         key: Optional[PRNGKeyArray] = None,
     ):
+        if key is None:
+            key = jax.random.PRNGKey(0)
         k_in, k_freq, k_out = _split_key(key, 3)
         self.in_freq_bins = int(in_freq_bins)
         self.out_freq_tokens = int(out_freq_tokens)
         self.out_dim = int(out_dim)
         self.in_proj = eqx.nn.Linear(int(in_channels), self.out_dim, key=k_in)
         scale = 1.0 / math.sqrt(max(1, self.in_freq_bins))
-        if k_freq is None:
-            self.freq_weight = jnp.zeros(
-                (self.out_dim, self.out_freq_tokens, self.in_freq_bins), dtype=jnp.float32
+        self.freq_weight = (
+            jax.random.normal(
+                k_freq,
+                (self.out_dim, self.out_freq_tokens, self.in_freq_bins),
+                dtype=jnp.float32,
             )
-        else:
-            self.freq_weight = (
-                jax.random.normal(
-                    k_freq,
-                    (self.out_dim, self.out_freq_tokens, self.in_freq_bins),
-                    dtype=jnp.float32,
-                )
-                * scale
-            )
+            * scale
+        )
         self.freq_bias = jnp.zeros((self.out_freq_tokens, self.out_dim), dtype=jnp.float32)
         self.out_proj = eqx.nn.Linear(self.out_dim, self.out_dim, key=k_out)
         self.out_norm = eqx.nn.LayerNorm(self.out_dim)

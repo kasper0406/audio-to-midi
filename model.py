@@ -19,6 +19,7 @@ from labels import (
     NUM_PIANO_KEYS,
     OFFSET_SLICE,
     ONSET_SLICE,
+    PACKED_HEAD_DIM,
     PEDAL_SLICE,
     VELOCITY_SLICE,
 )
@@ -104,6 +105,40 @@ model_config = {
     "output_pedal_offset_prior": DEFAULT_PEDAL_OFFSET_PRIOR,
     "output_pedal_frame_prior": DEFAULT_PEDAL_FRAME_PRIOR,
 }
+
+
+def validate_model_config(conf: Mapping[str, any]) -> None:
+    """Validate structural invariants of a resolved model configuration."""
+    backbone = str(conf.get("backbone", "transformer"))
+    if backbone not in VALID_BACKBONES:
+        raise ValueError(f"Unknown backbone {backbone!r}; expected one of {VALID_BACKBONES}")
+
+    stem = str(conf.get("stem", "dft"))
+    if backbone == "dual-axis" and stem not in DUAL_AXIS_COMPATIBLE_STEMS:
+        raise ValueError(
+            f"backbone='dual-axis' requires a frequency-preserving DFT stem "
+            f"in {DUAL_AXIS_COMPATIBLE_STEMS}, got stem={stem!r}"
+        )
+
+    num_piano_keys = int(conf.get("num_piano_keys", NUM_PIANO_KEYS))
+    if num_piano_keys != NUM_PIANO_KEYS:
+        raise ValueError(
+            f"num_piano_keys must be {NUM_PIANO_KEYS} to match the {PACKED_HEAD_DIM}-column "
+            f"transcription ABI, got {num_piano_keys}"
+        )
+
+    num_pedal_channels = int(conf.get("num_pedal_channels", NUM_PEDAL_CHANNELS))
+    if num_pedal_channels != NUM_PEDAL_CHANNELS:
+        raise ValueError(
+            f"num_pedal_channels must be {NUM_PEDAL_CHANNELS} to match the {PACKED_HEAD_DIM}-column "
+            f"transcription ABI, got {num_pedal_channels}"
+        )
+
+    if backbone == "dual-axis":
+        resolve_config_attention_size(conf)
+        dual_axis_layers = int(conf.get("num_dual_axis_layers", model_config["num_dual_axis_layers"]))
+        if dual_axis_layers <= 0:
+            raise ValueError(f"num_dual_axis_layers must be positive, got {dual_axis_layers}")
 
 
 def resolve_config_attention_size(conf: Mapping[str, any]) -> int:
@@ -912,8 +947,10 @@ class SelfAttention(eqx.Module, strict=True):
         dropout_rate: float = 0.0,
         inference: bool = False,
         *,
-        key: PRNGKeyArray,
+        key: Optional[PRNGKeyArray] = None,
     ):
+        if key is None:
+            key = jax.random.PRNGKey(0)
         q_key, k_key, v_key, out_key = _split_key(key, 4)
 
         self.query_proj = eqx.nn.Linear(
@@ -1209,8 +1246,10 @@ class BatchedSelfAttention(eqx.Module, strict=True):
         dropout_rate: float = 0.0,
         inference: bool = False,
         *,
-        key: PRNGKeyArray,
+        key: Optional[PRNGKeyArray] = None,
     ):
+        if key is None:
+            key = jax.random.PRNGKey(0)
         q_key, k_key, v_key, out_key = _split_key(key, 4)
         self.query_proj = eqx.nn.Linear(
             input_size, num_heads * head_dim, key=q_key, use_bias=False
@@ -1316,6 +1355,8 @@ class DualAxisFeedForward(eqx.Module):
         dropout_rate: float,
         key: Optional[PRNGKeyArray] = None,
     ):
+        if key is None:
+            key = jax.random.PRNGKey(0)
         k1, k2 = _split_key(key, 2)
         self.in_proj = eqx.nn.Linear(hidden_dim, 2 * intermediate_dim, key=k1)
         self.out_proj = eqx.nn.Linear(intermediate_dim, hidden_dim, key=k2)
@@ -1362,6 +1403,8 @@ class DualAxisLayer(eqx.Module):
         dropout_rate: float,
         key: Optional[PRNGKeyArray] = None,
     ):
+        if key is None:
+            key = jax.random.PRNGKey(0)
         k_fa, k_ff, k_ta, k_tf = _split_key(key, 4)
         self.freq_attn_norm = eqx.nn.LayerNorm(hidden_dim)
         self.freq_attn = BatchedSelfAttention(
@@ -1469,14 +1512,13 @@ class DualAxisTransformerStack(eqx.Module):
         self.num_keys = int(num_keys)
         self.hidden_dim = int(hidden_dim)
 
+        if key is None:
+            key = jax.random.PRNGKey(0)
         pos_key, layers_key = _split_key(key, 2)
-        if pos_key is None:
-            self.freq_pos_emb = jnp.zeros((self.num_keys, self.hidden_dim), dtype=jnp.float32)
-        else:
-            self.freq_pos_emb = (
-                jax.random.normal(pos_key, (self.num_keys, self.hidden_dim), dtype=jnp.float32)
-                * 0.02
-            )
+        self.freq_pos_emb = (
+            jax.random.normal(pos_key, (self.num_keys, self.hidden_dim), dtype=jnp.float32)
+            * 0.02
+        )
 
         def make_layer(layer_key):
             return DualAxisLayer(
@@ -1571,17 +1613,8 @@ class OutputSequenceGenerator(eqx.Module):
         conf: Dict[str, any],
         key: Optional[jax.random.PRNGKey] = None,
     ):
+        validate_model_config(conf)
         self.backbone_type = str(conf.get("backbone", "transformer"))
-        if self.backbone_type not in VALID_BACKBONES:
-            raise ValueError(
-                f"Unknown backbone {self.backbone_type!r}; expected one of {VALID_BACKBONES}"
-            )
-        stem_req = str(conf.get("stem", "dft"))
-        if self.backbone_type == "dual-axis" and stem_req not in DUAL_AXIS_COMPATIBLE_STEMS:
-            raise ValueError(
-                f"backbone='dual-axis' requires a frequency-preserving DFT stem "
-                f"in {DUAL_AXIS_COMPATIBLE_STEMS}, got stem={stem_req!r}"
-            )
         dft_cfg = resolve_dft_config(conf)
         self.stem_type = dft_cfg["stem"]
         self.dft_lr_scale = dft_cfg["dft_lr_scale"]
@@ -1909,21 +1942,53 @@ def estimate_model_macs(
 ) -> Dict[str, int]:
     """Estimate dense multiply-accumulate ops (MACs) for one forward window (FLOPs = 2 * MACs).
 
-    Covers STFT Conv1d + log-freq projection, 2D acoustic conv blocks + readout/FreqToKey,
-    Transformer (1D or Dual-Axis QKV/O/SDPA/FFN), and decoder heads/conditioning.
+    Covers raw 1D ConvNeXt stages, STFT Conv1d + log-freq projection, 2D acoustic conv
+    blocks + readout/FreqToKey, hybrid fusion, Transformer (1D or Dual-Axis QKV/O/SDPA/FFN),
+    and decoder heads/conditioning.
     """
     macs = {
+        "raw_cnn": 0,
         "dft_frontend": 0,
         "dft_backbone": 0,
+        "hybrid_fusion": 0,
         "transformer": 0,
         "decoder": 0,
     }
+    raw_frames: Optional[int] = None
+    if model.layers:
+        seq_len = int(num_samples)
+        for stage in model.layers:
+            for sublayer in stage.layers:
+                if isinstance(sublayer, (Stem, Downsample)):
+                    conv = sublayer.conv
+                    stride = int(conv.stride[0])
+                    kernel = int(conv.kernel_size[0])
+                    seq_len = (seq_len - kernel) // stride + 1
+                    macs["raw_cnn"] += (
+                        seq_len * kernel * int(conv.in_channels) * int(conv.out_channels)
+                    )
+                elif isinstance(sublayer, Block):
+                    dc = sublayer.depth_conv
+                    p1 = sublayer.point_conv_1
+                    p2 = sublayer.point_conv_2
+                    macs["raw_cnn"] += seq_len * int(dc.kernel_size[0]) * int(dc.out_channels)
+                    macs["raw_cnn"] += seq_len * int(p1.in_channels) * int(p1.out_channels)
+                    macs["raw_cnn"] += seq_len * int(p2.in_channels) * int(p2.out_channels)
+        raw_frames = seq_len
+        if model.transformer_projection is not None:
+            macs["raw_cnn"] += (
+                raw_frames
+                * int(model.transformer_projection.in_features)
+                * int(model.transformer_projection.out_features)
+            )
+
+    dft_frames: Optional[int] = None
     stem = model.dft_stem
     if stem is not None:
         if isinstance(stem, MultiResDFTStem):
-            num_frames = int(num_samples) // int(stem.long_stft.hop_length)
+            dft_frames = int(num_samples) // int(stem.long_stft.hop_length)
             c_audio = 1 if stem.mono else 2
-            macs["dft_frontend"] += c_audio * num_frames * (
+            macs["dft_frontend"] += c_audio * dft_frames * (
                 2 * stem.long_stft.n_freqs * stem.long_stft.n_fft
                 + stem.long_freq_proj.n_bins * stem.long_freq_proj.n_freqs
                 + 2 * stem.short_stft.n_freqs * stem.short_stft.n_fft
@@ -1935,9 +2000,9 @@ def estimate_model_macs(
                 else stem.long_freq_proj.n_bins + stem.short_freq_proj.n_bins
             )
         else:
-            num_frames = int(num_samples) // int(stem.stft.hop_length)
+            dft_frames = int(num_samples) // int(stem.stft.hop_length)
             c_audio = 1 if stem.mono else 2
-            macs["dft_frontend"] += c_audio * num_frames * (
+            macs["dft_frontend"] += c_audio * dft_frames * (
                 2 * stem.stft.n_freqs * stem.stft.n_fft
                 + stem.freq_proj.n_bins * stem.freq_proj.n_freqs
             )
@@ -1950,9 +2015,9 @@ def estimate_model_macs(
             k1_h, k1_w = blk.conv1.kernel_size
             k2_h, k2_w = blk.conv2.kernel_size
             f_next = (freq + 1) // 2 if blk.stride_freq == 2 else freq
-            macs["dft_backbone"] += num_frames * freq * k1_h * k1_w * c_in * c_out
-            macs["dft_backbone"] += num_frames * f_next * k2_h * k2_w * c_out * c_out
-            macs["dft_backbone"] += num_frames * f_next * c_in * c_out
+            macs["dft_backbone"] += dft_frames * freq * k1_h * k1_w * c_in * c_out
+            macs["dft_backbone"] += dft_frames * f_next * k2_h * k2_w * c_out * c_out
+            macs["dft_backbone"] += dft_frames * f_next * c_in * c_out
             freq = f_next
 
         if stem.backbone.preserve_freq:
@@ -1961,16 +2026,26 @@ def estimate_model_macs(
             c_out = int(f2k.out_dim)
             k_tokens = int(f2k.out_freq_tokens)
             macs["dft_backbone"] += (
-                num_frames * freq * c_last * c_out
-                + c_out * num_frames * freq * k_tokens
-                + num_frames * k_tokens * c_out * c_out
+                dft_frames * freq * c_last * c_out
+                + c_out * dft_frames * freq * k_tokens
+                + dft_frames * k_tokens * c_out * c_out
             )
         else:
             macs["dft_backbone"] += (
-                num_frames * int(stem.backbone.out_proj.in_features) * int(stem.backbone.out_proj.out_features)
+                dft_frames * int(stem.backbone.out_proj.in_features) * int(stem.backbone.out_proj.out_features)
             )
+
+    if dft_frames is not None:
+        num_frames = dft_frames
+    elif raw_frames is not None:
+        num_frames = raw_frames
     else:
-        num_frames = int(num_samples) // 320
+        raise ValueError("Cannot infer frame count: model has neither dft_stem nor raw ConvNeXt layers")
+
+    if model.hybrid_fusion is not None:
+        macs["hybrid_fusion"] += (
+            num_frames * int(model.hybrid_fusion.in_features) * int(model.hybrid_fusion.out_features)
+        )
 
     if isinstance(model.transformer, DualAxisTransformerStack):
         tr = model.transformer
@@ -2021,6 +2096,9 @@ def estimate_model_macs(
                 num_frames * 3 * int(dec.cond_conv.in_channels) * int(dec.cond_conv.out_channels)
             )
 
-    macs["total_macs"] = sum(macs[k] for k in ("dft_frontend", "dft_backbone", "transformer", "decoder"))
+    macs["total_macs"] = sum(
+        macs[k]
+        for k in ("raw_cnn", "dft_frontend", "dft_backbone", "hybrid_fusion", "transformer", "decoder")
+    )
     macs["total_flops"] = 2 * macs["total_macs"]
     return macs

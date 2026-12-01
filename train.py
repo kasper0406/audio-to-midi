@@ -6,6 +6,7 @@ import inspect
 import math
 import os
 import queue
+import shutil
 import threading
 import time
 import sys
@@ -53,6 +54,7 @@ from model import (
     model_config,
     resolve_config_attention_size,
     resolve_training_attention_implementation,
+    validate_model_config,
 )
 from stems import DEFAULT_DFT_LR_SCALE, VALID_STEMS, is_dft_frontend_path
 from infer import (
@@ -386,6 +388,67 @@ def reset_ema_for_members(
     return new_ema_params, new_ema_step
 
 
+def clear_stale_root_metadata_if_empty(checkpoint_path: Path) -> bool:
+    """Remove stale Orbax root metadata in a checkpoint dir that has NO saved steps.
+
+    Orbax writes ``<ckpt_dir>/metadata/_ROOT_METADATA`` at CheckpointManager init time
+    before any step is saved, and refuses to overwrite it on subsequent runs. If an
+    earlier run with a different architecture failed before saving step 1, clearing the
+    empty directory's stale root metadata ensures the new architecture's metadata is
+    persisted cleanly. Never deletes anything if any saved step exists.
+    """
+    ckpt_dir = Path(checkpoint_path)
+    if not ckpt_dir.exists():
+        return False
+
+    probe_mgr = ocp.CheckpointManager(
+        ckpt_dir,
+        options=ocp.CheckpointManagerOptions(read_only=True),
+    )
+    if probe_mgr.latest_step() is not None or len(probe_mgr.all_steps()) > 0:
+        return False
+
+    # Belt-and-suspenders guard: never clear metadata if any numeric step dir exists on disk.
+    for child in ckpt_dir.iterdir():
+        if child.is_dir() and child.name.isdigit():
+            return False
+
+    removed = False
+    meta_dir = ckpt_dir / "metadata"
+    if meta_dir.exists():
+        if meta_dir.is_dir():
+            shutil.rmtree(meta_dir)
+        else:
+            meta_dir.unlink()
+        removed = True
+
+    root_meta_file = ckpt_dir / "_ROOT_METADATA"
+    if root_meta_file.exists():
+        root_meta_file.unlink()
+        removed = True
+
+    return removed
+
+
+def create_training_checkpoint_manager(
+    checkpoint_path: Path,
+    *,
+    active_config: Mapping[str, object],
+    options: ocp.CheckpointManagerOptions,
+    item_names: Sequence[str],
+    existing_step: Optional[int] = None,
+) -> ocp.CheckpointManager:
+    """Create the training Orbax CheckpointManager, clearing stale root metadata when empty."""
+    if existing_step is None:
+        clear_stale_root_metadata_if_empty(checkpoint_path)
+    return ocp.CheckpointManager(
+        checkpoint_path,
+        options=options,
+        item_names=tuple(item_names),
+        metadata=get_model_metadata(dict(active_config)),
+    )
+
+
 def resolve_training_model_config(
     checkpoint_path: Path,
     *,
@@ -435,6 +498,7 @@ def resolve_training_model_config(
         active_config["dual_axis_dim"] = resolved_da_dim
         active_config["dual_axis_heads"] = resolved_da_heads
         active_config["num_dual_axis_layers"] = resolved_da_layers
+        validate_model_config(active_config)
         return active_config, None
 
     resolved = resolve_checkpoint_model_config(ckpt_metadata)
@@ -472,6 +536,7 @@ def resolve_training_model_config(
             f"--dual-axis-layers={resolved_da_layers}: checkpoint was saved with "
             f"num_dual_axis_layers={resolved['num_dual_axis_layers']}."
         )
+    validate_model_config(resolved)
     return resolved, step_to_restore
 
 
@@ -2538,26 +2603,37 @@ def parse_args(
     except ValueError as exc:
         parser.error(str(exc))
 
+    explicit_args = getattr(args, "_explicit_args", set())
+
     if args.dual_axis_dim <= 0:
         parser.error("--dual-axis-dim must be > 0")
     if args.dual_axis_heads <= 0:
         parser.error("--dual-axis-heads must be > 0")
-    if args.dual_axis_dim % args.dual_axis_heads != 0:
-        parser.error(
-            f"--dual-axis-dim ({args.dual_axis_dim}) must be divisible by --dual-axis-heads ({args.dual_axis_heads})"
-        )
-    if (args.dual_axis_dim // args.dual_axis_heads) % 2 != 0:
-        parser.error(
-            f"Dual-axis head_dim ({args.dual_axis_dim // args.dual_axis_heads}) must be even for RoPE"
-        )
     if args.dual_axis_layers < 1:
         parser.error("--dual-axis-layers must be >= 1")
-    if args.backbone == "dual-axis" and args.stem not in DUAL_AXIS_COMPATIBLE_STEMS:
+    # Only enforce cross-field dim/heads and stem/backbone checks in parse_args when
+    # BOTH conflicting flags were explicitly supplied; otherwise defer to
+    # resolve_training_model_config() so resuming a saved checkpoint (e.g. dim=160,
+    # heads=5 with only `--dual-axis-heads 5`) succeeds cleanly.
+    if "dual_axis_dim" in explicit_args and "dual_axis_heads" in explicit_args:
+        if args.dual_axis_dim % args.dual_axis_heads != 0:
+            parser.error(
+                f"--dual-axis-dim ({args.dual_axis_dim}) must be divisible by --dual-axis-heads ({args.dual_axis_heads})"
+            )
+        if (args.dual_axis_dim // args.dual_axis_heads) % 2 != 0:
+            parser.error(
+                f"Dual-axis head_dim ({args.dual_axis_dim // args.dual_axis_heads}) must be even for RoPE"
+            )
+    if (
+        "backbone" in explicit_args
+        and "stem" in explicit_args
+        and args.backbone == "dual-axis"
+        and args.stem not in DUAL_AXIS_COMPATIBLE_STEMS
+    ):
         parser.error(
             f"--backbone dual-axis requires --stem in {DUAL_AXIS_COMPATIBLE_STEMS}, got {args.stem!r}"
         )
 
-    explicit_args = getattr(args, "_explicit_args", set())
     if "warmup_steps" in explicit_args:
         if args.warmup_steps > args.num_steps:
             parser.error("--warmup-steps must be <= --num-steps")
@@ -2711,11 +2787,12 @@ def main():
         if args.ema_decay > 0.0
         else ('params', 'state')
     )
-    checkpoint_manager = ocp.CheckpointManager(
+    checkpoint_manager = create_training_checkpoint_manager(
         checkpoint_path,
+        active_config=active_config,
         options=checkpoint_options,
         item_names=checkpoint_item_names,
-        metadata=get_model_metadata(active_config),
+        existing_step=existing_step,
     )
 
     # Unify replicated and batch shardings on a single Mesh so XLA/cuDNN sees one mesh program-wide.

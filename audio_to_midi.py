@@ -62,7 +62,7 @@ if not args.validation:
 if args.validation:
     audio_to_midi, state = load_newest_checkpoint(checkpoint_path, ensemble_select=None)
     validation_dir = Path(args.path)
-    rope_freqs = precompute_frequencies(get_model_attention_size(audio_to_midi), 300)
+    rope_freqs = precompute_frequencies(get_model_attention_size(audio_to_midi), 512)
 
     num_model_output_frames = compute_model_output_frames(
         1,

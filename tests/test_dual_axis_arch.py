@@ -22,6 +22,7 @@ Covers:
 
 from __future__ import annotations
 
+from pathlib import Path
 import sys
 import types
 
@@ -61,8 +62,11 @@ from losses import (
     prior_to_bias,
 )
 from model import (
+    BatchedSelfAttention,
     DualAxisConditionedDecoder,
     DualAxisDecoder,
+    DualAxisFeedForward,
+    DualAxisLayer,
     DualAxisTransformerStack,
     OutputSequenceGenerator,
     TranscriptionHeads,
@@ -73,7 +77,7 @@ from model import (
     resolve_config_attention_size,
 )
 from rope import precompute_frequencies
-from stems import DFTStem, MultiResDFTStem
+from stems import DFTStem, FreqToKeyProjection, MultiResDFTStem
 import train as train_module
 
 
@@ -771,3 +775,260 @@ def test_parameter_count_and_macs_accounting():
     # Dual-axis with default C=96, H=3, L=4 should stay very lightweight (< 3M params)
     da_counts = count_model_parameters(m_da)
     assert 500_000 < da_counts["trainable_total"] < 3_000_000
+
+
+# =============================================================================
+# 7. Codex Review Regression Tests (P1 & P2 Fixes)
+# =============================================================================
+
+
+def test_stale_root_metadata_cleared_on_empty_checkpoint_dir(tmp_path):
+    """P1-1: Empty checkpoint dir with stale root metadata writes fresh architecture metadata."""
+    ckpt_dir = tmp_path / "interrupted_run_ckpt"
+
+    # Simulate an interrupted first run that initialized dft+transformer metadata but never saved a step
+    stale_cfg = {**model_config, "stem": "dft", "backbone": "transformer"}
+    stale_mgr = ocp.CheckpointManager(
+        ckpt_dir,
+        item_names=("params", "state"),
+        metadata=get_model_metadata(stale_cfg),
+    )
+    assert stale_mgr.latest_step() is None
+    assert (ckpt_dir / "metadata").exists()
+
+    # Now start a fresh dft-multires + dual-axis run in the same empty checkpoint dir
+    active_cfg, existing_step = train_module.resolve_training_model_config(
+        ckpt_dir,
+        stem="dft-multires",
+        conditioned_heads=True,
+        backbone="dual-axis",
+        dual_axis_dim=16,
+        dual_axis_heads=2,
+        num_dual_axis_layers=2,
+        explicit_args={"stem", "backbone", "dual_axis_dim", "dual_axis_heads", "dual_axis_layers"},
+    )
+    assert existing_step is None
+    active_cfg.update(
+        sample_rate=1600,
+        dft_n_fft=64,
+        dft_short_n_fft=32,
+        dft_hop_length=20,
+        dft_n_bins=24,
+        dft_short_n_bins=16,
+        dft_fmax=800.0,
+        dft_backbone_channels=[8, 12],
+        dual_axis_dropout_rate=0.0,
+        sdd_rate=0.0,
+    )
+
+    mgr = train_module.create_training_checkpoint_manager(
+        ckpt_dir,
+        active_config=active_cfg,
+        options=ocp.CheckpointManagerOptions(max_to_keep=2),
+        item_names=("params", "state"),
+        existing_step=existing_step,
+    )
+    meta = getattr(mgr.metadata(), "custom_metadata", mgr.metadata())
+    assert meta["model"]["stem"] == "dft-multires"
+    assert meta["model"]["backbone"] == "dual-axis"
+    assert meta["model"]["dual_axis_dim"] == 16
+
+    # Save step 1, verify clear_stale_root_metadata_if_empty is now a strict no-op, and restore via infer.py
+    @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
+    def make_ens(k):
+        return eqx.nn.make_with_state(OutputSequenceGenerator)(active_cfg, k)
+
+    ens, st = make_ens(jnp.stack([jax.random.PRNGKey(701)]))
+    mgr.save(
+        step=1,
+        args=ocp.args.Composite(
+            params=ocp.args.StandardSave(eqx.filter(ens, eqx.is_inexact_array)),
+            state=ocp.args.StandardSave(st),
+        ),
+    )
+    mgr.wait_until_finished()
+
+    assert train_module.clear_stale_root_metadata_if_empty(ckpt_dir) is False
+    restored, _ = infer_module.load_newest_checkpoint(ckpt_dir, model_replication=False)
+    assert isinstance(restored.transformer, DualAxisTransformerStack)
+    assert isinstance(restored.dft_stem, MultiResDFTStem)
+
+
+def test_abi_enforces_88_keys_and_3_pedal_channels():
+    """P1-2: OutputSequenceGenerator rejects non-88 key counts or non-3 pedal counts."""
+    for backbone in ("dual-axis", "transformer"):
+        with pytest.raises(ValueError, match="num_piano_keys"):
+            eqx.nn.make_with_state(OutputSequenceGenerator)(
+                _small_dual_axis_config("dft", backbone=backbone, num_piano_keys=87),
+                jax.random.PRNGKey(710),
+            )
+        with pytest.raises(ValueError, match="num_pedal_channels"):
+            eqx.nn.make_with_state(OutputSequenceGenerator)(
+                _small_dual_axis_config("dft", backbone=backbone, num_pedal_channels=2),
+                jax.random.PRNGKey(711),
+            )
+
+
+def test_infer_predict_and_stitch_bounded_batching_parity():
+    """P1-3: infer.predict_and_stitch chunked batching matches unchunked output exactly."""
+    cfg = _small_dual_axis_config("dft-multires")
+    model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(720))
+    model = eqx.nn.inference_mode(model)
+
+    # 5 windows: batch_size=2 exercises 2 full chunks + 1 zero-padded partial chunk
+    windows = np.random.default_rng(721).normal(size=(5, 2, 200)).astype(np.float32) * 0.1
+
+    orig_stitch = getattr(infer_module, "stitch_output_probs")
+    try:
+        if not hasattr(infer_module.modelutil, "stitch_probs"):
+            infer_module.stitch_output_probs = (
+                lambda all_probs, dpf, overlap, valid_frames=None, window_frame_starts=None: np.concatenate(
+                    list(all_probs), axis=0
+                )[:valid_frames]
+            )
+        probs_full, stitched_full, dpf_full = infer_module.predict_and_stitch(
+            model, state, windows, window_duration=0.2, overlap=0.0, batch_size=5
+        )
+        probs_chunked, stitched_chunked, dpf_chunked = infer_module.predict_and_stitch(
+            model, state, windows, window_duration=0.2, overlap=0.0, batch_size=2
+        )
+    finally:
+        infer_module.stitch_output_probs = orig_stitch
+
+    assert probs_chunked.shape == (5, 10, PACKED_HEAD_DIM)
+    assert dpf_chunked == pytest.approx(dpf_full)
+    np.testing.assert_allclose(probs_chunked, probs_full, atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(stitched_chunked, stitched_full, atol=1e-5, rtol=1e-5)
+
+    with pytest.raises(ValueError, match="at least one audio window"):
+        infer_module.predict_and_stitch(model, state, np.zeros((0, 2, 200), dtype=np.float32), 0.2)
+    with pytest.raises(ValueError, match="batch_size"):
+        infer_module.predict_and_stitch(model, state, windows, 0.2, batch_size=0)
+
+
+def test_resume_saved_nondefault_dim_with_only_heads_flag(tmp_path):
+    """P2-1: Resuming a (dim=40, heads=5) checkpoint with only `--dual-axis-heads 5` succeeds."""
+    cfg = _small_dual_axis_config("dft-multires", dual_axis_dim=40, dual_axis_heads=5, num_dual_axis_layers=1)
+    ckpt_dir = tmp_path / "dim40_heads5_ckpt"
+
+    @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
+    def make_ens(k):
+        return eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, k)
+
+    ens, st = make_ens(jnp.stack([jax.random.PRNGKey(730)]))
+    mgr = ocp.CheckpointManager(
+        ckpt_dir,
+        item_names=("params", "state"),
+        metadata=get_model_metadata(cfg),
+    )
+    mgr.save(
+        step=3,
+        args=ocp.args.Composite(
+            params=ocp.args.StandardSave(eqx.filter(ens, eqx.is_inexact_array)),
+            state=ocp.args.StandardSave(st),
+        ),
+    )
+    mgr.wait_until_finished()
+
+    # parse_args must NOT reject `--dual-axis-heads 5` against default dim=96 before reading ckpt
+    parsed = train_module.parse_args(["--dual-axis-heads", "5"])
+    assert parsed.dual_axis_heads == 5
+    resolved, step = train_module.resolve_training_model_config(
+        ckpt_dir,
+        stem=parsed.stem,
+        conditioned_heads=bool(parsed.conditioned_heads),
+        backbone=parsed.backbone,
+        dual_axis_dim=parsed.dual_axis_dim,
+        dual_axis_heads=parsed.dual_axis_heads,
+        num_dual_axis_layers=parsed.dual_axis_layers,
+        explicit_args=getattr(parsed, "_explicit_args", set()),
+    )
+    assert step == 3
+    assert resolved["dual_axis_dim"] == 40
+    assert resolved["dual_axis_heads"] == 5
+
+    # On an EMPTY dir, passing `--backbone dual-axis --dual-axis-heads 5` (default dim=96) MUST still fail
+    empty_dir = tmp_path / "empty_ckpt"
+    parsed_fresh = train_module.parse_args(["--backbone", "dual-axis", "--dual-axis-heads", "5"])
+    with pytest.raises(ValueError, match="divisible"):
+        train_module.resolve_training_model_config(
+            empty_dir,
+            stem=parsed_fresh.stem,
+            conditioned_heads=bool(parsed_fresh.conditioned_heads),
+            backbone=parsed_fresh.backbone,
+            dual_axis_dim=parsed_fresh.dual_axis_dim,
+            dual_axis_heads=parsed_fresh.dual_axis_heads,
+            num_dual_axis_layers=parsed_fresh.dual_axis_layers,
+            explicit_args=getattr(parsed_fresh, "_explicit_args", set()),
+        )
+
+
+def test_key_none_safe_construction():
+    """P2-2: FreqToKeyProjection and DualAxis modules construct cleanly when key=None."""
+    f2k = FreqToKeyProjection(in_channels=8, in_freq_bins=6, out_freq_tokens=88, out_dim=16, key=None)
+    x_conv = jnp.zeros((8, 10, 6), dtype=jnp.float32)
+    y_f2k = f2k(x_conv)
+    assert y_f2k.shape == (10, 88, 16)
+    assert jnp.all(jnp.isfinite(y_f2k))
+
+    attn = BatchedSelfAttention(input_size=16, output_size=16, num_heads=2, head_dim=8, key=None)
+    ffn = DualAxisFeedForward(hidden_dim=16, intermediate_dim=32, dropout_rate=0.0, key=None)
+    layer = DualAxisLayer(hidden_dim=16, num_heads=2, head_dim=8, intermediate_dim=32, dropout_rate=0.0, key=None)
+    stack = DualAxisTransformerStack(
+        hidden_dim=16, num_layers=2, num_heads=2, head_dim=8, intermediate_dim=32, dropout_rate=0.0, key=None
+    )
+    rope = precompute_frequencies(8, 32)
+    assert jnp.all(jnp.isfinite(attn(y_f2k)))
+    assert jnp.all(jnp.isfinite(ffn(y_f2k)))
+    assert jnp.all(jnp.isfinite(layer(y_f2k, rope)))
+    y_stack = stack(y_f2k, rope)
+    assert y_stack.shape == (10, 88, 16)
+    assert jnp.all(jnp.isfinite(y_stack))
+
+
+def test_audio_to_midi_validation_rope_length_at_least_512():
+    """P2-3: audio_to_midi.py uses RoPE max_pos >= 512 (not legacy 300 cap)."""
+    src = (Path(__file__).resolve().parent.parent / "audio_to_midi.py").read_text(encoding="utf-8")
+    assert "precompute_frequencies(get_model_attention_size(audio_to_midi), 512)" in src
+
+
+def test_estimate_model_macs_covers_raw_and_hybrid_stems():
+    """P2-4: estimate_model_macs accurately accounts for raw ConvNeXt and hybrid fusion MACs."""
+    # Compact non-320 hop (raw hop = 5 * 2^(3-1) = 20 -> 200 samples = 10 frames)
+    base_compact = {
+        **model_config,
+        "backbone": "transformer",
+        "sample_rate": 1600,
+        "dft_n_fft": 64,
+        "dft_hop_length": None,
+        "dft_n_bins": 24,
+        "dft_fmax": 800.0,
+        "dft_backbone_channels": [8, 12],
+        "dims": [4, 8, 16],
+        "depths": [1, 1, 1],
+        "num_transformer_layers": 2,
+        "num_transformer_heads": 2,
+        "attention_size": 8,
+        "transformer_dropout_rate": 0.0,
+        "sdd_rate": 0.0,
+    }
+    m_raw, _ = eqx.nn.make_with_state(OutputSequenceGenerator)({**base_compact, "stem": "raw"}, jax.random.PRNGKey(740))
+    m_hyb, _ = eqx.nn.make_with_state(OutputSequenceGenerator)({**base_compact, "stem": "hybrid"}, jax.random.PRNGKey(741))
+
+    macs_raw = estimate_model_macs(m_raw, num_samples=200)
+    assert macs_raw["raw_cnn"] > 0
+    assert macs_raw["dft_frontend"] == 0
+    assert macs_raw["dft_backbone"] == 0
+    assert macs_raw["hybrid_fusion"] == 0
+    assert macs_raw["transformer"] > 0
+    assert macs_raw["decoder"] > 0
+    assert macs_raw["total_macs"] == (
+        macs_raw["raw_cnn"] + macs_raw["transformer"] + macs_raw["decoder"]
+    )
+
+    macs_hyb = estimate_model_macs(m_hyb, num_samples=200)
+    assert macs_hyb["raw_cnn"] == macs_raw["raw_cnn"]
+    assert macs_hyb["dft_frontend"] > 0
+    assert macs_hyb["dft_backbone"] > 0
+    assert macs_hyb["hybrid_fusion"] == 10 * (2 * 16) * 16
+    assert macs_hyb["total_macs"] > macs_raw["total_macs"]

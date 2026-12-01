@@ -143,6 +143,14 @@ def get_model_attention_size(model, default: int | None = None) -> int:
     return int(model_config["attention_size"])
 
 
+DEFAULT_INFERENCE_BATCH_SIZE = 16
+
+
+@eqx.filter_jit
+def _predict_window_batch(model, state, windows, rope_freqs):
+    return jax.vmap(model.predict, in_axes=(None, 0, None))(state, windows, rope_freqs)
+
+
 def predict_and_stitch(
     model,
     state,
@@ -152,16 +160,31 @@ def predict_and_stitch(
     *,
     valid_samples: Optional[int] = None,
     sample_rate: Optional[int] = None,
+    batch_size: int = DEFAULT_INFERENCE_BATCH_SIZE,
 ):
+    samples_arr = np.asarray(samples)
+    if samples_arr.shape[0] == 0:
+        raise ValueError("Expected at least one audio window")
+    if int(batch_size) < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+
     rope_freqs = precompute_frequencies(get_model_attention_size(model), 512)
-    # samples = samples.astype(np.float16)
-    _logits, probs = jax.vmap(model.predict, in_axes=(None, 0, None))(state, samples, rope_freqs)
-    packed_probs = probs.to_packed() if hasattr(probs, "to_packed") else probs
-    packed_probs = np.asarray(packed_probs, dtype=np.float32)  # Convert probs to f32 for stitching/decoding
+    chunk_size = max(1, min(int(batch_size), int(samples_arr.shape[0])))
+    chunks = []
+    for start in range(0, int(samples_arr.shape[0]), chunk_size):
+        chunk = samples_arr[start : start + chunk_size]
+        num_valid = int(chunk.shape[0])
+        if num_valid < chunk_size:
+            padding = np.zeros((chunk_size - num_valid, *chunk.shape[1:]), dtype=chunk.dtype)
+            chunk = np.concatenate([chunk, padding], axis=0)
+        _logits, probs = _predict_window_batch(model, state, jnp.asarray(chunk), rope_freqs)
+        chunk_packed = probs.to_packed() if hasattr(probs, "to_packed") else probs
+        chunks.append(np.asarray(chunk_packed, dtype=np.float32)[:num_valid])
+    packed_probs = np.concatenate(chunks, axis=0)  # Convert probs to f32 for stitching/decoding
     duration_per_frame = window_duration / packed_probs.shape[1]
     print(f"Duration per frame: {duration_per_frame}")
     if valid_samples is not None:
-        window_samples = int(samples.shape[-1])
+        window_samples = int(samples_arr.shape[-1])
         sr = int(sample_rate) if sample_rate is not None else int(round(window_samples / window_duration))
         overlap_samples = int(round(overlap * sr))
         window_frame_starts, valid_frames = compute_stitch_layout(
