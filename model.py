@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 from functools import partial
-from typing import Dict, List, Tuple, Optional
+from typing import Dict, List, Mapping, Tuple, Optional
 import types
 import json
 
@@ -53,8 +53,12 @@ from stems import (
 def identity(arg):
     return arg
 
+VALID_BACKBONES: Tuple[str, ...] = ("transformer", "dual-axis")
+DUAL_AXIS_COMPATIBLE_STEMS: Tuple[str, ...] = ("dft", "dft-learnable", "dft-multires")
+
 model_config = {
     "stem": "dft",
+    "backbone": "transformer",
     "sample_rate": DEFAULT_SAMPLE_RATE,
     "stem_mono": True,
     "dft_n_fft": None,          # auto-scaled from sample_rate (2048 @ 16 kHz, 4096 @ 32 kHz)
@@ -79,6 +83,16 @@ model_config = {
     "transformer_dropout_rate": 0.1,
     "transformer_hidden_expansion": 2.0,
 
+    # Dual-axis (Frequency + Time) Transformer defaults:
+    # C=96, H=3 -> head_dim=32 (cuDNN FlashAttention & Apple Neural Engine aligned),
+    # 4 dual-axis blocks (8 attention+FFN sub-layers), ~1.47M trainable params.
+    "dual_axis_dim": 96,
+    "dual_axis_heads": 3,
+    "num_dual_axis_layers": 4,
+    "dual_axis_ffn_expansion": 2.0,
+    "dual_axis_dropout_rate": 0.1,
+    "dual_axis_max_freq_downsamples": 2,
+
     "sdd_rate": 0.1,
     "conditioned_heads": True,
     "num_piano_keys": NUM_PIANO_KEYS,
@@ -90,6 +104,27 @@ model_config = {
     "output_pedal_offset_prior": DEFAULT_PEDAL_OFFSET_PRIOR,
     "output_pedal_frame_prior": DEFAULT_PEDAL_FRAME_PRIOR,
 }
+
+
+def resolve_config_attention_size(conf: Mapping[str, any]) -> int:
+    """Return the RoPE time-attention head dimension implied by a model config dict."""
+    backbone = str(conf.get("backbone", "transformer"))
+    if backbone not in VALID_BACKBONES:
+        raise ValueError(f"Unknown backbone {backbone!r}; expected one of {VALID_BACKBONES}")
+    if backbone == "dual-axis":
+        dim = int(conf.get("dual_axis_dim", model_config["dual_axis_dim"]))
+        heads = int(conf.get("dual_axis_heads", model_config["dual_axis_heads"]))
+        if dim <= 0 or heads <= 0 or dim % heads != 0:
+            raise ValueError(
+                f"dual_axis_dim ({dim}) must be positive and divisible by dual_axis_heads ({heads})"
+            )
+        head_dim = dim // heads
+        if head_dim % 2 != 0:
+            raise ValueError(
+                f"Dual-axis head_dim ({head_dim} = {dim} // {heads}) must be even for RoPE"
+            )
+        return head_dim
+    return int(conf.get("attention_size", model_config["attention_size"]))
 
 def get_model_metadata(conf: Optional[Dict[str, any]] = None):
     metadata = {
@@ -426,6 +461,268 @@ class ConditionedDecoder(eqx.Module):
         offset_logits = _apply_head_linear(h_cond, self.offset_head)
         frame_logits = _apply_head_linear(h_cond, self.frame_head)
         velocity_logits = _apply_head_linear(h_cond, self.velocity_head)
+
+        logits = TranscriptionHeads(
+            onset=onset_logits,
+            offset=offset_logits,
+            frame=frame_logits,
+            velocity=velocity_logits,
+            pedal=pedal_logits,
+        )
+        probs = TranscriptionHeads(
+            onset=onset_probs,
+            offset=jax.nn.sigmoid(offset_logits),
+            frame=jax.nn.sigmoid(frame_logits),
+            velocity=jax.nn.sigmoid(velocity_logits),
+            pedal=pedal_probs,
+        )
+        return logits, probs
+
+
+def _layer_norm_3d(norm: eqx.nn.LayerNorm, x: Array) -> Array:
+    """Apply FP32 LayerNorm across the trailing channel axis of a 3D `(A, B, C)` tensor."""
+    return jax.vmap(jax.vmap(norm))(x.astype(jnp.float32)).astype(x.dtype)
+
+
+class DualAxisDecoder(eqx.Module):
+    """ANE-friendly per-key + pooled-pedal decoder for `(T, K=88, C)` dual-axis features.
+
+    Reads per-key `onset`, `offset`, `frame`, and `velocity` logits via shared explicit
+    `x @ W.T + b` projections across all 88 keys (preserving pitch equivariance and
+    CoreML bias safety), and pools across keys (`mean || max`) + temporal Conv1d for
+    sustain `pedal` logits `(T, 3)`.
+    """
+
+    onset_head: eqx.nn.Linear
+    offset_head: eqx.nn.Linear
+    frame_head: eqx.nn.Linear
+    velocity_head: eqx.nn.Linear
+    pedal_head: eqx.nn.Linear
+    norm: eqx.nn.LayerNorm
+    pedal_conv: eqx.nn.Conv1d
+    pedal_norm: eqx.nn.LayerNorm
+
+    def __init__(
+        self,
+        dim: int,
+        onset_prior: float = DEFAULT_ONSET_PRIOR,
+        offset_prior: float = DEFAULT_OFFSET_PRIOR,
+        frame_prior: float = DEFAULT_FRAME_PRIOR,
+        pedal_onset_prior: float = DEFAULT_PEDAL_ONSET_PRIOR,
+        pedal_offset_prior: float = DEFAULT_PEDAL_OFFSET_PRIOR,
+        pedal_frame_prior: float = DEFAULT_PEDAL_FRAME_PRIOR,
+        key: Optional[jax.random.PRNGKey] = None,
+    ):
+        onset_key, offset_key, frame_key, velocity_key, pedal_key, pedal_conv_key = _split_key(key, 6)
+
+        self.onset_head = _linear_with_bias(
+            dim,
+            1,
+            jnp.full((1,), prior_to_bias(onset_prior), dtype=jnp.float32),
+            onset_key,
+        )
+        self.offset_head = _linear_with_bias(
+            dim,
+            1,
+            jnp.full((1,), prior_to_bias(offset_prior), dtype=jnp.float32),
+            offset_key,
+        )
+        self.frame_head = _linear_with_bias(
+            dim,
+            1,
+            jnp.full((1,), prior_to_bias(frame_prior), dtype=jnp.float32),
+            frame_key,
+        )
+        self.velocity_head = _linear_with_bias(
+            dim,
+            1,
+            jnp.zeros((1,), dtype=jnp.float32),
+            velocity_key,
+        )
+        pedal_biases = jnp.array(
+            [
+                prior_to_bias(pedal_onset_prior),
+                prior_to_bias(pedal_offset_prior),
+                prior_to_bias(pedal_frame_prior),
+            ],
+            dtype=jnp.float32,
+        )
+        self.pedal_head = _linear_with_bias(dim, NUM_PEDAL_CHANNELS, pedal_biases, pedal_key)
+        self.norm = eqx.nn.LayerNorm(dim)
+        self.pedal_conv = eqx.nn.Conv1d(
+            in_channels=2 * dim,
+            out_channels=dim,
+            kernel_size=3,
+            padding=1,
+            key=pedal_conv_key,
+        )
+        self.pedal_norm = eqx.nn.LayerNorm(dim)
+
+    def _predict_pedal_logits(self, h: Float[Array, "frames keys dim"]) -> Float[Array, "frames 3"]:
+        h_pool = jnp.concatenate([jnp.mean(h, axis=1), jnp.max(h, axis=1)], axis=-1)
+        p = jnp.transpose(self.pedal_conv(jnp.transpose(h_pool, (1, 0))), (1, 0))
+        p = jax.vmap(self.pedal_norm)(p.astype(jnp.float32)).astype(p.dtype)
+        p = jax.nn.gelu(p)
+        return _apply_head_linear(p, self.pedal_head)
+
+    def __call__(
+        self,
+        x: Float[Array, "frames keys dim"],
+        key: Optional[jax.random.PRNGKey] = None,
+    ) -> Tuple[TranscriptionHeads, TranscriptionHeads]:
+        h = _layer_norm_3d(self.norm, x)
+        logits = TranscriptionHeads(
+            onset=_apply_head_linear(h, self.onset_head)[..., 0],
+            offset=_apply_head_linear(h, self.offset_head)[..., 0],
+            frame=_apply_head_linear(h, self.frame_head)[..., 0],
+            velocity=_apply_head_linear(h, self.velocity_head)[..., 0],
+            pedal=self._predict_pedal_logits(h),
+        )
+        probs = jax.tree_util.tree_map(jax.nn.sigmoid, logits)
+        return logits, probs
+
+
+class DualAxisConditionedDecoder(eqx.Module):
+    """ANE-friendly onset/pedal-conditioned per-key decoder for `(T, K=88, C)` dual-axis features.
+
+    1. Predicts per-key `onset` logits `(T, 88)` and pooled `pedal` logits `(T, 3)` from `h`.
+    2. Concatenates `[h, stop_gradient(sigmoid(onset))[..., None], broadcast(stop_gradient(sigmoid(pedal)))]`
+       -> `(T, 88, C + 4)`.
+    3. Applies a static temporal `Conv2d(k=(3, 1))` independently per key + FP32 LayerNorm
+       + GELU + LayerScale (`1e-2`) residual to produce `h_cond: (T, 88, C)`.
+    4. Predicts per-key `offset`, `frame`, and `velocity` logits from `h_cond` via explicit
+       `x @ W.T + b` projections.
+    """
+
+    onset_head: eqx.nn.Linear
+    offset_head: eqx.nn.Linear
+    frame_head: eqx.nn.Linear
+    velocity_head: eqx.nn.Linear
+    pedal_head: eqx.nn.Linear
+    norm: eqx.nn.LayerNorm
+    pedal_conv: eqx.nn.Conv1d
+    pedal_norm: eqx.nn.LayerNorm
+    cond_conv: eqx.nn.Conv2d
+    cond_norm: eqx.nn.LayerNorm
+    cond_gamma: Array
+
+    def __init__(
+        self,
+        dim: int,
+        onset_prior: float = DEFAULT_ONSET_PRIOR,
+        offset_prior: float = DEFAULT_OFFSET_PRIOR,
+        frame_prior: float = DEFAULT_FRAME_PRIOR,
+        pedal_onset_prior: float = DEFAULT_PEDAL_ONSET_PRIOR,
+        pedal_offset_prior: float = DEFAULT_PEDAL_OFFSET_PRIOR,
+        pedal_frame_prior: float = DEFAULT_PEDAL_FRAME_PRIOR,
+        key: Optional[jax.random.PRNGKey] = None,
+    ):
+        (
+            onset_key,
+            offset_key,
+            frame_key,
+            velocity_key,
+            pedal_key,
+            pedal_conv_key,
+            cond_conv_key,
+        ) = _split_key(key, 7)
+
+        self.onset_head = _linear_with_bias(
+            dim,
+            1,
+            jnp.full((1,), prior_to_bias(onset_prior), dtype=jnp.float32),
+            onset_key,
+        )
+        self.offset_head = _linear_with_bias(
+            dim,
+            1,
+            jnp.full((1,), prior_to_bias(offset_prior), dtype=jnp.float32),
+            offset_key,
+        )
+        self.frame_head = _linear_with_bias(
+            dim,
+            1,
+            jnp.full((1,), prior_to_bias(frame_prior), dtype=jnp.float32),
+            frame_key,
+        )
+        self.velocity_head = _linear_with_bias(
+            dim,
+            1,
+            jnp.zeros((1,), dtype=jnp.float32),
+            velocity_key,
+        )
+        pedal_biases = jnp.array(
+            [
+                prior_to_bias(pedal_onset_prior),
+                prior_to_bias(pedal_offset_prior),
+                prior_to_bias(pedal_frame_prior),
+            ],
+            dtype=jnp.float32,
+        )
+        self.pedal_head = _linear_with_bias(dim, NUM_PEDAL_CHANNELS, pedal_biases, pedal_key)
+        self.norm = eqx.nn.LayerNorm(dim)
+
+        self.pedal_conv = eqx.nn.Conv1d(
+            in_channels=2 * dim,
+            out_channels=dim,
+            kernel_size=3,
+            padding=1,
+            key=pedal_conv_key,
+        )
+        self.pedal_norm = eqx.nn.LayerNorm(dim)
+
+        cond_in_channels = dim + 1 + NUM_PEDAL_CHANNELS
+        self.cond_conv = eqx.nn.Conv2d(
+            in_channels=cond_in_channels,
+            out_channels=dim,
+            kernel_size=(3, 1),
+            stride=(1, 1),
+            padding=((1, 1), (0, 0)),
+            key=cond_conv_key,
+        )
+        self.cond_norm = eqx.nn.LayerNorm(dim)
+        self.cond_gamma = jnp.ones((dim,), dtype=jnp.float32) * 1e-2
+
+    def __call__(
+        self,
+        x: Float[Array, "frames keys dim"],
+        key: Optional[jax.random.PRNGKey] = None,
+    ) -> Tuple[TranscriptionHeads, TranscriptionHeads]:
+        h = _layer_norm_3d(self.norm, x)
+
+        onset_logits = _apply_head_linear(h, self.onset_head)[..., 0]
+
+        h_pool = jnp.concatenate([jnp.mean(h, axis=1), jnp.max(h, axis=1)], axis=-1)
+        p = jnp.transpose(self.pedal_conv(jnp.transpose(h_pool, (1, 0))), (1, 0))
+        p = jax.vmap(self.pedal_norm)(p.astype(jnp.float32)).astype(p.dtype)
+        p = jax.nn.gelu(p)
+        pedal_logits = _apply_head_linear(p, self.pedal_head)
+
+        onset_probs = jax.nn.sigmoid(onset_logits)
+        pedal_probs = jax.nn.sigmoid(pedal_logits)
+
+        num_frames, num_keys, _ = h.shape
+        pedal_bcast = jnp.broadcast_to(
+            jax.lax.stop_gradient(pedal_probs)[:, None, :],
+            (num_frames, num_keys, NUM_PEDAL_CHANNELS),
+        ).astype(h.dtype)
+        cond_in = jnp.concatenate(
+            [
+                h,
+                jax.lax.stop_gradient(onset_probs)[..., None].astype(h.dtype),
+                pedal_bcast,
+            ],
+            axis=-1,
+        )
+        # Per-key temporal Conv2d(k=(3, 1)): (C+4, T, K) -> (C, T, K) -> (T, K, C)
+        refined = jnp.transpose(self.cond_conv(jnp.transpose(cond_in, (2, 0, 1))), (1, 2, 0))
+        refined = _layer_norm_3d(self.cond_norm, refined)
+        refined = jax.nn.gelu(refined)
+        h_cond = h + self.cond_gamma.astype(h.dtype) * refined
+
+        offset_logits = _apply_head_linear(h_cond, self.offset_head)[..., 0]
+        frame_logits = _apply_head_linear(h_cond, self.frame_head)[..., 0]
+        velocity_logits = _apply_head_linear(h_cond, self.velocity_head)[..., 0]
 
         logits = TranscriptionHeads(
             onset=onset_logits,
@@ -884,8 +1181,381 @@ class TransformerStack(eqx.Module):
         return output
 
 
+class BatchedSelfAttention(eqx.Module, strict=True):
+    """ANE- and cuDNN-FlashAttention-friendly multi-head self-attention on `(batch, seq, dim)`.
+
+    Operates natively on 3D `(B_axis, S, C)` tensors (e.g. `(T=250, K=88, C)` for
+    frequency attention or `(K=88, T=250, C)` for time attention). When `rope_freqs` is
+    provided (time axis), applies RoPE along `S`. Under training `vmap`, JAX/cuDNN fuses
+    `B_train * B_axis` into a single FlashAttention kernel launch; on CoreML export
+    (`attention_implementation="xla"`), lowers cleanly to static `stablehlo.dot_general`.
+    """
+
+    query_proj: eqx.nn.Linear
+    key_proj: eqx.nn.Linear
+    value_proj: eqx.nn.Linear
+    output_proj: eqx.nn.Linear
+    dropout: eqx.nn.Dropout
+
+    num_heads: int = eqx.field(static=True)
+    head_dim: int = eqx.field(static=True)
+
+    def __init__(
+        self,
+        input_size: int,
+        output_size: int,
+        num_heads: int,
+        head_dim: int,
+        dropout_rate: float = 0.0,
+        inference: bool = False,
+        *,
+        key: PRNGKeyArray,
+    ):
+        q_key, k_key, v_key, out_key = _split_key(key, 4)
+        self.query_proj = eqx.nn.Linear(
+            input_size, num_heads * head_dim, key=q_key, use_bias=False
+        )
+        self.key_proj = eqx.nn.Linear(
+            input_size, num_heads * head_dim, key=k_key, use_bias=False
+        )
+        self.value_proj = eqx.nn.Linear(
+            input_size, num_heads * head_dim, key=v_key, use_bias=False
+        )
+        self.output_proj = eqx.nn.Linear(
+            num_heads * head_dim, output_size, key=out_key, use_bias=False
+        )
+        self.dropout = eqx.nn.Dropout(dropout_rate, inference=inference)
+        self.num_heads = int(num_heads)
+        self.head_dim = int(head_dim)
+
+    def _project(self, proj: eqx.nn.Linear, x: Array) -> Array:
+        batch_len, seq_len, _ = x.shape
+        projected = x @ jnp.transpose(proj.weight)
+        return projected.reshape(batch_len, seq_len, self.num_heads, self.head_dim)
+
+    @jax.named_scope("kapper.BatchedSelfAttention")
+    def __call__(
+        self,
+        inputs: Float[Array, "batch seq hidden_dim"],
+        rope_freqs: Optional[RopeFreqs] = None,
+        *,
+        key: Optional[PRNGKeyArray] = None,
+        enable_dropout: bool = False,
+        attention_implementation: Optional[str] = "auto",
+        unroll: bool = False,
+    ) -> Float[Array, "batch seq o_size"]:
+        batch_len, seq_len, _ = inputs.shape
+
+        query_heads = self._project(self.query_proj, inputs)
+        key_heads = self._project(self.key_proj, inputs)
+        value_heads = self._project(self.value_proj, inputs)
+
+        if rope_freqs is not None:
+            query_heads = jax.vmap(calculate_rope, in_axes=(0, None))(query_heads, rope_freqs)
+            key_heads = jax.vmap(calculate_rope, in_axes=(0, None))(key_heads, rope_freqs)
+
+        resolved_impl = resolve_attention_implementation(
+            attention_implementation,
+            query_heads.dtype,
+            self.head_dim,
+            unroll=unroll,
+        )
+
+        if query_heads.dtype == jnp.float16:
+            fp32_impl = None if resolved_impl == "cudnn" else resolved_impl
+            attn = jax.nn.dot_product_attention(
+                query_heads.astype(jnp.float32),
+                key_heads.astype(jnp.float32),
+                value_heads.astype(jnp.float32),
+                is_causal=False,
+                implementation=fp32_impl,
+            ).astype(inputs.dtype)
+        elif resolved_impl == "cudnn" and attention_implementation == "auto":
+            try:
+                attn = jax.nn.dot_product_attention(
+                    query_heads,
+                    key_heads,
+                    value_heads,
+                    is_causal=False,
+                    implementation="cudnn",
+                )
+            except (NotImplementedError, RuntimeError):
+                attn = jax.nn.dot_product_attention(
+                    query_heads,
+                    key_heads,
+                    value_heads,
+                    is_causal=False,
+                    implementation=None,
+                )
+        else:
+            attn = jax.nn.dot_product_attention(
+                query_heads,
+                key_heads,
+                value_heads,
+                is_causal=False,
+                implementation=resolved_impl,
+            )
+
+        attn = attn.reshape(batch_len, seq_len, self.num_heads * self.head_dim)
+        output = attn @ jnp.transpose(self.output_proj.weight)
+        inference = self.dropout.inference or (not enable_dropout)
+        return self.dropout(output, inference=inference, key=key)
+
+
+class DualAxisFeedForward(eqx.Module):
+    """GeGLU feed-forward block operating directly on 3D `(A, B, C)` tensors via `x @ W.T + b`."""
+
+    in_proj: eqx.nn.Linear
+    out_proj: eqx.nn.Linear
+    dropout: eqx.nn.Dropout
+
+    def __init__(
+        self,
+        hidden_dim: int,
+        intermediate_dim: int,
+        dropout_rate: float,
+        key: Optional[PRNGKeyArray] = None,
+    ):
+        k1, k2 = _split_key(key, 2)
+        self.in_proj = eqx.nn.Linear(hidden_dim, 2 * intermediate_dim, key=k1)
+        self.out_proj = eqx.nn.Linear(intermediate_dim, hidden_dim, key=k2)
+        self.dropout = eqx.nn.Dropout(dropout_rate)
+
+    def __call__(
+        self,
+        inputs: Float[Array, "a b hidden_dim"],
+        enable_dropout: bool = False,
+        key: Optional[PRNGKeyArray] = None,
+    ) -> Float[Array, "a b hidden_dim"]:
+        x = inputs @ jnp.transpose(self.in_proj.weight) + self.in_proj.bias
+        x1, x2 = jnp.split(x, 2, axis=-1)
+        h = jax.nn.gelu(x1) * x2
+        out = h @ jnp.transpose(self.out_proj.weight) + self.out_proj.bias
+        inference = self.dropout.inference or (not enable_dropout)
+        return self.dropout(out, inference=inference, key=key)
+
+
+class DualAxisLayer(eqx.Module):
+    """Single Dual-Axis Transformer block: Frequency Attention + FFN, then Time Attention + FFN.
+
+    - Frequency Attention runs across the `K=88` piano keys per frame `(T, K, C)` (no RoPE;
+      relying on learnable 88-key positional embeddings to capture harmonic/chord intervals).
+    - Time Attention runs across the `T=250` frames per key `(K, T, C)` with RoPE along time
+      so each key tracks its onset -> sustain -> release trajectory.
+    """
+
+    freq_attn_norm: eqx.nn.LayerNorm
+    freq_attn: BatchedSelfAttention
+    freq_ffn_norm: eqx.nn.LayerNorm
+    freq_ffn: DualAxisFeedForward
+    time_attn_norm: eqx.nn.LayerNorm
+    time_attn: BatchedSelfAttention
+    time_ffn_norm: eqx.nn.LayerNorm
+    time_ffn: DualAxisFeedForward
+
+    def __init__(
+        self,
+        hidden_dim: int,
+        num_heads: int,
+        head_dim: int,
+        intermediate_dim: int,
+        dropout_rate: float,
+        key: Optional[PRNGKeyArray] = None,
+    ):
+        k_fa, k_ff, k_ta, k_tf = _split_key(key, 4)
+        self.freq_attn_norm = eqx.nn.LayerNorm(hidden_dim)
+        self.freq_attn = BatchedSelfAttention(
+            input_size=hidden_dim,
+            output_size=hidden_dim,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            dropout_rate=dropout_rate,
+            key=k_fa,
+        )
+        self.freq_ffn_norm = eqx.nn.LayerNorm(hidden_dim)
+        self.freq_ffn = DualAxisFeedForward(
+            hidden_dim=hidden_dim,
+            intermediate_dim=intermediate_dim,
+            dropout_rate=dropout_rate,
+            key=k_ff,
+        )
+        self.time_attn_norm = eqx.nn.LayerNorm(hidden_dim)
+        self.time_attn = BatchedSelfAttention(
+            input_size=hidden_dim,
+            output_size=hidden_dim,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            dropout_rate=dropout_rate,
+            key=k_ta,
+        )
+        self.time_ffn_norm = eqx.nn.LayerNorm(hidden_dim)
+        self.time_ffn = DualAxisFeedForward(
+            hidden_dim=hidden_dim,
+            intermediate_dim=intermediate_dim,
+            dropout_rate=dropout_rate,
+            key=k_tf,
+        )
+
+    def __call__(
+        self,
+        inputs: Float[Array, "frames keys hidden_dim"],
+        rope_freqs: RopeFreqs,
+        enable_dropout: bool = False,
+        key: Optional[PRNGKeyArray] = None,
+        *,
+        attention_implementation: Optional[str] = "auto",
+        unroll: bool = False,
+    ) -> Float[Array, "frames keys hidden_dim"]:
+        k_fa, k_ff, k_ta, k_tf = _split_key(key, 4)
+
+        # 1. Frequency Attention + FFN over (T, K, C)
+        h = inputs + self.freq_attn(
+            _layer_norm_3d(self.freq_attn_norm, inputs),
+            rope_freqs=None,
+            enable_dropout=enable_dropout,
+            key=k_fa,
+            attention_implementation=attention_implementation,
+            unroll=unroll,
+        )
+        h = h + self.freq_ffn(
+            _layer_norm_3d(self.freq_ffn_norm, h),
+            enable_dropout=enable_dropout,
+            key=k_ff,
+        )
+
+        # 2. Time Attention (with RoPE) + FFN over (K, T, C)
+        h_kt = jnp.transpose(h, (1, 0, 2))
+        h_kt = h_kt + self.time_attn(
+            _layer_norm_3d(self.time_attn_norm, h_kt),
+            rope_freqs=rope_freqs,
+            enable_dropout=enable_dropout,
+            key=k_ta,
+            attention_implementation=attention_implementation,
+            unroll=unroll,
+        )
+        h_kt = h_kt + self.time_ffn(
+            _layer_norm_3d(self.time_ffn_norm, h_kt),
+            enable_dropout=enable_dropout,
+            key=k_tf,
+        )
+        return jnp.transpose(h_kt, (1, 0, 2))
+
+
+class DualAxisTransformerStack(eqx.Module):
+    """Stack of `num_layers` DualAxisLayers with learnable 88-key positional embeddings.
+
+    Supports both `jax.lax.scan` (with optional `remat=True` via `jax.checkpoint`) for
+    memory-efficient training and `unroll=True` for static loop-free CoreML/StableHLO export.
+    """
+
+    freq_pos_emb: Array
+    layers: DualAxisLayer
+    num_layers: int = eqx.field(static=True)
+    num_keys: int = eqx.field(static=True)
+    hidden_dim: int = eqx.field(static=True)
+
+    def __init__(
+        self,
+        hidden_dim: int,
+        num_layers: int,
+        num_heads: int,
+        head_dim: int,
+        intermediate_dim: int,
+        dropout_rate: float,
+        num_keys: int = NUM_PIANO_KEYS,
+        key: Optional[PRNGKeyArray] = None,
+    ):
+        self.num_layers = int(num_layers)
+        self.num_keys = int(num_keys)
+        self.hidden_dim = int(hidden_dim)
+
+        pos_key, layers_key = _split_key(key, 2)
+        if pos_key is None:
+            self.freq_pos_emb = jnp.zeros((self.num_keys, self.hidden_dim), dtype=jnp.float32)
+        else:
+            self.freq_pos_emb = (
+                jax.random.normal(pos_key, (self.num_keys, self.hidden_dim), dtype=jnp.float32)
+                * 0.02
+            )
+
+        def make_layer(layer_key):
+            return DualAxisLayer(
+                hidden_dim=self.hidden_dim,
+                num_heads=num_heads,
+                head_dim=head_dim,
+                intermediate_dim=intermediate_dim,
+                dropout_rate=dropout_rate,
+                key=layer_key,
+            )
+
+        keys = _split_key(layers_key, num=self.num_layers)
+        self.layers = eqx.filter_vmap(make_layer)(keys)
+
+    def __call__(
+        self,
+        inputs: Float[Array, "frames keys hidden_dim"],
+        rope_freqs: RopeFreqs,
+        enable_dropout: bool = False,
+        key: Optional[PRNGKeyArray] = None,
+        *,
+        unroll: bool = False,
+        remat: bool = False,
+        attention_implementation: Optional[str] = "auto",
+    ) -> Float[Array, "frames keys hidden_dim"]:
+        x = inputs + self.freq_pos_emb[None, :, :].astype(inputs.dtype)
+        dynamic_layers, static_layer = eqx.partition(self.layers, eqx.is_inexact_array)
+
+        if key is None:
+            layer_keys = None
+        else:
+            layer_keys = jnp.stack(_split_key(key, num=self.num_layers))
+
+        if unroll:
+            for i in range(self.num_layers):
+                dynamic_layer = jax.tree_util.tree_map(lambda a: a[i], dynamic_layers)
+                layer_key = None if layer_keys is None else layer_keys[i]
+                layer = eqx.combine(dynamic_layer, static_layer)
+                x = layer(
+                    x,
+                    rope_freqs=rope_freqs,
+                    enable_dropout=enable_dropout,
+                    key=layer_key,
+                    attention_implementation=attention_implementation,
+                    unroll=True,
+                )
+            return x
+
+        def _scan_body(carry, spec):
+            dynamic_layer, layer_key = spec
+            layer = eqx.combine(dynamic_layer, static_layer)
+            return (
+                layer(
+                    carry,
+                    rope_freqs=rope_freqs,
+                    enable_dropout=enable_dropout,
+                    key=layer_key,
+                    attention_implementation=attention_implementation,
+                    unroll=False,
+                ),
+                None,
+            )
+
+        f = (
+            jax.checkpoint(
+                _scan_body,
+                policy=jax.checkpoint_policies.dots_with_no_batch_dims_saveable,
+            )
+            if remat
+            else _scan_body
+        )
+
+        output, _ = jax.lax.scan(f, x, (dynamic_layers, layer_keys))
+        return output
+
+
 class OutputSequenceGenerator(eqx.Module):
     stem_type: str = eqx.field(static=True)
+    backbone_type: str = eqx.field(static=True)
     dft_lr_scale: float = eqx.field(static=True)
     conditioned_heads: bool = eqx.field(static=True)
     layers: list[eqx.nn.Sequential]
@@ -893,14 +1563,25 @@ class OutputSequenceGenerator(eqx.Module):
     transformer_projection: Optional[eqx.nn.Linear]
     dft_stem: Optional[DFTStem | MultiResDFTStem]
     hybrid_fusion: Optional[eqx.nn.Linear]
-    transformer: TransformerStack
-    decoder: Decoder | ConditionedDecoder
+    transformer: TransformerStack | DualAxisTransformerStack
+    decoder: Decoder | ConditionedDecoder | DualAxisDecoder | DualAxisConditionedDecoder
 
     def __init__(
         self,
         conf: Dict[str, any],
         key: Optional[jax.random.PRNGKey] = None,
     ):
+        self.backbone_type = str(conf.get("backbone", "transformer"))
+        if self.backbone_type not in VALID_BACKBONES:
+            raise ValueError(
+                f"Unknown backbone {self.backbone_type!r}; expected one of {VALID_BACKBONES}"
+            )
+        stem_req = str(conf.get("stem", "dft"))
+        if self.backbone_type == "dual-axis" and stem_req not in DUAL_AXIS_COMPATIBLE_STEMS:
+            raise ValueError(
+                f"backbone='dual-axis' requires a frequency-preserving DFT stem "
+                f"in {DUAL_AXIS_COMPATIBLE_STEMS}, got stem={stem_req!r}"
+            )
         dft_cfg = resolve_dft_config(conf)
         self.stem_type = dft_cfg["stem"]
         self.dft_lr_scale = dft_cfg["dft_lr_scale"]
@@ -921,7 +1602,24 @@ class OutputSequenceGenerator(eqx.Module):
             ) = _split_key(key, 6)
 
         dims = conf["dims"]
-        transformer_hidden_dim = conf.get("transformer_hidden_dim", dims[-1])
+        is_dual_axis = self.backbone_type == "dual-axis"
+        num_piano_keys = int(conf.get("num_piano_keys", NUM_PIANO_KEYS))
+        if is_dual_axis:
+            dual_axis_dim = int(conf.get("dual_axis_dim", model_config["dual_axis_dim"]))
+            dual_axis_heads = int(conf.get("dual_axis_heads", model_config["dual_axis_heads"]))
+            dual_axis_head_dim = resolve_config_attention_size(conf)
+            dual_axis_layers = int(conf.get("num_dual_axis_layers", model_config["num_dual_axis_layers"]))
+            if dual_axis_layers <= 0:
+                raise ValueError(f"num_dual_axis_layers must be positive, got {dual_axis_layers}")
+            dual_axis_ffn_exp = float(conf.get("dual_axis_ffn_expansion", model_config["dual_axis_ffn_expansion"]))
+            dual_axis_dropout = float(conf.get("dual_axis_dropout_rate", model_config["dual_axis_dropout_rate"]))
+            dual_axis_max_down = int(
+                conf.get("dual_axis_max_freq_downsamples", model_config["dual_axis_max_freq_downsamples"])
+            )
+            stem_out_dim = dual_axis_dim
+        else:
+            transformer_hidden_dim = conf.get("transformer_hidden_dim", dims[-1])
+            stem_out_dim = transformer_hidden_dim
 
         # Raw 1D ConvNeXt front end (used by "raw" and "hybrid")
         if self.stem_type in ("raw", "hybrid"):
@@ -962,10 +1660,10 @@ class OutputSequenceGenerator(eqx.Module):
                 depth_count += depths[i]
 
             self.norm = eqx.nn.LayerNorm(dims[-1])
-            if transformer_hidden_dim != dims[-1]:
+            if stem_out_dim != dims[-1]:
                 self.transformer_projection = eqx.nn.Linear(
                     dims[-1],
-                    transformer_hidden_dim,
+                    stem_out_dim,
                     key=transformer_projection_key,
                 )
             else:
@@ -991,8 +1689,12 @@ class OutputSequenceGenerator(eqx.Module):
                 mono=dft_cfg["mono"],
                 trainable_frontend=False,
                 backbone_channels=dft_cfg["backbone_channels"],
-                out_dim=transformer_hidden_dim,
+                out_dim=stem_out_dim,
                 sdd_rate=conf["sdd_rate"],
+                fuse_channels=is_dual_axis,
+                preserve_freq=is_dual_axis,
+                out_freq_tokens=num_piano_keys,
+                max_freq_downsamples=dual_axis_max_down if is_dual_axis else 2,
                 key=dft_key,
             )
         elif self.stem_type in ("dft", "dft-learnable", "hybrid"):
@@ -1008,8 +1710,11 @@ class OutputSequenceGenerator(eqx.Module):
                 mono=dft_cfg["mono"],
                 trainable_frontend=(self.stem_type == "dft-learnable"),
                 backbone_channels=dft_cfg["backbone_channels"],
-                out_dim=transformer_hidden_dim,
+                out_dim=stem_out_dim,
                 sdd_rate=conf["sdd_rate"],
+                preserve_freq=is_dual_axis,
+                out_freq_tokens=num_piano_keys,
+                max_freq_downsamples=dual_axis_max_down if is_dual_axis else 2,
                 key=dft_key,
             )
         else:
@@ -1017,26 +1722,39 @@ class OutputSequenceGenerator(eqx.Module):
 
         if self.stem_type == "hybrid":
             self.hybrid_fusion = eqx.nn.Linear(
-                2 * transformer_hidden_dim,
-                transformer_hidden_dim,
+                2 * stem_out_dim,
+                stem_out_dim,
                 key=fusion_key,
             )
         else:
             self.hybrid_fusion = None
 
-        self.transformer = TransformerStack(
-            input_size=transformer_hidden_dim,
-            num_layers=conf["num_transformer_layers"],
-            attention_size=conf["attention_size"],
-            intermediate_size=int(transformer_hidden_dim * conf["transformer_hidden_expansion"]),
-            num_heads=conf["num_transformer_heads"],
-            dropout_rate=conf["transformer_dropout_rate"],
-            key=transformer_key,
-        )
+        if is_dual_axis:
+            self.transformer = DualAxisTransformerStack(
+                hidden_dim=dual_axis_dim,
+                num_layers=dual_axis_layers,
+                num_heads=dual_axis_heads,
+                head_dim=dual_axis_head_dim,
+                intermediate_dim=int(dual_axis_dim * dual_axis_ffn_exp),
+                dropout_rate=dual_axis_dropout,
+                num_keys=num_piano_keys,
+                key=transformer_key,
+            )
+            decoder_cls = DualAxisConditionedDecoder if self.conditioned_heads else DualAxisDecoder
+        else:
+            self.transformer = TransformerStack(
+                input_size=stem_out_dim,
+                num_layers=conf["num_transformer_layers"],
+                attention_size=conf["attention_size"],
+                intermediate_size=int(stem_out_dim * conf["transformer_hidden_expansion"]),
+                num_heads=conf["num_transformer_heads"],
+                dropout_rate=conf["transformer_dropout_rate"],
+                key=transformer_key,
+            )
+            decoder_cls = ConditionedDecoder if self.conditioned_heads else Decoder
 
-        decoder_cls = ConditionedDecoder if self.conditioned_heads else Decoder
         self.decoder = decoder_cls(
-            transformer_hidden_dim,
+            stem_out_dim,
             onset_prior=conf.get("output_onset_prior", DEFAULT_ONSET_PRIOR),
             offset_prior=conf.get("output_offset_prior", DEFAULT_OFFSET_PRIOR),
             frame_prior=conf.get("output_frame_prior", DEFAULT_FRAME_PRIOR),
@@ -1183,3 +1901,126 @@ def count_model_parameters(model: OutputSequenceGenerator) -> Dict[str, int]:
     )
     counts["fixed_buffers"] = int(model.dft_stem.num_buffer_elements) if model.dft_stem is not None else 0
     return counts
+
+
+def estimate_model_macs(
+    model: OutputSequenceGenerator,
+    num_samples: int = 80_000,
+) -> Dict[str, int]:
+    """Estimate dense multiply-accumulate ops (MACs) for one forward window (FLOPs = 2 * MACs).
+
+    Covers STFT Conv1d + log-freq projection, 2D acoustic conv blocks + readout/FreqToKey,
+    Transformer (1D or Dual-Axis QKV/O/SDPA/FFN), and decoder heads/conditioning.
+    """
+    macs = {
+        "dft_frontend": 0,
+        "dft_backbone": 0,
+        "transformer": 0,
+        "decoder": 0,
+    }
+    stem = model.dft_stem
+    if stem is not None:
+        if isinstance(stem, MultiResDFTStem):
+            num_frames = int(num_samples) // int(stem.long_stft.hop_length)
+            c_audio = 1 if stem.mono else 2
+            macs["dft_frontend"] += c_audio * num_frames * (
+                2 * stem.long_stft.n_freqs * stem.long_stft.n_fft
+                + stem.long_freq_proj.n_bins * stem.long_freq_proj.n_freqs
+                + 2 * stem.short_stft.n_freqs * stem.short_stft.n_fft
+                + stem.short_freq_proj.n_bins * stem.short_freq_proj.n_freqs
+            )
+            freq_in = (
+                stem.long_freq_proj.n_bins
+                if stem.fuse_channels
+                else stem.long_freq_proj.n_bins + stem.short_freq_proj.n_bins
+            )
+        else:
+            num_frames = int(num_samples) // int(stem.stft.hop_length)
+            c_audio = 1 if stem.mono else 2
+            macs["dft_frontend"] += c_audio * num_frames * (
+                2 * stem.stft.n_freqs * stem.stft.n_fft
+                + stem.freq_proj.n_bins * stem.freq_proj.n_freqs
+            )
+            freq_in = stem.freq_proj.n_bins
+
+        freq = int(freq_in)
+        for blk in stem.backbone.blocks:
+            c_in = int(blk.conv1.in_channels)
+            c_out = int(blk.conv1.out_channels)
+            k1_h, k1_w = blk.conv1.kernel_size
+            k2_h, k2_w = blk.conv2.kernel_size
+            f_next = (freq + 1) // 2 if blk.stride_freq == 2 else freq
+            macs["dft_backbone"] += num_frames * freq * k1_h * k1_w * c_in * c_out
+            macs["dft_backbone"] += num_frames * f_next * k2_h * k2_w * c_out * c_out
+            macs["dft_backbone"] += num_frames * f_next * c_in * c_out
+            freq = f_next
+
+        if stem.backbone.preserve_freq:
+            f2k = stem.backbone.freq_to_key
+            c_last = int(f2k.in_proj.in_features)
+            c_out = int(f2k.out_dim)
+            k_tokens = int(f2k.out_freq_tokens)
+            macs["dft_backbone"] += (
+                num_frames * freq * c_last * c_out
+                + c_out * num_frames * freq * k_tokens
+                + num_frames * k_tokens * c_out * c_out
+            )
+        else:
+            macs["dft_backbone"] += (
+                num_frames * int(stem.backbone.out_proj.in_features) * int(stem.backbone.out_proj.out_features)
+            )
+    else:
+        num_frames = int(num_samples) // 320
+
+    if isinstance(model.transformer, DualAxisTransformerStack):
+        tr = model.transformer
+        n_layers = int(tr.num_layers)
+        n_keys = int(tr.num_keys)
+        c_dim = int(tr.hidden_dim)
+        fa = tr.layers.freq_attn
+        qkv_dim = int(fa.num_heads) * int(fa.head_dim)
+        inter_dim = int(tr.layers.freq_ffn.out_proj.in_features)
+        # Per DualAxisLayer: FreqAttn + FreqFFN + TimeAttn + TimeFFN
+        linear_per_attn = num_frames * n_keys * 4 * c_dim * qkv_dim
+        ffn_per_sub = num_frames * n_keys * 3 * c_dim * inter_dim
+        freq_sdpa = 2 * num_frames * n_keys * n_keys * qkv_dim
+        time_sdpa = 2 * n_keys * num_frames * num_frames * qkv_dim
+        macs["transformer"] += n_layers * (
+            2 * linear_per_attn + 2 * ffn_per_sub + freq_sdpa + time_sdpa
+        )
+    else:
+        tr = model.transformer
+        n_layers = int(tr.num_layers)
+        attn = tr.layers.attention_block
+        c_dim = int(attn.query_proj.in_features)
+        qkv_dim = int(attn.num_heads) * int(attn.head_dim)
+        inter_dim = int(tr.layers.feed_forward_block.intermediate_to_attention_proj.in_features)
+        linear_attn = num_frames * 4 * c_dim * qkv_dim
+        sdpa = 2 * num_frames * num_frames * qkv_dim
+        ffn = num_frames * 3 * c_dim * inter_dim
+        macs["transformer"] += n_layers * (linear_attn + sdpa + ffn)
+
+    dec = model.decoder
+    if isinstance(dec, (DualAxisDecoder, DualAxisConditionedDecoder)):
+        c_dim = int(dec.onset_head.in_features)
+        n_keys = int(model.transformer.num_keys)
+        macs["decoder"] += (
+            num_frames * 3 * int(dec.pedal_conv.in_channels) * int(dec.pedal_conv.out_channels)
+            + num_frames * c_dim * NUM_PEDAL_CHANNELS
+            + 4 * num_frames * n_keys * c_dim
+        )
+        if isinstance(dec, DualAxisConditionedDecoder):
+            macs["decoder"] += (
+                num_frames * n_keys * 3 * int(dec.cond_conv.in_channels) * int(dec.cond_conv.out_channels)
+            )
+    else:
+        c_dim = int(dec.onset_head.in_features)
+        macs["decoder"] += num_frames * c_dim * (4 * NUM_PIANO_KEYS + NUM_PEDAL_CHANNELS)
+        if isinstance(dec, ConditionedDecoder):
+            macs["decoder"] += (
+                num_frames * 3 * int(dec.cond_conv.in_channels) * int(dec.cond_conv.out_channels)
+            )
+
+    macs["total_macs"] = sum(macs[k] for k in ("dft_frontend", "dft_backbone", "transformer", "decoder"))
+    macs["total_flops"] = 2 * macs["total_macs"]
+    return macs

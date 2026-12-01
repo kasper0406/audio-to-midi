@@ -43,11 +43,15 @@ from losses import (
     validate_velocity_mask_mode,
 )
 from model import (
+    BatchedSelfAttention,
+    DUAL_AXIS_COMPATIBLE_STEMS,
     OutputSequenceGenerator,
     SelfAttention,
     VALID_ATTENTION_IMPLEMENTATIONS,
+    VALID_BACKBONES,
     get_model_metadata,
     model_config,
+    resolve_config_attention_size,
     resolve_training_attention_implementation,
 )
 from stems import DEFAULT_DFT_LR_SCALE, VALID_STEMS, is_dft_frontend_path
@@ -387,17 +391,30 @@ def resolve_training_model_config(
     *,
     stem: str,
     conditioned_heads: bool,
+    backbone: Optional[str] = None,
+    dual_axis_dim: Optional[int] = None,
+    dual_axis_heads: Optional[int] = None,
+    num_dual_axis_layers: Optional[int] = None,
     explicit_args: Sequence[str] | set[str] = (),
 ) -> tuple[dict, int | None]:
     """Resolve the model config before constructing the model, honoring any existing checkpoint.
 
     If ``checkpoint_path`` already contains a saved checkpoint, its saved model metadata
-    (with legacy defaults ``stem="raw"`` and ``conditioned_heads=False`` when absent) is
-    resolved first so legacy checkpoints instantiate a compatible architecture cleanly.
-    If the caller explicitly passed a conflicting ``--stem`` or ``--[no-]conditioned-heads``
-    CLI flag, raises ``ValueError`` with a clear explanation.
+    (with legacy defaults ``stem="raw"``, ``backbone="transformer"``, and
+    ``conditioned_heads=False`` when absent) is resolved first so legacy checkpoints
+    instantiate a compatible architecture cleanly. If the caller explicitly passed a
+    conflicting CLI flag, raises ``ValueError`` with a clear explanation.
     """
     explicit = set(explicit_args)
+    resolved_backbone = model_config["backbone"] if backbone is None else str(backbone)
+    resolved_da_dim = model_config["dual_axis_dim"] if dual_axis_dim is None else int(dual_axis_dim)
+    resolved_da_heads = model_config["dual_axis_heads"] if dual_axis_heads is None else int(dual_axis_heads)
+    resolved_da_layers = (
+        model_config["num_dual_axis_layers"]
+        if num_dual_axis_layers is None
+        else int(num_dual_axis_layers)
+    )
+
     ckpt_dir = Path(checkpoint_path)
     step_to_restore = None
     ckpt_metadata = None
@@ -413,7 +430,11 @@ def resolve_training_model_config(
     if step_to_restore is None:
         active_config = dict(model_config)
         active_config["stem"] = stem
+        active_config["backbone"] = resolved_backbone
         active_config["conditioned_heads"] = bool(conditioned_heads)
+        active_config["dual_axis_dim"] = resolved_da_dim
+        active_config["dual_axis_heads"] = resolved_da_heads
+        active_config["num_dual_axis_layers"] = resolved_da_layers
         return active_config, None
 
     resolved = resolve_checkpoint_model_config(ckpt_metadata)
@@ -422,11 +443,34 @@ def resolve_training_model_config(
             f"Cannot resume checkpoint at {ckpt_dir} (step {step_to_restore}) with "
             f"--stem={stem!r}: checkpoint was saved with stem={resolved['stem']!r}."
         )
+    if "backbone" in explicit and resolved_backbone != resolved["backbone"]:
+        raise ValueError(
+            f"Cannot resume checkpoint at {ckpt_dir} (step {step_to_restore}) with "
+            f"--backbone={resolved_backbone!r}: checkpoint was saved with backbone={resolved['backbone']!r}."
+        )
     if "conditioned_heads" in explicit and bool(conditioned_heads) != bool(resolved["conditioned_heads"]):
         raise ValueError(
             f"Cannot resume checkpoint at {ckpt_dir} (step {step_to_restore}) with "
             f"conditioned_heads={bool(conditioned_heads)}: checkpoint was saved with "
             f"conditioned_heads={bool(resolved['conditioned_heads'])}."
+        )
+    if "dual_axis_dim" in explicit and resolved_da_dim != int(resolved["dual_axis_dim"]):
+        raise ValueError(
+            f"Cannot resume checkpoint at {ckpt_dir} (step {step_to_restore}) with "
+            f"--dual-axis-dim={resolved_da_dim}: checkpoint was saved with "
+            f"dual_axis_dim={resolved['dual_axis_dim']}."
+        )
+    if "dual_axis_heads" in explicit and resolved_da_heads != int(resolved["dual_axis_heads"]):
+        raise ValueError(
+            f"Cannot resume checkpoint at {ckpt_dir} (step {step_to_restore}) with "
+            f"--dual-axis-heads={resolved_da_heads}: checkpoint was saved with "
+            f"dual_axis_heads={resolved['dual_axis_heads']}."
+        )
+    if "dual_axis_layers" in explicit and resolved_da_layers != int(resolved["num_dual_axis_layers"]):
+        raise ValueError(
+            f"Cannot resume checkpoint at {ckpt_dir} (step {step_to_restore}) with "
+            f"--dual-axis-layers={resolved_da_layers}: checkpoint was saved with "
+            f"num_dual_axis_layers={resolved['num_dual_axis_layers']}."
         )
     return resolved, step_to_restore
 
@@ -1792,7 +1836,7 @@ def init_model(model, key: jax.random.PRNGKey):
 
     # Initialize head weights
     def is_self_attention(node):
-        return isinstance(node, SelfAttention)
+        return isinstance(node, (SelfAttention, BatchedSelfAttention))
     get_head_weights = lambda m: flatten([
         extract_field([x.query_proj, x.key_proj, x.value_proj, x.output_proj], "weight")
         for x in jax.tree_util.tree_leaves(m, is_leaf=is_self_attention) if is_self_attention(x)
@@ -2304,6 +2348,34 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         help=f"Audio front-end stem architecture (default: {model_config['stem']}).",
     )
     parser.add_argument(
+        "--backbone",
+        choices=VALID_BACKBONES,
+        default=model_config["backbone"],
+        action=_TrackExplicitInt,
+        help=f"Sequence mixer backbone: 'transformer' (1D) or 'dual-axis' (Freq+Time) (default: {model_config['backbone']}).",
+    )
+    parser.add_argument(
+        "--dual-axis-dim",
+        type=int,
+        default=int(model_config["dual_axis_dim"]),
+        action=_TrackExplicitInt,
+        help=f"Per-key channel width C for --backbone dual-axis (default: {model_config['dual_axis_dim']}).",
+    )
+    parser.add_argument(
+        "--dual-axis-heads",
+        type=int,
+        default=int(model_config["dual_axis_heads"]),
+        action=_TrackExplicitInt,
+        help=f"Number of attention heads for --backbone dual-axis (default: {model_config['dual_axis_heads']}).",
+    )
+    parser.add_argument(
+        "--dual-axis-layers",
+        type=int,
+        default=int(model_config["num_dual_axis_layers"]),
+        action=_TrackExplicitInt,
+        help=f"Number of Dual-Axis (Freq+Time) blocks for --backbone dual-axis (default: {model_config['num_dual_axis_layers']}).",
+    )
+    parser.add_argument(
         "--conditioned-heads",
         action=_TrackExplicitBooleanOptionalAction,
         default=bool(model_config["conditioned_heads"]),
@@ -2466,6 +2538,25 @@ def parse_args(
     except ValueError as exc:
         parser.error(str(exc))
 
+    if args.dual_axis_dim <= 0:
+        parser.error("--dual-axis-dim must be > 0")
+    if args.dual_axis_heads <= 0:
+        parser.error("--dual-axis-heads must be > 0")
+    if args.dual_axis_dim % args.dual_axis_heads != 0:
+        parser.error(
+            f"--dual-axis-dim ({args.dual_axis_dim}) must be divisible by --dual-axis-heads ({args.dual_axis_heads})"
+        )
+    if (args.dual_axis_dim // args.dual_axis_heads) % 2 != 0:
+        parser.error(
+            f"Dual-axis head_dim ({args.dual_axis_dim // args.dual_axis_heads}) must be even for RoPE"
+        )
+    if args.dual_axis_layers < 1:
+        parser.error("--dual-axis-layers must be >= 1")
+    if args.backbone == "dual-axis" and args.stem not in DUAL_AXIS_COMPATIBLE_STEMS:
+        parser.error(
+            f"--backbone dual-axis requires --stem in {DUAL_AXIS_COMPATIBLE_STEMS}, got {args.stem!r}"
+        )
+
     explicit_args = getattr(args, "_explicit_args", set())
     if "warmup_steps" in explicit_args:
         if args.warmup_steps > args.num_steps:
@@ -2493,13 +2584,18 @@ def main():
     active_config, existing_step = resolve_training_model_config(
         checkpoint_path,
         stem=args.stem,
+        backbone=args.backbone,
         conditioned_heads=bool(args.conditioned_heads),
+        dual_axis_dim=int(args.dual_axis_dim),
+        dual_axis_heads=int(args.dual_axis_heads),
+        num_dual_axis_layers=int(args.dual_axis_layers),
         explicit_args=getattr(args, "_explicit_args", set()),
     )
     if existing_step is not None:
         print(
             f"Found existing checkpoint at {checkpoint_path} (step {existing_step}); "
             f"using resolved architecture stem={active_config['stem']}, "
+            f"backbone={active_config['backbone']}, "
             f"conditioned_heads={active_config['conditioned_heads']}"
         )
 
@@ -2591,7 +2687,7 @@ def main():
         h_params[f"train/weight_{head_name}"] = float(loss_weights[head_name])
     summary_writer.add_hparams(h_params, {})
 
-    rope_freqs = precompute_frequencies(active_config["attention_size"], 512)
+    rope_freqs = precompute_frequencies(resolve_config_attention_size(active_config), 512)
 
     @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
     def make_ensemble(key):

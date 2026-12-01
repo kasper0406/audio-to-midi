@@ -128,10 +128,13 @@ def stitch_output_probs(
 
 
 def get_model_attention_size(model, default: int | None = None) -> int:
-    """Resolve the RoPE per-head attention dimension from a loaded model instance."""
+    """Resolve the RoPE per-head time-attention dimension from a loaded model instance."""
     transformer = getattr(model, "transformer", None)
     layers = getattr(transformer, "layers", None)
+    # 1D TransformerLayer uses `attention_block`; DualAxisLayer uses `time_attn`
     attn = getattr(layers, "attention_block", None)
+    if attn is None:
+        attn = getattr(layers, "time_attn", None)
     head_dim = getattr(attn, "head_dim", None)
     if head_dim is not None:
         return int(head_dim)
@@ -411,17 +414,18 @@ def infer_checkpoint_ensemble_size(
 def resolve_checkpoint_model_config(ckpt_metadata) -> dict:
     """Return the model config a checkpoint was saved with (its `"model"` metadata entry).
 
-    Checkpoints written before the `stem` or `conditioned_heads` options existed were
-    raw-ConvNeXt models with independent linear heads, so a saved config missing those
-    keys resolves to `stem="raw"` and `conditioned_heads=False` rather than the current
-    defaults so legacy checkpoints load bit-identically. When metadata has no `"model"`
-    dict at all, `conditioned_heads` also defaults to `False`.
+    Checkpoints written before the `stem`, `backbone`, or `conditioned_heads` options
+    existed were raw-ConvNeXt + 1D Transformer models with independent linear heads, so
+    a saved config missing those keys resolves to `stem="raw"`, `backbone="transformer"`,
+    and `conditioned_heads=False` rather than the current defaults so legacy checkpoints
+    load bit-identically. When metadata has no `"model"` dict at all, `conditioned_heads`
+    also defaults to `False`.
     """
     ckpt_metadata = getattr(ckpt_metadata, "custom_metadata", ckpt_metadata)
     saved = ckpt_metadata.get("model") if isinstance(ckpt_metadata, dict) else None
     if not isinstance(saved, dict):
-        return {**model_config, "conditioned_heads": False}
-    return {**model_config, "stem": "raw", "conditioned_heads": False, **saved}
+        return {**model_config, "backbone": "transformer", "conditioned_heads": False}
+    return {**model_config, "stem": "raw", "backbone": "transformer", "conditioned_heads": False, **saved}
 
 
 def load_newest_checkpoint(

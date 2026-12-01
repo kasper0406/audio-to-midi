@@ -646,8 +646,8 @@ def _channel_layer_norm_2d(norm: eqx.nn.LayerNorm, x: Array) -> Array:
 class AcousticConv2dBlock(eqx.Module):
     """Residual 2D conv block sharing weights across time and log-frequency.
 
-    Preserves the time dimension (`stride_time = 1`) and downsamples frequency
-    by 2 (`stride_freq = 2`) with symmetric padding so `(T, F) -> (T, (F + 1) // 2)`.
+    Preserves the time dimension (`stride_time = 1`) and optionally downsamples
+    frequency by `stride_freq` (default 2: `(T, F) -> (T, (F + 1) // 2)`).
     """
 
     conv1: eqx.nn.Conv2d
@@ -656,15 +656,20 @@ class AcousticConv2dBlock(eqx.Module):
     norm2: eqx.nn.LayerNorm
     skip_proj: eqx.nn.Conv2d
     stochastic_depth_dropout: StochasticDepthDropout
+    stride_freq: int = eqx.field(static=True)
 
     def __init__(
         self,
         in_channels: int,
         out_channels: int,
         *,
+        stride_freq: int = 2,
         sdd_rate: float = 0.0,
         key: Optional[PRNGKeyArray] = None,
     ):
+        if stride_freq not in (1, 2):
+            raise ValueError(f"stride_freq must be 1 or 2, got {stride_freq}")
+        self.stride_freq = int(stride_freq)
         k1, k2, k_skip = _split_key(key, 3)
         self.conv1 = eqx.nn.Conv2d(
             in_channels=in_channels,
@@ -679,7 +684,7 @@ class AcousticConv2dBlock(eqx.Module):
             in_channels=out_channels,
             out_channels=out_channels,
             kernel_size=(3, 3),
-            stride=(1, 2),
+            stride=(1, self.stride_freq),
             padding=((1, 1), (1, 1)),
             key=k2,
         )
@@ -688,7 +693,7 @@ class AcousticConv2dBlock(eqx.Module):
             in_channels=in_channels,
             out_channels=out_channels,
             kernel_size=(1, 1),
-            stride=(1, 2),
+            stride=(1, self.stride_freq),
             padding=((0, 0), (0, 0)),
             use_bias=False,
             key=k_skip,
@@ -715,19 +720,106 @@ class AcousticConv2dBlock(eqx.Module):
         return h + self.skip_proj(x)
 
 
-class AcousticConv2dBackbone(eqx.Module):
-    """2D translation-invariant conv stack along `(time, log-freq)` + frequency flatten.
+class FreqToKeyProjection(eqx.Module):
+    """ANE-friendly harmonic projection from `(C_in, T, F_grid)` to `(T, K, out_dim)`.
 
-    Applies `len(channels)` `AcousticConv2dBlock` stages sharing weights along
-    frequency (Thickstun et al. / Hawthorne et al.), then flattens `(C, F_out)`
-    into per-frame feature vectors projected to `out_dim` for the attention stack.
+    Maps local 2D acoustic features onto `K` piano-key-aligned tokens (e.g. `K = 88`)
+    using:
+      1. Pointwise channel projection `C_in -> out_dim` (`x @ W.T + b`),
+      2. Per-channel learned frequency gathering `(C, T, F_grid) @ (C, F_grid, K)` so
+         each feature channel can independently attend to fundamental, upper harmonics,
+         and transient bands for every piano key,
+      3. Pointwise channel mixing `out_dim -> out_dim` + FP32 LayerNorm.
+
+    Uses only static dense matmuls (single batched `dot_general`) with zero `scatter`
+    or dynamic ops for clean CoreML / Apple Neural Engine lowering.
+    """
+
+    in_proj: eqx.nn.Linear
+    freq_weight: Array
+    freq_bias: Array
+    out_proj: eqx.nn.Linear
+    out_norm: eqx.nn.LayerNorm
+    in_freq_bins: int = eqx.field(static=True)
+    out_freq_tokens: int = eqx.field(static=True)
+    out_dim: int = eqx.field(static=True)
+
+    def __init__(
+        self,
+        in_channels: int,
+        in_freq_bins: int,
+        out_freq_tokens: int,
+        out_dim: int,
+        *,
+        key: Optional[PRNGKeyArray] = None,
+    ):
+        k_in, k_freq, k_out = _split_key(key, 3)
+        self.in_freq_bins = int(in_freq_bins)
+        self.out_freq_tokens = int(out_freq_tokens)
+        self.out_dim = int(out_dim)
+        self.in_proj = eqx.nn.Linear(int(in_channels), self.out_dim, key=k_in)
+        scale = 1.0 / math.sqrt(max(1, self.in_freq_bins))
+        if k_freq is None:
+            self.freq_weight = jnp.zeros(
+                (self.out_dim, self.out_freq_tokens, self.in_freq_bins), dtype=jnp.float32
+            )
+        else:
+            self.freq_weight = (
+                jax.random.normal(
+                    k_freq,
+                    (self.out_dim, self.out_freq_tokens, self.in_freq_bins),
+                    dtype=jnp.float32,
+                )
+                * scale
+            )
+        self.freq_bias = jnp.zeros((self.out_freq_tokens, self.out_dim), dtype=jnp.float32)
+        self.out_proj = eqx.nn.Linear(self.out_dim, self.out_dim, key=k_out)
+        self.out_norm = eqx.nn.LayerNorm(self.out_dim)
+
+    def __call__(
+        self,
+        x: Float[Array, "in_channels frames in_freq"],
+    ) -> Float[Array, "frames out_freq_tokens out_dim"]:
+        # (C_in, T, F) -> (T, F, C_in) -> (T, F, C)
+        h = jnp.transpose(x, (1, 2, 0))
+        h = h @ jnp.transpose(self.in_proj.weight) + self.in_proj.bias
+        h = jax.nn.gelu(h)
+
+        # Per-channel frequency gather: (C, T, F) @ (C, F, K) -> (C, T, K) -> (T, K, C)
+        h_ctf = jnp.transpose(h, (2, 0, 1))
+        w_cfk = jnp.transpose(self.freq_weight, (0, 2, 1)).astype(h.dtype)
+        h_ctk = jax.lax.dot_general(
+            h_ctf,
+            w_cfk,
+            dimension_numbers=(((2,), (1,)), ((0,), (0,))),
+        )
+        h_tkc = jnp.transpose(h_ctk, (1, 2, 0)) + self.freq_bias[None, :, :].astype(h.dtype)
+
+        # Channel mix + FP32 LayerNorm
+        h_tkc = h_tkc @ jnp.transpose(self.out_proj.weight) + self.out_proj.bias
+        return jax.vmap(jax.vmap(self.out_norm))(h_tkc.astype(jnp.float32)).astype(h_tkc.dtype)
+
+
+class AcousticConv2dBackbone(eqx.Module):
+    """2D translation-invariant conv stack along `(time, log-freq)` + readout projection.
+
+    When `preserve_freq=False` (default, 1D Transformer backbone), applies `len(channels)`
+    stride-`(1, 2)` `AcousticConv2dBlock` stages, then flattens `(C, F_out)` into per-frame
+    vectors `(T, out_dim)`.
+
+    When `preserve_freq=True` (Dual-Axis Transformer backbone), downsamples frequency on
+    at most `max_freq_downsamples` stages (default 2, e.g. `229 -> 115 -> 58 -> 58`) to
+    retain semitone-scale resolution, then maps `(C_last, T, F_grid)` via
+    `FreqToKeyProjection` onto `(T, out_freq_tokens, out_dim)` pitch-aligned tokens.
     """
 
     blocks: list[AcousticConv2dBlock]
-    out_proj: eqx.nn.Linear
-    out_norm: eqx.nn.LayerNorm
+    out_proj: Optional[eqx.nn.Linear]
+    out_norm: Optional[eqx.nn.LayerNorm]
+    freq_to_key: Optional[FreqToKeyProjection]
     out_freq_bins: int = eqx.field(static=True)
     out_dim: int = eqx.field(static=True)
+    preserve_freq: bool = eqx.field(static=True)
 
     def __init__(
         self,
@@ -737,6 +829,9 @@ class AcousticConv2dBackbone(eqx.Module):
         out_dim: int,
         *,
         sdd_rate: float = 0.0,
+        preserve_freq: bool = False,
+        out_freq_tokens: int = 88,
+        max_freq_downsamples: int = 2,
         key: Optional[PRNGKeyArray] = None,
     ):
         num_blocks = len(channels)
@@ -751,21 +846,42 @@ class AcousticConv2dBackbone(eqx.Module):
         else:
             sdd_rates = [0.0]
 
+        self.preserve_freq = bool(preserve_freq)
         self.blocks = []
         c_in = int(in_channels)
         freq = int(freq_bins)
-        for c_out, block_sdd, b_key in zip(channels, sdd_rates, block_keys):
+        for idx, (c_out, block_sdd, b_key) in enumerate(zip(channels, sdd_rates, block_keys)):
+            stride_f = 2 if (not self.preserve_freq or idx < int(max_freq_downsamples)) else 1
             self.blocks.append(
-                AcousticConv2dBlock(c_in, int(c_out), sdd_rate=block_sdd, key=b_key)
+                AcousticConv2dBlock(
+                    c_in,
+                    int(c_out),
+                    stride_freq=stride_f,
+                    sdd_rate=block_sdd,
+                    key=b_key,
+                )
             )
             c_in = int(c_out)
-            freq = (freq + 1) // 2
+            if stride_f == 2:
+                freq = (freq + 1) // 2
 
         self.out_freq_bins = freq
         self.out_dim = int(out_dim)
-        flat_dim = c_in * freq
-        self.out_proj = eqx.nn.Linear(flat_dim, self.out_dim, key=proj_key)
-        self.out_norm = eqx.nn.LayerNorm(self.out_dim)
+        if self.preserve_freq:
+            self.out_proj = None
+            self.out_norm = None
+            self.freq_to_key = FreqToKeyProjection(
+                in_channels=c_in,
+                in_freq_bins=freq,
+                out_freq_tokens=int(out_freq_tokens),
+                out_dim=self.out_dim,
+                key=proj_key,
+            )
+        else:
+            flat_dim = c_in * freq
+            self.out_proj = eqx.nn.Linear(flat_dim, self.out_dim, key=proj_key)
+            self.out_norm = eqx.nn.LayerNorm(self.out_dim)
+            self.freq_to_key = None
 
     def __call__(
         self,
@@ -773,11 +889,13 @@ class AcousticConv2dBackbone(eqx.Module):
         *,
         enable_dropout: bool = False,
         key: Optional[PRNGKeyArray] = None,
-    ) -> Float[Array, "frames out_dim"]:
+    ) -> Array:
         block_keys = _split_key(key, len(self.blocks))
         h = spec
         for block, b_key in zip(self.blocks, block_keys):
             h = block(h, enable_dropout=enable_dropout, key=b_key)
+        if self.preserve_freq:
+            return self.freq_to_key(h)
         # Flatten (C, T, F_out) -> (T, C * F_out)
         c_out, num_frames, f_out = h.shape
         h = jnp.transpose(h, (1, 0, 2)).reshape(num_frames, c_out * f_out)
@@ -800,8 +918,10 @@ class DFTStem(eqx.Module):
     stft: STFTConv1d
     freq_proj: LogFreqProjection
     backbone: AcousticConv2dBackbone
+    sample_rate: int = eqx.field(static=True)
     mono: bool = eqx.field(static=True)
     trainable_frontend: bool = eqx.field(static=True)
+    preserve_freq: bool = eqx.field(static=True)
 
     def __init__(
         self,
@@ -820,10 +940,15 @@ class DFTStem(eqx.Module):
         backbone_channels: Sequence[int] = DEFAULT_BACKBONE_CHANNELS,
         out_dim: int = 256,
         sdd_rate: float = 0.0,
+        preserve_freq: bool = False,
+        out_freq_tokens: int = 88,
+        max_freq_downsamples: int = 2,
         key: Optional[PRNGKeyArray] = None,
     ):
+        self.sample_rate = int(sample_rate)
         self.mono = bool(mono)
         self.trainable_frontend = bool(trainable_frontend)
+        self.preserve_freq = bool(preserve_freq)
         self.stft = STFTConv1d(
             n_fft=n_fft,
             hop_length=hop_length,
@@ -847,6 +972,9 @@ class DFTStem(eqx.Module):
             channels=backbone_channels,
             out_dim=out_dim,
             sdd_rate=sdd_rate,
+            preserve_freq=self.preserve_freq,
+            out_freq_tokens=out_freq_tokens,
+            max_freq_downsamples=max_freq_downsamples,
             key=key,
         )
 
@@ -872,19 +1000,25 @@ class DFTStem(eqx.Module):
         enable_dropout: bool = False,
         key: Optional[PRNGKeyArray] = None,
         use_fft: Optional[bool] = None,
-    ) -> Float[Array, "frames out_dim"]:
+    ) -> Array:
         backbone_dtype = self.backbone.blocks[0].conv1.weight.dtype
         spec = self.extract_spectrogram(samples, use_fft=use_fft).astype(backbone_dtype)
         return self.backbone(spec, enable_dropout=enable_dropout, key=key)
 
 
 class MultiResDFTStem(eqx.Module):
-    """Dual-resolution (long + short window) STFT stem concatenated along frequency.
+    """Dual-resolution (long + short window) STFT stem.
 
-    Pairs the standard long window (2048 @ 16 kHz) for pitch resolution with a
-    short window (512 @ 16 kHz) for sharp attack transients, concatenating their
-    log-frequency projections along the frequency axis before the 2D conv backbone.
-    Both resolutions share the exact same `hop_length` and sample-centered framing.
+    Pairs the standard long window (2048 @ 16 kHz, 128 ms) for pitch resolution with a
+    short window (512 @ 16 kHz, 32 ms) for sharp attack transients. Both resolutions
+    share the exact same `hop_length` and sample-centered framing.
+
+    - When `fuse_channels=True` (used by `dual-axis`), both long and short STFTs are
+      projected onto the same `long_n_bins` log-frequency grid and stacked along the
+      channel axis `(2 * C_audio, T, long_n_bins)` so every `(time, freq)` position
+      has aligned pitch and transient evidence with no artificial frequency seam.
+    - When `fuse_channels=False` (legacy 1D transformer path), concatenates
+      `(long_n_bins + short_n_bins)` along frequency.
     """
 
     long_stft: STFTConv1d
@@ -892,8 +1026,11 @@ class MultiResDFTStem(eqx.Module):
     short_stft: STFTConv1d
     short_freq_proj: LogFreqProjection
     backbone: AcousticConv2dBackbone
+    sample_rate: int = eqx.field(static=True)
     mono: bool = eqx.field(static=True)
     trainable_frontend: bool = eqx.field(static=True)
+    fuse_channels: bool = eqx.field(static=True)
+    preserve_freq: bool = eqx.field(static=True)
 
     def __init__(
         self,
@@ -914,10 +1051,18 @@ class MultiResDFTStem(eqx.Module):
         backbone_channels: Sequence[int] = DEFAULT_BACKBONE_CHANNELS,
         out_dim: int = 256,
         sdd_rate: float = 0.0,
+        fuse_channels: bool = False,
+        preserve_freq: bool = False,
+        out_freq_tokens: int = 88,
+        max_freq_downsamples: int = 2,
         key: Optional[PRNGKeyArray] = None,
     ):
+        self.sample_rate = int(sample_rate)
         self.mono = bool(mono)
         self.trainable_frontend = bool(trainable_frontend)
+        self.fuse_channels = bool(fuse_channels)
+        self.preserve_freq = bool(preserve_freq)
+        effective_short_bins = int(long_n_bins) if self.fuse_channels else int(short_n_bins)
         self.long_stft = STFTConv1d(
             n_fft=long_n_fft,
             hop_length=hop_length,
@@ -944,19 +1089,24 @@ class MultiResDFTStem(eqx.Module):
         self.short_freq_proj = LogFreqProjection(
             sample_rate=sample_rate,
             n_fft=short_n_fft,
-            n_bins=short_n_bins,
+            n_bins=effective_short_bins,
             fmin=fmin,
             fmax=fmax,
             scale=filterbank,
             trainable=self.trainable_frontend,
         )
-        in_channels = 1 if self.mono else 2
+        base_channels = 1 if self.mono else 2
+        in_channels = (2 * base_channels) if self.fuse_channels else base_channels
+        freq_bins = int(long_n_bins) if self.fuse_channels else (int(long_n_bins) + effective_short_bins)
         self.backbone = AcousticConv2dBackbone(
             in_channels=in_channels,
-            freq_bins=long_n_bins + short_n_bins,
+            freq_bins=freq_bins,
             channels=backbone_channels,
             out_dim=out_dim,
             sdd_rate=sdd_rate,
+            preserve_freq=self.preserve_freq,
+            out_freq_tokens=out_freq_tokens,
+            max_freq_downsamples=max_freq_downsamples,
             key=key,
         )
 
@@ -975,10 +1125,12 @@ class MultiResDFTStem(eqx.Module):
         *,
         use_fft: Optional[bool] = None,
     ) -> Array:
-        """Compute `(C_audio, T, long_n_bins + short_n_bins)` concatenated spectrogram."""
+        """Compute multi-resolution spectrogram aligned as channels or concatenated along freq."""
         audio = _prepare_audio_channels(samples, self.mono)
         long_spec = jax.vmap(lambda ch: self.long_freq_proj(self.long_stft(ch, use_fft=use_fft)))(audio)
         short_spec = jax.vmap(lambda ch: self.short_freq_proj(self.short_stft(ch, use_fft=use_fft)))(audio)
+        if self.fuse_channels:
+            return jnp.concatenate([long_spec, short_spec], axis=0)
         return jnp.concatenate([long_spec, short_spec], axis=-1)
 
     def __call__(
@@ -988,7 +1140,7 @@ class MultiResDFTStem(eqx.Module):
         enable_dropout: bool = False,
         key: Optional[PRNGKeyArray] = None,
         use_fft: Optional[bool] = None,
-    ) -> Float[Array, "frames out_dim"]:
+    ) -> Array:
         backbone_dtype = self.backbone.blocks[0].conv1.weight.dtype
         spec = self.extract_spectrogram(samples, use_fft=use_fft).astype(backbone_dtype)
         return self.backbone(spec, enable_dropout=enable_dropout, key=key)

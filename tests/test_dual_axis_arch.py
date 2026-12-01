@@ -1,0 +1,773 @@
+"""Comprehensive CPU-only tests for Phase 2.2: Multi-Resolution DFT + Dual-Axis Attention.
+
+Covers:
+1. Production-shape forward pass `(2, 80000) -> (250, 355)` for `dft` and `dft-multires`
+   paired with `--backbone dual-axis`, verifying finiteness, exact shapes, and exact
+   prior bias initialization on onset/offset/frame/velocity/pedal heads.
+2. Frequency-preserving `DFTStem` / channel-fused `MultiResDFTStem` (`use_fft=True` vs
+   `use_fft=False` parity) and validation of incompatible stem/backbone configurations.
+3. Backward gradient flow across all stem, FreqToKey, Freq/Time attention, FFN, pedal,
+   and conditioned per-key head parameters, plus strict `stop_gradient` isolation and
+   CPU training step loss decrease.
+4. `remat_transformer=True` vs `False` gradient parity and `unroll_transformer=True` vs
+   `False` forward parity (`atol <= 1e-4`).
+5. Checkpoint metadata save/restore round-trip through `train.py`,
+   `infer.load_newest_checkpoint` (both raw and `--use-ema`), and `evaluate.predict_and_stitch`.
+6. Full production-shape FP16 CoreML/StableHLO export audit (`float16[2, 80000]` ->
+   `4 x float16[250, 88]` + `float16[250, 3]`) asserting zero `stablehlo.custom_call`,
+   zero `stablehlo.while`, zero `stablehlo.fft`, zero `stablehlo.scatter`, and
+   `stablehlo.convolution` present.
+7. Parameter count and MACs/FLOPs accounting vs baseline `dft + transformer`.
+"""
+
+from __future__ import annotations
+
+import sys
+import types
+
+if "modelutil" not in sys.modules:
+    _stub = types.ModuleType("modelutil")
+    _stub.DatasetTransfromSettings = object
+    sys.modules["modelutil"] = _stub
+
+import equinox as eqx
+import jax
+import jax.experimental.mesh_utils as mesh_utils
+import jax.numpy as jnp
+from jax.sharding import Mesh, NamedSharding, PartitionSpec
+import numpy as np
+import orbax.checkpoint as ocp
+import pytest
+
+import evaluate as evaluate_module
+from export import export_model_to_stablehlo
+import infer as infer_module
+from labels import (
+    NUM_PEDAL_CHANNELS,
+    NUM_PIANO_KEYS,
+    PACKED_HEAD_DIM,
+    NoteEvent,
+    PedalEvent,
+    build_factored_targets,
+)
+from losses import (
+    DEFAULT_FRAME_PRIOR,
+    DEFAULT_OFFSET_PRIOR,
+    DEFAULT_ONSET_PRIOR,
+    DEFAULT_PEDAL_FRAME_PRIOR,
+    DEFAULT_PEDAL_OFFSET_PRIOR,
+    DEFAULT_PEDAL_ONSET_PRIOR,
+    compute_transcription_loss,
+    prior_to_bias,
+)
+from model import (
+    DualAxisConditionedDecoder,
+    DualAxisDecoder,
+    DualAxisTransformerStack,
+    OutputSequenceGenerator,
+    TranscriptionHeads,
+    count_model_parameters,
+    estimate_model_macs,
+    get_model_metadata,
+    model_config,
+    resolve_config_attention_size,
+)
+from rope import precompute_frequencies
+from stems import DFTStem, MultiResDFTStem
+import train as train_module
+
+
+def _small_dual_axis_config(stem: str = "dft-multires", **overrides):
+    """Compact dual-axis config for fast CPU unit tests (hop=20 -> 10 frames on 200 samples)."""
+    cfg = dict(model_config)
+    cfg.update(
+        stem=stem,
+        backbone="dual-axis",
+        sample_rate=1600,
+        dft_n_fft=64,
+        dft_short_n_fft=32,
+        dft_hop_length=20,
+        dft_n_bins=24,
+        dft_short_n_bins=16,
+        dft_fmin=27.5,
+        dft_fmax=800.0,
+        dft_backbone_channels=[8, 12],
+        dual_axis_dim=16,
+        dual_axis_heads=2,
+        num_dual_axis_layers=2,
+        dual_axis_ffn_expansion=2.0,
+        dual_axis_dropout_rate=0.0,
+        dual_axis_max_freq_downsamples=2,
+        sdd_rate=0.0,
+        conditioned_heads=True,
+    )
+    cfg.update(overrides)
+    return cfg
+
+
+# =============================================================================
+# 1. Production-Shape Instantiation, Forward Pass & Prior Bias Init
+# =============================================================================
+
+
+@pytest.mark.parametrize("stem", ["dft", "dft-multires"])
+def test_production_dual_axis_forward_shapes_and_prior_biases(stem):
+    """Both dft and dft-multires dual-axis models map (2, 80000) -> (250, 355) with exact priors."""
+    cfg = {
+        **model_config,
+        "stem": stem,
+        "backbone": "dual-axis",
+        "num_dual_axis_layers": 1,  # keep CPU execution fast while preserving exact production shapes
+        "dual_axis_dropout_rate": 0.0,
+        "sdd_rate": 0.0,
+    }
+    model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(101))
+    model = eqx.nn.inference_mode(model)
+
+    assert model.backbone_type == "dual-axis"
+    assert isinstance(model.transformer, DualAxisTransformerStack)
+    assert isinstance(model.decoder, DualAxisConditionedDecoder)
+    assert model.dft_stem.preserve_freq is True
+    assert model.dft_stem.sample_rate == 16_000
+    if stem == "dft-multires":
+        assert isinstance(model.dft_stem, MultiResDFTStem)
+        assert model.dft_stem.fuse_channels is True
+    else:
+        assert isinstance(model.dft_stem, DFTStem)
+
+    head_dim = infer_module.get_model_attention_size(model)
+    assert head_dim == 32
+    assert head_dim == resolve_config_attention_size(cfg)
+
+    # Exact prior bias initialization on all 5 heads
+    np.testing.assert_allclose(
+        np.asarray(model.decoder.onset_head.bias),
+        prior_to_bias(DEFAULT_ONSET_PRIOR),
+        atol=1e-5,
+    )
+    np.testing.assert_allclose(
+        np.asarray(model.decoder.offset_head.bias),
+        prior_to_bias(DEFAULT_OFFSET_PRIOR),
+        atol=1e-5,
+    )
+    np.testing.assert_allclose(
+        np.asarray(model.decoder.frame_head.bias),
+        prior_to_bias(DEFAULT_FRAME_PRIOR),
+        atol=1e-5,
+    )
+    np.testing.assert_allclose(np.asarray(model.decoder.velocity_head.bias), 0.0, atol=1e-7)
+    np.testing.assert_allclose(
+        np.asarray(model.decoder.pedal_head.bias),
+        np.array(
+            [
+                prior_to_bias(DEFAULT_PEDAL_ONSET_PRIOR),
+                prior_to_bias(DEFAULT_PEDAL_OFFSET_PRIOR),
+                prior_to_bias(DEFAULT_PEDAL_FRAME_PRIOR),
+            ],
+            dtype=np.float32,
+        ),
+        atol=1e-5,
+    )
+    np.testing.assert_allclose(np.asarray(model.decoder.cond_gamma), 1e-2, atol=1e-7)
+
+    # Production 5.0 s @ 16 kHz stereo waveform -> (250, 355)
+    rope = precompute_frequencies(head_dim, 512)
+    audio = jax.random.normal(jax.random.PRNGKey(102), (2, 80_000), dtype=jnp.float32) * 0.1
+    logits, probs = model.predict(state, audio, rope)
+
+    assert isinstance(logits, TranscriptionHeads)
+    assert isinstance(probs, TranscriptionHeads)
+    assert logits.onset.shape == (250, NUM_PIANO_KEYS)
+    assert logits.offset.shape == (250, NUM_PIANO_KEYS)
+    assert logits.frame.shape == (250, NUM_PIANO_KEYS)
+    assert logits.velocity.shape == (250, NUM_PIANO_KEYS)
+    assert logits.pedal.shape == (250, NUM_PEDAL_CHANNELS)
+    assert logits.to_packed().shape == (250, PACKED_HEAD_DIM)
+    assert probs.to_packed().shape == (250, PACKED_HEAD_DIM)
+
+    for leaf in jax.tree_util.tree_leaves((logits, probs)):
+        assert jnp.all(jnp.isfinite(leaf))
+
+
+def test_multires_channel_fusion_and_fft_conv_parity():
+    """Channel-fused MultiResDFTStem aligns long+short onto (2*C, T, F) with FFT==Conv1d parity."""
+    rng = np.random.default_rng(202)
+    audio = jnp.asarray(rng.normal(size=(2, 16_000)), dtype=jnp.float32)
+
+    stem_mono = MultiResDFTStem(
+        sample_rate=16_000,
+        long_n_fft=2048,
+        short_n_fft=512,
+        hop_length=320,
+        long_n_bins=229,
+        backbone_channels=[8, 12, 16],
+        out_dim=24,
+        mono=True,
+        fuse_channels=True,
+        preserve_freq=True,
+        out_freq_tokens=NUM_PIANO_KEYS,
+        max_freq_downsamples=2,
+        key=jax.random.PRNGKey(11),
+    )
+    spec_fft = stem_mono.extract_spectrogram(audio, use_fft=True)
+    spec_conv = stem_mono.extract_spectrogram(audio, use_fft=False)
+    assert spec_fft.shape == (2, 50, 229)
+    assert float(jnp.max(jnp.abs(spec_fft - spec_conv))) < 1e-4
+
+    feat_fft = stem_mono(audio, use_fft=True)
+    feat_conv = stem_mono(audio, use_fft=False)
+    assert feat_fft.shape == (50, NUM_PIANO_KEYS, 24)
+    assert float(jnp.max(jnp.abs(feat_fft - feat_conv))) < 1e-4
+    # 229 -> 115 -> 58 -> 58 (max_freq_downsamples=2 preserves 58 bins before FreqToKey)
+    assert stem_mono.backbone.out_freq_bins == 58
+
+    # Stereo channel-fused -> 4 input channels (2 long + 2 short)
+    stem_stereo = MultiResDFTStem(
+        sample_rate=16_000,
+        long_n_fft=2048,
+        short_n_fft=512,
+        hop_length=320,
+        long_n_bins=229,
+        backbone_channels=[8, 12],
+        out_dim=16,
+        mono=False,
+        fuse_channels=True,
+        preserve_freq=True,
+        out_freq_tokens=NUM_PIANO_KEYS,
+        key=jax.random.PRNGKey(12),
+    )
+    assert stem_stereo.extract_spectrogram(audio, use_fft=True).shape == (4, 50, 229)
+    assert stem_stereo(audio, use_fft=True).shape == (50, NUM_PIANO_KEYS, 16)
+
+
+def test_dual_axis_config_validation():
+    """Invalid stem/backbone combinations and invalid head dimensions fail loudly."""
+    for bad_stem in ("raw", "hybrid"):
+        with pytest.raises(ValueError, match="dual-axis"):
+            eqx.nn.make_with_state(OutputSequenceGenerator)(
+                _small_dual_axis_config(stem=bad_stem), jax.random.PRNGKey(0)
+            )
+
+    with pytest.raises(ValueError, match="divisible"):
+        resolve_config_attention_size({"backbone": "dual-axis", "dual_axis_dim": 64, "dual_axis_heads": 3})
+
+    with pytest.raises(ValueError, match="even"):
+        resolve_config_attention_size({"backbone": "dual-axis", "dual_axis_dim": 15, "dual_axis_heads": 5})
+
+    with pytest.raises(ValueError, match="Unknown backbone"):
+        eqx.nn.make_with_state(OutputSequenceGenerator)(
+            _small_dual_axis_config(backbone="nonexistent"), jax.random.PRNGKey(0)
+        )
+
+
+# =============================================================================
+# 2. Backward Gradient Flow, Stop-Gradient Isolation & Smoke Training
+# =============================================================================
+
+
+@pytest.mark.parametrize("conditioned_heads", [True, False])
+def test_dual_axis_gradient_flow_and_stop_gradient_isolation(conditioned_heads):
+    """All dual-axis components get finite non-zero grads; stop_gradient isolates onset/pedal heads."""
+    cfg = _small_dual_axis_config("dft-multires", conditioned_heads=conditioned_heads)
+    model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(201))
+    assert isinstance(
+        model.decoder,
+        DualAxisConditionedDecoder if conditioned_heads else DualAxisDecoder,
+    )
+    rope = precompute_frequencies(infer_module.get_model_attention_size(model), 64)
+
+    audio = jax.random.normal(jax.random.PRNGKey(202), (2, 200), dtype=jnp.float32)  # 10 frames
+    target = jnp.asarray(
+        build_factored_targets(
+            [NoteEvent(0.04, 0.14, key=39, velocity=0.75)],
+            num_frames=10,
+            duration_per_frame=0.02,
+            pedals=[PedalEvent(0.04, 0.16, value=1.0)],
+            has_pedal=True,
+        ),
+        dtype=jnp.float32,
+    )
+
+    def full_loss(m):
+        (logits, _), _ = m(audio, state, rope)
+        return compute_transcription_loss(logits, target)
+
+    loss_val, grads = eqx.filter_value_and_grad(full_loss)(model)
+    assert jnp.isfinite(loss_val)
+
+    # Every key component must receive finite, non-zero gradients
+    must_be_nonzero = [
+        grads.dft_stem.backbone.blocks[0].conv1.weight,
+        grads.dft_stem.backbone.freq_to_key.in_proj.weight,
+        grads.dft_stem.backbone.freq_to_key.freq_weight,
+        grads.dft_stem.backbone.freq_to_key.freq_bias,
+        grads.dft_stem.backbone.freq_to_key.out_proj.weight,
+        grads.transformer.freq_pos_emb,
+        grads.transformer.layers.freq_attn.query_proj.weight,
+        grads.transformer.layers.freq_attn.output_proj.weight,
+        grads.transformer.layers.freq_ffn.in_proj.weight,
+        grads.transformer.layers.time_attn.query_proj.weight,
+        grads.transformer.layers.time_attn.output_proj.weight,
+        grads.transformer.layers.time_ffn.in_proj.weight,
+        grads.decoder.pedal_conv.weight,
+        grads.decoder.pedal_head.weight,
+        grads.decoder.onset_head.weight,
+        grads.decoder.offset_head.weight,
+        grads.decoder.frame_head.weight,
+        grads.decoder.velocity_head.weight,
+    ]
+    if conditioned_heads:
+        must_be_nonzero.extend(
+            [
+                grads.decoder.cond_conv.weight,
+                grads.decoder.cond_norm.weight,
+                grads.decoder.cond_gamma,
+            ]
+        )
+
+    for g in must_be_nonzero:
+        assert jnp.all(jnp.isfinite(g))
+        assert float(jnp.linalg.norm(g)) > 0.0
+
+    if conditioned_heads:
+        # 1. Conditioning dependence: perturbing onset/pedal biases changes frame/offset/velocity logits
+        (base_logits, _), _ = model(audio, state, rope)
+        m_onset_bump = eqx.tree_at(
+            lambda m: m.decoder.onset_head.bias, model, model.decoder.onset_head.bias + 5.0
+        )
+        (onset_bump_logits, _), _ = m_onset_bump(audio, state, rope)
+        assert float(jnp.max(jnp.abs(onset_bump_logits.frame - base_logits.frame))) > 1e-5
+        assert float(jnp.max(jnp.abs(onset_bump_logits.offset - base_logits.offset))) > 1e-5
+
+        m_pedal_bump = eqx.tree_at(
+            lambda m: m.decoder.pedal_head.bias, model, model.decoder.pedal_head.bias + 5.0
+        )
+        (pedal_bump_logits, _), _ = m_pedal_bump(audio, state, rope)
+        assert float(jnp.max(jnp.abs(pedal_bump_logits.frame - base_logits.frame))) > 1e-5
+
+        # 2. stop_gradient isolation: conditioned-head-only loss has EXACT ZERO grad on onset & pedal heads
+        def conditioned_only_loss(m):
+            (logits, _), _ = m(audio, state, rope)
+            return (
+                jnp.mean(logits.frame ** 2)
+                + jnp.mean(logits.offset ** 2)
+                + jnp.mean(logits.velocity ** 2)
+            )
+
+        c_grads = eqx.filter_grad(conditioned_only_loss)(model)
+        assert float(jnp.max(jnp.abs(c_grads.decoder.onset_head.weight))) == 0.0
+        assert float(jnp.max(jnp.abs(c_grads.decoder.onset_head.bias))) == 0.0
+        assert float(jnp.max(jnp.abs(c_grads.decoder.pedal_head.weight))) == 0.0
+        assert float(jnp.max(jnp.abs(c_grads.decoder.pedal_head.bias))) == 0.0
+        assert float(jnp.max(jnp.abs(c_grads.decoder.pedal_conv.weight))) == 0.0
+        # Meanwhile conditioned branch & shared dual-axis trunk still receive non-zero gradients
+        assert float(jnp.linalg.norm(c_grads.decoder.cond_conv.weight)) > 0.0
+        assert float(jnp.linalg.norm(c_grads.decoder.cond_gamma)) > 0.0
+        assert float(jnp.linalg.norm(c_grads.decoder.frame_head.weight)) > 0.0
+        assert float(jnp.linalg.norm(c_grads.transformer.layers.time_attn.query_proj.weight)) > 0.0
+
+
+def test_dual_axis_cpu_smoke_training_reduces_loss():
+    """A few AdamW steps via train.setup_optimizers must reduce loss on dft-multires + dual-axis."""
+    cfg = _small_dual_axis_config("dft-multires")
+    model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(210))
+    rope = precompute_frequencies(infer_module.get_model_attention_size(model), 64)
+
+    dpf = 0.02
+    tgt = build_factored_targets(
+        [NoteEvent(0.04, 0.14, key=39, velocity=0.7)],
+        num_frames=10,
+        duration_per_frame=dpf,
+        pedals=[PedalEvent(0.04, 0.16, value=1.0)],
+        has_pedal=True,
+    )
+    y = jnp.asarray(np.stack([tgt, tgt], axis=0), dtype=jnp.float32)
+    t_axis = np.arange(200, dtype=np.float32) / float(cfg["sample_rate"])
+    tone = np.sin(2.0 * np.pi * 261.63 * t_axis)
+    x = jnp.asarray(
+        np.stack([np.stack([tone, tone]), np.stack([tone * 0.8, tone * 0.8])], axis=0),
+        dtype=jnp.float32,
+    )
+
+    tx, _ = train_module.setup_optimizers(
+        model,
+        base_learning_rate=2e-2,
+        layer_lr_decay=1.0,
+        weight_decay=1e-4,
+        warmup_steps=1,
+        num_steps=12,
+    )
+    opt_state = tx.init(eqx.filter(model, eqx.is_inexact_array))
+
+    def loss_fn(m):
+        (logits, _), _ = jax.vmap(m, in_axes=(0, None, None), out_axes=(0, None))(x, state, rope)
+        return compute_transcription_loss(logits, y)
+
+    @eqx.filter_jit
+    def step_fn(m, opt_s):
+        loss, grads = eqx.filter_value_and_grad(loss_fn)(m)
+        updates, new_opt_s = tx.update(grads, opt_s, eqx.filter(m, eqx.is_inexact_array))
+        return eqx.apply_updates(m, updates), new_opt_s, loss
+
+    losses = []
+    for _ in range(8):
+        model, opt_state, loss = step_fn(model, opt_state)
+        losses.append(float(loss))
+
+    assert all(np.isfinite(l) for l in losses)
+    assert losses[-1] < losses[0] * 0.7, f"Expected loss to decrease, got {losses}"
+
+
+# =============================================================================
+# 3. Remat Gradient Parity & Unroll Forward Parity
+# =============================================================================
+
+
+def test_dual_axis_remat_gradient_and_unroll_forward_parity():
+    """remat_transformer=True matches False in loss/grads; unroll_transformer=True matches False."""
+    cfg = _small_dual_axis_config("dft-multires", num_dual_axis_layers=3)
+    model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(301))
+    model = eqx.nn.inference_mode(model)
+    rope = precompute_frequencies(infer_module.get_model_attention_size(model), 64)
+    audio = jax.random.normal(jax.random.PRNGKey(302), (2, 200), dtype=jnp.float32)
+
+    # Forward parity: unroll=True vs unroll=False
+    logits_scan, probs_scan = model.predict(state, audio, rope, unroll_transformer=False)
+    logits_unroll, probs_unroll = model.predict(state, audio, rope, unroll_transformer=True)
+    for l_scan, l_unroll in zip(
+        jax.tree_util.tree_leaves((logits_scan, probs_scan)),
+        jax.tree_util.tree_leaves((logits_unroll, probs_unroll)),
+    ):
+        np.testing.assert_allclose(np.asarray(l_scan), np.asarray(l_unroll), atol=1e-4, rtol=1e-4)
+
+    # Loss & gradient parity: remat_transformer=True vs False
+    target = jnp.asarray(
+        build_factored_targets(
+            [NoteEvent(0.04, 0.14, key=44, velocity=0.6)],
+            num_frames=10,
+            duration_per_frame=0.02,
+            has_pedal=False,
+        ),
+        dtype=jnp.float32,
+    )
+
+    def _loss(m, remat):
+        (logits, _), _ = m(audio, state, rope, remat_transformer=remat)
+        return compute_transcription_loss(logits, target)
+
+    loss_no_remat, grads_no_remat = eqx.filter_value_and_grad(lambda m: _loss(m, False))(model)
+    loss_remat, grads_remat = eqx.filter_value_and_grad(lambda m: _loss(m, True))(model)
+
+    assert float(loss_remat) == pytest.approx(float(loss_no_remat), abs=1e-5)
+    for g0, g1 in zip(
+        jax.tree_util.tree_leaves(eqx.filter(grads_no_remat, eqx.is_inexact_array)),
+        jax.tree_util.tree_leaves(eqx.filter(grads_remat, eqx.is_inexact_array)),
+    ):
+        np.testing.assert_allclose(np.asarray(g0), np.asarray(g1), atol=1e-4, rtol=1e-4)
+
+
+# =============================================================================
+# 4. Checkpoint Metadata, EMA, train.py / infer.py / evaluate.py Round-Trip
+# =============================================================================
+
+
+def test_dual_axis_cli_checkpoint_ema_and_evaluate_roundtrip(tmp_path):
+    """CLI parsing, Orbax metadata + EMA round-trip, infer loading, and evaluate.predict_and_stitch."""
+    # CLI parsing & validation
+    parsed = train_module.parse_args(
+        [
+            "--stem",
+            "dft-multires",
+            "--backbone",
+            "dual-axis",
+            "--dual-axis-dim",
+            "64",
+            "--dual-axis-heads",
+            "2",
+            "--dual-axis-layers",
+            "3",
+        ]
+    )
+    assert parsed.stem == "dft-multires"
+    assert parsed.backbone == "dual-axis"
+    assert parsed.dual_axis_dim == 64
+    assert parsed.dual_axis_heads == 2
+    assert parsed.dual_axis_layers == 3
+
+    with pytest.raises(SystemExit):
+        train_module.parse_args(["--stem", "raw", "--backbone", "dual-axis"])
+    with pytest.raises(SystemExit):
+        train_module.parse_args(["--backbone", "dual-axis", "--dual-axis-dim", "64", "--dual-axis-heads", "3"])
+
+    # Build an ensemble checkpoint with raw params AND distinct FP32 EMA params
+    cfg = _small_dual_axis_config("dft-multires", dual_axis_dim=16, dual_axis_heads=2, num_dual_axis_layers=2)
+    ckpt_dir = tmp_path / "dual_axis_ckpt"
+
+    @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
+    def make_ens(k):
+        return eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, k)
+
+    ens_raw, ens_state = make_ens(jnp.stack([jax.random.PRNGKey(401)]))
+    params_raw = eqx.filter(ens_raw, eqx.is_inexact_array)
+    ema_params = jax.tree_util.tree_map(lambda a: (a + 0.05).astype(jnp.float32), params_raw)
+
+    mgr = ocp.CheckpointManager(
+        ckpt_dir,
+        item_names=("params", "state", "ema_params", "ema_state"),
+        metadata=get_model_metadata(cfg),
+    )
+    mgr.save(
+        step=7,
+        args=ocp.args.Composite(
+            params=ocp.args.StandardSave(params_raw),
+            state=ocp.args.StandardSave(ens_state),
+            ema_params=ocp.args.StandardSave(ema_params),
+            ema_state=ocp.args.JsonSave({"ema_decay": 0.999, "ema_step": [42]}),
+        ),
+    )
+    mgr.wait_until_finished()
+
+    # Also verify train.restore_training_checkpoint round-trips raw + EMA state cleanly
+    mesh = Mesh(mesh_utils.create_device_mesh((len(jax.devices()),)), axis_names=("_",))
+    sharding = NamedSharding(mesh, PartitionSpec())
+    fresh_ens, fresh_st = make_ens(jnp.stack([jax.random.PRNGKey(999)]))
+    resumed_m, _resumed_st, resumed_ema, resumed_ema_step = train_module.restore_training_checkpoint(
+        mgr,
+        ckpt_dir,
+        7,
+        fresh_ens,
+        fresh_st,
+        sharding,
+        ema_decay=0.999,
+    )
+    assert int(resumed_ema_step[0]) == 42
+    for orig, res_l, orig_e, res_e in zip(
+        jax.tree_util.tree_leaves(params_raw),
+        jax.tree_util.tree_leaves(eqx.filter(resumed_m, eqx.is_inexact_array)),
+        jax.tree_util.tree_leaves(ema_params),
+        jax.tree_util.tree_leaves(resumed_ema),
+    ):
+        np.testing.assert_array_equal(np.asarray(orig), np.asarray(res_l))
+        np.testing.assert_array_equal(np.asarray(orig_e), np.asarray(res_e))
+
+    # resolve_training_model_config restores saved dual-axis metadata and rejects conflicting flags
+    resolved_cfg, step = train_module.resolve_training_model_config(
+        ckpt_dir,
+        stem="dft",
+        conditioned_heads=False,
+        backbone="transformer",
+        explicit_args=(),
+    )
+    assert step == 7
+    assert resolved_cfg["stem"] == "dft-multires"
+    assert resolved_cfg["backbone"] == "dual-axis"
+    assert resolved_cfg["dual_axis_dim"] == 16
+    assert resolved_cfg["dual_axis_heads"] == 2
+    assert resolved_cfg["num_dual_axis_layers"] == 2
+    assert resolved_cfg["conditioned_heads"] is True
+
+    with pytest.raises(ValueError, match="--backbone"):
+        train_module.resolve_training_model_config(
+            ckpt_dir,
+            stem="dft-multires",
+            conditioned_heads=True,
+            backbone="transformer",
+            explicit_args={"backbone"},
+        )
+    with pytest.raises(ValueError, match="--dual-axis-dim"):
+        train_module.resolve_training_model_config(
+            ckpt_dir,
+            stem="dft-multires",
+            conditioned_heads=True,
+            backbone="dual-axis",
+            dual_axis_dim=32,
+            explicit_args={"dual_axis_dim"},
+        )
+
+    # infer.load_newest_checkpoint(use_ema=False and use_ema=True)
+    loaded_raw, loaded_st = infer_module.load_newest_checkpoint(
+        ckpt_dir, model_replication=False, use_ema=False
+    )
+    loaded_ema, loaded_ema_st = infer_module.load_newest_checkpoint(
+        ckpt_dir, model_replication=False, use_ema=True
+    )
+    assert isinstance(loaded_raw.transformer, DualAxisTransformerStack)
+    assert isinstance(loaded_ema.transformer, DualAxisTransformerStack)
+    assert infer_module.get_model_attention_size(loaded_raw) == 8
+    assert infer_module.get_model_attention_size(loaded_ema) == 8
+
+    for orig, rest in zip(
+        jax.tree_util.tree_leaves(params_raw),
+        jax.tree_util.tree_leaves(eqx.filter(loaded_raw, eqx.is_inexact_array)),
+    ):
+        np.testing.assert_allclose(np.asarray(orig[0]), np.asarray(rest), atol=0.0)
+
+    for orig_ema, rest_ema in zip(
+        jax.tree_util.tree_leaves(ema_params),
+        jax.tree_util.tree_leaves(eqx.filter(loaded_ema, eqx.is_inexact_array)),
+    ):
+        np.testing.assert_allclose(np.asarray(orig_ema[0]), np.asarray(rest_ema), atol=0.0)
+
+    # evaluate.predict_and_stitch runs end-to-end on the restored dual-axis EMA model
+    windows = np.random.default_rng(402).normal(size=(2, 2, 200)).astype(np.float32) * 0.1
+    # Provide a pure-Python stitch fallback if modelutil stub is active
+    orig_stitch = getattr(evaluate_module, "stitch_output_probs")
+    try:
+        if not hasattr(evaluate_module.modelutil, "stitch_probs"):
+            evaluate_module.stitch_output_probs = (
+                lambda all_probs, dpf, overlap, valid_frames=None, window_frame_starts=None: np.concatenate(
+                    list(all_probs), axis=0
+                )[:valid_frames]
+            )
+        probs, stitched, dpf = evaluate_module.predict_and_stitch(
+            loaded_ema,
+            loaded_ema_st,
+            windows,
+            window_duration=0.2,
+            overlap=0.0,
+            batch_size=2,
+            sample_rate=1600,
+        )
+    finally:
+        evaluate_module.stitch_output_probs = orig_stitch
+
+    assert probs.shape == (2, 10, PACKED_HEAD_DIM)
+    assert stitched.shape[-1] == PACKED_HEAD_DIM
+    assert np.all(np.isfinite(probs))
+    assert np.all(np.isfinite(stitched))
+    assert dpf == pytest.approx(0.02)
+
+
+# =============================================================================
+# 5. CoreML / StableHLO FP16 Export Audit (Production Shape!)
+# =============================================================================
+
+
+def test_production_fp16_stablehlo_export_audit_dft_multires_dual_axis():
+    """Exporting FP16 dft-multires + dual-axis (2, 80000) yields portable static StableHLO."""
+    cfg = {
+        **model_config,
+        "stem": "dft-multires",
+        "backbone": "dual-axis",
+        "dual_axis_dropout_rate": 0.0,
+        "sdd_rate": 0.0,
+    }
+    model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(501))
+    model = eqx.nn.inference_mode(model)
+
+    jax_exported, hlo_module = export_model_to_stablehlo(
+        model,
+        state,
+        sample_rate=16_000,
+        duration=5.0,
+        attention_size=None,  # must auto-resolve to 32 via get_model_attention_size
+        max_pos=512,
+        dtype=jnp.float16,
+        unroll_transformer=True,
+    )
+    assert hlo_module is not None
+
+    # Verify exact input/output ABI: float16[2, 80000] -> 4 x float16[250, 88] + float16[250, 3]
+    assert len(jax_exported.in_avals) == 1
+    assert jax_exported.in_avals[0].shape == (2, 80_000)
+    assert jax_exported.in_avals[0].dtype == jnp.float16
+
+    expected_out_shapes = [
+        (250, NUM_PIANO_KEYS),
+        (250, NUM_PIANO_KEYS),
+        (250, NUM_PIANO_KEYS),
+        (250, NUM_PIANO_KEYS),
+        (250, NUM_PEDAL_CHANNELS),
+    ]
+    assert len(jax_exported.out_avals) == 5
+    for aval, exp_shape in zip(jax_exported.out_avals, expected_out_shapes):
+        assert aval.shape == exp_shape
+        assert aval.dtype == jnp.float16
+
+    # CoreML / ANE op audit
+    mlir_text = jax_exported.mlir_module()
+    assert "stablehlo.custom_call" not in mlir_text
+    assert "stablehlo.while" not in mlir_text
+    assert "stablehlo.fft" not in mlir_text
+    assert "stablehlo.scatter" not in mlir_text
+    assert "stablehlo.convolution" in mlir_text
+
+
+def test_exported_fp16_dual_axis_numerical_parity():
+    """Exported FP16 StableHLO graph matches eager JAX FP16 prediction numerically."""
+    cfg = _small_dual_axis_config("dft-multires")
+    model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(505))
+    model = eqx.nn.inference_mode(model)
+
+    jax_exported, _ = export_model_to_stablehlo(
+        model,
+        state,
+        sample_rate=cfg["sample_rate"],
+        duration=0.25,  # 400 samples -> 20 frames
+        attention_size=None,
+        max_pos=64,
+        dtype=jnp.float16,
+        unroll_transformer=True,
+    )
+
+    x_fp16 = (jax.random.normal(jax.random.PRNGKey(506), (2, 400)) * 0.1).astype(jnp.float16)
+    exported_probs = jax_exported.call(x_fp16)
+
+    m_fp16 = infer_module.change_fp_precision(model, jnp.float16)
+    s_fp16 = infer_module.change_fp_precision(state, jnp.float16)
+    rope = precompute_frequencies(infer_module.get_model_attention_size(m_fp16), 64)
+    _, eager_probs = m_fp16.predict(
+        s_fp16,
+        x_fp16,
+        rope,
+        unroll_transformer=True,
+        use_fft_stft=False,
+        attention_implementation="xla",
+    )
+
+    for exp_arr, eager_arr in zip(
+        jax.tree_util.tree_leaves(exported_probs),
+        jax.tree_util.tree_leaves(eager_probs),
+    ):
+        assert exp_arr.dtype == jnp.float16
+        assert jnp.all(jnp.isfinite(exp_arr))
+        np.testing.assert_allclose(
+            np.asarray(exp_arr, dtype=np.float32),
+            np.asarray(eager_arr, dtype=np.float32),
+            atol=1e-3,
+            rtol=1e-3,
+        )
+
+
+# =============================================================================
+# 6. Parameter Count & MACs/FLOPs Accounting
+# =============================================================================
+
+
+def test_parameter_count_and_macs_accounting():
+    """count_model_parameters and estimate_model_macs accurately track dual-axis and 1D models."""
+    cfg_1d = {**model_config, "stem": "dft", "backbone": "transformer"}
+    cfg_da = {**model_config, "stem": "dft-multires", "backbone": "dual-axis"}
+
+    m_1d, _ = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg_1d, jax.random.PRNGKey(601))
+    m_da, _ = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg_da, jax.random.PRNGKey(602))
+
+    for m in (m_1d, m_da):
+        counts = count_model_parameters(m)
+        exact_trainable = sum(
+            int(leaf.size) for leaf in jax.tree_util.tree_leaves(eqx.filter(m, eqx.is_inexact_array))
+        )
+        assert counts["trainable_total"] == exact_trainable
+        assert counts["fixed_buffers"] > 0
+
+        macs = estimate_model_macs(m, num_samples=80_000)
+        assert macs["total_macs"] > 0
+        assert macs["total_flops"] == 2 * macs["total_macs"]
+        assert macs["dft_frontend"] > 0
+        assert macs["dft_backbone"] > 0
+        assert macs["transformer"] > 0
+        assert macs["decoder"] > 0
+
+    # Dual-axis with default C=96, H=3, L=4 should stay very lightweight (< 3M params)
+    da_counts = count_model_parameters(m_da)
+    assert 500_000 < da_counts["trainable_total"] < 3_000_000
