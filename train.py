@@ -2864,9 +2864,10 @@ def main():
 
     sample_rate = AudioToMidiDatasetLoader.SAMPLE_RATE
     audio_duration = MODEL_AUDIO_LENGTH
+    hop_length = int(active_config.get("dft_hop_length") or 320)
     rope_max_len = max(
         512,
-        int(math.ceil(sample_rate * audio_duration / max(1, int(active_config.get("dft_hop_length", 320))))) + 16,
+        int(math.ceil(sample_rate * audio_duration / max(1, hop_length))) + 16,
     )
     rope_freqs = precompute_frequencies(resolve_config_attention_size(active_config), rope_max_len)
 
