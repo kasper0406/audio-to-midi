@@ -586,6 +586,7 @@ def precompute_maestro_16k(
 
     # Validate every metadata entry upfront before mutating output_dir so partial escapes fail cleanly
     validated_items: List[Tuple[str, Path, Path, str, Path, Path]] = []
+    planned_audio_dsts: Dict[str, Path] = {}
     for row in raw_rows:
         row_split = str(row["split"]).strip()
         raw_midi = str(row["midi_filename"]).strip()
@@ -611,7 +612,17 @@ def precompute_maestro_16k(
             if rel_audio_src != rel_audio_dst:
                 _ensure_confined_destination(dst_root, rel_audio_src, src_root=src_root)
         else:
+            rel_audio_dst = rel_audio_src
             _ensure_confined_destination(dst_root, rel_audio_src, src_root=src_root)
+
+        dst_key = rel_audio_dst.as_posix()
+        prev_src = planned_audio_dsts.get(dst_key)
+        if prev_src is not None and prev_src != src_audio:
+            raise ValueError(
+                f"Destination audio path collision at {dst_key!r}: "
+                f"{prev_src} vs {src_audio}"
+            )
+        planned_audio_dsts[dst_key] = src_audio
 
         validated_items.append(
             (row_split, src_midi, rel_midi, raw_audio, src_audio, rel_audio_src)
