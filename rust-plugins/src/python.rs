@@ -6,13 +6,15 @@ use crate::common::{
     VELOCITY_OFFSET,
 };
 use crate::distractor::{
-    derive_distractor_rng, mix_positive_distractor_sample,
-    replace_with_negative_distractor_sample, DistractorBank,
+    derive_distractor_rng, mix_positive_distractor_sample, probe_audio_channels_ffprobe,
+    read_plain_wav, replace_with_negative_distractor_sample, ClipAudio, DistractorBank,
 };
 
+use std::cell::RefCell;
 use std::path::Path;
 use std::fmt;
 use std::str::EncodeUtf16;
+use std::sync::OnceLock;
 use std::env;
 
 use ndarray::{Array2, Array3};
@@ -163,14 +165,6 @@ fn deinterleave_stereo_f32le(bytes: &[u8], sample_rate: u32, maybe_max_duration:
     (left_samples, right_samples)
 }
 
-async fn read_interleaved_stereo_file(raw_file: &str, sample_rate: u32, maybe_max_duration: Option<f32>) -> Result<(Vec<f32>, Vec<f32>), AudioLoadingError> {
-    let mut file = File::open(raw_file).await.map_err(|err| AudioLoadingError::IoError(err, String::from(raw_file)))?;
-    let mut bytes = vec![];
-    file.read_to_end(&mut bytes).await.map_err(|err| AudioLoadingError::IoError(err, String::from(raw_file)))?;
-
-    Ok(deinterleave_stereo_f32le(&bytes, sample_rate, maybe_max_duration))
-}
-
 fn build_ffmpeg_args(
     input_file: &str,
     output_file: &str,
@@ -247,7 +241,29 @@ fn normalize_stereo_samples(left_samples: &[f32], right_samples: &[f32]) -> (Vec
     }
 }
 
-async fn generate_raw_audio_using_ffmpeg(input_file: &str, output_file: &str, sample_rate: u32, maybe_max_duration: Option<f32>) -> Result<(Vec<f16>, Vec<f16>), AudioLoadingError> {
+fn deinterleave_mono_f32le_to_stereo(
+    bytes: &[u8],
+    sample_rate: u32,
+    maybe_max_duration: Option<f32>,
+) -> (Vec<f32>, Vec<f32>) {
+    let count = bytes.len() / 4;
+    let mut mono = Vec::with_capacity(count);
+    for chunk in bytes.chunks_exact(4) {
+        mono.push(f32::from_le_bytes(chunk.try_into().unwrap()));
+    }
+    if let Some(max_duration) = maybe_max_duration {
+        let desired_sample_count = ((sample_rate as f32) * max_duration) as usize;
+        mono.resize(desired_sample_count, 0.0);
+    }
+    let right = mono.clone();
+    (mono, right)
+}
+
+async fn generate_raw_audio_using_ffmpeg_piped(
+    input_file: &str,
+    sample_rate: u32,
+    maybe_max_duration: Option<f32>,
+) -> Result<(Vec<f16>, Vec<f16>), AudioLoadingError> {
     let aac_delay_secs = if is_aac_file(input_file) {
         debug!["Processing aac file {}", input_file];
         let aac_sample_rate = get_aac_sample_rate(input_file).await?;
@@ -258,36 +274,81 @@ async fn generate_raw_audio_using_ffmpeg(input_file: &str, output_file: &str, sa
         None
     };
 
-    let args = build_ffmpeg_args(input_file, output_file, sample_rate, maybe_max_duration, aac_delay_secs);
-    let mut command = Command::new("ffmpeg");
-    command.args(&args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    // Match soundfile & read_plain_wav channel semantics:
+    // - Mono (1 ch) decodes as 1-channel and duplicates L=R at exact 0 dB (avoiding FFmpeg's -3 dB pan law).
+    // - Multichannel (>2 ch) downmixes to mono via -ac 1 and duplicates L=R so center channels are preserved.
+    // - Stereo (2 ch) or unknown probes decode as 2-channel stereo.
+    let path_for_probe = input_file.to_string();
+    let probed_channels = tokio::task::spawn_blocking(move || {
+        probe_audio_channels_ffprobe(Path::new(&path_for_probe))
+    })
+    .await
+    .ok()
+    .flatten();
+    let decode_mono = matches!(probed_channels, Some(c) if c == 1 || c > 2);
 
-    match command.status().await {
-        Ok(status) => {
-            if !status.success() {
-                return Err(AudioLoadingError::FfmpegError(status.code().unwrap_or(-1)));
+    let mut args = build_ffmpeg_args(input_file, "pipe:1", sample_rate, maybe_max_duration, aac_delay_secs);
+    if decode_mono {
+        if let Some(pos) = args.iter().position(|a| a == "-ac") {
+            if pos + 1 < args.len() {
+                args[pos + 1] = String::from("1");
             }
         }
-        Err(err) => return Err(AudioLoadingError::IoError(err, String::from(input_file))),
     }
 
-    let (left_samples, right_samples) = read_interleaved_stereo_file(output_file, sample_rate, maybe_max_duration).await?;
+    let mut child = Command::new("ffmpeg")
+        .args(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| AudioLoadingError::IoError(err, String::from(input_file)))?;
 
-    // Normalize the audio samples and convert to fp16 precision
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| AudioLoadingError::IoError(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "missing ffmpeg stdout"), String::from(input_file)))?;
+    let mut bytes = Vec::new();
+    stdout
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|err| AudioLoadingError::IoError(err, String::from(input_file)))?;
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|err| AudioLoadingError::IoError(err, String::from(input_file)))?;
+    if !status.success() {
+        return Err(AudioLoadingError::FfmpegError(status.code().unwrap_or(-1)));
+    }
+
+    let (left_samples, right_samples) = if decode_mono {
+        deinterleave_mono_f32le_to_stereo(&bytes, sample_rate, maybe_max_duration)
+    } else {
+        deinterleave_stereo_f32le(&bytes, sample_rate, maybe_max_duration)
+    };
     Ok(normalize_stereo_samples(&left_samples, &right_samples))
 }
 
 async fn load_audio_sample_uncached(file_path: &str, sample_rate: u32) -> Result<(Vec<f16>, Vec<f16>), AudioLoadingError> {
-    let uuid = Uuid::new_v4();
-    let output_file = format!["/tmp/audio-to-midi-{}.raw", uuid];
+    // Fast zero-subprocess native WAV path using distractor.rs::read_plain_wav
+    let is_wav = Path::new(file_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("wav"))
+        .unwrap_or(false);
+    if is_wav {
+        let path_owned = file_path.to_string();
+        let wav_res = tokio::task::spawn_blocking(move || read_plain_wav(Path::new(&path_owned), sample_rate)).await;
+        if let Ok(Ok(clip)) = wav_res {
+            return match clip {
+                ClipAudio::Mono(m) => Ok(normalize_stereo_samples(&m, &m)),
+                ClipAudio::Stereo(l, r) => Ok(normalize_stereo_samples(&l, &r)),
+            };
+        }
+        // Fall through to piped ffmpeg for non-PCM compressed WAVs or clips exceeding read_plain_wav's cap.
+    }
 
-    let audio_samples = generate_raw_audio_using_ffmpeg(file_path, &output_file, sample_rate, None).await;
-
-    // Best-effort cleanup so ffmpeg errors are not masked by NotFound from remove_file
-    let _ = tokio::fs::remove_file(&output_file).await;
-    audio_samples
+    generate_raw_audio_using_ffmpeg_piped(file_path, sample_rate, None).await
 }
 
 fn generate_cache_filename(path: &str, sample_rate: u32) -> String {
@@ -479,6 +540,113 @@ struct EventsAndAudio {
     sample_names: Vec<String>,
 }
 
+fn get_events_from_file_sync(path: &str) -> Result<ParsedTrackEvents, std::io::Error> {
+    let contents = std::fs::read_to_string(path)?;
+    let pedal_path = Path::new(path).with_extension("pedal.csv");
+    let pedal_contents = std::fs::read_to_string(&pedal_path).ok();
+    Ok(parse_events_csv_str(&contents, pedal_contents.as_deref()))
+}
+
+fn build_windowed_events_and_audio(
+    sample_files: &[String],
+    audio_samples: &[(Vec<f32>, Vec<f32>)],
+    events: &[ParsedTrackEvents],
+    sample_rate: u32,
+    model_duration: f64,
+    num_model_outputs: i32,
+    apply_sustain: bool,
+) -> EventsAndAudio {
+    let duration_per_frame = model_duration / num_model_outputs as f64;
+    let samples_per_model_call = (sample_rate as f64 * model_duration) as usize;
+    debug!(
+        "Event frame count {}, max_duration = {}, dpf = {}",
+        num_model_outputs, model_duration, duration_per_frame
+    );
+
+    let per_clip: Vec<(Vec<(Vec<f32>, Vec<f32>)>, Vec<Vec<Vec<f32>>>, Vec<String>)> = events
+        .par_iter()
+        .zip(audio_samples.par_iter())
+        .zip(sample_files.par_iter())
+        .map(|((events, samples), sample_file_name)| {
+            // Apply sustain extension once across the full piece before slicing into windows,
+            // matching `maestro_dataset.py::ParsedMidi.sustain_extended_label_notes()`.
+            let extended_notes = if apply_sustain {
+                Some(events.sustain_extended_notes())
+            } else {
+                None
+            };
+            let active_notes = extended_notes.as_deref().unwrap_or(&events.notes);
+
+            let (left_samples, right_samples) = samples;
+            let num_samples = left_samples.len().min(right_samples.len());
+            let num_splits = if samples_per_model_call == 0 {
+                0
+            } else {
+                ((num_samples as f64) / samples_per_model_call as f64).ceil() as usize
+            };
+
+            let mut sample_splits = Vec::with_capacity(num_splits);
+            let mut event_splits = Vec::with_capacity(num_splits);
+            let mut sample_name_split = Vec::with_capacity(num_splits);
+            for split in 0..num_splits {
+                let start_frame = (split as i32) * num_model_outputs;
+                let start_sample = split * samples_per_model_call;
+                let samples_to_copy = samples_per_model_call.min(num_samples - start_sample);
+                // Only include it if we have more than half of the samples so we do not train on too much silence
+                if samples_to_copy <= samples_per_model_call / 2 {
+                    continue;
+                }
+                let num_frames_with_backing_samples = ((samples_to_copy as f32
+                    / samples_per_model_call as f32)
+                    * (num_model_outputs as f32))
+                    .ceil() as i32;
+                debug![
+                    "Copying {} samples starting at {} for split {}",
+                    samples_to_copy, start_sample, split
+                ];
+
+                let frame_events = convert_notes_and_pedals_to_frame_events(
+                    active_notes,
+                    &events.pedals,
+                    events.has_pedal,
+                    num_model_outputs,
+                    start_frame,
+                    num_frames_with_backing_samples,
+                    duration_per_frame,
+                );
+                let mut split_samples_left = vec![0.0f32; samples_per_model_call];
+                let mut split_samples_right = vec![0.0f32; samples_per_model_call];
+                split_samples_left[..samples_to_copy]
+                    .copy_from_slice(&left_samples[start_sample..start_sample + samples_to_copy]);
+                split_samples_right[..samples_to_copy]
+                    .copy_from_slice(&right_samples[start_sample..start_sample + samples_to_copy]);
+
+                sample_splits.push((split_samples_left, split_samples_right));
+                event_splits.push(frame_events);
+                sample_name_split.push(format!["{}+{}", sample_file_name, split]);
+            }
+
+            (sample_splits, event_splits, sample_name_split)
+        })
+        .collect();
+
+    let total_windows: usize = per_clip.iter().map(|(s, _, _)| s.len()).sum();
+    let mut all_samples = Vec::with_capacity(total_windows);
+    let mut all_events = Vec::with_capacity(total_windows);
+    let mut all_names = Vec::with_capacity(total_windows);
+    for (s, e, n) in per_clip {
+        all_samples.extend(s);
+        all_events.extend(e);
+        all_names.extend(n);
+    }
+
+    EventsAndAudio {
+        samples: all_samples,
+        events: all_events,
+        sample_names: all_names,
+    }
+}
+
 async fn load_events_and_audio_rust(
     sample_files: &[String],
     sample_rate: u32,
@@ -487,8 +655,6 @@ async fn load_events_and_audio_rust(
     skip_cache: bool,
     apply_sustain: bool,
 ) -> EventsAndAudio {
-    let duration_per_frame = model_duration / num_model_outputs as f64;
-
     let mut audio_futures = vec![];
     let mut event_futures = vec![];
 
@@ -517,76 +683,113 @@ async fn load_events_and_audio_rust(
         .map(|result| result.unwrap())
         .collect();
 
-    debug!("Event frame count {}, max_duration = {}, dpf = {}", num_model_outputs, model_duration, duration_per_frame);
-    // TODO: Try to make this nicer...
-    let (audio_samples, events_by_frame, sample_names) = events.iter()
-            .zip(audio_samples.iter())
-            .zip(sample_files.iter())
-        .map(|((events, samples), sample_file_name)| {
-            // Apply sustain extension once across the full piece before slicing into windows,
-            // matching `maestro_dataset.py::ParsedMidi.sustain_extended_label_notes()`.
-            let extended_notes = if apply_sustain {
-                Some(events.sustain_extended_notes())
-            } else {
-                None
-            };
-            let active_notes = extended_notes.as_deref().unwrap_or(&events.notes);
+    build_windowed_events_and_audio(
+        sample_files,
+        &audio_samples,
+        &events,
+        sample_rate,
+        model_duration,
+        num_model_outputs,
+        apply_sustain,
+    )
+}
 
-            // events and samples may be too big for the model to handle. We will split them out
-            let (left_samples, right_samples) = samples;
-            let num_samples = left_samples.len().min(right_samples.len());
-            let samples_per_model_call = (sample_rate as f64 * model_duration) as usize;
-            let num_splits = ((num_samples as f64) / samples_per_model_call as f64).ceil() as usize;
-
-            let mut sample_splits = vec![];
-            let mut event_splits = vec![];
-            let mut sample_name_split = vec![];
-            for split in 0..num_splits {
-                let start_frame = (split as i32) * num_model_outputs;
-                let start_sample = split * samples_per_model_call;
-                let samples_to_copy = samples_per_model_call.min(num_samples - start_sample);
-                let num_frames_with_backing_samples = ((samples_to_copy as f32 / samples_per_model_call as f32) * (num_model_outputs as f32)).ceil() as i32;
-                debug!["Copying {} samples starting at {} for split {}", samples_to_copy, start_sample, split];
-
-                let frame_events = convert_notes_and_pedals_to_frame_events(
-                    active_notes,
-                    &events.pedals,
-                    events.has_pedal,
-                    num_model_outputs,
-                    start_frame,
-                    num_frames_with_backing_samples,
-                    duration_per_frame,
-                );
-                let mut split_samples_left = vec![0.0; samples_per_model_call as usize];
-                let mut split_samples_right = vec![0.0; samples_per_model_call as usize];
-
-                for i in 0..samples_to_copy {
-                    split_samples_left[i] = left_samples[start_sample + i];
-                    split_samples_right[i] = right_samples[start_sample + i];
-                }
-
-                // Only include it if we have more than half of the samples so we do not train on too much silence
-                if samples_to_copy > samples_per_model_call / 2 {
-                    sample_splits.push((split_samples_left, split_samples_right));
-                    event_splits.push(frame_events);
-                    sample_name_split.push(format!["{}+{}", sample_file_name, split]);
-                }
-            }
-
-            (sample_splits, event_splits, sample_name_split)
-        })
-        .fold((Vec::new(), Vec::new(), Vec::new()), |(mut acc_a, mut acc_b, mut acc_c), (a, b, c)| {
-            acc_a.extend(a.into_iter().collect::<Vec<_>>());
-            acc_b.extend(b.into_iter().collect::<Vec<_>>());
-            acc_c.extend(c.into_iter().collect::<Vec<_>>());
-            (acc_a, acc_b, acc_c)
-        });
-
-    EventsAndAudio {
-        samples: audio_samples,
-        events: events_by_frame,
-        sample_names: sample_names,
+fn load_events_and_preloaded_audio_rust(
+    sample_files: &[String],
+    raw_audio: Vec<(Vec<f32>, Vec<f32>)>,
+    sample_rate: u32,
+    model_duration: f64,
+    num_model_outputs: i32,
+    apply_sustain: bool,
+) -> Result<EventsAndAudio, String> {
+    if sample_files.len() != raw_audio.len() {
+        return Err(format!(
+            "preloaded_audio length {} does not match sample_names length {}",
+            raw_audio.len(),
+            sample_files.len()
+        ));
     }
+
+    let pairs: Result<Vec<((Vec<f32>, Vec<f32>), ParsedTrackEvents)>, String> = sample_files
+        .par_iter()
+        .zip(raw_audio.into_par_iter())
+        .map(|(sample_file, (raw_l, raw_r))| {
+            // Apply the exact same stereo RMS normalization + f16 quantization as load_audio_sample
+            let (norm_l_f16, norm_r_f16) = normalize_stereo_samples(&raw_l, &raw_r);
+            let norm_l: Vec<f32> = norm_l_f16.into_iter().map(|s| s.to_f32()).collect();
+            let norm_r: Vec<f32> = norm_r_f16.into_iter().map(|s| s.to_f32()).collect();
+
+            let event_filename = format!("{}.csv", sample_file);
+            let parsed = get_events_from_file_sync(&event_filename)
+                .map_err(|e| format!("Failed reading events CSV '{}': {}", event_filename, e))?;
+            Ok(((norm_l, norm_r), parsed))
+        })
+        .collect();
+
+    let pairs = pairs?;
+    let mut audio_samples = Vec::with_capacity(pairs.len());
+    let mut events = Vec::with_capacity(pairs.len());
+    for (audio, ev) in pairs {
+        audio_samples.push(audio);
+        events.push(ev);
+    }
+
+    Ok(build_windowed_events_and_audio(
+        sample_files,
+        &audio_samples,
+        &events,
+        sample_rate,
+        model_duration,
+        num_model_outputs,
+        apply_sustain,
+    ))
+}
+
+fn pack_events_and_audio_arrays(
+    events_and_audio: &EventsAndAudio,
+    samples_per_window: usize,
+    num_frames: usize,
+    vocab_size: usize,
+) -> (Array3<f32>, Array3<f32>) {
+    let batch = events_and_audio.samples.len();
+    if batch == 0 {
+        return (
+            Array3::<f32>::zeros((0, 2, samples_per_window)),
+            Array3::<f32>::zeros((0, num_frames, vocab_size)),
+        );
+    }
+    let mut audio_out = Array3::<f32>::zeros((batch, 2, samples_per_window));
+    let mut events_out = Array3::<f32>::zeros((batch, num_frames, vocab_size));
+
+    let audio_stride = 2 * samples_per_window;
+    if audio_stride > 0 {
+        if let Some(audio_dst) = audio_out.as_slice_mut() {
+            audio_dst
+                .par_chunks_mut(audio_stride)
+                .enumerate()
+                .for_each(|(b, dst)| {
+                    let (ref left, ref right) = events_and_audio.samples[b];
+                    dst[..samples_per_window].copy_from_slice(&left[..samples_per_window]);
+                    dst[samples_per_window..audio_stride].copy_from_slice(&right[..samples_per_window]);
+                });
+        }
+    }
+    let events_stride = num_frames * vocab_size;
+    if events_stride > 0 {
+        if let Some(events_dst) = events_out.as_slice_mut() {
+            events_dst
+                .par_chunks_mut(events_stride)
+                .enumerate()
+                .for_each(|(b, dst)| {
+                    let item_events = &events_and_audio.events[b];
+                    for f in 0..num_frames {
+                        let start = f * vocab_size;
+                        dst[start..start + vocab_size].copy_from_slice(&item_events[f][..vocab_size]);
+                    }
+                });
+        }
+    }
+    (audio_out, events_out)
 }
 
 fn audio_and_samples_to_python(py: Python, events_and_audio: EventsAndAudio) -> PyResult<(Py<PyList>, Py<PyList>, Py<PyList>)> {
@@ -948,46 +1151,313 @@ fn match_rms_and_guard_peak(left: &mut [f32], right: &mut [f32], target_rms: f64
     }
 }
 
-/// Resample a 1D signal by `ratio` (`out[i] = in[i * ratio]`) using an 8-tap Hann-windowed sinc kernel,
-/// preserving exact output length (zero-padded past the end of `input`).
-fn resample_hann_sinc(input: &[f32], ratio: f64) -> Vec<f32> {
-    let n = input.len();
-    if n == 0 || (ratio - 1.0).abs() < 1e-9 {
-        return input.to_vec();
+const SINC_HALF_WIDTH: usize = 4;
+const SINC_NUM_TAPS: usize = SINC_HALF_WIDTH * 2; // 8 taps
+const SINC_LUT_STEPS_PER_UNIT: usize = 1024;
+const SINC_LUT_LEN: usize = SINC_HALF_WIDTH * SINC_LUT_STEPS_PER_UNIT + 1; // 4097 entries covering [0, 4]
+const UNIT_KERNEL_PHASES: usize = 1024;
+const CUTOFF_KERNEL_PHASES: usize = 512;
+
+struct SincLut {
+    sinc_table: Vec<f32>,
+    hann_table: Vec<f32>,
+    unit_kernel: Vec<[f32; SINC_NUM_TAPS]>,
+}
+
+impl SincLut {
+    fn new() -> Self {
+        let mut sinc_table = Vec::with_capacity(SINC_LUT_LEN);
+        let mut hann_table = Vec::with_capacity(SINC_LUT_LEN);
+        let inv_scale = 1.0 / (SINC_LUT_STEPS_PER_UNIT as f64);
+        let half_w = SINC_HALF_WIDTH as f64;
+        for idx in 0..SINC_LUT_LEN {
+            let u = (idx as f64) * inv_scale;
+            let sinc_val = if u < 1e-12 {
+                1.0
+            } else {
+                let pu = PI * u;
+                pu.sin() / pu
+            };
+            let hann_val = 0.5 * (1.0 + (PI * u / half_w).cos());
+            sinc_table.push(sinc_val as f32);
+            hann_table.push(hann_val as f32);
+        }
+
+        // Precompute exact normalized 8-tap Hann-windowed sinc weights for cutoff == 1.0 (ratio <= 1.0)
+        let mut unit_kernel = Vec::with_capacity(UNIT_KERNEL_PHASES + 1);
+        for p in 0..=UNIT_KERNEL_PHASES {
+            let frac = (p as f64) / (UNIT_KERNEL_PHASES as f64);
+            let mut weights = [0.0f64; SINC_NUM_TAPS];
+            let mut sum = 0.0f64;
+            for t in 0..SINC_NUM_TAPS {
+                let x = frac + ((SINC_HALF_WIDTH as isize - 1 - t as isize) as f64);
+                let ax = x.abs();
+                let w = if ax >= half_w {
+                    0.0
+                } else {
+                    let sinc = if ax < 1e-12 {
+                        1.0
+                    } else {
+                        (PI * x).sin() / (PI * x)
+                    };
+                    let win = 0.5 * (1.0 + (PI * x / half_w).cos());
+                    sinc * win
+                };
+                weights[t] = w;
+                sum += w;
+            }
+            let inv_sum = if sum.abs() > 1e-12 { 1.0 / sum } else { 0.0 };
+            let mut row = [0.0f32; SINC_NUM_TAPS];
+            for t in 0..SINC_NUM_TAPS {
+                row[t] = (weights[t] * inv_sum) as f32;
+            }
+            unit_kernel.push(row);
+        }
+
+        Self {
+            sinc_table,
+            hann_table,
+            unit_kernel,
+        }
     }
-    let half_width: isize = 4;
-    let cutoff = (1.0 / ratio).min(1.0); // anti-aliasing low-pass when upspeeding (ratio > 1)
-    let mut output = vec![0.0f32; n];
+
+    #[inline(always)]
+    fn lookup_table(table: &[f32], u: f64) -> f64 {
+        let scaled = u * (SINC_LUT_STEPS_PER_UNIT as f64);
+        let max_idx = SINC_LUT_LEN - 2;
+        if scaled <= 0.0 {
+            return table[0] as f64;
+        }
+        let i0 = (scaled as usize).min(max_idx);
+        let frac = (scaled - (i0 as f64)).clamp(0.0, 1.0);
+        let v0 = table[i0] as f64;
+        let v1 = table[i0 + 1] as f64;
+        v0 + frac * (v1 - v0)
+    }
+
+    /// Build a 512-phase normalized 8-tap Hann-sinc table for `cutoff < 1.0` using only LUT lookups
+    /// (zero `sin`/`cos` calls!).
+    fn fill_cutoff_kernel(&self, cutoff: f64, out: &mut [[f32; SINC_NUM_TAPS]; CUTOFF_KERNEL_PHASES + 1]) {
+        let half_w = SINC_HALF_WIDTH as f64;
+        for p in 0..=CUTOFF_KERNEL_PHASES {
+            let frac = (p as f64) / (CUTOFF_KERNEL_PHASES as f64);
+            let mut weights = [0.0f64; SINC_NUM_TAPS];
+            let mut sum = 0.0f64;
+            for t in 0..SINC_NUM_TAPS {
+                let x = frac + ((SINC_HALF_WIDTH as isize - 1 - t as isize) as f64);
+                let ax = x.abs();
+                let w = if ax >= half_w {
+                    0.0
+                } else {
+                    // sin(pi * x * cutoff) / (pi * x) == cutoff * sinc(x * cutoff)
+                    let sinc = cutoff * Self::lookup_table(&self.sinc_table, ax * cutoff);
+                    let win = Self::lookup_table(&self.hann_table, ax);
+                    sinc * win
+                };
+                weights[t] = w;
+                sum += w;
+            }
+            let inv_sum = if sum.abs() > 1e-12 { 1.0 / sum } else { 0.0 };
+            for t in 0..SINC_NUM_TAPS {
+                out[p][t] = (weights[t] * inv_sum) as f32;
+            }
+        }
+    }
+}
+
+static SINC_LUT: OnceLock<SincLut> = OnceLock::new();
+
+#[inline]
+fn sinc_lut() -> &'static SincLut {
+    SINC_LUT.get_or_init(SincLut::new)
+}
+
+struct TuningScratch {
+    last_cutoff_bits: u64,
+    cutoff_kernel: Box<[[f32; SINC_NUM_TAPS]; CUTOFF_KERNEL_PHASES + 1]>,
+    out_left: Vec<f32>,
+    out_right: Vec<f32>,
+}
+
+impl TuningScratch {
+    fn new() -> Self {
+        Self {
+            last_cutoff_bits: 0,
+            cutoff_kernel: Box::new([[0.0f32; SINC_NUM_TAPS]; CUTOFF_KERNEL_PHASES + 1]),
+            out_left: Vec::new(),
+            out_right: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static TUNING_SCRATCH: RefCell<TuningScratch> = RefCell::new(TuningScratch::new());
+}
+
+#[allow(dead_code)]
+fn resample_hann_sinc_1d_with_table(
+    input: &[f32],
+    ratio: f64,
+    table: &[[f32; SINC_NUM_TAPS]],
+    output: &mut Vec<f32>,
+) {
+    let n = input.len();
+    output.clear();
+    output.resize(n, 0.0f32);
+    if n == 0 {
+        return;
+    }
+    let phases = table.len() - 1;
+    let phases_f = phases as f64;
+    let max_phase_idx = phases - 1;
+    let n_f = n as f64;
+    let n_isize = n as isize;
 
     for i in 0..n {
         let src_pos = (i as f64) * ratio;
-        if src_pos >= (n as f64) {
+        if src_pos >= n_f {
             break;
         }
         let center = src_pos.floor() as isize;
-        let mut acc = 0.0f64;
-        let mut weight_sum = 0.0f64;
-        for k in (center - half_width + 1)..=(center + half_width) {
-            let x = src_pos - (k as f64);
-            if x.abs() >= (half_width as f64) {
-                continue;
+        let frac = src_pos - (center as f64);
+        let p_f = frac * phases_f;
+        let p0 = (p_f as usize).min(max_phase_idx);
+        let alpha = (p_f - (p0 as f64)).clamp(0.0, 1.0) as f32;
+        let k0 = &table[p0];
+        let k1 = &table[p0 + 1];
+
+        if center >= 3 && (center as usize) + 4 < n {
+            let base = (center - 3) as usize;
+            let s = &input[base..base + 8];
+            let acc = s[0] * (k0[0] + alpha * (k1[0] - k0[0]))
+                + s[1] * (k0[1] + alpha * (k1[1] - k0[1]))
+                + s[2] * (k0[2] + alpha * (k1[2] - k0[2]))
+                + s[3] * (k0[3] + alpha * (k1[3] - k0[3]))
+                + s[4] * (k0[4] + alpha * (k1[4] - k0[4]))
+                + s[5] * (k0[5] + alpha * (k1[5] - k0[5]))
+                + s[6] * (k0[6] + alpha * (k1[6] - k0[6]))
+                + s[7] * (k0[7] + alpha * (k1[7] - k0[7]));
+            output[i] = acc;
+        } else {
+            let mut acc = 0.0f32;
+            for t in 0..SINC_NUM_TAPS {
+                let k = center - 3 + (t as isize);
+                if k >= 0 && k < n_isize {
+                    let w = k0[t] + alpha * (k1[t] - k0[t]);
+                    acc += input[k as usize] * w;
+                }
             }
-            let sinc_arg = PI * x * cutoff;
-            let sinc = if sinc_arg.abs() < 1e-12 {
-                cutoff
-            } else {
-                sinc_arg.sin() / (PI * x)
-            };
-            let window = 0.5 * (1.0 + (PI * x / (half_width as f64)).cos());
-            let w = sinc * window;
-            weight_sum += w;
-            if k >= 0 && (k as usize) < n {
-                acc += (input[k as usize] as f64) * w;
+            output[i] = acc;
+        }
+    }
+}
+
+fn resample_hann_sinc_stereo_with_table(
+    left: &[f32],
+    right: &[f32],
+    ratio: f64,
+    table: &[[f32; SINC_NUM_TAPS]],
+    out_left: &mut Vec<f32>,
+    out_right: &mut Vec<f32>,
+) {
+    let n = left.len().min(right.len());
+    out_left.clear();
+    out_left.resize(n, 0.0f32);
+    out_right.clear();
+    out_right.resize(n, 0.0f32);
+    if n == 0 {
+        return;
+    }
+    let phases = table.len() - 1;
+    let phases_f = phases as f64;
+    let max_phase_idx = phases - 1;
+    let n_f = n as f64;
+    let n_isize = n as isize;
+
+    for i in 0..n {
+        let src_pos = (i as f64) * ratio;
+        if src_pos >= n_f {
+            break;
+        }
+        let center = src_pos.floor() as isize;
+        let frac = src_pos - (center as f64);
+        let p_f = frac * phases_f;
+        let p0 = (p_f as usize).min(max_phase_idx);
+        let alpha = (p_f - (p0 as f64)).clamp(0.0, 1.0) as f32;
+        let k0 = &table[p0];
+        let k1 = &table[p0 + 1];
+
+        let w0 = k0[0] + alpha * (k1[0] - k0[0]);
+        let w1 = k0[1] + alpha * (k1[1] - k0[1]);
+        let w2 = k0[2] + alpha * (k1[2] - k0[2]);
+        let w3 = k0[3] + alpha * (k1[3] - k0[3]);
+        let w4 = k0[4] + alpha * (k1[4] - k0[4]);
+        let w5 = k0[5] + alpha * (k1[5] - k0[5]);
+        let w6 = k0[6] + alpha * (k1[6] - k0[6]);
+        let w7 = k0[7] + alpha * (k1[7] - k0[7]);
+
+        if center >= 3 && (center as usize) + 4 < n {
+            let base = (center - 3) as usize;
+            let ls = &left[base..base + 8];
+            let rs = &right[base..base + 8];
+            out_left[i] = ls[0] * w0
+                + ls[1] * w1
+                + ls[2] * w2
+                + ls[3] * w3
+                + ls[4] * w4
+                + ls[5] * w5
+                + ls[6] * w6
+                + ls[7] * w7;
+            out_right[i] = rs[0] * w0
+                + rs[1] * w1
+                + rs[2] * w2
+                + rs[3] * w3
+                + rs[4] * w4
+                + rs[5] * w5
+                + rs[6] * w6
+                + rs[7] * w7;
+        } else {
+            let ws = [w0, w1, w2, w3, w4, w5, w6, w7];
+            let mut acc_l = 0.0f32;
+            let mut acc_r = 0.0f32;
+            for t in 0..SINC_NUM_TAPS {
+                let k = center - 3 + (t as isize);
+                if k >= 0 && k < n_isize {
+                    let ku = k as usize;
+                    acc_l += left[ku] * ws[t];
+                    acc_r += right[ku] * ws[t];
+                }
             }
+            out_left[i] = acc_l;
+            out_right[i] = acc_r;
         }
-        if weight_sum.abs() > 1e-12 {
-            output[i] = (acc / weight_sum) as f32;
-        }
+    }
+}
+
+/// Resample a 1D signal by `ratio` (`out[i] = in[i * ratio]`) using a precomputed `OnceLock`
+/// oversampled 8-tap Hann-windowed sinc LUT (zero inner-loop `sin`/`cos`), preserving exact
+/// output length (zero-padded past the end of `input`).
+#[allow(dead_code)]
+fn resample_hann_sinc(input: &[f32], ratio: f64) -> Vec<f32> {
+    let n = input.len();
+    if n == 0 || !ratio.is_finite() || ratio <= 0.0 || (ratio - 1.0).abs() < 1e-9 {
+        return input.to_vec();
+    }
+    let lut = sinc_lut();
+    let mut output = Vec::with_capacity(n);
+    if ratio <= 1.0 {
+        resample_hann_sinc_1d_with_table(input, ratio, &lut.unit_kernel, &mut output);
+    } else {
+        let cutoff = 1.0 / ratio;
+        TUNING_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let bits = cutoff.to_bits();
+            if scratch.last_cutoff_bits != bits {
+                lut.fill_cutoff_kernel(cutoff, &mut scratch.cutoff_kernel);
+                scratch.last_cutoff_bits = bits;
+            }
+            resample_hann_sinc_1d_with_table(input, ratio, &scratch.cutoff_kernel[..], &mut output);
+        });
     }
     output
 }
@@ -1020,12 +1490,49 @@ fn tuning_jitter_sample(
     let orig_peak = stereo_peak(&sample.0, &sample.1);
     let orig_rms = stereo_rms(&sample.0, &sample.1);
 
-    let mut new_left = resample_hann_sinc(&sample.0, ratio);
-    let mut new_right = resample_hann_sinc(&sample.1, ratio);
+    if !sample.0.is_empty() && (ratio - 1.0).abs() >= 1e-9 {
+        let lut = sinc_lut();
+        TUNING_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let TuningScratch {
+                ref mut last_cutoff_bits,
+                ref mut cutoff_kernel,
+                ref mut out_left,
+                ref mut out_right,
+            } = *scratch;
+            if ratio <= 1.0 {
+                resample_hann_sinc_stereo_with_table(
+                    &sample.0,
+                    &sample.1,
+                    ratio,
+                    &lut.unit_kernel,
+                    out_left,
+                    out_right,
+                );
+            } else {
+                let cutoff = 1.0 / ratio;
+                let bits = cutoff.to_bits();
+                if *last_cutoff_bits != bits {
+                    lut.fill_cutoff_kernel(cutoff, cutoff_kernel);
+                    *last_cutoff_bits = bits;
+                }
+                resample_hann_sinc_stereo_with_table(
+                    &sample.0,
+                    &sample.1,
+                    ratio,
+                    &cutoff_kernel[..],
+                    out_left,
+                    out_right,
+                );
+            }
+            let n_l = sample.0.len();
+            let n_r = sample.1.len();
+            sample.0.copy_from_slice(&out_left[..n_l]);
+            sample.1.copy_from_slice(&out_right[..n_r]);
+        });
+    }
     let max_peak = orig_peak.max(1.0);
-    match_rms_and_guard_peak(&mut new_left, &mut new_right, orig_rms, max_peak);
-
-    *sample = (new_left, new_right);
+    match_rms_and_guard_peak(&mut sample.0, &mut sample.1, orig_rms, max_peak);
 
     // Resample event timeline by the same ratio; pitch/key dimension is unchanged within ±50 cents.
     // Continuous channels use inverse nearest-neighbor warping; isolated 1-frame velocity_mask
@@ -1061,96 +1568,444 @@ fn tuning_jitter_sample(
     }
 }
 
-/// In-place iterative radix-2 Cooley-Tukey FFT (`invert = false` for forward, `true` for inverse).
-fn fft_radix2(re: &mut [f64], im: &mut [f64], invert: bool) {
-    let n = re.len();
-    debug_assert_eq!(n, im.len());
-    debug_assert!(n.is_power_of_two());
+const MAX_CACHED_FFT_LOG2: usize = 22; // up to 4,194,304-point FFT
 
-    // Bit-reversal permutation
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while (j & bit) != 0 {
+struct FftPlanF32 {
+    n: usize,
+    bitrev: Vec<u32>,
+    // Packed forward twiddles across all stages: stage with `half = 1, 2, 4, ..., n/2`
+    // lives at slice `[half - 1 .. 2 * half - 1]`. Total length = `n.saturating_sub(1)`.
+    tw_re: Vec<f32>,
+    tw_im: Vec<f32>,
+}
+
+impl FftPlanF32 {
+    fn new(n: usize) -> Self {
+        debug_assert!(n.is_power_of_two());
+        let mut bitrev = vec![0u32; n];
+        let mut j = 0usize;
+        for i in 1..n {
+            let mut bit = n >> 1;
+            while (j & bit) != 0 {
+                j ^= bit;
+                bit >>= 1;
+            }
             j ^= bit;
-            bit >>= 1;
+            bitrev[i] = j as u32;
         }
-        j ^= bit;
+
+        let total_tw = n.saturating_sub(1);
+        let mut tw_re = vec![0.0f32; total_tw];
+        let mut tw_im = vec![0.0f32; total_tw];
+        let mut half = 1usize;
+        while half < n {
+            let len = half << 1;
+            let offset = half - 1;
+            let step = -2.0 * PI / (len as f64);
+            for k in 0..half {
+                let ang = step * (k as f64);
+                tw_re[offset + k] = ang.cos() as f32;
+                tw_im[offset + k] = ang.sin() as f32;
+            }
+            half <<= 1;
+        }
+        Self { n, bitrev, tw_re, tw_im }
+    }
+}
+
+static FFT_PLANS_F32: [OnceLock<FftPlanF32>; MAX_CACHED_FFT_LOG2 + 1] =
+    [const { OnceLock::new() }; MAX_CACHED_FFT_LOG2 + 1];
+
+fn with_fft_plan_f32<R>(n: usize, f: impl FnOnce(&FftPlanF32) -> R) -> R {
+    debug_assert!(n.is_power_of_two());
+    let log2 = n.trailing_zeros() as usize;
+    if log2 <= MAX_CACHED_FFT_LOG2 {
+        let plan = FFT_PLANS_F32[log2].get_or_init(|| FftPlanF32::new(n));
+        f(plan)
+    } else {
+        let plan = FftPlanF32::new(n);
+        f(&plan)
+    }
+}
+
+/// In-place iterative radix-2 Cooley-Tukey forward FFT in `f32` using cached twiddles
+/// and unrolled small stages for SIMD auto-vectorization.
+fn fft_forward_f32(re: &mut [f32], im: &mut [f32], plan: &FftPlanF32) {
+    let n = plan.n;
+    debug_assert_eq!(re.len(), n);
+    debug_assert_eq!(im.len(), n);
+    if n <= 1 {
+        return;
+    }
+
+    // Bit-reversal permutation using cached lookup table
+    for (i, &j_u32) in plan.bitrev.iter().enumerate() {
+        let j = j_u32 as usize;
         if i < j {
             re.swap(i, j);
             im.swap(i, j);
         }
     }
 
-    let sign = if invert { 1.0 } else { -1.0 };
-    let mut len = 2usize;
-    while len <= n {
-        let ang = sign * 2.0 * PI / (len as f64);
-        let wlen_re = ang.cos();
-        let wlen_im = ang.sin();
-        let half = len / 2;
-        for i in (0..n).step_by(len) {
-            let mut w_re = 1.0f64;
-            let mut w_im = 0.0f64;
-            for k in 0..half {
-                let u_re = re[i + k];
-                let u_im = im[i + k];
-                let v_re = re[i + k + half] * w_re - im[i + k + half] * w_im;
-                let v_im = re[i + k + half] * w_im + im[i + k + half] * w_re;
-                re[i + k] = u_re + v_re;
-                im[i + k] = u_im + v_im;
-                re[i + k + half] = u_re - v_re;
-                im[i + k + half] = u_im - v_im;
-                let next_re = w_re * wlen_re - w_im * wlen_im;
-                let next_im = w_re * wlen_im + w_im * wlen_re;
-                w_re = next_re;
-                w_im = next_im;
-            }
-        }
-        len <<= 1;
+    // Stage len = 2 (half = 1, twiddle = 1)
+    for i in (0..n).step_by(2) {
+        let u_re = re[i];
+        let u_im = im[i];
+        let v_re = re[i + 1];
+        let v_im = im[i + 1];
+        re[i] = u_re + v_re;
+        im[i] = u_im + v_im;
+        re[i + 1] = u_re - v_re;
+        im[i + 1] = u_im - v_im;
     }
 
-    if invert {
-        let inv_n = 1.0 / (n as f64);
-        for i in 0..n {
-            re[i] *= inv_n;
-            im[i] *= inv_n;
+    if n < 4 {
+        return;
+    }
+
+    // Stage len = 4 (half = 2, twiddles = [1, -i])
+    for i in (0..n).step_by(4) {
+        // k = 0: w = (1, 0)
+        let u0_re = re[i];
+        let u0_im = im[i];
+        let v0_re = re[i + 2];
+        let v0_im = im[i + 2];
+        re[i] = u0_re + v0_re;
+        im[i] = u0_im + v0_im;
+        re[i + 2] = u0_re - v0_re;
+        im[i + 2] = u0_im - v0_im;
+
+        // k = 1: w = (0, -1) -> v = (im, -re)
+        let u1_re = re[i + 1];
+        let u1_im = im[i + 1];
+        let v1_re = im[i + 3];
+        let v1_im = -re[i + 3];
+        re[i + 1] = u1_re + v1_re;
+        im[i + 1] = u1_im + v1_im;
+        re[i + 3] = u1_re - v1_re;
+        im[i + 3] = u1_im - v1_im;
+    }
+
+    // Stages len = 8, 16, ..., n: pair consecutive radix-2 stages into fused radix-4 passes
+    // (halving L2/L3 memory traffic while using the exact same precomputed twiddles).
+    let mut half = 4usize;
+    while (half << 2) <= n {
+        let q = half;
+        let len4 = q << 2;
+        let tw2_off = q - 1;
+        let tw4_off = (q << 1) - 1;
+        let tw2_re = &plan.tw_re[tw2_off..tw2_off + q];
+        let tw2_im = &plan.tw_im[tw2_off..tw2_off + q];
+        let tw4_re = &plan.tw_re[tw4_off..tw4_off + q];
+        let tw4_im = &plan.tw_im[tw4_off..tw4_off + q];
+
+        for (re_chunk, im_chunk) in re.chunks_exact_mut(len4).zip(im.chunks_exact_mut(len4)) {
+            let (re_01, re_23) = re_chunk.split_at_mut(q << 1);
+            let (re_0, re_1) = re_01.split_at_mut(q);
+            let (re_2, re_3) = re_23.split_at_mut(q);
+
+            let (im_01, im_23) = im_chunk.split_at_mut(q << 1);
+            let (im_0, im_1) = im_01.split_at_mut(q);
+            let (im_2, im_3) = im_23.split_at_mut(q);
+
+            for k in 0..q {
+                let w2r = tw2_re[k];
+                let w2i = tw2_im[k];
+                let w1r = tw4_re[k];
+                let w1i = tw4_im[k];
+
+                let x0r = re_0[k];
+                let x0i = im_0[k];
+                let x1r = re_1[k];
+                let x1i = im_1[k];
+                let x2r = re_2[k];
+                let x2i = im_2[k];
+                let x3r = re_3[k];
+                let x3i = im_3[k];
+
+                // First radix-2 layer (stride q, twiddle W_{2q}^k)
+                let p1r = x1r * w2r - x1i * w2i;
+                let p1i = x1r * w2i + x1i * w2r;
+                let a0r = x0r + p1r;
+                let a0i = x0i + p1i;
+                let a1r = x0r - p1r;
+                let a1i = x0i - p1i;
+
+                let p3r = x3r * w2r - x3i * w2i;
+                let p3i = x3r * w2i + x3i * w2r;
+                let a2r = x2r + p3r;
+                let a2i = x2i + p3i;
+                let a3r = x2r - p3r;
+                let a3i = x2i - p3i;
+
+                // Second radix-2 layer (stride 2q, twiddles W_{4q}^k and -i * W_{4q}^k)
+                let t0r = a2r * w1r - a2i * w1i;
+                let t0i = a2r * w1i + a2i * w1r;
+
+                let b3r = a3r * w1r - a3i * w1i;
+                let b3i = a3r * w1i + a3i * w1r;
+                let t1r = b3i;
+                let t1i = -b3r;
+
+                re_0[k] = a0r + t0r;
+                im_0[k] = a0i + t0i;
+                re_2[k] = a0r - t0r;
+                im_2[k] = a0i - t0i;
+
+                re_1[k] = a1r + t1r;
+                im_1[k] = a1i + t1i;
+                re_3[k] = a1r - t1r;
+                im_3[k] = a1i - t1i;
+            }
+        }
+        half = len4;
+    }
+
+    // Final single radix-2 stage if log2(n) is odd
+    if half < n {
+        let len = half << 1;
+        let tw_offset = half - 1;
+        let tw_re = &plan.tw_re[tw_offset..tw_offset + half];
+        let tw_im = &plan.tw_im[tw_offset..tw_offset + half];
+
+        for (re_chunk, im_chunk) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
+            let (re_lo, re_hi) = re_chunk.split_at_mut(half);
+            let (im_lo, im_hi) = im_chunk.split_at_mut(half);
+            for k in 0..half {
+                let wr = tw_re[k];
+                let wi = tw_im[k];
+                let ur = re_lo[k];
+                let ui = im_lo[k];
+                let hr = re_hi[k];
+                let hi = im_hi[k];
+                let vr = hr * wr - hi * wi;
+                let vi = hr * wi + hi * wr;
+                re_lo[k] = ur + vr;
+                im_lo[k] = ui + vi;
+                re_hi[k] = ur - vr;
+                im_hi[k] = ui - vi;
+            }
         }
     }
 }
 
+/// In-place inverse FFT via `IFFT(X) = conj(FFT(conj(X))) / n`, reusing the forward SIMD kernel.
+fn fft_inverse_f32(re: &mut [f32], im: &mut [f32], plan: &FftPlanF32) {
+    let n = plan.n;
+    if n <= 1 {
+        return;
+    }
+    for v in im.iter_mut() {
+        *v = -*v;
+    }
+    fft_forward_f32(re, im, plan);
+    let inv_n = 1.0f32 / (n as f32);
+    let neg_inv_n = -inv_n;
+    for r in re.iter_mut() {
+        *r *= inv_n;
+    }
+    for v in im.iter_mut() {
+        *v *= neg_inv_n;
+    }
+}
+
+/// Trim trailing RIR samples only while their cumulative L1 magnitude stays `<= 1e-6`.
+///
+/// By Holder's inequality, bounding the sum of discarded tap magnitudes guarantees that even a
+/// coherent constant input has pointwise convolution error `<= max(|x|) * 1e-6`, avoiding drift
+/// from long low-amplitude tails while still trimming exact zeros and truly negligible tails.
+fn effective_rir_len(rir: &[f32]) -> usize {
+    if rir.is_empty() {
+        return 0;
+    }
+    const MAX_DISCARDED_L1: f64 = 1e-6;
+    let mut len = rir.len();
+    let mut discarded_l1 = 0.0f64;
+    while len > 1 {
+        let tap = (rir[len - 1] as f64).abs();
+        if !tap.is_finite() || discarded_l1 + tap > MAX_DISCARDED_L1 {
+            break;
+        }
+        discarded_l1 += tap;
+        len -= 1;
+    }
+    len
+}
+
+struct ReverbScratch {
+    a_re: Vec<f32>,
+    a_im: Vec<f32>,
+    b_re: Vec<f32>,
+    b_im: Vec<f32>,
+}
+
+impl ReverbScratch {
+    fn new() -> Self {
+        Self {
+            a_re: Vec::new(),
+            a_im: Vec::new(),
+            b_re: Vec::new(),
+            b_im: Vec::new(),
+        }
+    }
+
+    fn prepare(&mut self, fft_len: usize) {
+        if self.a_re.len() < fft_len {
+            self.a_re.resize(fft_len, 0.0);
+            self.a_im.resize(fft_len, 0.0);
+            self.b_re.resize(fft_len, 0.0);
+            self.b_im.resize(fft_len, 0.0);
+        }
+        self.a_re[..fft_len].fill(0.0);
+        self.a_im[..fft_len].fill(0.0);
+        self.b_re[..fft_len].fill(0.0);
+        self.b_im[..fft_len].fill(0.0);
+    }
+}
+
+thread_local! {
+    static REVERB_SCRATCH: RefCell<ReverbScratch> = RefCell::new(ReverbScratch::new());
+}
+
+/// Fast stereo causal linear convolution using 3 packed `f32` FFTs (instead of 6 `f64` FFTs)
+/// with thread-local scratch reuse, blending `dry * x + wet * (x * rir)` directly in-place.
+fn fft_convolve_stereo_blend_in_place(
+    left: &mut [f32],
+    right: &mut [f32],
+    rir_l: &[f32],
+    rir_r: &[f32],
+    dry: f32,
+    wet: f32,
+) {
+    let sig_len = left.len().min(right.len());
+    let eff_l = effective_rir_len(rir_l);
+    let eff_r = effective_rir_len(rir_r);
+    let max_ker = eff_l.max(eff_r);
+    if sig_len == 0 || max_ker == 0 {
+        return;
+    }
+    let fft_len = (sig_len + max_ker - 1).next_power_of_two();
+
+    REVERB_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.prepare(fft_len);
+        let ReverbScratch {
+            ref mut a_re,
+            ref mut a_im,
+            ref mut b_re,
+            ref mut b_im,
+        } = *scratch;
+        let a_re = &mut a_re[..fft_len];
+        let a_im = &mut a_im[..fft_len];
+        let b_re = &mut b_re[..fft_len];
+        let b_im = &mut b_im[..fft_len];
+
+        // Pack stereo signal into one complex array: z = left + i * right
+        a_re[..sig_len].copy_from_slice(&left[..sig_len]);
+        a_im[..sig_len].copy_from_slice(&right[..sig_len]);
+
+        // Pack stereo RIR into one complex array: h = rir_l + i * rir_r
+        b_re[..eff_l].copy_from_slice(&rir_l[..eff_l]);
+        b_im[..eff_r].copy_from_slice(&rir_r[..eff_r]);
+
+        with_fft_plan_f32(fft_len, |plan| {
+            fft_forward_f32(a_re, a_im, plan);
+            fft_forward_f32(b_re, b_im, plan);
+
+            // Unpack Hermitian-symmetric spectra L, R and Hl, Hr, multiply, and repack Y = L*Hl + i*(R*Hr)
+            a_re[0] *= b_re[0];
+            a_im[0] *= b_im[0];
+
+            if fft_len >= 2 {
+                let half = fft_len >> 1;
+                a_re[half] *= b_re[half];
+                a_im[half] *= b_im[half];
+
+                for k in 1..half {
+                    let kn = fft_len - k;
+                    let zk_re = a_re[k];
+                    let zk_im = a_im[k];
+                    let zn_re = a_re[kn];
+                    let zn_im = a_im[kn];
+
+                    let l_re = 0.5 * (zk_re + zn_re);
+                    let l_im = 0.5 * (zk_im - zn_im);
+                    let r_re = 0.5 * (zk_im + zn_im);
+                    let r_im = 0.5 * (zn_re - zk_re);
+
+                    let hk_re = b_re[k];
+                    let hk_im = b_im[k];
+                    let hn_re = b_re[kn];
+                    let hn_im = b_im[kn];
+
+                    let hl_re = 0.5 * (hk_re + hn_re);
+                    let hl_im = 0.5 * (hk_im - hn_im);
+                    let hr_re = 0.5 * (hk_im + hn_im);
+                    let hr_im = 0.5 * (hn_re - hk_re);
+
+                    let yl_re = l_re * hl_re - l_im * hl_im;
+                    let yl_im = l_re * hl_im + l_im * hl_re;
+                    let yr_re = r_re * hr_re - r_im * hr_im;
+                    let yr_im = r_re * hr_im + r_im * hr_re;
+
+                    a_re[k] = yl_re - yr_im;
+                    a_im[k] = yl_im + yr_re;
+                    a_re[kn] = yl_re + yr_im;
+                    a_im[kn] = -yl_im + yr_re;
+                }
+            }
+
+            fft_inverse_f32(a_re, a_im, plan);
+        });
+
+        for i in 0..sig_len {
+            left[i] = dry * left[i] + wet * a_re[i];
+            right[i] = dry * right[i] + wet * a_im[i];
+        }
+    });
+}
+
 /// Fast causal linear convolution `signal * kernel`, truncated to `signal.len()`.
+#[allow(dead_code)]
 fn fft_convolve_same_len(signal: &[f32], kernel: &[f32]) -> Vec<f32> {
     let sig_len = signal.len();
-    let ker_len = kernel.len();
-    if sig_len == 0 || ker_len == 0 {
+    let eff_ker = effective_rir_len(kernel);
+    if sig_len == 0 || eff_ker == 0 {
         return signal.to_vec();
     }
-    let fft_len = (sig_len + ker_len - 1).next_power_of_two();
-    let mut a_re = vec![0.0f64; fft_len];
-    let mut a_im = vec![0.0f64; fft_len];
-    let mut b_re = vec![0.0f64; fft_len];
-    let mut b_im = vec![0.0f64; fft_len];
+    let fft_len = (sig_len + eff_ker - 1).next_power_of_two();
+    let mut out = vec![0.0f32; sig_len];
+    REVERB_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.prepare(fft_len);
+        let ReverbScratch {
+            ref mut a_re,
+            ref mut a_im,
+            ref mut b_re,
+            ref mut b_im,
+        } = *scratch;
+        let a_re = &mut a_re[..fft_len];
+        let a_im = &mut a_im[..fft_len];
+        let b_re = &mut b_re[..fft_len];
+        let b_im = &mut b_im[..fft_len];
 
-    for (i, &v) in signal.iter().enumerate() {
-        a_re[i] = v as f64;
-    }
-    for (i, &v) in kernel.iter().enumerate() {
-        b_re[i] = v as f64;
-    }
+        a_re[..sig_len].copy_from_slice(signal);
+        b_re[..eff_ker].copy_from_slice(&kernel[..eff_ker]);
 
-    fft_radix2(&mut a_re, &mut a_im, false);
-    fft_radix2(&mut b_re, &mut b_im, false);
-
-    for i in 0..fft_len {
-        let re = a_re[i] * b_re[i] - a_im[i] * b_im[i];
-        let im = a_re[i] * b_im[i] + a_im[i] * b_re[i];
-        a_re[i] = re;
-        a_im[i] = im;
-    }
-
-    fft_radix2(&mut a_re, &mut a_im, true);
-    a_re[..sig_len].iter().map(|&v| v as f32).collect()
+        with_fft_plan_f32(fft_len, |plan| {
+            fft_forward_f32(a_re, a_im, plan);
+            fft_forward_f32(b_re, b_im, plan);
+            for i in 0..fft_len {
+                let re = a_re[i] * b_re[i] - a_im[i] * b_im[i];
+                let im = a_re[i] * b_im[i] + a_im[i] * b_re[i];
+                a_re[i] = re;
+                a_im[i] = im;
+            }
+            fft_inverse_f32(a_re, a_im, plan);
+        });
+        out.copy_from_slice(&a_re[..sig_len]);
+    });
+    out
 }
 
 /// Generate a synthetic exponential-decay room impulse response (direct sound at sample 0,
@@ -1181,11 +2036,13 @@ fn generate_synthetic_rir(sample_rate: u32, rt60_secs: f64, rng: &mut impl Rng) 
     let noise_dist = Normal::new(0.0f64, 1.0f64).unwrap();
     let damping_alpha = rng.gen_range(0.25..0.75);
     let mut lp_state = 0.0f64;
+    let decay_step = (-1.0 / (sr * tau)).exp();
+    let mut env = 0.35 * (-(tail_start as f64) / (sr * tau)).exp();
     for i in tail_start..rir_len {
-        let t = (i as f64) / sr;
         let raw = noise_dist.sample(rng);
         lp_state = damping_alpha * raw + (1.0 - damping_alpha) * lp_state;
-        rir[i] += 0.35 * lp_state * (-t / tau).exp();
+        rir[i] += env * lp_state;
+        env *= decay_step;
     }
 
     let norm = rir.iter().map(|&v| v * v).sum::<f64>().sqrt();
@@ -1399,14 +2256,8 @@ fn reverb_sample<R: Rng>(
     let orig_rms = stereo_rms(&sample.0, &sample.1);
     let orig_peak = stereo_peak(&sample.0, &sample.1);
 
-    let wet_l = fft_convolve_same_len(&sample.0, &rir_l);
-    let wet_r = fft_convolve_same_len(&sample.1, &rir_r);
-
     let (ref mut left, ref mut right) = sample;
-    for i in 0..n {
-        left[i] = dry * left[i] + wet * wet_l[i];
-        right[i] = dry * right[i] + wet * wet_r[i];
-    }
+    fft_convolve_stereo_blend_in_place(left, right, &rir_l, &rir_r, dry, wet);
     let max_peak = orig_peak.max(1.0);
     match_rms_and_guard_peak(left, right, orig_rms, max_peak);
 }
@@ -1474,6 +2325,7 @@ impl BiquadCoeffs {
         Self { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 }
     }
 
+    #[allow(dead_code)]
     fn apply_in_place(&self, samples: &mut [f32]) {
         // Direct Form II Transposed in f64 for numerical stability
         let mut z1 = 0.0f64;
@@ -1484,6 +2336,32 @@ impl BiquadCoeffs {
             z1 = self.b1 * x - self.a1 * y + z2;
             z2 = self.b2 * x - self.a2 * y;
             *s = y as f32;
+        }
+    }
+
+    fn apply_cascade_3_in_place(filters: &[BiquadCoeffs; 3], samples: &mut [f32]) {
+        // Fused 3-stage Direct Form II Transposed in f64 (single memory pass, states in registers)
+        let f0 = filters[0];
+        let f1 = filters[1];
+        let f2 = filters[2];
+        let (mut z01, mut z02) = (0.0f64, 0.0f64);
+        let (mut z11, mut z12) = (0.0f64, 0.0f64);
+        let (mut z21, mut z22) = (0.0f64, 0.0f64);
+        for s in samples.iter_mut() {
+            let x0 = *s as f64;
+            let y0 = f0.b0 * x0 + z01;
+            z01 = f0.b1 * x0 - f0.a1 * y0 + z02;
+            z02 = f0.b2 * x0 - f0.a2 * y0;
+
+            let y1 = f1.b0 * y0 + z11;
+            z11 = f1.b1 * y0 - f1.a1 * y1 + z12;
+            z12 = f1.b2 * y0 - f1.a2 * y1;
+
+            let y2 = f2.b0 * y1 + z21;
+            z21 = f2.b1 * y1 - f2.a1 * y2 + z22;
+            z22 = f2.b2 * y1 - f2.a2 * y2;
+
+            *s = y2 as f32;
         }
     }
 }
@@ -1534,10 +2412,8 @@ fn eq_sample(
     let orig_peak = stereo_peak(&sample.0, &sample.1);
 
     let (ref mut left, ref mut right) = sample;
-    for f in &filters {
-        f.apply_in_place(left);
-        f.apply_in_place(right);
-    }
+    BiquadCoeffs::apply_cascade_3_in_place(&filters, left);
+    BiquadCoeffs::apply_cascade_3_in_place(&filters, right);
     let max_peak = orig_peak.max(1.0);
     match_rms_and_guard_peak(left, right, orig_rms, max_peak);
 }
@@ -2172,18 +3048,12 @@ fn transform_events_and_audio(
         ));
     }
 
-    let mut samples_vec = Vec::with_capacity(batch);
-    let mut events_vec = Vec::with_capacity(batch);
-    let mut names_vec = Vec::with_capacity(batch);
-    if let Some(audio_slice) = audio_view.as_slice() {
-        let stride_b = 2 * num_samples;
-        for b in 0..batch {
-            let base = b * stride_b;
-            let left = audio_slice[base..base + num_samples].to_vec();
-            let right = audio_slice[base + num_samples..base + stride_b].to_vec();
-            samples_vec.push((left, right));
-        }
-    } else {
+    let names_vec: Vec<String> = (0..batch).map(|b| format!("sample_{}", b)).collect();
+    let flat_audio_opt = audio_view.as_slice().map(|s| s.to_vec());
+    let flat_events_opt = events_view.as_slice().map(|s| s.to_vec());
+
+    let (samples_vec_fallback, events_vec_fallback) = if flat_audio_opt.is_none() || flat_events_opt.is_none() {
+        let mut samples_vec = Vec::with_capacity(batch);
         for b in 0..batch {
             let mut left = Vec::with_capacity(num_samples);
             let mut right = Vec::with_capacity(num_samples);
@@ -2193,19 +3063,7 @@ fn transform_events_and_audio(
             }
             samples_vec.push((left, right));
         }
-    }
-    if let Some(events_slice) = events_view.as_slice() {
-        let stride_b = num_frames * vocab_size;
-        for b in 0..batch {
-            let base_b = b * stride_b;
-            let mut item_events = Vec::with_capacity(num_frames);
-            for f in 0..num_frames {
-                let base_f = base_b + f * vocab_size;
-                item_events.push(events_slice[base_f..base_f + vocab_size].to_vec());
-            }
-            events_vec.push(item_events);
-        }
-    } else {
+        let mut events_vec = Vec::with_capacity(batch);
         for b in 0..batch {
             let mut item_events = Vec::with_capacity(num_frames);
             for f in 0..num_frames {
@@ -2217,18 +3075,53 @@ fn transform_events_and_audio(
             }
             events_vec.push(item_events);
         }
-    }
-    for b in 0..batch {
-        names_vec.push(format!("sample_{}", b));
-    }
-
-    let mut events_and_audio = EventsAndAudio {
-        samples: samples_vec,
-        events: events_vec,
-        sample_names: names_vec,
+        (Some(samples_vec), Some(events_vec))
+    } else {
+        (None, None)
     };
 
     let (audio_out, events_out) = py.allow_threads(move || -> Result<(Array3<f32>, Array3<f32>), String> {
+        let samples_vec = match (samples_vec_fallback, flat_audio_opt) {
+            (Some(v), _) => v,
+            (None, Some(audio_flat)) => {
+                let stride_b = 2 * num_samples;
+                (0..batch)
+                    .into_par_iter()
+                    .map(|b| {
+                        let base = b * stride_b;
+                        let left = audio_flat[base..base + num_samples].to_vec();
+                        let right = audio_flat[base + num_samples..base + stride_b].to_vec();
+                        (left, right)
+                    })
+                    .collect()
+            }
+            (None, None) => unreachable!(),
+        };
+        let events_vec = match (events_vec_fallback, flat_events_opt) {
+            (Some(v), _) => v,
+            (None, Some(events_flat)) => {
+                let stride_b = num_frames * vocab_size;
+                (0..batch)
+                    .into_par_iter()
+                    .map(|b| {
+                        let base_b = b * stride_b;
+                        let mut item_events = Vec::with_capacity(num_frames);
+                        for f in 0..num_frames {
+                            let base_f = base_b + f * vocab_size;
+                            item_events.push(events_flat[base_f..base_f + vocab_size].to_vec());
+                        }
+                        item_events
+                    })
+                    .collect()
+            }
+            (None, None) => unreachable!(),
+        };
+
+        let mut events_and_audio = EventsAndAudio {
+            samples: samples_vec,
+            events: events_vec,
+            sample_names: names_vec,
+        };
         try_transform_for_training_with_options(
             &mut events_and_audio,
             sample_rate,
@@ -2236,43 +3129,177 @@ fn transform_events_and_audio(
             is_mono.as_deref(),
             allow_stereo_augment_on_mono,
         )?;
-        let mut audio_out = Array3::<f32>::zeros((batch, 2, num_samples));
-        let mut events_out = Array3::<f32>::zeros((batch, num_frames, vocab_size));
-        let audio_stride = 2 * num_samples;
-        if audio_stride > 0 {
-            if let Some(audio_dst) = audio_out.as_slice_mut() {
-                audio_dst
-                    .par_chunks_mut(audio_stride)
-                    .enumerate()
-                    .for_each(|(b, dst)| {
-                        let (ref left, ref right) = events_and_audio.samples[b];
-                        dst[..num_samples].copy_from_slice(&left[..num_samples]);
-                        dst[num_samples..audio_stride].copy_from_slice(&right[..num_samples]);
-                    });
-            }
-        }
-        let events_stride = num_frames * vocab_size;
-        if events_stride > 0 {
-            if let Some(events_dst) = events_out.as_slice_mut() {
-                events_dst
-                    .par_chunks_mut(events_stride)
-                    .enumerate()
-                    .for_each(|(b, dst)| {
-                        let item_events = &events_and_audio.events[b];
-                        for f in 0..num_frames {
-                            let start = f * vocab_size;
-                            dst[start..start + vocab_size].copy_from_slice(&item_events[f][..vocab_size]);
-                        }
-                    });
-            }
-        }
-        Ok((audio_out, events_out))
+        Ok(pack_events_and_audio_arrays(
+            &events_and_audio,
+            num_samples,
+            num_frames,
+            vocab_size,
+        ))
     })
     .map_err(PyValueError::new_err)?;
 
     Ok((
         audio_out.into_pyarray(py).unbind(),
         events_out.into_pyarray(py).unbind(),
+    ))
+}
+
+fn extract_preloaded_audio_list(
+    py: Python<'_>,
+    preloaded_audio: &Bound<'_, PyList>,
+) -> PyResult<Vec<(Vec<f32>, Vec<f32>)>> {
+    let align = std::mem::align_of::<f32>();
+    let elem_size = std::mem::size_of::<f32>() as isize;
+    let mut out = Vec::with_capacity(preloaded_audio.len());
+    for (idx, item) in preloaded_audio.iter().enumerate() {
+        let raw_arr = item.downcast::<PyArray<f32, ndarray::Ix2>>().map_err(|_| {
+            PyTypeError::new_err(format!(
+                "preloaded_audio[{}] must be a 2D float32 numpy array of shape (2, N)",
+                idx
+            ))
+        })?;
+        // Validate pointer alignment and non-negative element-multiple byte strides BEFORE
+        // constructing an ndarray view so unaligned or non-4-byte-strided views (e.g. (24, 5))
+        // fall back to a safe aligned C-contiguous copy via NumPy.
+        let ptr = raw_arr.data() as usize;
+        let strides_ok = raw_arr.strides().iter().all(|&s| s >= 0 && s % elem_size == 0);
+        let aligned = if ptr != 0 && ptr % align == 0 && strides_ok {
+            raw_arr.clone()
+        } else {
+            ensure_aligned_f32_array::<ndarray::Ix2>(py, &item, 2)?
+        };
+        let arr = aligned.readonly();
+        let view = arr.as_array();
+        if view.shape()[0] != 2 {
+            return Err(PyValueError::new_err(format!(
+                "preloaded_audio[{}] must have shape (2, N), got {:?}",
+                idx,
+                view.shape()
+            )));
+        }
+        let n = view.shape()[1];
+        if let Some(slice) = view.as_slice() {
+            let left = slice[..n].to_vec();
+            let right = slice[n..2 * n].to_vec();
+            out.push((left, right));
+        } else {
+            let left: Vec<f32> = view.row(0).iter().copied().collect();
+            let right: Vec<f32> = view.row(1).iter().copied().collect();
+            out.push((left, right));
+        }
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(signature = (dataset_dir, sample_names, preloaded_audio, sample_rate, model_duration, num_model_outputs, apply_sustain=true))]
+fn load_events_and_preloaded_audio(
+    py: Python<'_>,
+    dataset_dir: String,
+    sample_names: &Bound<'_, PyList>,
+    preloaded_audio: &Bound<'_, PyList>,
+    sample_rate: u32,
+    model_duration: f64,
+    num_model_outputs: i32,
+    apply_sustain: bool,
+) -> PyResult<(Py<PyArray3<f32>>, Py<PyArray3<f32>>, Py<PyList>)> {
+    if sample_names.len() != preloaded_audio.len() {
+        return Err(PyValueError::new_err(format!(
+            "preloaded_audio length {} does not match sample_names length {}",
+            preloaded_audio.len(),
+            sample_names.len()
+        )));
+    }
+    let sample_files = get_sample_files(py, dataset_dir, sample_names)?;
+    let raw_audio = extract_preloaded_audio_list(py, preloaded_audio)?;
+    let samples_per_window = (sample_rate as f64 * model_duration) as usize;
+    let num_frames = num_model_outputs.max(0) as usize;
+
+    let (audio_out, events_out, out_names) = py
+        .allow_threads(move || -> Result<(Array3<f32>, Array3<f32>, Vec<String>), String> {
+            let events_and_audio = load_events_and_preloaded_audio_rust(
+                &sample_files,
+                raw_audio,
+                sample_rate,
+                model_duration,
+                num_model_outputs,
+                apply_sustain,
+            )?;
+            let (audio_arr, events_arr) = pack_events_and_audio_arrays(
+                &events_and_audio,
+                samples_per_window,
+                num_frames,
+                PACKED_TARGET_DIM,
+            );
+            Ok((audio_arr, events_arr, events_and_audio.sample_names))
+        })
+        .map_err(PyValueError::new_err)?;
+
+    Ok((
+        audio_out.into_pyarray(py).unbind(),
+        events_out.into_pyarray(py).unbind(),
+        PyList::new(py, &out_names)?.unbind(),
+    ))
+}
+
+#[pyfunction]
+#[pyo3(signature = (dataset_dir, sample_names, preloaded_audio, sample_rate, model_duration, num_model_outputs, settings, apply_sustain=true))]
+#[allow(clippy::too_many_arguments)]
+fn load_events_and_preloaded_audio_with_transformations(
+    py: Python<'_>,
+    dataset_dir: String,
+    sample_names: &Bound<'_, PyList>,
+    preloaded_audio: &Bound<'_, PyList>,
+    sample_rate: u32,
+    model_duration: f64,
+    num_model_outputs: i32,
+    settings: DatasetTransfromSettings,
+    apply_sustain: bool,
+) -> PyResult<(Py<PyArray3<f32>>, Py<PyArray3<f32>>, Py<PyList>)> {
+    settings.validate()?;
+    if sample_names.len() != preloaded_audio.len() {
+        return Err(PyValueError::new_err(format!(
+            "preloaded_audio length {} does not match sample_names length {}",
+            preloaded_audio.len(),
+            sample_names.len()
+        )));
+    }
+    let sample_files = get_sample_files(py, dataset_dir, sample_names)?;
+    let raw_audio = extract_preloaded_audio_list(py, preloaded_audio)?;
+    let samples_per_window = (sample_rate as f64 * model_duration) as usize;
+    let num_frames = num_model_outputs.max(0) as usize;
+
+    let (audio_out, events_out, out_names) = py
+        .allow_threads(move || -> Result<(Array3<f32>, Array3<f32>, Vec<String>), String> {
+            let mut events_and_audio = load_events_and_preloaded_audio_rust(
+                &sample_files,
+                raw_audio,
+                sample_rate,
+                model_duration,
+                num_model_outputs,
+                apply_sustain,
+            )?;
+            try_transform_for_training_with_options(
+                &mut events_and_audio,
+                sample_rate,
+                &settings,
+                None,
+                true,
+            )?;
+            let (audio_arr, events_arr) = pack_events_and_audio_arrays(
+                &events_and_audio,
+                samples_per_window,
+                num_frames,
+                PACKED_TARGET_DIM,
+            );
+            Ok((audio_arr, events_arr, events_and_audio.sample_names))
+        })
+        .map_err(PyValueError::new_err)?;
+
+    Ok((
+        audio_out.into_pyarray(py).unbind(),
+        events_out.into_pyarray(py).unbind(),
+        PyList::new(py, &out_names)?.unbind(),
     ))
 }
 
@@ -2748,6 +3775,8 @@ fn modelutil(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(load_full_audio, m)?)?;
     m.add_function(wrap_pyfunction!(load_events_and_audio, m)?)?;
     m.add_function(wrap_pyfunction!(load_events_and_audio_with_transformations, m)?)?;
+    m.add_function(wrap_pyfunction!(load_events_and_preloaded_audio, m)?)?;
+    m.add_function(wrap_pyfunction!(load_events_and_preloaded_audio_with_transformations, m)?)?;
     m.add_function(wrap_pyfunction!(build_csv_frame_targets, m)?)?;
     m.add_function(wrap_pyfunction!(apply_augmentations, m)?)?;
     m.add_function(wrap_pyfunction!(transform_events_and_audio, m)?)?;
@@ -3785,5 +4814,239 @@ mod tests {
         assert_finite_and_bounded(&b_8, 10.0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn reference_convolve_f64_same_len(signal: &[f32], kernel: &[f32]) -> Vec<f32> {
+        let n = signal.len();
+        let m = kernel.len();
+        if n == 0 || m == 0 {
+            return signal.to_vec();
+        }
+        let mut out = vec![0.0f32; n];
+        for i in 0..n {
+            let mut acc = 0.0f64;
+            let k_max = m.min(i + 1);
+            for k in 0..k_max {
+                acc += (signal[i - k] as f64) * (kernel[k] as f64);
+            }
+            out[i] = acc as f32;
+        }
+        out
+    }
+
+    fn reference_resample_hann_sinc_f64(input: &[f32], ratio: f64) -> Vec<f32> {
+        let n = input.len();
+        if n == 0 || (ratio - 1.0).abs() < 1e-9 {
+            return input.to_vec();
+        }
+        let half_width: isize = 4;
+        let cutoff = (1.0 / ratio).min(1.0);
+        let mut output = vec![0.0f32; n];
+        for i in 0..n {
+            let src_pos = (i as f64) * ratio;
+            if src_pos >= (n as f64) {
+                break;
+            }
+            let center = src_pos.floor() as isize;
+            let mut acc = 0.0f64;
+            let mut weight_sum = 0.0f64;
+            for k in (center - half_width + 1)..=(center + half_width) {
+                let x = src_pos - (k as f64);
+                if x.abs() >= (half_width as f64) {
+                    continue;
+                }
+                let sinc_arg = PI * x * cutoff;
+                let sinc = if sinc_arg.abs() < 1e-12 {
+                    cutoff
+                } else {
+                    sinc_arg.sin() / (PI * x)
+                };
+                let window = 0.5 * (1.0 + (PI * x / (half_width as f64)).cos());
+                let w = sinc * window;
+                weight_sum += w;
+                if k >= 0 && (k as usize) < n {
+                    acc += (input[k as usize] as f64) * w;
+                }
+            }
+            if weight_sum.abs() > 1e-12 {
+                output[i] = (acc / weight_sum) as f32;
+            }
+        }
+        output
+    }
+
+    #[test]
+    fn fast_f32_fft_reverb_matches_reference_f64_convolution_and_edge_lengths() {
+        let mut rng = StdRng::seed_from_u64(0x51A7);
+        for &(sig_len, ker_l_len, ker_r_len) in &[
+            (0usize, 16usize, 16usize),
+            (1, 1, 1),
+            (2, 1, 2),
+            (3, 3, 2),
+            (4, 4, 4),
+            (7, 5, 9),
+            (16, 12, 8),
+            (255, 64, 100),
+            (1024, 300, 450),
+        ] {
+            let left: Vec<f32> = (0..sig_len).map(|_| rng.gen_range(-1.0..1.0)).collect();
+            let right: Vec<f32> = (0..sig_len).map(|_| rng.gen_range(-1.0..1.0)).collect();
+            let mut rir_l: Vec<f32> = (0..ker_l_len)
+                .map(|k| rng.gen_range(-0.5..0.5) * (-(k as f32) / 40.0).exp())
+                .collect();
+            let mut rir_r: Vec<f32> = (0..ker_r_len)
+                .map(|k| rng.gen_range(-0.5..0.5) * (-(k as f32) / 50.0).exp())
+                .collect();
+            if !rir_l.is_empty() {
+                rir_l[0] = 0.8;
+            }
+            if !rir_r.is_empty() {
+                rir_r[0] = 0.7;
+            }
+            // Append trailing near-zero tail to exercise effective_rir_len trimming
+            rir_l.extend(std::iter::repeat(1e-8f32).take(16));
+            rir_r.extend(std::iter::repeat(0.0f32).take(32));
+
+            let ref_l = reference_convolve_f64_same_len(&left, &rir_l);
+            let ref_r = reference_convolve_f64_same_len(&right, &rir_r);
+
+            let fast_l = fft_convolve_same_len(&left, &rir_l);
+            let max_diff_1d = ref_l
+                .iter()
+                .zip(fast_l.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff_1d < 1e-4,
+                "1D FFT conv mismatch for sig_len={sig_len}: max_diff={max_diff_1d}"
+            );
+
+            let dry = 0.7f32;
+            let wet = 0.3f32;
+            let mut st_l = left.clone();
+            let mut st_r = right.clone();
+            fft_convolve_stereo_blend_in_place(&mut st_l, &mut st_r, &rir_l, &rir_r, dry, wet);
+            for i in 0..sig_len {
+                let exp_l = dry * left[i] + wet * ref_l[i];
+                let exp_r = dry * right[i] + wet * ref_r[i];
+                assert!(
+                    (st_l[i] - exp_l).abs() < 1e-4,
+                    "stereo L mismatch at sig_len={sig_len} i={i}: got {}, exp {}",
+                    st_l[i],
+                    exp_l
+                );
+                assert!(
+                    (st_r[i] - exp_r).abs() < 1e-4,
+                    "stereo R mismatch at sig_len={sig_len} i={i}: got {}, exp {}",
+                    st_r[i],
+                    exp_r
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fast_sinc_lut_matches_reference_f64_hann_sinc_and_edge_lengths() {
+        let mut rng = StdRng::seed_from_u64(0x9981);
+        for &cents in &[-49.0f64, -30.0, -7.5, 0.0, 7.5, 30.0, 49.0] {
+            let ratio = 2.0f64.powf(cents / 1200.0);
+            for &n in &[0usize, 1, 3, 7, 8, 64, 2048] {
+                let sig: Vec<f32> = (0..n)
+                    .map(|i| {
+                        let t = (i as f32) / 16000.0;
+                        0.4 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+                            + 0.3 * (2.0 * std::f32::consts::PI * 1320.0 * t).cos()
+                            + rng.gen_range(-0.05..0.05)
+                    })
+                    .collect();
+                let ref_out = reference_resample_hann_sinc_f64(&sig, ratio);
+                let fast_out = resample_hann_sinc(&sig, ratio);
+                assert_eq!(ref_out.len(), fast_out.len());
+                let max_diff = ref_out
+                    .iter()
+                    .zip(fast_out.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff < 1e-4,
+                    "LUT sinc mismatch for cents={cents} n={n}: max_diff={max_diff}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fused_biquad_cascade_matches_sequential_biquads() {
+        let filters = [
+            BiquadCoeffs::low_shelf(16000.0, 180.0, 2.5, 0.707),
+            BiquadCoeffs::peaking_eq(16000.0, 1200.0, -2.0, 1.4),
+            BiquadCoeffs::high_shelf(16000.0, 4800.0, 3.0, 0.707),
+        ];
+        let mut rng = StdRng::seed_from_u64(0xB10A);
+        let orig: Vec<f32> = (0..4096).map(|_| rng.gen_range(-1.0..1.0)).collect();
+        let mut seq = orig.clone();
+        for f in &filters {
+            f.apply_in_place(&mut seq);
+        }
+        let mut fused = orig;
+        BiquadCoeffs::apply_cascade_3_in_place(&filters, &mut fused);
+        let max_diff = seq
+            .iter()
+            .zip(fused.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-5, "fused biquad diff too large: {max_diff}");
+    }
+
+    #[test]
+    fn fast_reverb_tuning_eq_bit_exact_across_rayon_threads_1_vs_8() {
+        let sr = 16000u32;
+        let mut settings = zero_settings(Some(4242));
+        settings.pan_probability = 0.5;
+        settings.channel_switch_probability = 0.5;
+        settings.tuning_jitter_probability = 1.0;
+        settings.reverb_probability = 1.0;
+        settings.reverb_max_rt60 = 0.6;
+        settings.eq_probability = 1.0;
+        settings.gain_probability = 0.8;
+        settings.noise_probability = 0.5;
+
+        let pool_1 = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let pool_8 = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
+
+        let mut b_1 = make_sine_batch(16, 16000, 50, sr, 440.0);
+        let mut b_8 = make_sine_batch(16, 16000, 50, sr, 440.0);
+
+        pool_1.install(|| transform_for_training(&mut b_1, sr, &settings));
+        pool_8.install(|| transform_for_training(&mut b_8, sr, &settings));
+
+        assert_eq!(b_1.samples, b_8.samples);
+        assert_eq!(b_1.events, b_8.events);
+        assert_finite_and_bounded(&b_8, 10.0);
+    }
+
+    #[test]
+    fn effective_rir_len_cumulative_l1_guards_coherent_long_tail() {
+        // Impulse followed by 31,999 coherent taps of 1e-6 (total L1 = 0.032 >> 1e-6).
+        // Per-tap trimming used to discard all 31,999 taps and cause ~0.004 error on a DC input.
+        let mut rir = vec![1e-6f32; 32_000];
+        rir[0] = 1.0;
+        let eff = effective_rir_len(&rir);
+        assert!(eff >= 31_998, "coherent 1e-6 tail must not be trimmed away, got eff={eff}");
+
+        let dc_sig = vec![1.0f32; 32_000];
+        let fast = fft_convolve_same_len(&dc_sig, &rir);
+        // Exact convolution of DC=1.0 with [1.0, 1e-6, ..., 1e-6] at index i is 1.0 + i * 1e-6
+        let max_err = fast
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (v as f64 - (1.0 + (i as f64) * 1e-6)).abs())
+            .fold(0.0f64, f64::max);
+        assert!(max_err < 1e-4, "coherent tail convolution error too large: {max_err}");
+
+        // Exact trailing zeros and truly negligible tails (L1 <= 1e-6) ARE trimmed
+        let mut padded = vec![1.0f32, 0.5, 0.25];
+        padded.extend(std::iter::repeat(0.0f32).take(1024));
+        assert_eq!(effective_rir_len(&padded), 3);
     }
 }

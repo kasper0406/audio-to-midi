@@ -666,10 +666,16 @@ def test_p4_cost_weighted_worker_allocation_and_rayon_budget(monkeypatch):
     assert compute_mixed_worker_allocation(1, 0.8) == (0, 1)
     assert compute_mixed_worker_allocation(1, 0.1) == (1, 0)
 
-    # 8 workers @ 80% MAESTRO (3x weight): 0.8*3 / (0.8*3 + 0.2*1) = 2.4/2.6 = 0.923 -> 7 MAESTRO, 1 bouncer
-    assert compute_mixed_worker_allocation(8, 0.8) == (1, 7)
-    # 8 workers @ 50% MAESTRO: 1.5/2.0 = 0.75 -> 6 MAESTRO, 2 bouncer
-    assert compute_mixed_worker_allocation(8, 0.5) == (2, 6)
+    # Default weight=2.0 with >=2 floor for any active >=10% share when num_workers >= 8:
+    # 8 workers @ 80% MAESTRO: 0.8*2 / (0.8*2 + 0.2*1) = 1.6/1.8 = 0.889 -> floor gives 2 bouncer, 6 MAESTRO
+    assert compute_mixed_worker_allocation(8, 0.8) == (2, 6)
+    # 8 workers @ 50% MAESTRO: 1.0/1.5 = 0.667 -> 5 MAESTRO, 3 bouncer
+    assert compute_mixed_worker_allocation(8, 0.5) == (3, 5)
+    # 14 workers @ 80% MAESTRO (default 2.0x or native-SR 1.5x): 2 bouncer, 12 MAESTRO (no starvation!)
+    assert compute_mixed_worker_allocation(14, 0.8) == (2, 12)
+    assert compute_mixed_worker_allocation(14, 0.8, maestro_is_native_sr=True) == (2, 12)
+    # 14 workers @ 50% MAESTRO @ native 16kHz (1.5x): 0.75/1.25 = 0.6 -> 8 MAESTRO, 6 bouncer
+    assert compute_mixed_worker_allocation(14, 0.5, maestro_is_native_sr=True) == (6, 8)
     # 2 workers @ 95% MAESTRO: guaranteed at least 1 each
     assert compute_mixed_worker_allocation(2, 0.95) == (1, 1)
     assert compute_mixed_worker_allocation(2, 0.05) == (1, 1)

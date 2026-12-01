@@ -894,19 +894,37 @@ def _normalize_stereo_rms(stereo: np.ndarray) -> np.ndarray:
     return (stereo.astype(np.float64) * math.sqrt(1.0 / variance)).astype(np.float32)
 
 
-def _apply_rms_scale(stereo: np.ndarray, scale: float) -> np.ndarray:
+_F32_TINY = float(np.finfo(np.float32).tiny)
+_F32_MAX = float(np.finfo(np.float32).max)
+
+
+def _apply_rms_scale(stereo: np.ndarray, scale: float, *, in_place: bool = False) -> np.ndarray:
     """Apply a scalar stereo RMS factor matching ``_normalize_stereo_rms`` and ``evaluate.py::_normalize_stereo_rms``."""
     if stereo.size == 0 or not math.isfinite(scale) or scale == 1.0:
-        return stereo.astype(np.float32)
-    return (stereo.astype(np.float64) * float(scale)).astype(np.float32)
+        return np.asarray(stereo, dtype=np.float32)
+    abs_scale = abs(float(scale))
+    # Fall back to float64 if scale would overflow or underflow float32 (e.g. 1e-40 * 1e40)
+    if (
+        stereo.dtype == np.float64
+        or abs_scale > _F32_MAX
+        or (abs_scale > 0.0 and abs_scale < _F32_TINY)
+    ):
+        return (stereo.astype(np.float64) * float(scale)).astype(np.float32)
+    scale_f32 = np.float32(scale)
+    out = np.asarray(stereo, dtype=np.float32)
+    if in_place and out is stereo and out.flags.writeable:
+        np.multiply(out, scale_f32, out=out)
+        return out
+    return out * scale_f32
 
 
 def _frames_to_stereo(data: np.ndarray) -> np.ndarray:
-    """Convert soundfile ``(frames, channels)`` float32 array to ``(2, frames)`` stereo."""
+    """Convert soundfile ``(frames, channels)`` float32 array to C-contiguous ``(2, frames)`` stereo."""
     if data.shape[1] == 1:
-        return np.stack([data[:, 0], data[:, 0]], axis=0)
+        ch = np.ascontiguousarray(data[:, 0], dtype=np.float32)
+        return np.stack([ch, ch], axis=0)
     if data.shape[1] >= 2:
-        return data[:, :2].T.copy()
+        return np.ascontiguousarray(data[:, :2].T, dtype=np.float32)
     return np.zeros((2, 0), dtype=np.float32)
 
 
@@ -939,18 +957,30 @@ class MaestroWindowSpec:
         return self.file_channels == 1
 
 
-def _probe_audio_info(entry: MaestroEntry, target_sample_rate: int) -> Tuple[int, int, int, int]:
-    """Read audio header (without decoding) to obtain ``(file_sr, file_frames, channels, out_samples)``."""
+def _probe_audio_info_with_status(
+    entry: MaestroEntry, target_sample_rate: int
+) -> Tuple[int, int, int, int, bool]:
+    """Read audio header (without decoding) returning ``(sr, frames, channels, out_samples, probed_ok)``."""
     try:
         info = sf.info(str(entry.audio_path))
         file_sr = int(info.samplerate)
         file_frames = int(info.frames)
         file_channels = int(info.channels)
+        probed_ok = True
     except Exception:
         file_sr = int(target_sample_rate)
         file_frames = max(0, int(round(entry.duration * target_sample_rate)))
         file_channels = 2
+        probed_ok = False
     total_output_samples = _resampled_length(file_frames, file_sr, target_sample_rate)
+    return file_sr, file_frames, file_channels, total_output_samples, probed_ok
+
+
+def _probe_audio_info(entry: MaestroEntry, target_sample_rate: int) -> Tuple[int, int, int, int]:
+    """Read audio header (without decoding) to obtain ``(file_sr, file_frames, channels, out_samples)``."""
+    file_sr, file_frames, file_channels, total_output_samples, _ok = _probe_audio_info_with_status(
+        entry, target_sample_rate
+    )
     return file_sr, file_frames, file_channels, total_output_samples
 
 
@@ -958,6 +988,8 @@ def build_maestro_window_index(
     entries: Sequence[MaestroEntry],
     sample_rate: int = AudioToMidiDatasetLoader.SAMPLE_RATE,
     audio_duration: float = MODEL_AUDIO_LENGTH,
+    *,
+    audio_meta_cache: Optional[Dict[Path, Tuple[int, int, int]]] = None,
 ) -> List[MaestroWindowSpec]:
     """Build a flat ``(piece, window_start)`` index from audio headers / metadata without decoding audio."""
     samples_per_window = int(round(sample_rate * audio_duration))
@@ -966,9 +998,16 @@ def build_maestro_window_index(
 
     windows: List[MaestroWindowSpec] = []
     for entry_idx, entry in enumerate(entries):
-        file_sr, file_frames, file_channels, total_output_samples = _probe_audio_info(
-            entry, sample_rate
-        )
+        if audio_meta_cache is not None and entry.audio_path in audio_meta_cache:
+            file_sr, file_frames, file_channels = audio_meta_cache[entry.audio_path]
+            total_output_samples = _resampled_length(file_frames, file_sr, sample_rate)
+        else:
+            file_sr, file_frames, file_channels, total_output_samples, probed_ok = (
+                _probe_audio_info_with_status(entry, sample_rate)
+            )
+            # Only cache verified SoundFile headers; never cache fabricated fallback metadata.
+            if audio_meta_cache is not None and probed_ok:
+                audio_meta_cache[entry.audio_path] = (file_sr, file_frames, file_channels)
         if total_output_samples <= 0:
             continue
         num_splits = int(math.ceil(total_output_samples / float(samples_per_window)))
@@ -1049,12 +1088,13 @@ def _read_resampled_audio_slice(
         if mono_downmix_before_resample:
             if data.shape[0] == 0 or data.shape[1] == 0:
                 return np.zeros((2, 0), dtype=np.float32)
-            mono = (
-                data[:, 0]
-                if data.shape[1] == 1
-                else (0.5 * (data[:, 0] + data[:, 1])).astype(np.float32)
-            )
-            return np.stack([mono, mono], axis=0).astype(np.float32)
+            if data.shape[1] == 1:
+                mono = np.ascontiguousarray(data[:, 0], dtype=np.float32)
+            else:
+                mono = np.empty((data.shape[0],), dtype=np.float32)
+                np.add(data[:, 0], data[:, 1], out=mono)
+                mono *= np.float32(0.5)
+            return np.stack([mono, mono], axis=0)
         return _frames_to_stereo(data)
 
     gcd = math.gcd(sr, target_sr)
@@ -1271,7 +1311,7 @@ def load_maestro_audio_window(
             mono_downmix_before_resample=mono_downmix_before_resample,
         )
         if not normalize or segment.size == 0:
-            return segment.astype(np.float32)
+            return np.asarray(segment, dtype=np.float32)
 
         scale = (
             _compute_piece_rms_scale_from_fh(fh, sr, total_in_frames, int(sample_rate))
@@ -1279,7 +1319,7 @@ def load_maestro_audio_window(
             else float(rms_scale)
         )
 
-    return _apply_rms_scale(segment, scale)
+    return _apply_rms_scale(segment, scale, in_place=True)
 
 
 def load_maestro_window(
@@ -1311,32 +1351,58 @@ def load_maestro_window(
     dpf = float(audio_duration) / float(output_divisions)
 
     if window_spec is not None:
-        start_sample = window_spec.start_sample
-        samples_to_copy = window_spec.samples_to_copy
-        file_sr = window_spec.file_sr
-        file_frames = window_spec.file_frames
-    else:
-        file_sr, file_frames, _file_channels, total_output_samples = _probe_audio_info(
-            entry, sample_rate
+        valid_audio = load_maestro_audio_window(
+            entry.audio_path,
+            sample_rate,
+            window_spec.start_sample,
+            window_spec.samples_to_copy,
+            file_sr=window_spec.file_sr,
+            file_frames=window_spec.file_frames,
+            normalize=True,
+            rms_scale=rms_scale,
+            mono_downmix_before_resample=mono_downmix_before_resample,
         )
+    else:
+        # Single SoundFile open: read header metadata and window slice without a second sf.info syscall
         start_sample = int(split_idx) * samples_per_window
-        samples_to_copy = max(0, min(samples_per_window, total_output_samples - start_sample))
+        with sf.SoundFile(str(entry.audio_path)) as fh:
+            sr = int(fh.samplerate)
+            total_in_frames = int(fh.frames)
+            total_output_samples = _resampled_length(total_in_frames, sr, int(sample_rate))
+            samples_to_copy = max(0, min(samples_per_window, total_output_samples - start_sample))
+            if samples_to_copy <= 0 or total_in_frames <= 0:
+                valid_audio = np.zeros((2, 0), dtype=np.float32)
+            else:
+                segment = _read_resampled_audio_slice(
+                    fh,
+                    sr,
+                    total_in_frames,
+                    int(sample_rate),
+                    start_sample,
+                    samples_to_copy,
+                    mono_downmix_before_resample=mono_downmix_before_resample,
+                )
+                if segment.size == 0:
+                    valid_audio = segment
+                else:
+                    scale = (
+                        _compute_piece_rms_scale_from_fh(fh, sr, total_in_frames, int(sample_rate))
+                        if rms_scale is None
+                        else float(rms_scale)
+                    )
+                    valid_audio = _apply_rms_scale(segment, scale, in_place=True)
 
-    valid_audio = load_maestro_audio_window(
-        entry.audio_path,
-        sample_rate,
-        start_sample,
-        samples_to_copy,
-        file_sr=file_sr,
-        file_frames=file_frames,
-        normalize=True,
-        rms_scale=rms_scale,
-        mono_downmix_before_resample=mono_downmix_before_resample,
-    )
     actual_copy = min(samples_per_window, valid_audio.shape[1])
-    window_audio = np.zeros((2, samples_per_window), dtype=np.float32)
-    if actual_copy > 0:
-        window_audio[:, :actual_copy] = valid_audio[:, :actual_copy]
+    if (
+        actual_copy == samples_per_window
+        and valid_audio.shape == (2, samples_per_window)
+        and valid_audio.dtype == np.float32
+    ):
+        window_audio = valid_audio
+    else:
+        window_audio = np.zeros((2, samples_per_window), dtype=np.float32)
+        if actual_copy > 0:
+            window_audio[:, :actual_copy] = valid_audio[:, :actual_copy]
 
     parsed = parsed_midi if parsed_midi is not None else parse_midi_file(entry.midi_path)
     start_frame = int(split_idx) * output_divisions
@@ -1745,10 +1811,14 @@ class MaestroSource(grain.RandomAccessDataSource):
         self.entries = load_maestro_metadata(
             self.maestro_dir, split=split, metadata_file=metadata_file
         )
+        # Cache SoundFile header metadata (samplerate, frames, channels) per piece path once
+        # so window reads never invoke redundant sf.info() syscalls.
+        self._audio_meta_cache: Dict[Path, Tuple[int, int, int]] = {}
         self.windows = build_maestro_window_index(
             self.entries,
             sample_rate=self.sample_rate,
             audio_duration=self.audio_duration,
+            audio_meta_cache=self._audio_meta_cache,
         )
         self._midi_cache_maxsize = max(self._MIDI_CACHE_MAXSIZE, len(self.entries))
         # Stores (pre_parse_fingerprint, ParsedMidi) so stale entries can never be stamped with a fresh stat.
@@ -1808,6 +1878,10 @@ class MaestroSource(grain.RandomAccessDataSource):
             self._rms_scale_cache = {}
         else:
             self._rms_scale_cache = dict(self._rms_scale_cache)
+        if "_audio_meta_cache" not in self.__dict__ or self._audio_meta_cache is None:
+            self._audio_meta_cache = {}
+        else:
+            self._audio_meta_cache = dict(self._audio_meta_cache)
         if "rms_cache_path" not in self.__dict__:
             self.rms_cache_path = None
         if "midi_cache_path" not in self.__dict__:
@@ -1818,6 +1892,29 @@ class MaestroSource(grain.RandomAccessDataSource):
         self._midi_disk_load_lock = threading.Lock()
         self._rms_cache_lock = threading.Lock()
         self._rms_entry_locks = {}
+
+    def get_audio_metadata(self, audio_path: Path) -> Tuple[int, int, int]:
+        """Return cached ``(samplerate, frames, channels)`` for ``audio_path``, probing once if missing."""
+        key = Path(audio_path)
+        cached = self._audio_meta_cache.get(key)
+        if cached is not None:
+            return cached
+        info = sf.info(str(key))
+        meta = (int(info.samplerate), int(info.frames), int(info.channels))
+        self._audio_meta_cache[key] = meta
+        return meta
+
+    @property
+    def is_native_sample_rate(self) -> bool:
+        """True only if EVERY piece header in this source was verified to match ``self.sample_rate``."""
+        if not self.entries or not self._audio_meta_cache:
+            return False
+        target_sr = int(self.sample_rate)
+        for entry in self.entries:
+            meta = self._audio_meta_cache.get(entry.audio_path)
+            if meta is None or meta[0] != target_sr:
+                return False
+        return True
 
     def _load_rms_cache_file(self, cache_path: Path) -> Set[int]:
         """Load valid v2 cached per-piece RMS scales for ``self.sample_rate`` from JSON.
@@ -2282,13 +2379,19 @@ def compute_mixed_worker_allocation(
     num_workers: int,
     maestro_ratio: float,
     *,
-    maestro_cost_weight: float = 3.0,
+    maestro_cost_weight: Optional[float] = None,
     bouncer_cost_weight: float = 1.0,
+    maestro_is_native_sr: bool = False,
 ) -> Tuple[int, int]:
     """Allocate Grain workers between SwiftMidiBouncer and MAESTRO proportionally to weighted cost.
 
-    Returns ``(bouncer_workers, maestro_workers)``. Guarantees at least 1 worker for each active
-    source when ``num_workers >= 2`` and ``0.0 < maestro_ratio < 1.0``.
+    Returns ``(bouncer_workers, maestro_workers)``.
+    - Uses a default MAESTRO cost multiplier of ``1.5`` when MAESTRO audio is already at the
+      target sample rate (e.g. pre-resampled 16 kHz WAVs) and ``2.0`` otherwise.
+    - Guarantees at least 1 worker per active source when ``num_workers >= 2`` and
+      ``0.0 < maestro_ratio < 1.0``.
+    - Guarantees a floor of at least 2 workers for any source whose share is ``>= 0.10``
+      whenever ``num_workers >= 8`` (preventing bouncer starvation at e.g. 80:20 with 14 workers).
     """
     n = int(num_workers)
     if n <= 0:
@@ -2300,16 +2403,52 @@ def compute_mixed_worker_allocation(
     if maestro_ratio >= 1.0:
         return 0, n
 
-    maestro_weight = float(maestro_ratio) * float(maestro_cost_weight)
-    bouncer_weight = (1.0 - float(maestro_ratio)) * float(bouncer_cost_weight)
+    if maestro_cost_weight is None:
+        eff_maestro_cost = 1.5 if maestro_is_native_sr else 2.0
+    else:
+        eff_maestro_cost = float(maestro_cost_weight)
+
+    bouncer_ratio = 1.0 - float(maestro_ratio)
+    maestro_weight = float(maestro_ratio) * eff_maestro_cost
+    bouncer_weight = bouncer_ratio * float(bouncer_cost_weight)
     total_weight = maestro_weight + bouncer_weight
     if n == 1:
         return (0, 1) if maestro_weight >= bouncer_weight else (1, 0)
 
+    min_bouncer = 2 if (n >= 8 and bouncer_ratio >= 0.10 - 1e-9) else 1
+    min_maestro = 2 if (n >= 8 and float(maestro_ratio) >= 0.10 - 1e-9) else 1
+
     maestro_workers = int(round(n * (maestro_weight / total_weight)))
-    maestro_workers = max(1, min(n - 1, maestro_workers))
+    maestro_workers = max(min_maestro, min(n - min_bouncer, maestro_workers))
     bouncer_workers = n - maestro_workers
     return bouncer_workers, maestro_workers
+
+
+def _probe_maestro_is_native_sr(
+    maestro_dir: Path,
+    split: str,
+    target_sample_rate: int,
+    max_probe: Optional[int] = None,
+) -> bool:
+    """Header check across MAESTRO split files to verify all audio matches ``target_sample_rate``."""
+    try:
+        entries = load_maestro_metadata(maestro_dir, split=split)
+    except Exception:
+        return False
+    if not entries:
+        return False
+    target_sr = int(target_sample_rate)
+    subset = entries if max_probe is None else entries[:max_probe]
+    probed = 0
+    for entry in subset:
+        try:
+            info = sf.info(str(entry.audio_path))
+        except Exception:
+            return False
+        if int(info.samplerate) != target_sr:
+            return False
+        probed += 1
+    return probed == len(subset) and probed > 0
 
 
 def create_maestro_dataset_loader(
@@ -2398,6 +2537,43 @@ def _iter_single_windows(
             yield events_chunk[i], audio_chunk[i]
 
 
+class _ChunkBufferCursor:
+    """Zero-yield chunk cursor for fast contiguous slice-copies in ``mix_batch_iterators``."""
+
+    __slots__ = ("_it", "events", "audio", "offset", "length")
+
+    def __init__(self, chunk_iter: Iterator[Tuple[np.ndarray, np.ndarray]]) -> None:
+        self._it = iter(chunk_iter)
+        self.events: Optional[np.ndarray] = None
+        self.audio: Optional[np.ndarray] = None
+        self.offset: int = 0
+        self.length: int = 0
+
+    def ensure_ready(self) -> None:
+        while self.offset >= self.length:
+            ev, au = next(self._it)
+            if ev.shape[0] != au.shape[0]:
+                raise ValueError(
+                    f"Mismatched window counts: events={ev.shape[0]}, audio={au.shape[0]}"
+                )
+            if ev.shape[0] == 0:
+                continue
+            self.events = ev
+            self.audio = au
+            self.offset = 0
+            self.length = int(ev.shape[0])
+
+    def take_slice(self, max_count: int) -> Tuple[np.ndarray, np.ndarray, int]:
+        self.ensure_ready()
+        assert self.events is not None and self.audio is not None
+        avail = self.length - self.offset
+        take = max_count if max_count < avail else avail
+        start = self.offset
+        end = start + take
+        self.offset = end
+        return self.events[start:end], self.audio[start:end], take
+
+
 def mix_batch_iterators(
     bouncer_iter: Iterator[Tuple[np.ndarray, np.ndarray]],
     maestro_iter: Iterator[Tuple[np.ndarray, np.ndarray]],
@@ -2407,9 +2583,9 @@ def mix_batch_iterators(
 ) -> Iterator[Tuple[np.ndarray, np.ndarray]]:
     """Mix two ``(events, audio)`` streams per sample to match ``maestro_ratio`` in the long run.
 
-    Uses a per-sample weighted interleave with random initial phase (and per-batch shuffling),
-    avoiding per-batch rounding/clamping distortion so small or non-integer-multiple ratios
-    (e.g. ``maestro_ratio=0.05`` at ``batch_size=8``) converge cleanly to ``maestro_ratio``.
+    Uses a per-sample weighted interleave with random initial phase and single-pass pre-allocated
+    shuffled slice-copies, avoiding per-window Python loops and redundant post-stack permutation
+    copies while converging cleanly to ``maestro_ratio``.
     """
     if not (0.0 <= maestro_ratio <= 1.0):
         raise ValueError(f"maestro_ratio must be in [0.0, 1.0], got {maestro_ratio}")
@@ -2424,33 +2600,70 @@ def mix_batch_iterators(
         return
 
     rng = np.random.default_rng(seed)
-    b_windows = _iter_single_windows(bouncer_iter)
-    m_windows = _iter_single_windows(maestro_iter)
+    b_cur = _ChunkBufferCursor(bouncer_iter)
+    m_cur = _ChunkBufferCursor(maestro_iter)
     acc = float(rng.random())
 
     while True:
-        batch_events: List[np.ndarray] = []
-        batch_audio: List[np.ndarray] = []
-        try:
-            for _ in range(batch_size):
-                acc += maestro_ratio
-                if acc >= 1.0:
-                    acc -= 1.0
-                    ev, au = next(m_windows)
+        n_maestro = 0
+        for _ in range(batch_size):
+            acc += maestro_ratio
+            if acc >= 1.0:
+                acc -= 1.0
+                n_maestro += 1
+        n_bouncer = batch_size - n_maestro
+
+        events_out: Optional[np.ndarray] = None
+        audio_out: Optional[np.ndarray] = None
+        perm = rng.permutation(batch_size) if batch_size > 1 else None
+
+        def _fill_from(cursor: _ChunkBufferCursor, count: int, dest_offset: int) -> None:
+            nonlocal events_out, audio_out
+            remaining = count
+            pos = dest_offset
+            while remaining > 0:
+                ev_sl, au_sl, taken = cursor.take_slice(remaining)
+                if events_out is None:
+                    events_out = np.empty((batch_size,) + ev_sl.shape[1:], dtype=ev_sl.dtype)
+                    audio_out = np.empty((batch_size,) + au_sl.shape[1:], dtype=au_sl.dtype)
                 else:
-                    ev, au = next(b_windows)
-                batch_events.append(ev)
-                batch_audio.append(au)
+                    if ev_sl.shape[1:] != events_out.shape[1:]:
+                        raise ValueError(
+                            f"Mismatched event window shapes in mix_batch_iterators: "
+                            f"expected {events_out.shape[1:]}, got {ev_sl.shape[1:]}"
+                        )
+                    if au_sl.shape[1:] != audio_out.shape[1:]:
+                        raise ValueError(
+                            f"Mismatched audio window shapes in mix_batch_iterators: "
+                            f"expected {audio_out.shape[1:]}, got {au_sl.shape[1:]}"
+                        )
+                    ev_dt = np.result_type(events_out.dtype, ev_sl.dtype)
+                    if ev_dt != events_out.dtype:
+                        events_out = events_out.astype(ev_dt)
+                    au_dt = np.result_type(audio_out.dtype, au_sl.dtype)
+                    if au_dt != audio_out.dtype:
+                        audio_out = audio_out.astype(au_dt)
+                assert events_out is not None and audio_out is not None
+                if perm is None:
+                    events_out[pos : pos + taken] = ev_sl
+                    audio_out[pos : pos + taken] = au_sl
+                else:
+                    dest_idx = perm[pos : pos + taken]
+                    events_out[dest_idx] = ev_sl
+                    audio_out[dest_idx] = au_sl
+                pos += taken
+                remaining -= taken
+
+        try:
+            if n_maestro > 0:
+                _fill_from(m_cur, n_maestro, 0)
+            if n_bouncer > 0:
+                _fill_from(b_cur, n_bouncer, n_maestro)
         except StopIteration:
             return
 
-        events = np.stack(batch_events, axis=0)
-        audio = np.stack(batch_audio, axis=0)
-        if batch_size > 1:
-            perm = rng.permutation(batch_size)
-            events = events[perm]
-            audio = audio[perm]
-        yield events, audio
+        assert events_out is not None and audio_out is not None
+        yield events_out, audio_out
 
 
 def create_mixed_dataset_loader(
@@ -2529,7 +2742,14 @@ def create_mixed_dataset_loader(
             mono_downmix_before_resample=mono_downmix_before_resample,
         )
 
-    bouncer_workers, maestro_workers = compute_mixed_worker_allocation(num_workers, maestro_ratio)
+    maestro_native_sr = _probe_maestro_is_native_sr(
+        Path(maestro_dir), maestro_split, sample_rate
+    )
+    bouncer_workers, maestro_workers = compute_mixed_worker_allocation(
+        num_workers,
+        maestro_ratio,
+        maestro_is_native_sr=maestro_native_sr,
+    )
 
     bouncer_loader = create_dataset_loader(
         dataset_dir=bouncer_dir,

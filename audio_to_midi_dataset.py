@@ -1,13 +1,17 @@
 import csv
 import glob
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import random
 import threading
 import time
+import types
 import numpy as np
 from functools import partial
 from pathlib import Path
 import os
+from scipy.signal import resample_poly
+import soundfile as sf
 
 import jax
 import jax.experimental.mesh_utils as mesh_utils
@@ -35,6 +39,7 @@ MIDI_EVENT_VOCCAB_SIZE = PACKED_TARGET_DIM
 
 MODEL_AUDIO_LENGTH = 5.0
 AUDIO_EXTENSIONS = (".aac", ".aif", ".wav", ".flac")
+SOUNDFILE_EXTENSIONS = (".aif", ".wav", ".flac")
 ACTIVE_EVENT_SEPARATOR = 2
 BLANK_MIDI_EVENT = -1
 BLANK_VELOCITY = 0
@@ -207,6 +212,115 @@ class AudioToMidiDatasetLoader:
         msg = str(exc)
         return "apply_sustain" in msg or "unexpected keyword argument" in msg
 
+    _decode_pool_lock = Lock()
+    _decode_pools: dict[int, ThreadPoolExecutor] = {}
+
+    @classmethod
+    def _reset_decode_pools_after_fork(cls) -> None:
+        """Reset decode thread pools and lock in a forked child without acquiring parent lock."""
+        cls._decode_pool_lock = Lock()
+        cls._decode_pools = {}
+
+    @classmethod
+    def _get_decode_pool(cls, max_workers: int) -> ThreadPoolExecutor:
+        with cls._decode_pool_lock:
+            pool = cls._decode_pools.get(max_workers)
+            if pool is None:
+                pool = ThreadPoolExecutor(max_workers=max_workers)
+                cls._decode_pools[max_workers] = pool
+            return pool
+
+    @staticmethod
+    def _decode_audio_soundfile(audio_path: Path, sample_rate: int) -> np.ndarray:
+        """Decode a FLAC/WAV/AIF file in-process via libsndfile to C-contiguous ``(2, N)`` float32.
+
+        Channel semantics match native Rust WAV decoding (``distractor.rs::read_plain_wav``) and
+        piped FFmpeg:
+        - 1 channel (mono): duplicated to L=R at 0 dB.
+        - 2 channels (stereo): preserved as ``(L, R)``.
+        - >2 channels (multichannel): averaged across all channels to mono and duplicated to L=R
+          so center/surround channels are never silently discarded.
+        """
+        data, file_sr = sf.read(str(audio_path), dtype="float32", always_2d=True)
+        if data.shape[0] == 0 or data.shape[1] == 0:
+            return np.zeros((2, 0), dtype=np.float32)
+        if data.shape[1] == 1:
+            ch = np.ascontiguousarray(data[:, 0], dtype=np.float32)
+            stereo = np.stack([ch, ch], axis=0)
+        elif data.shape[1] == 2:
+            stereo = np.ascontiguousarray(data.T, dtype=np.float32)
+        else:
+            mono = np.mean(data, axis=1, dtype=np.float32)
+            stereo = np.stack([mono, mono], axis=0)
+
+        target_sr = int(sample_rate)
+        if int(file_sr) != target_sr and stereo.shape[1] > 0:
+            gcd = math.gcd(int(file_sr), target_sr)
+            up = target_sr // gcd
+            down = int(file_sr) // gcd
+            left = resample_poly(stereo[0], up, down)
+            right = resample_poly(stereo[1], up, down)
+            stereo = np.ascontiguousarray(np.stack([left, right], axis=0), dtype=np.float32)
+        return stereo
+
+    @classmethod
+    def _resolve_soundfile_batch(cls, dataset_dir: Path, samples: List[str]) -> Optional[List[Path]]:
+        """Resolve each sample to an existing libsndfile-readable path, preserving ``AUDIO_EXTENSIONS`` order."""
+        root = Path(dataset_dir)
+        resolved: List[Path] = []
+        for sample in samples:
+            found_path: Optional[Path] = None
+            found_ext: Optional[str] = None
+            for ext in AUDIO_EXTENSIONS:
+                candidate = root / f"{sample}{ext}"
+                if candidate.exists():
+                    found_path = candidate
+                    found_ext = ext
+                    break
+            if found_path is None or found_ext not in SOUNDFILE_EXTENSIONS:
+                return None
+            resolved.append(found_path)
+        return resolved
+
+    @classmethod
+    def _preload_soundfile_batch(
+        cls,
+        resolved_paths: List[Path],
+        sample_rate: int,
+    ) -> Optional[List[np.ndarray]]:
+        """Decode a batch of FLAC/WAV/AIF clips in-process with zero ffmpeg subprocess spawns."""
+        if not resolved_paths:
+            return []
+        rayon_env = os.environ.get("RAYON_NUM_THREADS", "").strip()
+        if rayon_env.isdigit() and int(rayon_env) > 0:
+            decode_workers = min(int(rayon_env), 4, len(resolved_paths))
+        else:
+            decode_workers = min(4, max(1, os.cpu_count() or 1), len(resolved_paths))
+        try:
+            if decode_workers <= 1 or len(resolved_paths) <= 1:
+                return [cls._decode_audio_soundfile(p, sample_rate) for p in resolved_paths]
+            pool = cls._get_decode_pool(decode_workers)
+            decode_fn = partial(cls._decode_audio_soundfile, sample_rate=sample_rate)
+            return list(pool.map(decode_fn, resolved_paths))
+        except Exception:
+            return None
+
+    @staticmethod
+    def _should_use_preloaded_rust(
+        legacy_attr: str,
+        preloaded_attr: str,
+        skip_cache: bool,
+    ) -> bool:
+        """Use the in-process soundfile + preloaded Rust path unless mocked or SAMPLE_CACHE_DIR is active."""
+        if not hasattr(modelutil, preloaded_attr):
+            return False
+        if os.environ.get("SAMPLE_CACHE_DIR"):
+            return False
+        legacy_fn = getattr(modelutil, legacy_attr, None)
+        if legacy_fn is not None and not isinstance(legacy_fn, types.BuiltinFunctionType):
+            return False
+        return True
+
     @classmethod
     def load_samples(
         cls,
@@ -218,6 +332,26 @@ class AudioToMidiDatasetLoader:
         skip_cache: bool = False,
         apply_sustain: bool = True,
     ):
+        if cls._should_use_preloaded_rust(
+            "load_events_and_audio",
+            "load_events_and_preloaded_audio",
+            skip_cache=skip_cache,
+        ):
+            resolved = cls._resolve_soundfile_batch(Path(dataset_dir), samples)
+            if resolved is not None:
+                preloaded = cls._preload_soundfile_batch(resolved, int(sample_rate))
+                if preloaded is not None:
+                    audio_arr, events_arr, sample_names = modelutil.load_events_and_preloaded_audio(
+                        str(dataset_dir),
+                        samples,
+                        preloaded,
+                        sample_rate,
+                        audio_duration,
+                        num_model_output_frames,
+                        apply_sustain=apply_sustain,
+                    )
+                    return events_arr, audio_arr, sample_names
+
         try:
             audio_samples, midi_events, sample_names = modelutil.load_events_and_audio(
                 str(dataset_dir),
@@ -265,6 +399,29 @@ class AudioToMidiDatasetLoader:
         skip_cache: bool = False,
         apply_sustain: bool = True,
     ):
+        if cls._should_use_preloaded_rust(
+            "load_events_and_audio_with_transformations",
+            "load_events_and_preloaded_audio_with_transformations",
+            skip_cache=skip_cache,
+        ):
+            resolved = cls._resolve_soundfile_batch(Path(dataset_dir), samples)
+            if resolved is not None:
+                preloaded = cls._preload_soundfile_batch(resolved, int(sample_rate))
+                if preloaded is not None:
+                    audio_arr, events_arr, sample_names = (
+                        modelutil.load_events_and_preloaded_audio_with_transformations(
+                            str(dataset_dir),
+                            samples,
+                            preloaded,
+                            sample_rate,
+                            audio_duration,
+                            num_model_output_frames,
+                            transform_settings,
+                            apply_sustain=apply_sustain,
+                        )
+                    )
+                    return events_arr, audio_arr, sample_names
+
         try:
             audio_samples, midi_events, sample_names = modelutil.load_events_and_audio_with_transformations(
                 str(dataset_dir),
@@ -456,15 +613,46 @@ class AudioToMidiDatasetLoader:
     @classmethod
     def load_sample_names(cls, dataset_dir: Path):
         dataset_root = Path(dataset_dir)
+        audio_exts = set(AUDIO_EXTENSIONS)
         audio_names = set()
-        for extension in AUDIO_EXTENSIONS:
-            audio_names = audio_names.union(set(
-                str(Path(path).relative_to(dataset_root).with_suffix(""))
-                for path in glob.glob(f"{dataset_root}/**/*{extension}", recursive=True)
-            ))
+        csv_stems = []
+
+        def _walk(cur_dir: Path, ancestors: frozenset) -> None:
+            try:
+                st = os.stat(cur_dir)
+            except OSError:
+                return
+            dir_key = (st.st_dev, st.st_ino)
+            if dir_key in ancestors:
+                return
+            next_ancestors = ancestors | {dir_key}
+            try:
+                entries = sorted(os.scandir(cur_dir), key=lambda e: e.name)
+            except OSError:
+                return
+            for entry in entries:
+                if entry.name.startswith("."):
+                    continue
+                entry_path = Path(entry.path)
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=True)
+                except OSError:
+                    continue
+                if is_dir:
+                    _walk(entry_path, next_ancestors)
+                    continue
+                # Match exact lowercase extensions consistent with Rust's audio/CSV resolution.
+                suffix = entry_path.suffix
+                if suffix in audio_exts:
+                    audio_names.add(str(entry_path.relative_to(dataset_root).with_suffix("")))
+                elif suffix == ".csv":
+                    csv_stems.append(str(entry_path.relative_to(dataset_root).with_suffix("")))
+
+        if dataset_root.exists():
+            _walk(dataset_root, frozenset())
+
         label_names = set()
-        for path in glob.glob(f"{dataset_root}/**/*.csv", recursive=True):
-            rel_stem = str(Path(path).relative_to(dataset_root).with_suffix(""))
+        for rel_stem in csv_stems:
             if rel_stem.endswith(".pedal"):
                 base_stem = rel_stem[: -len(".pedal")]
                 if rel_stem in audio_names and base_stem in audio_names:
@@ -481,6 +669,10 @@ class AudioToMidiDatasetLoader:
             raise ValueError(f"Did not find the same set of labels and samples!, {audio_no_csv}, {csv_no_audio}")
 
         return list(sorted(audio_names))
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=AudioToMidiDatasetLoader._reset_decode_pools_after_fork)
 
 
 def plot_time_domain_audio(sample_rate: int, samples: NDArray[jnp.float32]):
