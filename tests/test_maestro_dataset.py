@@ -575,7 +575,7 @@ def test_evaluate_maestro_test_split_smoke(tmp_path, monkeypatch, capsys):
     raw_notes, raw_pedals, _ = labels_module.parse_midi_file(test_midi)
 
     # Model outputs packed (T, 355) factored probabilities matching the raw MIDI notes (no sustain extension).
-    # Evaluated through #42's mir_eval path with decode_packed_probs (extract_events_fn=None).
+    # Evaluated through #42's mir_eval path with decode_packed_probs.
     def fake_predict_and_stitch(model, state, windows, window_duration, overlap=0.5):
         num_frames = int(round(window_duration / dpf))
         packed_targets = labels_module.build_factored_targets(
@@ -1061,7 +1061,7 @@ def test_maestro_augmentation_and_mono_stereo_gating(tmp_path):
 
 
 def test_maestro_cpu_training_smoke(tmp_path):
-    """Run 2 CPU training steps on the synthetic MAESTRO fixture with a tiny raw-audio model."""
+    """Run 2 CPU training steps on the synthetic MAESTRO fixture with a tiny DFT model."""
     import equinox as eqx
     import jax
     import optax
@@ -1074,8 +1074,12 @@ def test_maestro_cpu_training_smoke(tmp_path):
     key = jax.random.PRNGKey(0)
     cfg = dict(model_config)
     cfg.update(
-        dims=[4],
-        depths=[1],
+        transformer_hidden_dim=4,
+        sample_rate=1600,
+        dft_hop_length=5,
+        dft_n_fft=64,
+        dft_n_bins=16,
+        dft_backbone_channels=[4, 8],
         num_transformer_layers=1,
         num_transformer_heads=2,
         attention_size=8,
@@ -1092,7 +1096,7 @@ def test_maestro_cpu_training_smoke(tmp_path):
     tx = optax.adamw(1e-3)
     opt_state_ens = eqx.filter_vmap(lambda m: tx.init(eqx.filter(m, eqx.is_inexact_array)))(model_ens)
 
-    # Tiny window: 100 samples (0.0625s at 1600 Hz) -> 20 output frames (stem stride 5)
+    # Tiny window: 100 samples (0.0625s at 1600 Hz) -> 20 output frames (DFT hop 5)
     sample_rate = 1600
     duration = 100 / sample_rate
     num_frames = 20

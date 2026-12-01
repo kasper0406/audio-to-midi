@@ -44,25 +44,24 @@ from stems import (
     scale_fft_size,
     stft_frame_padding,
 )
-from train import build_optimizer_label_fn, init_model, setup_optimizers
+from train import setup_optimizers
 
 
 def _small_stem_config(stem: str, **overrides):
-    """Compact config valid for all 5 stems (hop=20: raw stride 5 * 2^2 = 20)."""
+    """Compact config for both frozen DFT stems."""
     cfg = dict(model_config)
     cfg.update(
         stem=stem,
         sample_rate=1600,
         dft_n_fft=64,
         dft_short_n_fft=32,
-        dft_hop_length=None,  # matches raw hop = 5 * 2^(3-1) = 20
+        dft_hop_length=20,
         dft_n_bins=24,
         dft_short_n_bins=16,
         dft_fmin=27.5,
         dft_fmax=800.0,
         dft_backbone_channels=[8, 12],
-        dims=[4, 8, 16],
-        depths=[1, 1, 1],
+        transformer_hidden_dim=16,
         num_transformer_layers=2,
         num_transformer_heads=2,
         attention_size=8,
@@ -94,7 +93,6 @@ def test_dft_conv_matches_jnp_rfft_on_hann_windowed_frames(n_fft, hop_length, nu
         hop_length=hop_length,
         log_scale=log_scale,
         periodic=periodic,
-        trainable=False,
     )
     re, im = stft_layer.stft(waveform)
     mag = stft_layer.magnitude(waveform)
@@ -272,7 +270,7 @@ def test_frame_alignment_matches_pr47_labels():
                 float(frame_energy[f_target + 1]), rel=1e-4, abs=1e-4
             )
 
-    # Also verify exact output frame count match across all 5 stems on default 16 kHz model_config hop
+    # Also verify exact output frame counts for both stems
     rope = precompute_frequencies(8, 128)
     for stem in VALID_STEMS:
         cfg = _small_stem_config(stem)  # hop = 20 -> 400 samples => 20 frames
@@ -324,108 +322,12 @@ def test_all_stems_shapes_and_param_counts(stem):
     assert counts["trainable_total"] == sum(
         int(x.size) for x in jax.tree_util.tree_leaves(eqx.filter(model, eqx.is_inexact_array))
     )
-    if stem == "raw":
-        assert counts["raw_cnn"] > 0
-        assert counts["dft_frontend"] == 0 and counts["dft_backbone"] == 0 and counts["fixed_buffers"] == 0
-    elif stem == "dft":
-        assert counts["raw_cnn"] == 0
-        assert counts["dft_frontend"] == 0
-        assert counts["dft_backbone"] > 0
-        assert counts["fixed_buffers"] > 0
-    elif stem == "dft-learnable":
-        expected_fe = 2 * (cfg["dft_n_fft"] // 2 + 1) * cfg["dft_n_fft"] + cfg["dft_n_bins"] * (
-            cfg["dft_n_fft"] // 2 + 1
-        )
-        assert counts["dft_frontend"] == expected_fe
-        assert counts["fixed_buffers"] == 0
-    elif stem == "dft-multires":
-        assert isinstance(model.dft_stem, MultiResDFTStem)
-        assert counts["dft_frontend"] == 0
-        assert counts["dft_backbone"] > 0
-        assert counts["fixed_buffers"] > 0
-    elif stem == "hybrid":
-        assert counts["raw_cnn"] > 0
-        assert counts["dft_backbone"] > 0
-        assert counts["hybrid_fusion"] > 0
-        assert counts["dft_frontend"] == 0
-
-    # init_model must not crash and must preserve DFT front-end weights
-    if stem in ("dft", "dft-learnable"):
-        k_before = model.dft_stem.stft.get_kernel()
-        w_before = model.dft_stem.freq_proj.get_weight()
-        reinit = init_model(model, jax.random.PRNGKey(17))
-        assert jnp.array_equal(reinit.dft_stem.stft.get_kernel(), k_before)
-        assert jnp.array_equal(reinit.dft_stem.freq_proj.get_weight(), w_before)
-
-
-def test_dft_learnable_multi_transform_lower_lr_and_frozen_immutability():
-    """dft-learnable routes DFT kernels & projection to 0.1x LR; frozen dft stays strictly unchanged."""
-    # 1. Verify optax.multi_transform label routing on dft-learnable
-    cfg_learn = _small_stem_config("dft-learnable", dft_lr_scale=0.1)
-    model_learn, state_learn = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg_learn, jax.random.PRNGKey(20))
-    label_fn = build_optimizer_label_fn()
-    labels_tree = label_fn(eqx.filter(model_learn, eqx.is_inexact_array))
-
-    dft_labeled = []
-    default_labeled = []
-    for path, lbl in jax.tree_util.tree_leaves_with_path(labels_tree):
-        if lbl == "dft_stem|0":
-            dft_labeled.append(".".join(getattr(p, "name", str(p)) for p in path))
-        else:
-            default_labeled.append(".".join(getattr(p, "name", str(p)) for p in path))
-    assert set(dft_labeled) == {"dft_stem.stft.kernel", "dft_stem.freq_proj.weight"}
-    assert any(p.startswith("dft_stem.backbone") for p in default_labeled)
-    assert any(p.startswith("transformer") for p in default_labeled)
-    assert any(p.startswith("decoder") for p in default_labeled)
-
-    # 2. Verify dft-learnable updates at 0.1x vs 1.0x (and 0.0x freezes it)
-    rope = precompute_frequencies(cfg_learn["attention_size"], 64)
-    x = jax.random.normal(jax.random.PRNGKey(21), (2, 2, 200), dtype=jnp.float32)
-    y = jnp.zeros((2, 10, 356), dtype=jnp.float32).at[:, 2:5, 176 + 39].set(1.0)
-
-    def loss_fn(m):
-        (logits, _), _ = jax.vmap(m, in_axes=(0, None, None), out_axes=(0, None))(x, state_learn, rope)
-        return compute_transcription_loss(logits, y)
-
-    _, grads = eqx.filter_value_and_grad(loss_fn)(model_learn)
-    assert float(jnp.linalg.norm(grads.dft_stem.stft.kernel)) > 0.0
-    assert float(jnp.linalg.norm(grads.dft_stem.freq_proj.weight)) > 0.0
-
-    params = eqx.filter(model_learn, eqx.is_inexact_array)
-    tx_01, _ = setup_optimizers(model_learn, 1e-2, 1.0, 0.0, warmup_steps=1, num_steps=10, dft_lr_scale=0.1)
-    tx_10, _ = setup_optimizers(model_learn, 1e-2, 1.0, 0.0, warmup_steps=1, num_steps=10, dft_lr_scale=1.0)
-    tx_00, _ = setup_optimizers(model_learn, 1e-2, 1.0, 0.0, warmup_steps=1, num_steps=10, dft_lr_scale=0.0)
-
-    # Advance 2 steps past warmup_steps=1 (step 0 has lr=0 under linear warmup)
-    s01, s10, s00 = tx_01.init(params), tx_10.init(params), tx_00.init(params)
-    for _ in range(2):
-        u01, s01 = tx_01.update(grads, s01, params)
-        u10, s10 = tx_10.update(grads, s10, params)
-        u00, s00 = tx_00.update(grads, s00, params)
-
-    # At step 2, DFT front-end update magnitude is 0.1x while backbone/decoder update is 1.0x
-    ratio_k = float(jnp.linalg.norm(u01.dft_stem.stft.kernel) / jnp.linalg.norm(u10.dft_stem.stft.kernel))
-    ratio_w = float(jnp.linalg.norm(u01.dft_stem.freq_proj.weight) / jnp.linalg.norm(u10.dft_stem.freq_proj.weight))
-    ratio_dec = float(jnp.linalg.norm(u01.decoder.frame_head.weight) / jnp.linalg.norm(u10.decoder.frame_head.weight))
-    assert ratio_k == pytest.approx(0.1, rel=1e-4)
-    assert ratio_w == pytest.approx(0.1, rel=1e-4)
-    assert ratio_dec == pytest.approx(1.0, rel=1e-4)
-    assert float(jnp.linalg.norm(u00.dft_stem.stft.kernel)) == 0.0
-    assert float(jnp.linalg.norm(u00.dft_stem.freq_proj.weight)) == 0.0
-
-    # 3. Verify frozen `dft` kernels and filterbank remain untouched even under heavy weight decay
-    cfg_frozen = _small_stem_config("dft")
-    model_f, _ = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg_frozen, jax.random.PRNGKey(22))
-    k_init = model_f.dft_stem.stft.get_kernel()
-    w_init = model_f.dft_stem.freq_proj.get_weight()
-    tx_wd = optax.adamw(learning_rate=0.1, weight_decay=0.5)
-    f_params = eqx.filter(model_f, eqx.is_inexact_array)
-    opt_s = tx_wd.init(f_params)
-    zero_g = jax.tree_util.tree_map(jnp.zeros_like, f_params)
-    upd, _ = tx_wd.update(zero_g, opt_s, f_params)
-    model_f2 = eqx.apply_updates(model_f, upd)
-    assert jnp.array_equal(model_f2.dft_stem.stft.get_kernel(), k_init)
-    assert jnp.array_equal(model_f2.dft_stem.freq_proj.get_weight(), w_init)
+    assert counts["dft_backbone"] > 0
+    assert counts["fixed_buffers"] > 0
+    assert not jax.tree.leaves(eqx.filter(
+        model.dft_stem.long_stft if stem == "dft-multires" else model.dft_stem.stft,
+        eqx.is_inexact_array,
+    ))
 
 
 @pytest.mark.parametrize("stem", VALID_STEMS)
@@ -464,9 +366,7 @@ def test_cpu_smoke_train_all_stems_loss_decreases(stem):
     )
 
     tx, _ = setup_optimizers(
-        model,
         base_learning_rate=3e-2,
-        layer_lr_decay=1.0,
         weight_decay=1e-4,
         warmup_steps=1,
         num_steps=20,
@@ -506,7 +406,7 @@ def test_dft_model_exports_to_coreml_and_matches_jax():
         "dft_hop_length": 320,
         "dft_n_bins": 229,
         "dft_backbone_channels": [16, 24, 32],
-        "dims": [4, 8, 16, 32, 64, 128, 64],
+        "transformer_hidden_dim": 64,
         "num_transformer_layers": 2,
         "num_transformer_heads": 2,
         "attention_size": 32,

@@ -10,7 +10,7 @@ import equinox as eqx
 import numpy as np
 
 from infer import load_newest_checkpoint
-from model import OutputSequenceGenerator
+from model import OutputSequenceGenerator, model_config
 from audio_to_midi_dataset import get_data_prep_config
 
 
@@ -38,9 +38,8 @@ def main():
     )
 
     new_config = {
-        "dims": [18, 36, 72, 144, 288, 576, 1152],
-        "depths": [3, 3, 3, 3, 3, 21, 3],
-        "cnn_hidden_expansion": 2.0,
+        **model_config,
+        "transformer_hidden_dim": 1152,
 
         "num_transformer_layers": 4,
         "num_transformer_heads": 4,
@@ -57,7 +56,6 @@ def main():
     def make_ensemble(key):
         # init_key_1, init_key_2 = jax.random.split(key, num=2)
         model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(new_config, key)
-        # model = init_model(model, key=init_key_2)
         return model, state
     new_model, new_state = make_ensemble(main_keys)
 

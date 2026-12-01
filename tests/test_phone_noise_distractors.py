@@ -22,7 +22,6 @@ from eval_metrics import NoteList
 from grain_loader import TransformSettings
 from labels import (
     FRAME_SLICE,
-    LEGACY_PACKED_TARGET_DIM,
     NUM_PIANO_KEYS,
     ONSET_SLICE,
     PACKED_HEAD_DIM,
@@ -289,19 +288,18 @@ def test_distractor_negative_hard_zero_targets_and_zero_velocity_gradient(tmp_pa
     logits = jax.random.normal(jax.random.PRNGKey(0), (4, 50, PACKED_HEAD_DIM), dtype=jnp.float32)
     targets = jnp.asarray(aug_events, dtype=jnp.float32)
 
-    for vel_mode in ("attack", "frame"):
-        breakdown = compute_factored_loss_breakdown(logits, targets, velocity_mask_mode=vel_mode)
-        assert float(breakdown.velocity) == 0.0
-        assert float(breakdown.onset) > 0.0
-        assert float(breakdown.pedal) > 0.0
+    breakdown = compute_factored_loss_breakdown(logits, targets)
+    assert float(breakdown.velocity) == 0.0
+    assert float(breakdown.onset) > 0.0
+    assert float(breakdown.pedal) > 0.0
 
-        def _total_loss(lg):
-            return compute_factored_loss_breakdown(lg, targets, velocity_mask_mode=vel_mode).total
+    def _total_loss(lg):
+        return compute_factored_loss_breakdown(lg, targets).total
 
-        grad_logits = jax.grad(_total_loss)(logits)
-        assert np.all(np.asarray(grad_logits[:, :, VELOCITY_SLICE]) == 0.0)
-        assert float(np.max(np.abs(np.asarray(grad_logits[:, :, ONSET_SLICE])))) > 0.0
-        assert float(np.max(np.abs(np.asarray(grad_logits[:, :, PEDAL_SLICE])))) > 0.0
+    grad_logits = jax.grad(_total_loss)(logits)
+    assert np.all(np.asarray(grad_logits[:, :, VELOCITY_SLICE]) == 0.0)
+    assert float(np.max(np.abs(np.asarray(grad_logits[:, :, ONSET_SLICE])))) > 0.0
+    assert float(np.max(np.abs(np.asarray(grad_logits[:, :, PEDAL_SLICE])))) > 0.0
 
 
 @pytest.mark.skipif(not HAS_RUST_DISTRACTOR, reason="Compiled modelutil extension unavailable")

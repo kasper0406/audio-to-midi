@@ -34,8 +34,6 @@ pub const VELOCITY_MASK_OFFSET: usize = PEDAL_MASK_INDEX + 1;
 
 /// Model prediction width: 4 * 88 + 3 = 355 (unchanged).
 pub const PACKED_HEAD_DIM: usize = PEDAL_MASK_INDEX;
-/// Legacy training target width: 355 + 1 (pedal_mask) = 356.
-pub const LEGACY_PACKED_TARGET_DIM: usize = PACKED_HEAD_DIM + 1;
 /// Training target width: 356 + 88 (attack-only velocity_mask) = 444.
 pub const PACKED_TARGET_DIM: usize = VELOCITY_MASK_OFFSET + NUM_PIANO_KEYS;
 
@@ -1114,13 +1112,13 @@ where
     DecodedEvents { notes, pedals }
 }
 
-/// Decode a packed `(T, 355)`, `(T, 356)`, or `(T, 444)` array into factored note and pedal events.
+/// Decode a packed `(T, 352)`, `(T, 355)`, or `(T, 444)` array into factored note and pedal events.
 pub fn decode_packed_events<T>(packed: &ArrayView2<T>, config: &DecodeConfig) -> Option<DecodedEvents>
 where
     T: AsPrimitive<f32>,
 {
     let cols = packed.ncols();
-    if cols < VELOCITY_OFFSET + NUM_PIANO_KEYS {
+    if !matches!(cols, PEDAL_OFFSET | PACKED_HEAD_DIM | PACKED_TARGET_DIM) {
         return None;
     }
     let onset = packed.slice(s![.., ONSET_OFFSET..OFFSET_OFFSET]);

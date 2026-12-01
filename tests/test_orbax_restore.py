@@ -24,8 +24,7 @@ from model import OutputSequenceGenerator, model_config
 def _tiny_config():
     cfg = dict(model_config)
     cfg.update(
-        dims=[4],
-        depths=[1],
+        transformer_hidden_dim=4, dft_hop_length=5,
         num_transformer_layers=1,
         num_transformer_heads=2,
         attention_size=8,
@@ -59,10 +58,8 @@ def test_make_sharded_restore_target_sets_sharding_and_preserves_none():
     assert abstract["none_leaf"] is None
 
 
-def test_load_newest_checkpoint_roundtrip_single_and_ensemble(tmp_path, monkeypatch):
+def test_load_newest_checkpoint_roundtrip_single_and_ensemble(tmp_path):
     tiny_cfg = _tiny_config()
-    monkeypatch.setattr(infer, "model_config", tiny_cfg)
-    monkeypatch.setattr(infer, "get_model_metadata", lambda conf=None: {"model": tiny_cfg if conf is None else conf})
 
     @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
     def make_ensemble(k):
@@ -120,7 +117,7 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec
 from model import OutputSequenceGenerator, model_config
 
 assert len(jax.devices()) == 2
-cfg = dict(model_config, dims=[4], depths=[1], num_transformer_layers=1, num_transformer_heads=2,
+cfg = dict(model_config, transformer_hidden_dim=4, dft_hop_length=5, num_transformer_layers=1, num_transformer_heads=2,
            attention_size=8,
            transformer_dropout_rate=0.0, sdd_rate=0.0)
 @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
@@ -150,11 +147,10 @@ from model import model_config
 
 expected_devices = {expected_devices}
 assert len(jax.devices()) == expected_devices, len(jax.devices())
-cfg = dict(model_config, dims=[4], depths=[1], num_transformer_layers=1, num_transformer_heads=2,
+cfg = dict(model_config, transformer_hidden_dim=4, dft_hop_length=5, num_transformer_layers=1, num_transformer_heads=2,
            attention_size=8,
            transformer_dropout_rate=0.0, sdd_rate=0.0)
 infer.model_config = cfg
-infer.get_model_metadata = lambda conf=None: {{"model": cfg if conf is None else conf}}
 
 restored, _ = infer.load_newest_checkpoint(
     Path({ckpt_dir!r}), ensemble_size=2, ensemble_select=None, model_replication=True
@@ -176,7 +172,7 @@ for idx, leaf in enumerate(single_leaves):
 """
 
     base_env = dict(os.environ)
-    base_env["PYTHONPATH"] = repo_root
+    base_env["PYTHONPATH"] = os.pathsep.join(filter(None, (repo_root, base_env.get("PYTHONPATH"))))
     base_env.setdefault("MPLCONFIGDIR", "/tmp/mpl-cache")
 
     # Save sharded on 2 virtual devices

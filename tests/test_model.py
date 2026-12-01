@@ -20,14 +20,13 @@ from export import export_model_to_stablehlo
 from model import (
     OutputSequenceGenerator,
     SelfAttention,
-    StochasticDepthDropout,
     TranscriptionHeads,
     TransformerLayer,
     model_config,
 )
 from rope import calculate_rope, precompute_frequencies
 import train as train_module
-from train import evolve_model_ensemble, init_model, setup_optimizers
+from train import evolve_model_ensemble
 
 
 def _manual_bidirectional_mha(sa: SelfAttention, x: jnp.ndarray, rope):
@@ -159,9 +158,12 @@ def test_transformer_layer_keeps_pre_ln_rope_geglu():
 def _small_model_config(**overrides):
     cfg = dict(model_config)
     cfg.update(
-        stem="raw",
-        dims=[4, 8],
-        depths=[2, 2],
+        stem="dft",
+        transformer_hidden_dim=8,
+        dft_hop_length=10,
+        dft_n_fft=64,
+        dft_n_bins=16,
+        dft_backbone_channels=[4, 8],
         num_transformer_layers=1,
         num_transformer_heads=2,
         attention_size=8,
@@ -186,7 +188,7 @@ def test_jax_export_produces_coreml_friendly_stablehlo():
     assert "stablehlo.scatter" not in sa_mlir
 
     # Full model export must succeed in both float32 and float16 with no custom_call or scatter
-    cfg = _small_model_config(dims=[4, 8], depths=[1, 1], num_transformer_layers=2)
+    cfg = _small_model_config(transformer_hidden_dim=8, dft_hop_length=10, num_transformer_layers=2)
     model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(40))
     model = eqx.nn.inference_mode(model)
 
@@ -210,22 +212,13 @@ def test_jax_export_produces_coreml_friendly_stablehlo():
         assert "stablehlo.scatter" not in mlir_text
 
 
-def test_init_model_works_with_standard_mha():
-    cfg = _small_model_config()
-    model, _ = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(41))
-    reinit = init_model(model, jax.random.PRNGKey(42))
-    assert reinit.transformer.layers.attention_block.query_proj.weight.shape == (
-        model.transformer.layers.attention_block.query_proj.weight.shape
-    )
-
-
 def test_cpu_smoke_train_loss_decreases():
     """A few gradient steps on CPU with synthetic data must reduce the factored training loss."""
-    cfg = _small_model_config(dims=[4, 8], depths=[1, 1], num_transformer_layers=2, sdd_rate=0.0)
+    cfg = _small_model_config(transformer_hidden_dim=8, dft_hop_length=10, num_transformer_layers=2, sdd_rate=0.0)
     model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(50))
     rope = precompute_frequencies(cfg["attention_size"], 64)
 
-    # Synthetic batch: (B=2, C=2, S=100) -> 10 frames (stem stride 5 * downsample stride 2)
+    # Synthetic batch: (B=2, C=2, S=100) -> 10 frames (DFT hop 10)
     x = jax.random.normal(jax.random.PRNGKey(51), (2, 2, 100), dtype=jnp.float32)
     y = jnp.zeros((2, 10, PACKED_TARGET_DIM), dtype=jnp.float32)
     y = y.at[:, 2, 40].set(1.0)             # onset
@@ -262,14 +255,9 @@ def test_stochastic_depth_p_is_static_and_not_weight_decayed():
     cfg = _small_model_config(sdd_rate=0.3)
     model, _ = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, key)
 
-    # Verify p is a static Python float on every Block and absent from trainable leaves
-    sdd_ps = []
-    for stage in model.layers:
-        for layer in stage.layers[1:]:
-            p = layer.stochastic_depth_dropout.p
-            assert isinstance(p, float)
-            sdd_ps.append(p)
-    assert sdd_ps == pytest.approx([0.0, 0.1, 0.2, 0.3])
+    sdd_ps = [layer.stochastic_depth_dropout.p for layer in model.dft_stem.backbone.blocks]
+    assert all(isinstance(p, float) for p in sdd_ps)
+    assert sdd_ps == pytest.approx([0.0, 0.3])
 
     trainable = eqx.filter(model, eqx.is_inexact_array)
     sdd_trainable_leaves = [
@@ -288,23 +276,16 @@ def test_stochastic_depth_p_is_static_and_not_weight_decayed():
 
     updated_ps = [
         layer.stochastic_depth_dropout.p
-        for stage in updated_model.layers
-        for layer in stage.layers[1:]
+        for layer in updated_model.dft_stem.backbone.blocks
     ]
     assert updated_ps == sdd_ps
 
 
 def test_stochastic_depth_propagates_enable_dropout_and_respects_inference_mode():
-    """enable_dropout must reach Blocks inside OutputSequenceGenerator stages."""
+    """enable_dropout must reach Blocks into the acoustic backbone."""
     key = jax.random.PRNGKey(2)
     cfg = _small_model_config(sdd_rate=1.0, transformer_dropout_rate=0.0)
     model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, key)
-    # Increase gamma so Block residual contributions are clearly visible
-    model = eqx.tree_at(
-        lambda m: [blk.gamma for stage in m.layers for blk in stage.layers[1:]],
-        model,
-        [jnp.ones_like(blk.gamma) for stage in model.layers for blk in stage.layers[1:]],
-    )
     rope = precompute_frequencies(cfg["attention_size"], 300)
     x = jax.random.normal(key, (2, 400))
 
@@ -321,16 +302,6 @@ def test_stochastic_depth_propagates_enable_dropout_and_respects_inference_mode(
     inf_model = eqx.nn.inference_mode(model)
     (logits_inf, _), _ = inf_model(x, state, rope, key=jax.random.PRNGKey(10), enable_dropout=True)
     assert jnp.allclose(logits_inf.frame, logits_off_1.frame)
-
-
-def test_setup_optimizers_still_works_with_conv_stages():
-    """PyTree structure of OutputSequenceGenerator.layers must remain compatible with setup_optimizers."""
-    key = jax.random.PRNGKey(3)
-    cfg = _small_model_config()
-    model, _ = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, key)
-    tx, _ = setup_optimizers(model, 1e-4, 0.7, 0.005, 10, 100)
-    opt_state = tx.init(eqx.filter(model, eqx.is_inexact_array))
-    assert opt_state is not None
 
 
 def test_evolve_model_ensemble_size_3_does_not_hang():
@@ -364,7 +335,7 @@ def test_evolve_model_ensemble_replaces_bottom_half():
 def test_train_propagates_evolved_model_ensemble(monkeypatch):
     """train() must re-flatten the evolved model_ensemble into flat_model instead of discarding it."""
     key = jax.random.PRNGKey(6)
-    cfg = _small_model_config(dims=[4], depths=[1], num_transformer_layers=1)
+    cfg = _small_model_config(transformer_hidden_dim=4, dft_hop_length=5, num_transformer_layers=1)
     rope = precompute_frequencies(cfg["attention_size"], 300)
 
     ens_keys = jax.random.split(key, 4)
@@ -426,5 +397,3 @@ def test_train_propagates_evolved_model_ensemble(monkeypatch):
 
     leaves = jax.tree_util.tree_leaves(eqx.filter(returned_model, eqx.is_inexact_array))
     assert all(jnp.allclose(leaf, sentinel_value) for leaf in leaves)
-
-

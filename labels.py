@@ -52,7 +52,6 @@ PEDAL_SLICE = slice(PEDAL_OFFSET, PEDAL_MASK_INDEX)
 VELOCITY_MASK_SLICE = slice(VELOCITY_MASK_OFFSET, VELOCITY_MASK_OFFSET + NUM_PIANO_KEYS)  # 356:444
 
 PACKED_HEAD_DIM: int = PEDAL_MASK_INDEX  # 355 = 4 * 88 + 3 (unchanged model output width)
-LEGACY_PACKED_TARGET_DIM: int = PACKED_HEAD_DIM + 1  # 356 = 355 + pedal_mask
 PACKED_TARGET_DIM: int = VELOCITY_MASK_OFFSET + NUM_PIANO_KEYS  # 444 = 356 + velocity_mask(88)
 
 DEFAULT_ONSET_RADIUS_SECS: float = 0.05  # 50 ms (Kong et al. J=5 @ 10 ms)
@@ -114,51 +113,29 @@ class DecodeConfig:
 
 def validate_decode_config(cfg: DecodeConfig) -> DecodeConfig:
     """Validate all thresholds and decoder options on ``DecodeConfig``."""
-    for field_name in (
+    thresholds = (
         "onset_threshold",
         "offset_threshold",
         "frame_threshold",
         "pedal_onset_threshold",
         "pedal_offset_threshold",
         "pedal_frame_threshold",
-    ):
-        raw_val = getattr(cfg, field_name)
-        if isinstance(raw_val, (bool, np.bool_)):
-            raise ValueError(
-                f"DecodeConfig.{field_name} must be finite and in (0.0, 1.0), got bool {raw_val!r}"
-            )
-        val = float(raw_val)
-        if not math.isfinite(val) or not (0.0 < val < 1.0):
-            raise ValueError(
-                f"DecodeConfig.{field_name} must be finite and in (0.0, 1.0), got {raw_val}"
-            )
+    )
+    if cfg.pedal_extend_threshold is not None:
+        thresholds += ("pedal_extend_threshold",)
+    for name in thresholds:
+        value = getattr(cfg, name)
+        if isinstance(value, (bool, np.bool_)) or not 0.0 < float(value) < 1.0:
+            raise ValueError(f"DecodeConfig.{name} must be finite and in (0.0, 1.0), got {value!r}")
 
-    raw_gap = cfg.min_gap_frames
-    if isinstance(raw_gap, (bool, np.bool_)) or not isinstance(raw_gap, (int, np.integer)):
-        raise ValueError(
-            f"DecodeConfig.min_gap_frames must be a non-negative int, got {raw_gap!r}"
-        )
-    if int(raw_gap) < 0:
-        raise ValueError(
-            f"DecodeConfig.min_gap_frames must be >= 0, got {raw_gap}"
-        )
+    gap = cfg.min_gap_frames
+    if isinstance(gap, (bool, np.bool_)) or not isinstance(gap, (int, np.integer)) or gap < 0:
+        raise ValueError(f"DecodeConfig.min_gap_frames must be a non-negative int, got {gap!r}")
 
     if not isinstance(cfg.velocity_readout, str) or cfg.velocity_readout not in VALID_VELOCITY_READOUTS:
         raise ValueError(
             f"DecodeConfig.velocity_readout must be one of {VALID_VELOCITY_READOUTS}, got {cfg.velocity_readout!r}"
         )
-
-    if cfg.pedal_extend_threshold is not None:
-        raw_ped_ext = cfg.pedal_extend_threshold
-        if isinstance(raw_ped_ext, (bool, np.bool_)):
-            raise ValueError(
-                f"DecodeConfig.pedal_extend_threshold must be finite and in (0.0, 1.0), got bool {raw_ped_ext!r}"
-            )
-        ped_ext = float(raw_ped_ext)
-        if not math.isfinite(ped_ext) or not (0.0 < ped_ext < 1.0):
-            raise ValueError(
-                f"DecodeConfig.pedal_extend_threshold must be finite and in (0.0, 1.0), got {raw_ped_ext}"
-            )
 
     return cfg
 
@@ -830,19 +807,18 @@ def decode_packed_probs(
     duration_per_frame: float = 0.02,
     config: DecodeConfig = DecodeConfig(),
 ) -> DecodedTranscription:
-    """Decode a packed `(T, 355)`, `(T, 356)`, or `(T, 444)` probability array into note and pedal events."""
+    """Decode packed predictions or canonical targets into note and pedal events."""
     arr = np.asarray(packed, dtype=np.float32)
-    if arr.ndim != 2 or arr.shape[1] < VELOCITY_OFFSET + NUM_PIANO_KEYS:
+    if arr.ndim != 2 or arr.shape[1] not in (PEDAL_OFFSET, PACKED_HEAD_DIM, PACKED_TARGET_DIM):
         raise ValueError(
-            f"Expected packed probs of shape (T, >={PACKED_HEAD_DIM}), got {arr.shape}"
+            f"Expected {PEDAL_OFFSET}, {PACKED_HEAD_DIM}, or {PACKED_TARGET_DIM} columns, got {arr.shape}"
         )
-    pedal = arr[:, PEDAL_SLICE] if arr.shape[1] >= PACKED_HEAD_DIM else None
     return decode_factored_heads(
         arr[:, ONSET_SLICE],
         arr[:, OFFSET_SLICE],
         arr[:, FRAME_SLICE],
         arr[:, VELOCITY_SLICE],
-        pedal=pedal,
+        pedal=arr[:, PEDAL_SLICE] if arr.shape[1] >= PACKED_HEAD_DIM else None,
         duration_per_frame=duration_per_frame,
         config=config,
     )

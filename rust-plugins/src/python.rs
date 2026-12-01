@@ -52,7 +52,6 @@ static TOKIO_RUNTIME: Lazy<Runtime> = Lazy::new(|| {
 });
 
 #[cfg(test)]
-const NUM_EVENT_TYPES: usize = PACKED_TARGET_DIM;
 
 #[cfg(test)]
 fn key_to_event(key: u32) -> Option<u32> {
@@ -889,15 +888,13 @@ fn mixup_transformation(events_and_audio: &mut EventsAndAudio, mixup_probability
             let num_frames = orig_events[a].len().min(orig_events[b].len());
             for i in 0..num_frames {
                 let num_channels = orig_events[a][i].len().min(orig_events[b][i].len());
-                let is_factored = num_channels >= PACKED_HEAD_DIM;
-                let has_vel_mask = num_channels >= VELOCITY_MASK_OFFSET + NUM_PIANO_KEYS;
                 for event_idx in 0..num_channels {
                     let event_val_a = orig_events[a][i][event_idx];
                     let event_val_b = orig_events[b][i][event_idx];
-                    if is_factored && event_idx >= VELOCITY_OFFSET && event_idx < PEDAL_OFFSET {
+                    if (VELOCITY_OFFSET..PEDAL_OFFSET).contains(&event_idx) {
                         let key = event_idx - VELOCITY_OFFSET;
-                        let mask_a = has_vel_mask && orig_events[a][i][VELOCITY_MASK_OFFSET + key] > 0.5;
-                        let mask_b = has_vel_mask && orig_events[b][i][VELOCITY_MASK_OFFSET + key] > 0.5;
+                        let mask_a = orig_events[a][i][VELOCITY_MASK_OFFSET + key] > 0.5;
+                        let mask_b = orig_events[b][i][VELOCITY_MASK_OFFSET + key] > 0.5;
                         let active_a = orig_events[a][i][FRAME_OFFSET + key] > 0.5;
                         let active_b = orig_events[b][i][FRAME_OFFSET + key] > 0.5;
                         out_events[i][event_idx] = match (mask_a, mask_b) {
@@ -911,15 +908,9 @@ fn mixup_transformation(events_and_audio: &mut EventsAndAudio, mixup_probability
                                 (false, false) => 0.0,
                             },
                         };
-                    } else if is_factored && event_idx == PEDAL_MASK_INDEX {
+                    } else if event_idx == PEDAL_MASK_INDEX {
                         // Only supervise pedal when BOTH mixed clips carried pedal labels
                         out_events[i][event_idx] = event_val_a.min(event_val_b);
-                    } else if has_vel_mask
-                        && event_idx >= VELOCITY_MASK_OFFSET
-                        && event_idx < VELOCITY_MASK_OFFSET + NUM_PIANO_KEYS
-                    {
-                        // Preserve attack velocity validity whenever either track attacks on this key
-                        out_events[i][event_idx] = event_val_a.max(event_val_b);
                     } else {
                         out_events[i][event_idx] = event_val_a.max(event_val_b);
                     }
@@ -1032,16 +1023,13 @@ fn random_erasing_sample(
     // them as a re-attack onset at `frame_end` in the factored layout. Do NOT set velocity_mask
     // on this synthetic re-attack frame since there is no true hammer strike.
     if frame_start < frame_end && frame_end < num_frames {
-        let num_channels = events[frame_end].len();
-        if num_channels >= PACKED_HEAD_DIM {
-            for key in 0..NUM_PIANO_KEYS {
-                if events[frame_end][FRAME_OFFSET + key] > 0.5 {
-                    events[frame_end][ONSET_OFFSET + key] = 1.0;
-                }
+        for key in 0..NUM_PIANO_KEYS {
+            if events[frame_end][FRAME_OFFSET + key] > 0.5 {
+                events[frame_end][ONSET_OFFSET + key] = 1.0;
             }
-            if events[frame_end][PEDAL_OFFSET + 2] > 0.5 {
-                events[frame_end][PEDAL_OFFSET] = 1.0;
-            }
+        }
+        if events[frame_end][PEDAL_OFFSET + 2] > 0.5 {
+            events[frame_end][PEDAL_OFFSET] = 1.0;
         }
     }
 }
@@ -1539,27 +1527,20 @@ fn tuning_jitter_sample(
     // attacks are forward-projected so nearest-neighbor downsampling (ratio > 1) never drops them.
     let num_frames = events.len();
     if num_frames > 0 {
-        let num_events = events[0].len();
-        let has_vel_mask = num_events >= VELOCITY_MASK_OFFSET + NUM_PIANO_KEYS;
-        let continuous_end = if has_vel_mask { VELOCITY_MASK_OFFSET } else { num_events };
-        let mut new_events = vec![vec![0.0f32; num_events]; num_frames];
-        for f in 0..num_frames {
-            let src_f = ((f as f64) * ratio).round() as usize;
-            if src_f < num_frames {
-                new_events[f][..continuous_end].copy_from_slice(&events[src_f][..continuous_end]);
+        let mut new_events = vec![vec![0.0; PACKED_TARGET_DIM]; num_frames];
+        for (frame, dst) in new_events.iter_mut().enumerate() {
+            let src = (frame as f64 * ratio).round() as usize;
+            if src < num_frames {
+                dst[..VELOCITY_MASK_OFFSET].copy_from_slice(&events[src][..VELOCITY_MASK_OFFSET]);
             }
         }
-        if has_vel_mask {
-            for src_f in 0..num_frames {
+        for (frame, src) in events.iter().enumerate() {
+            let dst = (frame as f64 / ratio).round() as usize;
+            if dst < num_frames {
                 for key in 0..NUM_PIANO_KEYS {
-                    if events[src_f][VELOCITY_MASK_OFFSET + key] > 0.5 {
-                        let dst_f = ((src_f as f64) / ratio).round() as isize;
-                        if dst_f >= 0 && (dst_f as usize) < num_frames {
-                            let dst_idx = dst_f as usize;
-                            new_events[dst_idx][VELOCITY_MASK_OFFSET + key] = 1.0;
-                            new_events[dst_idx][VELOCITY_OFFSET + key] =
-                                events[src_f][VELOCITY_OFFSET + key];
-                        }
+                    if src[VELOCITY_MASK_OFFSET + key] > 0.5 {
+                        new_events[dst][VELOCITY_MASK_OFFSET + key] = 1.0;
+                        new_events[dst][VELOCITY_OFFSET + key] = src[VELOCITY_OFFSET + key];
                     }
                 }
             }
@@ -2424,13 +2405,9 @@ fn label_smoothing_sample(events: &mut [Vec<f32>], alpha: f32) {
     }
     let hi = 1.0 - alpha;
     for frame in events.iter_mut() {
-        let num_channels = frame.len();
-        let is_factored = num_channels >= PACKED_HEAD_DIM;
         for (event_idx, val) in frame.iter_mut().enumerate() {
             // Never apply binary label smoothing to continuous velocity, pedal_mask, or velocity_mask
-            if is_factored
-                && ((event_idx >= VELOCITY_OFFSET && event_idx < PEDAL_OFFSET)
-                    || event_idx >= PEDAL_MASK_INDEX)
+            if (VELOCITY_OFFSET..PEDAL_OFFSET).contains(&event_idx) || event_idx >= PEDAL_MASK_INDEX
             {
                 continue;
             }
@@ -3014,6 +2991,11 @@ fn transform_events_and_audio(
     let num_samples = audio_shape[2];
     let num_frames = events_shape[1];
     let vocab_size = events_shape[2];
+    if vocab_size != PACKED_TARGET_DIM {
+        return Err(PyValueError::new_err(format!(
+            "Expected {} target columns, got {}", PACKED_TARGET_DIM, vocab_size
+        )));
+    }
 
     if events_shape[0] != batch {
         return Err(PyValueError::new_err(format!(
@@ -3368,6 +3350,11 @@ fn apply_augmentations(
 
         let ev_arr: PyReadonlyArray2<'_, f32> = event_item.extract()?;
         let ev_view = ev_arr.as_array();
+        if ev_view.ncols() != PACKED_TARGET_DIM {
+            return Err(PyValueError::new_err(format!(
+                "Expected {} target columns, got {}", PACKED_TARGET_DIM, ev_view.ncols()
+            )));
+        }
         let ev_vec: Vec<Vec<f32>> = ev_view.outer_iter().map(|row| row.iter().copied().collect()).collect();
         events.push(ev_vec);
         sample_names.push(format!("sample_{}", idx));
@@ -3690,18 +3677,13 @@ fn decode_factored_events_rust(
     let aligned = ensure_aligned_f32_array::<ndarray::Ix2>(py, py_probs, 2)?;
     let array = aligned.readonly();
     let probs = array.as_array();
-    if probs.ncols() < VELOCITY_OFFSET + NUM_PIANO_KEYS {
+    if !matches!(probs.ncols(), PEDAL_OFFSET | PACKED_HEAD_DIM | PACKED_TARGET_DIM) {
         return Err(PyValueError::new_err(format!(
-            "Expected packed probs of shape (T, >={}), got ({}, {})",
-            VELOCITY_OFFSET + NUM_PIANO_KEYS,
-            probs.nrows(),
-            probs.ncols()
+            "Expected {}, {}, or {} columns, got {}",
+            PEDAL_OFFSET, PACKED_HEAD_DIM, PACKED_TARGET_DIM, probs.ncols()
         )));
     }
-
-    let decoded = decode_packed_events(&probs, &config).ok_or_else(|| {
-        PyValueError::new_err("Failed to decode packed probs array")
-    })?;
+    let decoded = decode_packed_events(&probs, &config).expect("validated packed width");
 
     let notes: Vec<(f64, f64, u8, f32)> = decoded
         .notes
@@ -3860,7 +3842,7 @@ mod tests {
                 left.push(v);
                 right.push(v * 0.8);
             }
-            let mut ev = vec![vec![0.0f32; NUM_EVENT_TYPES]; num_frames];
+            let mut ev = vec![vec![0.0f32; PACKED_TARGET_DIM]; num_frames];
             let active_key = (39 + item) % 88;
             for f in 0..num_frames {
                 ev[f][FRAME_OFFSET + active_key] = 1.0;
@@ -3915,7 +3897,7 @@ mod tests {
 
         let mut batch = EventsAndAudio {
             samples: (0..20).map(|_| (vec![1.0; 16], vec![1.0; 16])).collect(),
-            events: (0..20).map(|_| vec![vec![0.0; NUM_EVENT_TYPES]; 4]).collect(),
+            events: (0..20).map(|_| vec![vec![0.0; PACKED_TARGET_DIM]; 4]).collect(),
             sample_names: (0..20).map(|i| format!("s{}", i)).collect(),
         };
         transform_for_training(&mut batch, 16000, &settings);
@@ -4167,7 +4149,7 @@ mod tests {
 
         let make_batch = || EventsAndAudio {
             samples: (0..16).map(|_| (vec![0.8; 16], vec![0.8; 16])).collect(),
-            events: (0..16).map(|_| vec![vec![0.0; NUM_EVENT_TYPES]; 4]).collect(),
+            events: (0..16).map(|_| vec![vec![0.0; PACKED_TARGET_DIM]; 4]).collect(),
             sample_names: (0..16).map(|i| format!("m{}", i)).collect(),
         };
         let all_mono = vec![true; 16];
@@ -4294,7 +4276,7 @@ mod tests {
 
         let mut batch = EventsAndAudio {
             samples: vec![orig_loud.clone(), orig_quiet.clone(), orig_silent.clone()],
-            events: vec![vec![vec![0.0; NUM_EVENT_TYPES]; 10]; 3],
+            events: vec![vec![vec![0.0; PACKED_TARGET_DIM]; 10]; 3],
             sample_names: vec!["loud".into(), "quiet".into(), "silent".into()],
         };
         transform_for_training(&mut batch, 16000, &settings);
@@ -4339,12 +4321,12 @@ mod tests {
         let above = make_const_tone(1.001e-4);
         let mut b_below = EventsAndAudio {
             samples: vec![below.clone()],
-            events: vec![vec![vec![0.0; NUM_EVENT_TYPES]; 4]],
+            events: vec![vec![vec![0.0; PACKED_TARGET_DIM]; 4]],
             sample_names: vec!["boundary".into()],
         };
         let mut b_above = EventsAndAudio {
             samples: vec![above.clone()],
-            events: vec![vec![vec![0.0; NUM_EVENT_TYPES]; 4]],
+            events: vec![vec![vec![0.0; PACKED_TARGET_DIM]; 4]],
             sample_names: vec!["boundary".into()],
         };
         transform_for_training(&mut b_below, 16000, &settings);
@@ -4745,7 +4727,7 @@ mod tests {
             assert!(rms > 0.01 && rms.is_finite(), "expected realistic distractor RMS, got {}", rms);
 
             for f in 0..50 {
-                for col in 0..PACKED_HEAD_DIM {
+                for col in 0..PEDAL_MASK_INDEX {
                     assert_eq!(
                         batch.events[b][f][col], 0.0,
                         "negative head target col {} must be strictly 0.0 (no label smoothing)",
@@ -4762,24 +4744,6 @@ mod tests {
                         "negative velocity_mask col {} must be strictly 0.0",
                         col
                     );
-                }
-            }
-        }
-
-        // Backward-compat check for 355-col and 356-col target widths
-        for width in [PACKED_HEAD_DIM, PEDAL_MASK_INDEX + 1] {
-            let mut compat_batch = EventsAndAudio {
-                samples: vec![(vec![0.5; 4000], vec![0.5; 4000])],
-                events: vec![vec![vec![1.0f32; width]; 10]],
-                sample_names: vec!["compat".into()],
-            };
-            transform_for_training(&mut compat_batch, sr, &settings);
-            for f in 0..10 {
-                for col in 0..PACKED_HEAD_DIM {
-                    assert_eq!(compat_batch.events[0][f][col], 0.0);
-                }
-                if width > PEDAL_MASK_INDEX {
-                    assert_eq!(compat_batch.events[0][f][PEDAL_MASK_INDEX], 1.0);
                 }
             }
         }

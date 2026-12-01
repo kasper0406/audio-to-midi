@@ -4,8 +4,7 @@
    Orbax checkpoint save/restore, backward-compat with legacy ('params', 'state') checkpoints,
    and `--use-ema` loading/error handling across infer.py, evaluate.py, and export.py.
 2. ANE-friendly onset/pedal-conditioned decoder heads (`ConditionedDecoder`), forward shape &
-   finiteness, gradient flow & stop-gradient isolation, legacy metadata defaulting to
-   `conditioned_heads=False`, `conditioned_heads=True` metadata round-trip, and
+   finiteness, gradient flow, stop-gradient isolation, checkpoint round-trip, and
    `export.py` (`unroll_transformer=True` + StableHLO) parity.
 3. Rust CSV sustain extension (`sustain_extend_notes`) parity against Python
    `ParsedMidi.sustain_extended_label_notes()` across all edge cases, plus end-to-end
@@ -53,10 +52,8 @@ from losses import compute_transcription_loss
 from maestro_dataset import ParsedMidi, create_mixed_dataset_loader
 from model import (
     ConditionedDecoder,
-    Decoder,
     OutputSequenceGenerator,
     TranscriptionHeads,
-    count_model_parameters,
     get_model_metadata,
     model_config,
 )
@@ -67,9 +64,12 @@ import train as train_module
 def _small_config(**overrides):
     cfg = dict(model_config)
     cfg.update(
-        stem="raw",
-        dims=[4, 8],
-        depths=[1, 1],
+        stem="dft",
+        transformer_hidden_dim=8,
+        dft_hop_length=10,
+        dft_n_fft=64,
+        dft_n_bins=16,
+        dft_backbone_channels=[4, 8],
         num_transformer_layers=2,
         num_transformer_heads=2,
         attention_size=8,
@@ -91,8 +91,7 @@ def _small_dft_config(**overrides):
         dft_fmin=27.5,
         dft_fmax=800.0,
         dft_backbone_channels=[4, 8],
-        dims=[4, 8],
-        depths=[1, 1],
+        transformer_hidden_dim=8,
         num_transformer_layers=2,
         num_transformer_heads=2,
         attention_size=8,
@@ -172,7 +171,7 @@ def test_ema_preserves_fp32_precision_under_bf16_updates():
 
 def test_ema_training_skipped_step_protection_and_checkpoint_roundtrip(tmp_path):
     """EMA updates only on non-skipped steps, stays FP32, saves/restores cleanly, and errors cleanly when absent."""
-    cfg = _small_config(conditioned_heads=True)
+    cfg = _small_config()
     rope = precompute_frequencies(cfg["attention_size"], 64)
 
     @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
@@ -285,18 +284,27 @@ def test_ema_training_skipped_step_protection_and_checkpoint_roundtrip(tmp_path)
 
 
 def test_legacy_checkpoint_backward_compat_and_use_ema_loud_error(tmp_path):
-    """Legacy ('params', 'state')-only checkpoints without conditioned_heads restore bit-identically,
+    """Parameter-only checkpoints restore bit-identically,
     resume cleanly with EMA enabled, and fail loudly with ValueError when --use-ema is requested."""
-    legacy_cfg = _small_config(conditioned_heads=False)
-    legacy_meta_model = dict(legacy_cfg)
-    legacy_meta_model.pop("conditioned_heads", None)  # simulate pre-Phase-2 metadata
+    legacy_cfg = _small_config()
+    legacy_meta_model = {
+        **legacy_cfg,
+        "conditioned_heads": True,
+        "dims": [4, 8],
+        "dft_hop_length": None,
+    }
+    legacy_meta_model.pop("transformer_hidden_dim")
 
     @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
     def make_legacy_ens(k):
         return eqx.nn.make_with_state(OutputSequenceGenerator)(legacy_cfg, k)
 
     ens, st = make_legacy_ens(jnp.stack([jax.random.PRNGKey(201)]))
-    assert isinstance(ens.decoder, Decoder)
+    assert isinstance(ens.decoder, ConditionedDecoder)
+
+    saved_params = ocp.tree.serialize_tree(eqx.filter(ens, eqx.is_inexact_array), keep_empty_nodes=True)
+    saved_params.update(layers=[], norm=None, transformer_projection=None, hybrid_fusion=None)
+    saved_params["dft_stem"].update(stft={"kernel": None}, freq_proj={"weight": None})
 
     ckpt_dir = tmp_path / "legacy_ckpt"
     legacy_mgr = ocp.CheckpointManager(
@@ -307,20 +315,14 @@ def test_legacy_checkpoint_backward_compat_and_use_ema_loud_error(tmp_path):
     legacy_mgr.save(
         10,
         args=ocp.args.Composite(
-            params=ocp.args.StandardSave(eqx.filter(ens, eqx.is_inexact_array)),
+            params=ocp.args.StandardSave(saved_params),
             state=ocp.args.StandardSave(st),
         ),
     )
     legacy_mgr.wait_until_finished()
 
-    # 1. resolve_checkpoint_model_config defaults missing conditioned_heads -> False
-    resolved = infer_module.resolve_checkpoint_model_config(legacy_mgr.metadata())
-    assert resolved["conditioned_heads"] is False
-
-    # 2. infer.load_newest_checkpoint(use_ema=False) loads legacy Decoder bit-identically
     loaded_raw, _ = infer_module.load_newest_checkpoint(ckpt_dir, model_replication=False, use_ema=False)
-    assert loaded_raw.conditioned_heads is False
-    assert isinstance(loaded_raw.decoder, Decoder)
+    assert isinstance(loaded_raw.decoder, ConditionedDecoder)
     for orig, rest in zip(
         jax.tree_util.tree_leaves(eqx.filter(ens, eqx.is_inexact_array)),
         jax.tree_util.tree_leaves(eqx.filter(loaded_raw, eqx.is_inexact_array)),
@@ -333,9 +335,7 @@ def test_legacy_checkpoint_backward_compat_and_use_ema_loud_error(tmp_path):
 
     # 4. Resuming training with ema_decay=0.999 from legacy checkpoint initializes FP32 EMA from params
     resume_mgr = ocp.CheckpointManager(
-        ckpt_dir,
-        item_names=("params", "state", "ema_params", "ema_state"),
-        metadata={"model": legacy_cfg},
+        ckpt_dir, item_names=("params", "state", "ema_params", "ema_state")
     )
     mesh = Mesh(mesh_utils.create_device_mesh((len(jax.devices()),)), axis_names=("_",))
     sharding = NamedSharding(mesh, PartitionSpec())
@@ -380,27 +380,10 @@ def test_use_ema_cli_flags_in_infer_evaluate_and_export(tmp_path):
 
 def test_conditioned_heads_forward_gradients_stop_gradient_and_metadata_roundtrip(tmp_path):
     """ConditionedDecoder shapes, LayerScale init, onset/pedal conditioning, stop_gradient isolation, and Orbax roundtrip."""
-    assert model_config["conditioned_heads"] is True
-    assert get_model_metadata()["model"]["conditioned_heads"] is True
-    assert train_module.parse_args([]).conditioned_heads is True
-    assert train_module.parse_args(["--no-conditioned-heads"]).conditioned_heads is False
-
-    cfg = _small_dft_config(conditioned_heads=True)
+    cfg = _small_dft_config()
     model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(301))
-    assert model.conditioned_heads is True
     assert isinstance(model.decoder, ConditionedDecoder)
     np.testing.assert_allclose(np.asarray(model.decoder.cond_gamma), 1e-2, atol=1e-7)
-
-    # Parameter count delta between conditioned_heads=True and False matches exact conv+LN+LayerScale count
-    cfg_plain = _small_dft_config(conditioned_heads=False)
-    model_plain, _ = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg_plain, jax.random.PRNGKey(301))
-    assert isinstance(model_plain.decoder, Decoder)
-    d = cfg["dims"][-1]
-    expected_delta = d * (d + NUM_PIANO_KEYS + NUM_PEDAL_CHANNELS) * 3 + d + 2 * d + d
-    counts_cond = count_model_parameters(model)
-    counts_plain = count_model_parameters(model_plain)
-    assert counts_cond["decoder"] - counts_plain["decoder"] == expected_delta
-    assert counts_cond["trainable_total"] - counts_plain["trainable_total"] == expected_delta
 
     rope = precompute_frequencies(cfg["attention_size"], 64)
     audio = jax.random.normal(jax.random.PRNGKey(302), (2, 200), dtype=jnp.float32)  # hop=20 -> 10 frames
@@ -496,7 +479,6 @@ def test_conditioned_heads_forward_gradients_stop_gradient_and_metadata_roundtri
     mgr.wait_until_finished()
 
     restored, restored_state = infer_module.load_newest_checkpoint(ckpt_dir, model_replication=False)
-    assert restored.conditioned_heads is True
     assert isinstance(restored.decoder, ConditionedDecoder)
     single_orig = jax.tree_util.tree_map(lambda x: x[0] if eqx.is_array(x) else x, ens)
     single_state = jax.tree_util.tree_map(lambda x: x[0] if eqx.is_array(x) else x, st)
@@ -508,7 +490,7 @@ def test_conditioned_heads_forward_gradients_stop_gradient_and_metadata_roundtri
 
 def test_conditioned_heads_export_and_unroll_parity():
     """ConditionedDecoder exports cleanly via jax.export (unroll_transformer=True) in FP32 & FP16 with forward parity."""
-    cfg = _small_dft_config(conditioned_heads=True)
+    cfg = _small_dft_config()
     model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(401))
     model = eqx.nn.inference_mode(model)
 
@@ -787,143 +769,10 @@ def test_grain_loader_and_train_cli_apply_sustain_plumbing(tmp_path):
 # =============================================================================
 
 
-def test_p1_1_legacy_checkpoint_resume_and_missing_metadata_dict(tmp_path):
-    """P1-1: Missing 'model' metadata defaults to conditioned_heads=False, and train.py resolves
-    checkpoint architecture before constructing the model (raising clearly on explicit conflicts)."""
-    # 1. resolve_checkpoint_model_config with no 'model' dict at all -> conditioned_heads=False
-    for meta in (None, {}, {"other_key": 123}, {"model": None}):
-        resolved = infer_module.resolve_checkpoint_model_config(meta)
-        assert resolved["conditioned_heads"] is False
-
-    # 2. Save a legacy checkpoint with NO 'model' metadata dict (simulating oldest checkpoints)
-    legacy_cfg = _small_config(stem="raw", conditioned_heads=False)
-
-    @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
-    def make_legacy_ens(k):
-        return eqx.nn.make_with_state(OutputSequenceGenerator)(legacy_cfg, k)
-
-    ens, st = make_legacy_ens(jnp.stack([jax.random.PRNGKey(501)]))
-    assert isinstance(ens.decoder, Decoder)
-
-    ckpt_no_meta_dir = tmp_path / "oldest_legacy_ckpt"
-    mgr_no_meta = ocp.CheckpointManager(ckpt_no_meta_dir, item_names=("params", "state"), metadata={})
-    mgr_no_meta.save(
-        5,
-        args=ocp.args.Composite(
-            params=ocp.args.StandardSave(eqx.filter(ens, eqx.is_inexact_array)),
-            state=ocp.args.StandardSave(st),
-        ),
-    )
-    mgr_no_meta.wait_until_finished()
-
-    # Passing config=None uses resolve_checkpoint_model_config({}) -> conditioned_heads=False.
-    # Use a legacy checkpoint whose metadata has custom dims/depths but lacks conditioned_heads
-    # to test full default CLI resume through train.resolve_training_model_config + restore.
-    legacy_meta_model = dict(legacy_cfg)
-    legacy_meta_model.pop("conditioned_heads", None)
-    legacy_meta_model.pop("stem", None)
-    ckpt_legacy_dir = tmp_path / "legacy_resume_ckpt"
-    mgr_legacy = ocp.CheckpointManager(
-        ckpt_legacy_dir,
-        item_names=("params", "state"),
-        metadata={"model": legacy_meta_model},
-    )
-    mgr_legacy.save(
-        7,
-        args=ocp.args.Composite(
-            params=ocp.args.StandardSave(eqx.filter(ens, eqx.is_inexact_array)),
-            state=ocp.args.StandardSave(st),
-        ),
-    )
-    mgr_legacy.wait_until_finished()
-
-    # Default CLI args (conditioned_heads=True by default, NOT explicitly passed)
-    default_args = train_module.parse_args(["--checkpoint-dir", str(ckpt_legacy_dir)])
-    assert default_args.conditioned_heads is True
-    assert "conditioned_heads" not in getattr(default_args, "_explicit_args", set())
-
-    active_cfg, existing_step = train_module.resolve_training_model_config(
-        default_args.checkpoint_dir,
-        stem=default_args.stem,
-        conditioned_heads=bool(default_args.conditioned_heads),
-        explicit_args=getattr(default_args, "_explicit_args", set()),
-    )
-    assert existing_step == 7
-    assert active_cfg["stem"] == "raw"
-    assert active_cfg["conditioned_heads"] is False
-
-    # Construct model from resolved active_cfg and restore cleanly via Orbax (no cond_conv error!)
-    @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
-    def make_from_resolved(k):
-        return eqx.nn.make_with_state(OutputSequenceGenerator)(active_cfg, k)
-
-    fresh_ens, fresh_st = make_from_resolved(jnp.stack([jax.random.PRNGKey(999)]))
-    assert isinstance(fresh_ens.decoder, Decoder)
-    resume_mgr = ocp.CheckpointManager(
-        ckpt_legacy_dir,
-        item_names=("params", "state", "ema_params", "ema_state"),
-        metadata=get_model_metadata(active_cfg),
-    )
-    mesh = Mesh(mesh_utils.create_device_mesh((len(jax.devices()),)), axis_names=("_",))
-    sharding = NamedSharding(mesh, PartitionSpec())
-    restored_m, _, ema_p, ema_s = train_module.restore_training_checkpoint(
-        resume_mgr,
-        ckpt_legacy_dir,
-        existing_step,
-        fresh_ens,
-        fresh_st,
-        sharding,
-        ema_decay=0.999,
-    )
-    assert isinstance(restored_m.decoder, Decoder)
-    assert int(ema_s[0]) == 0
-    for orig, rest in zip(
-        jax.tree_util.tree_leaves(eqx.filter(ens, eqx.is_inexact_array)),
-        jax.tree_util.tree_leaves(eqx.filter(restored_m, eqx.is_inexact_array)),
-    ):
-        np.testing.assert_array_equal(np.asarray(orig), np.asarray(rest))
-
-    # Explicit conflicting CLI flags must raise ValueError cleanly!
-    conflict_cond_args = train_module.parse_args(
-        ["--checkpoint-dir", str(ckpt_legacy_dir), "--conditioned-heads"]
-    )
-    with pytest.raises(ValueError, match="conditioned_heads"):
-        train_module.resolve_training_model_config(
-            conflict_cond_args.checkpoint_dir,
-            stem=conflict_cond_args.stem,
-            conditioned_heads=bool(conflict_cond_args.conditioned_heads),
-            explicit_args=getattr(conflict_cond_args, "_explicit_args", set()),
-        )
-
-    conflict_stem_args = train_module.parse_args(
-        ["--checkpoint-dir", str(ckpt_legacy_dir), "--stem", "dft"]
-    )
-    with pytest.raises(ValueError, match="stem"):
-        train_module.resolve_training_model_config(
-            conflict_stem_args.checkpoint_dir,
-            stem=conflict_stem_args.stem,
-            conditioned_heads=bool(conflict_stem_args.conditioned_heads),
-            explicit_args=getattr(conflict_stem_args, "_explicit_args", set()),
-        )
-
-    # Matching explicit flag is allowed
-    ok_args = train_module.parse_args(
-        ["--checkpoint-dir", str(ckpt_legacy_dir), "--no-conditioned-heads", "--stem", "raw"]
-    )
-    ok_cfg, ok_step = train_module.resolve_training_model_config(
-        ok_args.checkpoint_dir,
-        stem=ok_args.stem,
-        conditioned_heads=bool(ok_args.conditioned_heads),
-        explicit_args=getattr(ok_args, "_explicit_args", set()),
-    )
-    assert ok_step == 7
-    assert ok_cfg["conditioned_heads"] is False
-
-
 def test_p1_2_multi_member_ema_loading_and_index_validation(tmp_path):
     """P1-2: load_newest_checkpoint infers ensemble_size automatically for raw & --use-ema and
     validates 0 <= ensemble_select < ensemble_size instead of clamping out-of-range indices."""
-    cfg = _small_config(conditioned_heads=True)
+    cfg = _small_config()
 
     @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
     def make_ens(k):
@@ -995,15 +844,14 @@ def test_p1_2_multi_member_ema_loading_and_index_validation(tmp_path):
         )
 
 
-def test_p1_3_export_raw_stem_fp16_and_non_default_head_size(tmp_path, monkeypatch):
+def test_p1_3_export_dft_stem_fp16_and_non_default_head_size(tmp_path, monkeypatch):
     """P1-3: export.py casts FP32 loaded weights to match FP16 audio (raw & EMA) and resolves RoPE
     head size from the loaded checkpoint rather than global model_config defaults."""
-    # Non-default attention_size=16 (global model_config default is 64) and raw stem
+    # Non-default attention_size=16 (global model_config default is 64)
     raw_cfg = _small_config(
-        stem="raw",
-        conditioned_heads=True,
-        dims=[4, 8, 8, 8, 8, 8],  # 6 stages -> stride 5 * 2^5 = 160 -> 500 frames @ 5s 16kHz (<= 512)
-        depths=[1, 1, 1, 1, 1, 1],
+        stem="dft",
+        transformer_hidden_dim=8,
+        dft_hop_length=160,
         num_transformer_layers=1,
         num_transformer_heads=2,
         attention_size=16,
@@ -1163,7 +1011,7 @@ def test_p1_4_and_p2_5_rust_sustain_boundaries_f64_precision_and_zero_frames(tmp
 def test_p2_1_ensemble_recombination_resets_ema_for_replaced_members(tmp_path, monkeypatch):
     """P2-1: When ensemble recombination replaces losing members, their EMA weights reset to FP32
     copies of the replacement weights and their ema_step resets to 0, while winners keep EMA history."""
-    cfg = _small_config(conditioned_heads=True)
+    cfg = _small_config()
     rope = precompute_frequencies(cfg["attention_size"], 64)
 
     @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
@@ -1262,7 +1110,7 @@ def test_p2_1_ensemble_recombination_resets_ema_for_replaced_members(tmp_path, m
 def test_p2_2_partial_invalid_ensemble_step_policy(tmp_path):
     """P2-2: When only a subset of ensemble members have non-finite grads, valid members update,
     invalid members stay untouched, scheduled checkpointing still saves, and NaN never poisons host stats."""
-    cfg = _small_config(conditioned_heads=True)
+    cfg = _small_config()
     rope = precompute_frequencies(cfg["attention_size"], 64)
 
     @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
@@ -1426,7 +1274,10 @@ def test_p2_3_csv_validation_and_eval_sustain_consistency(tmp_path):
             p_f32 = self.probs.astype(jnp.float32)
             p_clip = jnp.clip(p_f32, 1e-3, 1.0 - 1e-3)
             logits = jnp.log(p_clip / (1.0 - p_clip)).astype(audio.dtype)
-            return (logits, p_f32.astype(audio.dtype)), state
+            return (
+                TranscriptionHeads.from_packed(logits),
+                TranscriptionHeads.from_packed(p_f32.astype(audio.dtype)),
+            ), state
 
     stub_sus = eqx.filter_vmap(lambda x: _StubModel(x))(jnp.asarray(sustain_probs[:, :PACKED_HEAD_DIM])[None, ...])
     stub_raw = eqx.filter_vmap(lambda x: _StubModel(x))(jnp.asarray(raw_probs[:, :PACKED_HEAD_DIM])[None, ...])

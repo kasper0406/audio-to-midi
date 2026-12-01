@@ -11,7 +11,6 @@ from jax.export import export
 import matplotlib.pyplot as plt
 
 from infer import change_fp_precision, get_model_attention_size, load_newest_checkpoint
-from model import model_config
 from rope import precompute_frequencies
 
 import jax.numpy as jnp
@@ -196,7 +195,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     state = change_fp_precision(state, export_dtype)
 
     attention_size = get_model_attention_size(model)
-    sample_rate = int(getattr(getattr(model, "dft_stem", None), "sample_rate", SAMPLE_RATE))
+    sample_rate = model.dft_stem.sample_rate
     test_samples = np.zeros((2, int(DURATION * sample_rate)), dtype=np.float16)
     rope_freqs = precompute_frequencies(attention_size, 512)
     logits, probs = model.predict(state, test_samples, rope_freqs)

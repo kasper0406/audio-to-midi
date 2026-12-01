@@ -92,20 +92,18 @@ def _tiny_dft_config(stem: str = "dft", **overrides):
         sample_rate=1600,
         dft_n_fft=64,
         dft_short_n_fft=32,
-        dft_hop_length=None,  # raw hop = 5 * 2^(3-1) = 20
+        dft_hop_length=20,
         dft_n_bins=24,
         dft_short_n_bins=16,
         dft_fmin=27.5,
         dft_fmax=800.0,
         dft_backbone_channels=[8, 12],
-        dims=[4, 8, 16],
-        depths=[1, 1, 1],
+        transformer_hidden_dim=16,
         num_transformer_layers=2,
         num_transformer_heads=2,
         attention_size=8,
         transformer_dropout_rate=0.0,
         sdd_rate=0.0,
-        conditioned_heads=True,
     )
     cfg.update(overrides)
     return cfg
@@ -397,7 +395,7 @@ def test_p2_minibatch_bypass_and_remat_gradient_parity_and_pytree_compat():
 
     # Direct TransformerStack remat=False vs remat=True gradient parity
     single_model = jax.tree_util.tree_map(lambda x: x[0] if eqx.is_array(x) else x, m_full)
-    x_seq = jax.random.normal(jax.random.PRNGKey(7), (10, cfg["dims"][-1]), dtype=jnp.float32)
+    x_seq = jax.random.normal(jax.random.PRNGKey(7), (10, cfg["transformer_hidden_dim"]), dtype=jnp.float32)
 
     def stack_loss(stack, use_remat):
         return jnp.mean(stack(x_seq, rope, enable_dropout=False, remat=use_remat) ** 2)
@@ -742,19 +740,6 @@ def test_p4_mono_before_resample_trigger_and_exact_parity(tmp_path):
         )
         is False
     )
-    assert (
-        should_mono_downmix_before_resample(
-            {"stem": "raw", "stem_mono": True}, None, augment_maestro=False
-        )
-        is False
-    )
-    assert (
-        should_mono_downmix_before_resample(
-            {"stem": "hybrid", "stem_mono": True}, None, augment_maestro=False
-        )
-        is False
-    )
-
     # Numerical parity on 44.1 kHz -> 16 kHz AND 16 kHz -> 16 kHz stereo files
     for file_sr in (44_100, 16_000):
         wav_path = tmp_path / f"stereo_{file_sr}.wav"
@@ -908,8 +893,8 @@ def test_p5_stft_rfft_matches_conv1d_numerically(n_fft, hop_length, num_samples,
     rng = np.random.default_rng(700 + n_fft)
     waveform = jnp.asarray(rng.normal(size=(num_samples,)), dtype=jnp.float32)
 
-    stft_fft = STFTConv1d(n_fft=n_fft, hop_length=hop_length, periodic=periodic, trainable=False, use_fft=True)
-    stft_conv = STFTConv1d(n_fft=n_fft, hop_length=hop_length, periodic=periodic, trainable=False, use_fft=False)
+    stft_fft = STFTConv1d(n_fft=n_fft, hop_length=hop_length, periodic=periodic, use_fft=True)
+    stft_conv = STFTConv1d(n_fft=n_fft, hop_length=hop_length, periodic=periodic, use_fft=False)
 
     log_fft = stft_fft(waveform)
     log_conv = stft_conv(waveform)
@@ -964,12 +949,6 @@ def test_p5_dft_and_multires_stem_fft_vs_conv_parity():
     mr_out_fft = multires_stem(audio, use_fft=True)
     mr_out_conv = multires_stem(audio, use_fft=False)
     assert float(jnp.max(jnp.abs(mr_out_fft - mr_out_conv))) < 1e-4
-
-    # Trainable STFT always uses Conv1d and retains non-zero gradient on kernel
-    trainable_stft = STFTConv1d(n_fft=64, hop_length=20, trainable=True, use_fft=True)
-    grad_stft = eqx.filter_grad(lambda m: jnp.mean(m(audio[0, :640])))(trainable_stft)
-    assert float(jnp.linalg.norm(grad_stft.kernel)) > 0.0
-
 
 @pytest.mark.parametrize("stem", ["dft", "dft-multires"])
 @pytest.mark.parametrize("unroll_transformer", [True, False])
@@ -1221,9 +1200,15 @@ def test_review_p1_4_attention_impl_cli_and_compile_probe_fallback(monkeypatch, 
     with pytest.raises(SystemExit):
         parse_args(["--attention-impl", "invalid"])
 
-    # Simulate GPU backend where cuDNN dot_product_attention fails during lowering/compilation
-    # (on CPU backend, passing implementation="cudnn" with backend="gpu" triggers real cuDNN
-    # lowering failure because cuDNN/CUDA is unavailable on CPU — exercising actual compile fallback!)
+    # Exercise the fallback without invoking a cuDNN lowering on this CPU-only run.
+    dot_product_attention = jax.nn.dot_product_attention
+
+    def reject_cudnn(*args, **kwargs):
+        if kwargs.get("implementation") == "cudnn":
+            raise RuntimeError("cuDNN test failure")
+        return dot_product_attention(*args, **kwargs)
+
+    monkeypatch.setattr(jax.nn, "dot_product_attention", reject_cudnn)
     assert probe_cudnn_attention_available(head_dim=64, dtype=jnp.bfloat16, backend="gpu") is False
     captured = capsys.readouterr()
     assert "Falling back to XLA attention" in captured.out
