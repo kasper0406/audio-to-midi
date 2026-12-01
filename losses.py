@@ -380,7 +380,7 @@ def compute_factored_loss_breakdown(
     onset_bce = optax.losses.sigmoid_binary_cross_entropy(pred_onset, tgt_onset)
     if opts.held_key_onset_weight != 1.0 or opts.soft_onset_boost > 0.0:
         onset_weight = jnp.ones_like(onset_bce)
-        onset_neg_thresh = jnp.float32(max(0.055, float(opts.label_smoothing_alpha) + 0.02))
+        onset_neg_thresh = jnp.float32(max(0.055, float(opts.label_smoothing_alpha) + 0.005))
         if opts.held_key_onset_weight != 1.0:
             held_neg_mask = (tgt_frame > 0.5) & (tgt_onset <= onset_neg_thresh)
             if tgt_velocity_mask is not None:
@@ -432,10 +432,10 @@ def compute_factored_loss_breakdown(
         non_degen = var_p > jnp.float32(1e-8)
         safe_var_p = jnp.where(non_degen, var_p, jnp.float32(1.0))
         safe_var_t = jnp.where(valid_win, var_t, jnp.float32(1.0))
-        denom_exact = jnp.sqrt(safe_var_p * safe_var_t)
+        denom_exact = jnp.sqrt(safe_var_p) * jnp.sqrt(safe_var_t)
         corr_exact = jnp.clip(cov / denom_exact, -1.0, 1.0)
         corr_degenerate = jnp.clip(
-            cov / jnp.sqrt(jnp.float32(1e-4) * safe_var_t), -1.0, 1.0
+            cov / (jnp.float32(1e-2) * jnp.sqrt(safe_var_t)), -1.0, 1.0
         )
         corr = jnp.where(non_degen, corr_exact, corr_degenerate)
         per_win_loss = jnp.where(valid_win, jnp.float32(1.0) - corr, jnp.float32(0.0))
