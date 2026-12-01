@@ -6,8 +6,8 @@ use crate::common::{
     VELOCITY_OFFSET,
 };
 use crate::distractor::{
-    derive_distractor_rng, mix_positive_distractor_sample, read_plain_wav,
-    replace_with_negative_distractor_sample, ClipAudio, DistractorBank,
+    derive_distractor_rng, mix_positive_distractor_sample, probe_audio_channels_ffprobe,
+    read_plain_wav, replace_with_negative_distractor_sample, ClipAudio, DistractorBank,
 };
 
 use std::cell::RefCell;
@@ -241,6 +241,24 @@ fn normalize_stereo_samples(left_samples: &[f32], right_samples: &[f32]) -> (Vec
     }
 }
 
+fn deinterleave_mono_f32le_to_stereo(
+    bytes: &[u8],
+    sample_rate: u32,
+    maybe_max_duration: Option<f32>,
+) -> (Vec<f32>, Vec<f32>) {
+    let count = bytes.len() / 4;
+    let mut mono = Vec::with_capacity(count);
+    for chunk in bytes.chunks_exact(4) {
+        mono.push(f32::from_le_bytes(chunk.try_into().unwrap()));
+    }
+    if let Some(max_duration) = maybe_max_duration {
+        let desired_sample_count = ((sample_rate as f32) * max_duration) as usize;
+        mono.resize(desired_sample_count, 0.0);
+    }
+    let right = mono.clone();
+    (mono, right)
+}
+
 async fn generate_raw_audio_using_ffmpeg_piped(
     input_file: &str,
     sample_rate: u32,
@@ -256,7 +274,28 @@ async fn generate_raw_audio_using_ffmpeg_piped(
         None
     };
 
-    let args = build_ffmpeg_args(input_file, "pipe:1", sample_rate, maybe_max_duration, aac_delay_secs);
+    // Match soundfile & read_plain_wav channel semantics:
+    // - Mono (1 ch) decodes as 1-channel and duplicates L=R at exact 0 dB (avoiding FFmpeg's -3 dB pan law).
+    // - Multichannel (>2 ch) downmixes to mono via -ac 1 and duplicates L=R so center channels are preserved.
+    // - Stereo (2 ch) or unknown probes decode as 2-channel stereo.
+    let path_for_probe = input_file.to_string();
+    let probed_channels = tokio::task::spawn_blocking(move || {
+        probe_audio_channels_ffprobe(Path::new(&path_for_probe))
+    })
+    .await
+    .ok()
+    .flatten();
+    let decode_mono = matches!(probed_channels, Some(c) if c == 1 || c > 2);
+
+    let mut args = build_ffmpeg_args(input_file, "pipe:1", sample_rate, maybe_max_duration, aac_delay_secs);
+    if decode_mono {
+        if let Some(pos) = args.iter().position(|a| a == "-ac") {
+            if pos + 1 < args.len() {
+                args[pos + 1] = String::from("1");
+            }
+        }
+    }
+
     let mut child = Command::new("ffmpeg")
         .args(&args)
         .stdout(Stdio::piped())
@@ -282,7 +321,11 @@ async fn generate_raw_audio_using_ffmpeg_piped(
         return Err(AudioLoadingError::FfmpegError(status.code().unwrap_or(-1)));
     }
 
-    let (left_samples, right_samples) = deinterleave_stereo_f32le(&bytes, sample_rate, maybe_max_duration);
+    let (left_samples, right_samples) = if decode_mono {
+        deinterleave_mono_f32le_to_stereo(&bytes, sample_rate, maybe_max_duration)
+    } else {
+        deinterleave_stereo_f32le(&bytes, sample_rate, maybe_max_duration)
+    };
     Ok(normalize_stereo_samples(&left_samples, &right_samples))
 }
 
@@ -1766,13 +1809,24 @@ fn fft_inverse_f32(re: &mut [f32], im: &mut [f32], plan: &FftPlanF32) {
     }
 }
 
-/// Trim trailing near-zero RIR samples (<= 1e-6) so FFT uses the smallest power-of-2 size needed.
+/// Trim trailing RIR samples only while their cumulative L1 magnitude stays `<= 1e-6`.
+///
+/// By Holder's inequality, bounding the sum of discarded tap magnitudes guarantees that even a
+/// coherent constant input has pointwise convolution error `<= max(|x|) * 1e-6`, avoiding drift
+/// from long low-amplitude tails while still trimming exact zeros and truly negligible tails.
 fn effective_rir_len(rir: &[f32]) -> usize {
     if rir.is_empty() {
         return 0;
     }
+    const MAX_DISCARDED_L1: f64 = 1e-6;
     let mut len = rir.len();
-    while len > 1 && rir[len - 1].abs() <= 1e-6 {
+    let mut discarded_l1 = 0.0f64;
+    while len > 1 {
+        let tap = (rir[len - 1] as f64).abs();
+        if !tap.is_finite() || discarded_l1 + tap > MAX_DISCARDED_L1 {
+            break;
+        }
+        discarded_l1 += tap;
         len -= 1;
     }
     len
@@ -3091,16 +3145,30 @@ fn transform_events_and_audio(
 }
 
 fn extract_preloaded_audio_list(
+    py: Python<'_>,
     preloaded_audio: &Bound<'_, PyList>,
 ) -> PyResult<Vec<(Vec<f32>, Vec<f32>)>> {
+    let align = std::mem::align_of::<f32>();
+    let elem_size = std::mem::size_of::<f32>() as isize;
     let mut out = Vec::with_capacity(preloaded_audio.len());
     for (idx, item) in preloaded_audio.iter().enumerate() {
-        let arr: PyReadonlyArray2<'_, f32> = item.extract().map_err(|_| {
+        let raw_arr = item.downcast::<PyArray<f32, ndarray::Ix2>>().map_err(|_| {
             PyTypeError::new_err(format!(
                 "preloaded_audio[{}] must be a 2D float32 numpy array of shape (2, N)",
                 idx
             ))
         })?;
+        // Validate pointer alignment and non-negative element-multiple byte strides BEFORE
+        // constructing an ndarray view so unaligned or non-4-byte-strided views (e.g. (24, 5))
+        // fall back to a safe aligned C-contiguous copy via NumPy.
+        let ptr = raw_arr.data() as usize;
+        let strides_ok = raw_arr.strides().iter().all(|&s| s >= 0 && s % elem_size == 0);
+        let aligned = if ptr != 0 && ptr % align == 0 && strides_ok {
+            raw_arr.clone()
+        } else {
+            ensure_aligned_f32_array::<ndarray::Ix2>(py, &item, 2)?
+        };
+        let arr = aligned.readonly();
         let view = arr.as_array();
         if view.shape()[0] != 2 {
             return Err(PyValueError::new_err(format!(
@@ -3143,7 +3211,7 @@ fn load_events_and_preloaded_audio(
         )));
     }
     let sample_files = get_sample_files(py, dataset_dir, sample_names)?;
-    let raw_audio = extract_preloaded_audio_list(preloaded_audio)?;
+    let raw_audio = extract_preloaded_audio_list(py, preloaded_audio)?;
     let samples_per_window = (sample_rate as f64 * model_duration) as usize;
     let num_frames = num_model_outputs.max(0) as usize;
 
@@ -3197,7 +3265,7 @@ fn load_events_and_preloaded_audio_with_transformations(
         )));
     }
     let sample_files = get_sample_files(py, dataset_dir, sample_names)?;
-    let raw_audio = extract_preloaded_audio_list(preloaded_audio)?;
+    let raw_audio = extract_preloaded_audio_list(py, preloaded_audio)?;
     let samples_per_window = (sample_rate as f64 * model_duration) as usize;
     let num_frames = num_model_outputs.max(0) as usize;
 
@@ -4955,5 +5023,30 @@ mod tests {
         assert_eq!(b_1.samples, b_8.samples);
         assert_eq!(b_1.events, b_8.events);
         assert_finite_and_bounded(&b_8, 10.0);
+    }
+
+    #[test]
+    fn effective_rir_len_cumulative_l1_guards_coherent_long_tail() {
+        // Impulse followed by 31,999 coherent taps of 1e-6 (total L1 = 0.032 >> 1e-6).
+        // Per-tap trimming used to discard all 31,999 taps and cause ~0.004 error on a DC input.
+        let mut rir = vec![1e-6f32; 32_000];
+        rir[0] = 1.0;
+        let eff = effective_rir_len(&rir);
+        assert!(eff >= 31_998, "coherent 1e-6 tail must not be trimmed away, got eff={eff}");
+
+        let dc_sig = vec![1.0f32; 32_000];
+        let fast = fft_convolve_same_len(&dc_sig, &rir);
+        // Exact convolution of DC=1.0 with [1.0, 1e-6, ..., 1e-6] at index i is 1.0 + i * 1e-6
+        let max_err = fast
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (v as f64 - (1.0 + (i as f64) * 1e-6)).abs())
+            .fold(0.0f64, f64::max);
+        assert!(max_err < 1e-4, "coherent tail convolution error too large: {max_err}");
+
+        // Exact trailing zeros and truly negligible tails (L1 <= 1e-6) ARE trimmed
+        let mut padded = vec![1.0f32, 0.5, 0.25];
+        padded.extend(std::iter::repeat(0.0f32).take(1024));
+        assert_eq!(effective_rir_len(&padded), 3);
     }
 }

@@ -2,21 +2,27 @@
 """Offline MAESTRO v3.0.0 pre-resampler for fast zero-resample training data loading.
 
 Creates a mirror directory of a MAESTRO v3.0.0 dataset where:
-- Metadata files (``maestro-v3.0.0.csv``, and ``maestro-v3.0.0.json`` if present) are copied.
+- Metadata files (``maestro-v3.0.0.csv``, and ``maestro-v3.0.0.json`` if present) are written
+  atomically with ``audio_filename`` updated to ``.wav`` for converted splits.
 - All ``.midi`` files are symlinked to the original dataset.
 - Audio files for non-converted splits (by default ``validation`` and ``test``) are symlinked
   to the original 44.1/48 kHz WAVs so evaluation audio remains 100% untouched.
 - Audio files for ``--splits`` (default ``train``) are resampled in parallel using the exact
   ``scipy.signal.resample_poly`` pipeline from ``maestro_dataset.py`` and written atomically as
-  2-channel stereo 16-bit PCM WAV (``PCM_16``) at ``--sample-rate`` (default ``16000`` Hz).
-- Every output WAV is verified (sample rate, 2 channels, frame count & duration within 1 frame),
-  and a ``precompute_16k_manifest.json`` summary is written atomically.
+  2-channel stereo 16-bit PCM WAV (``PCM_16``, container ``WAV``) at ``--sample-rate`` (default
+  ``16000`` Hz). Any stale non-WAV symlinks (e.g. ``.flac``) for converted splits are removed.
+- Every destination path is verified to stay strictly confined inside ``output_dir`` without
+  traversing symlinked subdirectories, preventing accidental writes into ``input_dir`` or outside.
+- Every output WAV is verified (container ``WAV``, sample rate, 2 channels, ``PCM_16``, frame
+  count & duration within 1 frame), and a ``precompute_16k_manifest.json`` summary recording
+  source ``(size, mtime_ns)`` fingerprints is written atomically for safe ``--resume``.
 """
 
 from __future__ import annotations
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
+import csv
 import json
 import math
 import multiprocessing
@@ -39,12 +45,14 @@ if str(REPO_ROOT) not in sys.path:
 from maestro_dataset import (
     _frames_to_stereo,
     _resampled_length,
+    _resolve_maestro_audio_path,
+    _resolve_maestro_midi_path,
     find_maestro_metadata_file,
-    load_maestro_metadata,
+    _parse_maestro_json_rows,
 )
 
 VALID_SPLITS = ("train", "validation", "test")
-MANIFEST_SCHEMA_VERSION = 1
+MANIFEST_SCHEMA_VERSION = 2
 
 
 def parse_splits(raw_splits: Sequence[str]) -> Tuple[str, ...]:
@@ -68,10 +76,104 @@ def parse_splits(raw_splits: Sequence[str]) -> Tuple[str, ...]:
     return tuple(parsed)
 
 
-def _atomic_symlink(target: Path, link_path: Path) -> bool:
-    """Create or update a symlink atomically. Returns True if created/updated, False if already valid."""
+def _validate_relative_path(raw: str | Path, label: str = "path") -> Path:
+    """Reject empty, absolute, drive-prefixed, or parent-traversal (``..``) relative paths."""
+    raw_str = str(raw).strip()
+    if not raw_str or "\x00" in raw_str:
+        raise ValueError(f"Invalid empty or NUL {label}: {raw!r}")
+    if "\\" in raw_str:
+        raise ValueError(f"Backslashes are not allowed in {label}: {raw!r}")
+    p = Path(raw_str)
+    if p.is_absolute() or p.anchor:
+        raise ValueError(f"Absolute {label} is not allowed: {raw!r}")
+    if not p.parts or any(part in ("", ".", "..") for part in p.parts):
+        raise ValueError(f"Unsafe relative {label} (contains traversal or empty component): {raw!r}")
+    return p
+
+
+def _ensure_confined_destination(
+    dst_root: Path,
+    rel_path: Path,
+    *,
+    src_root: Optional[Path] = None,
+) -> Path:
+    """Ensure ``dst_root / rel_path`` stays strictly inside ``dst_root`` with no symlinked parent dirs.
+
+    Prevents writes or atomic renames from escaping ``output_dir`` or overwriting files inside
+    ``input_dir`` via pre-existing directory symlinks or ``..`` path components.
+    """
+    clean_rel = _validate_relative_path(rel_path, "destination relative path")
+    resolved_dst_root = dst_root.resolve()
+    resolved_src_root = src_root.resolve() if src_root is not None else None
+
+    cur = resolved_dst_root
+    for part in clean_rel.parent.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(
+                f"Refusing to traverse symlinked destination directory: {cur}"
+            )
+        if cur.exists() and not cur.is_dir():
+            raise ValueError(f"Destination parent component is not a directory: {cur}")
+        if cur.exists():
+            resolved_cur = cur.resolve()
+            if not resolved_cur.is_relative_to(resolved_dst_root):
+                raise ValueError(
+                    f"Destination directory {cur} escapes output_dir {resolved_dst_root}"
+                )
+            if resolved_src_root is not None and (
+                resolved_cur == resolved_src_root
+                or resolved_cur.is_relative_to(resolved_src_root)
+            ):
+                raise ValueError(
+                    f"Destination directory {cur} resolves inside input_dir {resolved_src_root}"
+                )
+
+    dst = resolved_dst_root / clean_rel
+    if dst.exists() and not dst.is_symlink() and dst.is_dir():
+        raise ValueError(f"Destination file path is a directory: {dst}")
+
+    parent_resolved = dst.parent.resolve()
+    if not parent_resolved.is_relative_to(resolved_dst_root):
+        raise ValueError(
+            f"Destination parent {dst.parent} escapes output_dir {resolved_dst_root}"
+        )
+    if resolved_src_root is not None and (
+        parent_resolved == resolved_src_root
+        or parent_resolved.is_relative_to(resolved_src_root)
+    ):
+        raise ValueError(
+            f"Destination parent {dst.parent} resolves inside input_dir {resolved_src_root}"
+        )
+    return dst
+
+
+def _ensure_confined_source(src_root: Path, candidate: Path, label: str) -> Path:
+    """Verify a resolved source file stays inside ``src_root``."""
+    resolved_src_root = src_root.resolve()
+    resolved_candidate = candidate.resolve()
+    if not resolved_candidate.is_relative_to(resolved_src_root):
+        raise ValueError(
+            f"Source {label} {candidate} resolves outside input_dir {resolved_src_root}"
+        )
+    if not resolved_candidate.is_file():
+        raise FileNotFoundError(f"Source {label} not found: {candidate}")
+    return candidate
+
+
+def _atomic_symlink(
+    target: Path,
+    dst_root: Path,
+    rel_link: Path,
+    *,
+    src_root: Optional[Path] = None,
+) -> bool:
+    """Create or update a confined symlink atomically. Returns True if created/updated."""
+    link_path = _ensure_confined_destination(dst_root, rel_link, src_root=src_root)
     resolved_target = target.resolve()
     link_path.parent.mkdir(parents=True, exist_ok=True)
+    # Re-verify after mkdir in case of concurrent creation
+    link_path = _ensure_confined_destination(dst_root, rel_link, src_root=src_root)
     if link_path.is_symlink():
         try:
             if link_path.resolve() == resolved_target:
@@ -92,9 +194,17 @@ def _atomic_symlink(target: Path, link_path: Path) -> bool:
         raise
 
 
-def _atomic_copy_file(src: Path, dst: Path) -> None:
-    """Atomically copy ``src`` to ``dst`` via temp file in ``dst.parent``."""
+def _atomic_copy_file(
+    src: Path,
+    dst_root: Path,
+    rel_dst: Path,
+    *,
+    src_root: Optional[Path] = None,
+) -> None:
+    """Atomically copy ``src`` to confined ``dst_root / rel_dst``."""
+    dst = _ensure_confined_destination(dst_root, rel_dst, src_root=src_root)
     dst.parent.mkdir(parents=True, exist_ok=True)
+    dst = _ensure_confined_destination(dst_root, rel_dst, src_root=src_root)
     tmp_path: Optional[Path] = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -118,6 +228,119 @@ def _atomic_copy_file(src: Path, dst: Path) -> None:
         raise
 
 
+def _atomic_write_text(
+    dst_root: Path,
+    rel_dst: Path,
+    text: str,
+    *,
+    src_root: Optional[Path] = None,
+) -> None:
+    """Atomically write UTF-8 text to confined ``dst_root / rel_dst``."""
+    dst = _ensure_confined_destination(dst_root, rel_dst, src_root=src_root)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst = _ensure_confined_destination(dst_root, rel_dst, src_root=src_root)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            dir=str(dst.parent),
+            prefix=f".{dst.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_fh:
+            tmp_path = Path(tmp_fh.name)
+            tmp_fh.write(text)
+        os.replace(str(tmp_path), str(dst))
+    except Exception:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def _write_rewritten_metadata_csv(
+    src_csv: Path,
+    dst_root: Path,
+    rel_name: str,
+    audio_rewrites: Dict[str, str],
+    *,
+    src_root: Path,
+) -> None:
+    """Copy MAESTRO CSV while rewriting converted split ``audio_filename`` entries to ``.wav``."""
+    with open(src_csv, "r", encoding="utf-8", newline="") as fh:
+        reader = csv.DictReader(fh)
+        fieldnames = list(reader.fieldnames or [])
+        rows = list(reader)
+
+    for row in rows:
+        orig_audio = str(row.get("audio_filename", "")).strip()
+        if orig_audio in audio_rewrites:
+            row["audio_filename"] = audio_rewrites[orig_audio]
+
+    dst = _ensure_confined_destination(dst_root, Path(rel_name), src_root=src_root)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            dir=str(dst.parent),
+            prefix=f".{dst.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_fh:
+            tmp_path = Path(tmp_fh.name)
+            writer = csv.DictWriter(tmp_fh, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(rows)
+        os.replace(str(tmp_path), str(dst))
+    except Exception:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def _write_rewritten_metadata_json(
+    src_json: Path,
+    dst_root: Path,
+    rel_name: str,
+    audio_rewrites: Dict[str, str],
+    *,
+    src_root: Path,
+) -> None:
+    """Copy MAESTRO JSON (columnar dict or list of dicts) with converted ``audio_filename`` updated."""
+    with open(src_json, "r", encoding="utf-8") as fh:
+        raw_data = json.load(fh)
+
+    if isinstance(raw_data, list):
+        for row in raw_data:
+            if isinstance(row, dict) and "audio_filename" in row:
+                orig = str(row["audio_filename"]).strip()
+                if orig in audio_rewrites:
+                    row["audio_filename"] = audio_rewrites[orig]
+    elif isinstance(raw_data, dict) and isinstance(raw_data.get("audio_filename"), dict):
+        af_col = raw_data["audio_filename"]
+        for rid, val in list(af_col.items()):
+            orig = str(val).strip()
+            if orig in audio_rewrites:
+                af_col[rid] = audio_rewrites[orig]
+
+    _atomic_write_text(
+        dst_root,
+        Path(rel_name),
+        json.dumps(raw_data, indent=2, sort_keys=True),
+        src_root=src_root,
+    )
+
+
 def _verify_output_wav(
     wav_path: Path,
     *,
@@ -126,13 +349,16 @@ def _verify_output_wav(
     src_frames: int,
     src_sr: int,
 ) -> Dict[str, object]:
-    """Verify sample rate, 2-channel stereo PCM_16 layout, frame count, and duration within 1 frame."""
+    """Verify container WAV, sample rate, 2-channel stereo PCM_16 layout, frame count, and duration."""
     info = sf.info(str(wav_path))
+    out_format = str(info.format).upper()
     out_sr = int(info.samplerate)
     out_ch = int(info.channels)
     out_frames = int(info.frames)
     out_subtype = str(info.subtype)
 
+    if out_format != "WAV":
+        raise ValueError(f"{wav_path}: container format mismatch (got {out_format!r}, expected 'WAV')")
     if out_sr != int(expected_sr):
         raise ValueError(f"{wav_path}: sample rate mismatch (got {out_sr}, expected {expected_sr})")
     if out_ch != 2:
@@ -153,6 +379,7 @@ def _verify_output_wav(
         )
 
     return {
+        "format": out_format,
         "samplerate": out_sr,
         "channels": out_ch,
         "subtype": out_subtype,
@@ -162,23 +389,60 @@ def _verify_output_wav(
     }
 
 
+def _load_prior_manifest_records(manifest_path: Path) -> Dict[str, Dict[str, object]]:
+    """Load prior per-file records from ``precompute_16k_manifest.json`` for source-verified resume."""
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        return {}
+    try:
+        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return {}
+    if not isinstance(payload, dict) or not isinstance(payload.get("files"), list):
+        return {}
+    records: Dict[str, Dict[str, object]] = {}
+    for rec in payload["files"]:
+        if isinstance(rec, dict) and isinstance(rec.get("rel_path"), str):
+            records[rec["rel_path"]] = rec
+    return records
+
+
 def _convert_single_audio(
     src_audio_str: str,
-    dst_audio_str: str,
+    dst_root_str: str,
+    src_root_str: str,
     rel_audio: str,
     split: str,
     target_sr: int,
     resume: bool,
+    prior_rec: Optional[Dict[str, object]],
 ) -> Dict[str, object]:
     """Worker entrypoint: resample a single MAESTRO audio file to 2-ch PCM_16 WAV atomically."""
     src_audio = Path(src_audio_str)
-    dst_audio = Path(dst_audio_str)
+    dst_root = Path(dst_root_str)
+    src_root = Path(src_root_str)
+    rel_path = _validate_relative_path(rel_audio, "audio relative path")
+    dst_audio = _ensure_confined_destination(dst_root, rel_path, src_root=src_root)
+
+    src_resolved = src_audio.resolve()
+    src_stat = src_resolved.stat()
+    src_size = int(src_stat.st_size)
+    src_mtime_ns = int(src_stat.st_mtime_ns)
+
     src_info = sf.info(str(src_audio))
     src_sr = int(src_info.samplerate)
     src_frames = int(src_info.frames)
     expected_frames = _resampled_length(src_frames, src_sr, target_sr)
 
-    if resume and dst_audio.exists() and not dst_audio.is_symlink():
+    if (
+        resume
+        and prior_rec is not None
+        and dst_audio.exists()
+        and not dst_audio.is_symlink()
+        and prior_rec.get("src_size") == src_size
+        and prior_rec.get("src_mtime_ns") == src_mtime_ns
+        and prior_rec.get("src_resolved_path") == str(src_resolved)
+        and prior_rec.get("samplerate") == int(target_sr)
+    ):
         try:
             verified = _verify_output_wav(
                 dst_audio,
@@ -187,15 +451,19 @@ def _convert_single_audio(
                 src_frames=src_frames,
                 src_sr=src_sr,
             )
-            return {
-                "rel_path": rel_audio,
-                "split": split,
-                "status": "skipped_resume",
-                "src_sr": src_sr,
-                "src_frames": src_frames,
-                "expected_frames": expected_frames,
-                **verified,
-            }
+            if verified["size_bytes"] == prior_rec.get("size_bytes"):
+                return {
+                    "rel_path": rel_path.as_posix(),
+                    "split": split,
+                    "status": "skipped_resume",
+                    "src_sr": src_sr,
+                    "src_frames": src_frames,
+                    "src_size": src_size,
+                    "src_mtime_ns": src_mtime_ns,
+                    "src_resolved_path": str(src_resolved),
+                    "expected_frames": expected_frames,
+                    **verified,
+                }
         except Exception:
             # Corrupted or mismatched prior output; fall through and re-convert atomically.
             pass
@@ -215,6 +483,8 @@ def _convert_single_audio(
     out_interleaved = np.clip(stereo.T, -1.0, 1.0).astype(np.float32, copy=False)
 
     dst_audio.parent.mkdir(parents=True, exist_ok=True)
+    # Re-verify confinement right before writing temp file and replacing destination
+    dst_audio = _ensure_confined_destination(dst_root, rel_path, src_root=src_root)
     tmp_path = dst_audio.parent / f".{dst_audio.name}.{os.getpid()}.{time.time_ns()}.tmp"
     try:
         sf.write(
@@ -241,14 +511,25 @@ def _convert_single_audio(
         raise
 
     return {
-        "rel_path": rel_audio,
+        "rel_path": rel_path.as_posix(),
         "split": split,
         "status": "converted",
         "src_sr": src_sr,
         "src_frames": src_frames,
+        "src_size": src_size,
+        "src_mtime_ns": src_mtime_ns,
+        "src_resolved_path": str(src_resolved),
         "expected_frames": expected_frames,
         **verified,
     }
+
+
+def _read_raw_metadata_rows(meta_path: Path) -> List[Dict[str, object]]:
+    if meta_path.suffix.lower() == ".json":
+        with open(meta_path, "r", encoding="utf-8") as fh:
+            return _parse_maestro_json_rows(json.load(fh))
+    with open(meta_path, "r", encoding="utf-8", newline="") as fh:
+        return list(csv.DictReader(fh))
 
 
 def precompute_maestro_16k(
@@ -268,6 +549,10 @@ def precompute_maestro_16k(
         raise FileNotFoundError(f"MAESTRO input directory does not exist: {src_root}")
     if src_root == dst_root:
         raise ValueError("input_dir and output_dir must be distinct directories")
+    if dst_root.is_relative_to(src_root):
+        raise ValueError(
+            f"output_dir ({dst_root}) must not be located inside input_dir ({src_root})"
+        )
     if int(sample_rate) <= 0:
         raise ValueError(f"sample_rate must be positive, got {sample_rate}")
     if int(workers) <= 0:
@@ -281,46 +566,80 @@ def precompute_maestro_16k(
         )
 
     dst_root.mkdir(parents=True, exist_ok=True)
+    prior_records = (
+        _load_prior_manifest_records(dst_root / "precompute_16k_manifest.json")
+        if resume
+        else {}
+    )
 
-    # Copy top-level metadata and documentation files atomically
-    copied_metadata: List[str] = []
-    for name in ("maestro-v3.0.0.csv", "maestro-v3.0.0.json", "LICENSE", "README"):
-        candidate = src_root / name
-        if candidate.is_file():
-            _atomic_copy_file(candidate, dst_root / name)
-            copied_metadata.append(name)
-    if meta_file.name not in copied_metadata:
-        _atomic_copy_file(meta_file, dst_root / meta_file.name)
-        copied_metadata.append(meta_file.name)
-
-    entries = load_maestro_metadata(src_root, split=None, metadata_file=meta_file)
-    if not entries:
+    raw_rows = _read_raw_metadata_rows(meta_file)
+    if not raw_rows:
         raise ValueError(f"No entries found in MAESTRO metadata {meta_file}")
 
     t_start = time.perf_counter()
     symlinked_midi = 0
     symlinked_audio = 0
-    convert_jobs: List[Tuple[str, str, str, str]] = []
-    seen_audio_dsts: Set[Path] = set()
+    convert_jobs: List[Tuple[str, str, str, Optional[Dict[str, object]]]] = []
+    seen_audio_rels: Set[str] = set()
+    audio_rewrites: Dict[str, str] = {}
+    stale_symlinks_to_remove: List[Tuple[Path, Path]] = []
 
-    for entry in entries:
-        # Symlink MIDI file
-        rel_midi = entry.midi_path.relative_to(src_root)
-        _atomic_symlink(entry.midi_path, dst_root / rel_midi)
+    # Validate every metadata entry upfront before mutating output_dir so partial escapes fail cleanly
+    validated_items: List[Tuple[str, Path, Path, str, Path, Path]] = []
+    for row in raw_rows:
+        row_split = str(row["split"]).strip()
+        raw_midi = str(row["midi_filename"]).strip()
+        raw_audio = str(row["audio_filename"]).strip()
+        _validate_relative_path(raw_midi, "midi_filename")
+        _validate_relative_path(raw_audio, "audio_filename")
+
+        src_midi = _ensure_confined_source(
+            src_root, _resolve_maestro_midi_path(src_root, raw_midi), "MIDI"
+        )
+        src_audio = _ensure_confined_source(
+            src_root, _resolve_maestro_audio_path(src_root, raw_audio), "audio"
+        )
+        rel_midi = _validate_relative_path(src_midi.relative_to(src_root), "MIDI relative path")
+        rel_audio_src = _validate_relative_path(
+            src_audio.relative_to(src_root), "audio relative path"
+        )
+        # Validate destination confinement for MIDI and audio targets upfront
+        _ensure_confined_destination(dst_root, rel_midi, src_root=src_root)
+        if row_split in selected_splits:
+            rel_audio_dst = rel_audio_src.with_suffix(".wav")
+            _ensure_confined_destination(dst_root, rel_audio_dst, src_root=src_root)
+            if rel_audio_src != rel_audio_dst:
+                _ensure_confined_destination(dst_root, rel_audio_src, src_root=src_root)
+        else:
+            _ensure_confined_destination(dst_root, rel_audio_src, src_root=src_root)
+
+        validated_items.append(
+            (row_split, src_midi, rel_midi, raw_audio, src_audio, rel_audio_src)
+        )
+
+    for row_split, src_midi, rel_midi, raw_audio, src_audio, rel_audio_src in validated_items:
+        _atomic_symlink(src_midi, dst_root, rel_midi, src_root=src_root)
         symlinked_midi += 1
 
-        rel_audio_src = entry.audio_path.relative_to(src_root)
-        if entry.split in selected_splits:
-            # Always emit .wav for converted splits so PCM_16 WAV matches metadata
+        if row_split in selected_splits:
             rel_audio_dst = rel_audio_src.with_suffix(".wav")
-            dst_audio = dst_root / rel_audio_dst
-            if dst_audio not in seen_audio_dsts:
-                seen_audio_dsts.add(dst_audio)
+            rel_dst_posix = rel_audio_dst.as_posix()
+            if raw_audio != rel_dst_posix:
+                audio_rewrites[raw_audio] = rel_dst_posix
+            if rel_audio_src != rel_audio_dst:
+                stale_symlinks_to_remove.append((rel_audio_src, rel_audio_dst))
+            if rel_dst_posix not in seen_audio_rels:
+                seen_audio_rels.add(rel_dst_posix)
                 convert_jobs.append(
-                    (str(entry.audio_path), str(dst_audio), str(rel_audio_dst), entry.split)
+                    (
+                        str(src_audio),
+                        rel_dst_posix,
+                        row_split,
+                        prior_records.get(rel_dst_posix),
+                    )
                 )
         else:
-            _atomic_symlink(entry.audio_path, dst_root / rel_audio_src)
+            _atomic_symlink(src_audio, dst_root, rel_audio_src, src_root=src_root)
             symlinked_audio += 1
 
     results: List[Dict[str, object]] = []
@@ -335,8 +654,17 @@ def precompute_maestro_16k(
         )
 
     if effective_workers == 1 or len(convert_jobs) <= 1:
-        for idx, (src_s, dst_s, rel_s, sp) in enumerate(convert_jobs, start=1):
-            rec = _convert_single_audio(src_s, dst_s, rel_s, sp, int(sample_rate), bool(resume))
+        for idx, (src_s, rel_s, sp, prior_rec) in enumerate(convert_jobs, start=1):
+            rec = _convert_single_audio(
+                src_s,
+                str(dst_root),
+                str(src_root),
+                rel_s,
+                sp,
+                int(sample_rate),
+                bool(resume),
+                prior_rec,
+            )
             results.append(rec)
             if not quiet and (idx % 50 == 0 or idx == len(convert_jobs)):
                 print(f"  [{idx}/{len(convert_jobs)}] {rel_s} ({rec['status']})", flush=True)
@@ -347,13 +675,15 @@ def precompute_maestro_16k(
                 pool.submit(
                     _convert_single_audio,
                     src_s,
-                    dst_s,
+                    str(dst_root),
+                    str(src_root),
                     rel_s,
                     sp,
                     int(sample_rate),
                     bool(resume),
+                    prior_rec,
                 ): rel_s
-                for src_s, dst_s, rel_s, sp in convert_jobs
+                for src_s, rel_s, sp, prior_rec in convert_jobs
             }
             done_count = 0
             for fut in as_completed(futures):
@@ -366,6 +696,44 @@ def precompute_maestro_16k(
                         flush=True,
                     )
 
+    # Remove any stale non-WAV symlinks (e.g. .flac from a prior run with different --splits)
+    # AFTER the replacement .wav files have been written and verified.
+    for rel_stale, rel_wav in stale_symlinks_to_remove:
+        stale_dst = _ensure_confined_destination(dst_root, rel_stale, src_root=src_root)
+        wav_dst = _ensure_confined_destination(dst_root, rel_wav, src_root=src_root)
+        if stale_dst != wav_dst and stale_dst.is_symlink():
+            stale_dst.unlink()
+
+    # Copy/rewrite top-level metadata and documentation files atomically AFTER conversions succeed
+    copied_metadata: List[str] = []
+    for name in ("maestro-v3.0.0.csv", "maestro-v3.0.0.json", "LICENSE", "README"):
+        candidate = src_root / name
+        if not candidate.is_file():
+            continue
+        if name.endswith(".csv"):
+            _write_rewritten_metadata_csv(
+                candidate, dst_root, name, audio_rewrites, src_root=src_root
+            )
+        elif name.endswith(".json"):
+            _write_rewritten_metadata_json(
+                candidate, dst_root, name, audio_rewrites, src_root=src_root
+            )
+        else:
+            _atomic_copy_file(candidate, dst_root, Path(name), src_root=src_root)
+        copied_metadata.append(name)
+    if meta_file.name not in copied_metadata:
+        if meta_file.suffix.lower() == ".csv":
+            _write_rewritten_metadata_csv(
+                meta_file, dst_root, meta_file.name, audio_rewrites, src_root=src_root
+            )
+        elif meta_file.suffix.lower() == ".json":
+            _write_rewritten_metadata_json(
+                meta_file, dst_root, meta_file.name, audio_rewrites, src_root=src_root
+            )
+        else:
+            _atomic_copy_file(meta_file, dst_root, Path(meta_file.name), src_root=src_root)
+        copied_metadata.append(meta_file.name)
+
     results.sort(key=lambda r: str(r["rel_path"]))
     converted_count = sum(1 for r in results if r["status"] == "converted")
     skipped_count = sum(1 for r in results if r["status"] == "skipped_resume")
@@ -377,12 +745,13 @@ def precompute_maestro_16k(
         "input_dir": str(src_root),
         "output_dir": str(dst_root),
         "target_sample_rate": int(sample_rate),
+        "format": "WAV",
         "channels": 2,
         "subtype": "PCM_16",
         "splits_converted": sorted(selected_splits),
         "copied_metadata": copied_metadata,
         "counts": {
-            "total_entries": len(entries),
+            "total_entries": len(validated_items),
             "converted": converted_count,
             "skipped_resume": skipped_count,
             "symlinked_audio": symlinked_audio,
@@ -393,34 +762,20 @@ def precompute_maestro_16k(
         "files": results,
     }
 
-    manifest_path = dst_root / "precompute_16k_manifest.json"
-    tmp_manifest: Optional[Path] = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=str(dst_root),
-            prefix=".precompute_16k_manifest.json.",
-            suffix=".tmp",
-            delete=False,
-        ) as tmp_fh:
-            tmp_manifest = Path(tmp_fh.name)
-            json.dump(manifest, tmp_fh, indent=2, sort_keys=True)
-        os.replace(str(tmp_manifest), str(manifest_path))
-    except Exception:
-        if tmp_manifest is not None and tmp_manifest.exists():
-            try:
-                tmp_manifest.unlink()
-            except OSError:
-                pass
-        raise
+    _atomic_write_text(
+        dst_root,
+        Path("precompute_16k_manifest.json"),
+        json.dumps(manifest, indent=2, sort_keys=True),
+        src_root=src_root,
+    )
 
     if not quiet:
         gib = total_bytes / (1024.0 ** 3)
         print(
             f"[precompute_maestro_16k] Done in {elapsed_sec:.1f}s: "
             f"converted={converted_count}, skipped_resume={skipped_count}, "
-            f"symlinked_audio={symlinked_audio}, total_wav={gib:.2f} GiB -> {manifest_path}",
+            f"symlinked_audio={symlinked_audio}, total_wav={gib:.2f} GiB -> "
+            f"{dst_root / 'precompute_16k_manifest.json'}",
             flush=True,
         )
 
@@ -464,7 +819,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--resume",
         action="store_true",
-        help="Skip already-converted WAV files that pass header and frame-count verification.",
+        help="Skip already-converted WAV files that pass header, container, and source fingerprint verification.",
     )
     parser.add_argument(
         "--quiet",

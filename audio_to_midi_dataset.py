@@ -213,38 +213,45 @@ class AudioToMidiDatasetLoader:
         return "apply_sustain" in msg or "unexpected keyword argument" in msg
 
     _decode_pool_lock = Lock()
-    _decode_pool: Optional[ThreadPoolExecutor] = None
-    _decode_pool_pid: Optional[int] = None
-    _decode_pool_workers: int = 0
+    _decode_pools: dict[int, ThreadPoolExecutor] = {}
+
+    @classmethod
+    def _reset_decode_pools_after_fork(cls) -> None:
+        """Reset decode thread pools and lock in a forked child without acquiring parent lock."""
+        cls._decode_pool_lock = Lock()
+        cls._decode_pools = {}
 
     @classmethod
     def _get_decode_pool(cls, max_workers: int) -> ThreadPoolExecutor:
-        pid = os.getpid()
         with cls._decode_pool_lock:
-            if (
-                cls._decode_pool is not None
-                and cls._decode_pool_pid == pid
-                and cls._decode_pool_workers == max_workers
-            ):
-                return cls._decode_pool
-            if cls._decode_pool is not None and cls._decode_pool_pid == pid:
-                cls._decode_pool.shutdown(wait=False)
-            cls._decode_pool = ThreadPoolExecutor(max_workers=max_workers)
-            cls._decode_pool_pid = pid
-            cls._decode_pool_workers = max_workers
-            return cls._decode_pool
+            pool = cls._decode_pools.get(max_workers)
+            if pool is None:
+                pool = ThreadPoolExecutor(max_workers=max_workers)
+                cls._decode_pools[max_workers] = pool
+            return pool
 
     @staticmethod
     def _decode_audio_soundfile(audio_path: Path, sample_rate: int) -> np.ndarray:
-        """Decode a FLAC/WAV/AIF file in-process via libsndfile to C-contiguous ``(2, N)`` float32."""
+        """Decode a FLAC/WAV/AIF file in-process via libsndfile to C-contiguous ``(2, N)`` float32.
+
+        Channel semantics match native Rust WAV decoding (``distractor.rs::read_plain_wav``) and
+        piped FFmpeg:
+        - 1 channel (mono): duplicated to L=R at 0 dB.
+        - 2 channels (stereo): preserved as ``(L, R)``.
+        - >2 channels (multichannel): averaged across all channels to mono and duplicated to L=R
+          so center/surround channels are never silently discarded.
+        """
         data, file_sr = sf.read(str(audio_path), dtype="float32", always_2d=True)
         if data.shape[0] == 0 or data.shape[1] == 0:
             return np.zeros((2, 0), dtype=np.float32)
         if data.shape[1] == 1:
             ch = np.ascontiguousarray(data[:, 0], dtype=np.float32)
             stereo = np.stack([ch, ch], axis=0)
+        elif data.shape[1] == 2:
+            stereo = np.ascontiguousarray(data.T, dtype=np.float32)
         else:
-            stereo = np.ascontiguousarray(data[:, :2].T, dtype=np.float32)
+            mono = np.mean(data, axis=1, dtype=np.float32)
+            stereo = np.stack([mono, mono], axis=0)
 
         target_sr = int(sample_rate)
         if int(file_sr) != target_sr and stereo.shape[1] > 0:
@@ -307,7 +314,7 @@ class AudioToMidiDatasetLoader:
         """Use the in-process soundfile + preloaded Rust path unless mocked or SAMPLE_CACHE_DIR is active."""
         if not hasattr(modelutil, preloaded_attr):
             return False
-        if os.environ.get("SAMPLE_CACHE_DIR") and not skip_cache:
+        if os.environ.get("SAMPLE_CACHE_DIR"):
             return False
         legacy_fn = getattr(modelutil, legacy_attr, None)
         if legacy_fn is not None and not isinstance(legacy_fn, types.BuiltinFunctionType):
@@ -609,25 +616,40 @@ class AudioToMidiDatasetLoader:
         audio_exts = set(AUDIO_EXTENSIONS)
         audio_names = set()
         csv_stems = []
-        visited_dirs = set()
-        for dirpath, dirnames, filenames in os.walk(dataset_root, followlinks=True):
+
+        def _walk(cur_dir: Path, ancestors: frozenset) -> None:
             try:
-                st = os.stat(dirpath)
-                dir_key = (st.st_dev, st.st_ino)
-                if dir_key in visited_dirs:
-                    dirnames[:] = []
-                    continue
-                visited_dirs.add(dir_key)
+                st = os.stat(cur_dir)
             except OSError:
-                continue
-            dir_path = Path(dirpath)
-            for fname in filenames:
-                fpath = dir_path / fname
-                suffix = fpath.suffix.lower()
+                return
+            dir_key = (st.st_dev, st.st_ino)
+            if dir_key in ancestors:
+                return
+            next_ancestors = ancestors | {dir_key}
+            try:
+                entries = sorted(os.scandir(cur_dir), key=lambda e: e.name)
+            except OSError:
+                return
+            for entry in entries:
+                if entry.name.startswith("."):
+                    continue
+                entry_path = Path(entry.path)
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=True)
+                except OSError:
+                    continue
+                if is_dir:
+                    _walk(entry_path, next_ancestors)
+                    continue
+                # Match exact lowercase extensions consistent with Rust's audio/CSV resolution.
+                suffix = entry_path.suffix
                 if suffix in audio_exts:
-                    audio_names.add(str(fpath.relative_to(dataset_root).with_suffix("")))
+                    audio_names.add(str(entry_path.relative_to(dataset_root).with_suffix("")))
                 elif suffix == ".csv":
-                    csv_stems.append(str(fpath.relative_to(dataset_root).with_suffix("")))
+                    csv_stems.append(str(entry_path.relative_to(dataset_root).with_suffix("")))
+
+        if dataset_root.exists():
+            _walk(dataset_root, frozenset())
 
         label_names = set()
         for rel_stem in csv_stems:
@@ -647,6 +669,10 @@ class AudioToMidiDatasetLoader:
             raise ValueError(f"Did not find the same set of labels and samples!, {audio_no_csv}, {csv_no_audio}")
 
         return list(sorted(audio_names))
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=AudioToMidiDatasetLoader._reset_decode_pools_after_fork)
 
 
 def plot_time_domain_audio(sample_rate: int, samples: NDArray[jnp.float32]):

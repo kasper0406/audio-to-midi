@@ -693,7 +693,7 @@ pub(crate) fn read_plain_wav(path: &Path, target_sample_rate: u32) -> Result<Cli
 
 /// Probe native channel count via `ffprobe` so mono FLAC files decode with exact 0 dB parity
 /// (avoiding FFmpeg's -3 dB mono-to-stereo pan attenuation).
-fn probe_audio_channels_ffprobe(path: &Path) -> Option<u32> {
+pub(crate) fn probe_audio_channels_ffprobe(path: &Path) -> Option<u32> {
     let output = Command::new("ffprobe")
         .arg("-v")
         .arg("error")

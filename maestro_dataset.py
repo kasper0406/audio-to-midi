@@ -894,12 +894,24 @@ def _normalize_stereo_rms(stereo: np.ndarray) -> np.ndarray:
     return (stereo.astype(np.float64) * math.sqrt(1.0 / variance)).astype(np.float32)
 
 
+_F32_TINY = float(np.finfo(np.float32).tiny)
+_F32_MAX = float(np.finfo(np.float32).max)
+
+
 def _apply_rms_scale(stereo: np.ndarray, scale: float, *, in_place: bool = False) -> np.ndarray:
     """Apply a scalar stereo RMS factor matching ``_normalize_stereo_rms`` and ``evaluate.py::_normalize_stereo_rms``."""
-    out = np.asarray(stereo, dtype=np.float32)
-    if out.size == 0 or not math.isfinite(scale) or scale == 1.0:
-        return out
+    if stereo.size == 0 or not math.isfinite(scale) or scale == 1.0:
+        return np.asarray(stereo, dtype=np.float32)
+    abs_scale = abs(float(scale))
+    # Fall back to float64 if scale would overflow or underflow float32 (e.g. 1e-40 * 1e40)
+    if (
+        stereo.dtype == np.float64
+        or abs_scale > _F32_MAX
+        or (abs_scale > 0.0 and abs_scale < _F32_TINY)
+    ):
+        return (stereo.astype(np.float64) * float(scale)).astype(np.float32)
     scale_f32 = np.float32(scale)
+    out = np.asarray(stereo, dtype=np.float32)
     if in_place and out is stereo and out.flags.writeable:
         np.multiply(out, scale_f32, out=out)
         return out
@@ -945,18 +957,30 @@ class MaestroWindowSpec:
         return self.file_channels == 1
 
 
-def _probe_audio_info(entry: MaestroEntry, target_sample_rate: int) -> Tuple[int, int, int, int]:
-    """Read audio header (without decoding) to obtain ``(file_sr, file_frames, channels, out_samples)``."""
+def _probe_audio_info_with_status(
+    entry: MaestroEntry, target_sample_rate: int
+) -> Tuple[int, int, int, int, bool]:
+    """Read audio header (without decoding) returning ``(sr, frames, channels, out_samples, probed_ok)``."""
     try:
         info = sf.info(str(entry.audio_path))
         file_sr = int(info.samplerate)
         file_frames = int(info.frames)
         file_channels = int(info.channels)
+        probed_ok = True
     except Exception:
         file_sr = int(target_sample_rate)
         file_frames = max(0, int(round(entry.duration * target_sample_rate)))
         file_channels = 2
+        probed_ok = False
     total_output_samples = _resampled_length(file_frames, file_sr, target_sample_rate)
+    return file_sr, file_frames, file_channels, total_output_samples, probed_ok
+
+
+def _probe_audio_info(entry: MaestroEntry, target_sample_rate: int) -> Tuple[int, int, int, int]:
+    """Read audio header (without decoding) to obtain ``(file_sr, file_frames, channels, out_samples)``."""
+    file_sr, file_frames, file_channels, total_output_samples, _ok = _probe_audio_info_with_status(
+        entry, target_sample_rate
+    )
     return file_sr, file_frames, file_channels, total_output_samples
 
 
@@ -978,10 +1002,11 @@ def build_maestro_window_index(
             file_sr, file_frames, file_channels = audio_meta_cache[entry.audio_path]
             total_output_samples = _resampled_length(file_frames, file_sr, sample_rate)
         else:
-            file_sr, file_frames, file_channels, total_output_samples = _probe_audio_info(
-                entry, sample_rate
+            file_sr, file_frames, file_channels, total_output_samples, probed_ok = (
+                _probe_audio_info_with_status(entry, sample_rate)
             )
-            if audio_meta_cache is not None:
+            # Only cache verified SoundFile headers; never cache fabricated fallback metadata.
+            if audio_meta_cache is not None and probed_ok:
                 audio_meta_cache[entry.audio_path] = (file_sr, file_frames, file_channels)
         if total_output_samples <= 0:
             continue
@@ -1881,11 +1906,15 @@ class MaestroSource(grain.RandomAccessDataSource):
 
     @property
     def is_native_sample_rate(self) -> bool:
-        """True if every cached piece header already matches ``self.sample_rate`` (zero-resample fast path)."""
-        if not self._audio_meta_cache:
+        """True only if EVERY piece header in this source was verified to match ``self.sample_rate``."""
+        if not self.entries or not self._audio_meta_cache:
             return False
         target_sr = int(self.sample_rate)
-        return all(sr == target_sr for sr, _frames, _ch in self._audio_meta_cache.values())
+        for entry in self.entries:
+            meta = self._audio_meta_cache.get(entry.audio_path)
+            if meta is None or meta[0] != target_sr:
+                return False
+        return True
 
     def _load_rms_cache_file(self, cache_path: Path) -> Set[int]:
         """Load valid v2 cached per-piece RMS scales for ``self.sample_rate`` from JSON.
@@ -2399,9 +2428,9 @@ def _probe_maestro_is_native_sr(
     maestro_dir: Path,
     split: str,
     target_sample_rate: int,
-    max_probe: int = 4,
+    max_probe: Optional[int] = None,
 ) -> bool:
-    """Fast header check on a few MAESTRO files to detect pre-resampled native-SR datasets."""
+    """Header check across MAESTRO split files to verify all audio matches ``target_sample_rate``."""
     try:
         entries = load_maestro_metadata(maestro_dir, split=split)
     except Exception:
@@ -2409,8 +2438,9 @@ def _probe_maestro_is_native_sr(
     if not entries:
         return False
     target_sr = int(target_sample_rate)
+    subset = entries if max_probe is None else entries[:max_probe]
     probed = 0
-    for entry in entries[:max_probe]:
+    for entry in subset:
         try:
             info = sf.info(str(entry.audio_path))
         except Exception:
@@ -2418,7 +2448,7 @@ def _probe_maestro_is_native_sr(
         if int(info.samplerate) != target_sr:
             return False
         probed += 1
-    return probed > 0
+    return probed == len(subset) and probed > 0
 
 
 def create_maestro_dataset_loader(
@@ -2597,6 +2627,16 @@ def mix_batch_iterators(
                     events_out = np.empty((batch_size,) + ev_sl.shape[1:], dtype=ev_sl.dtype)
                     audio_out = np.empty((batch_size,) + au_sl.shape[1:], dtype=au_sl.dtype)
                 else:
+                    if ev_sl.shape[1:] != events_out.shape[1:]:
+                        raise ValueError(
+                            f"Mismatched event window shapes in mix_batch_iterators: "
+                            f"expected {events_out.shape[1:]}, got {ev_sl.shape[1:]}"
+                        )
+                    if au_sl.shape[1:] != audio_out.shape[1:]:
+                        raise ValueError(
+                            f"Mismatched audio window shapes in mix_batch_iterators: "
+                            f"expected {audio_out.shape[1:]}, got {au_sl.shape[1:]}"
+                        )
                     ev_dt = np.result_type(events_out.dtype, ev_sl.dtype)
                     if ev_dt != events_out.dtype:
                         events_out = events_out.astype(ev_dt)
