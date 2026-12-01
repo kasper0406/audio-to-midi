@@ -2545,8 +2545,9 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         type=float,
         default=DEFAULT_LOSS_OPTIONS.soft_onset_boost,
         help=(
-            "Extra onset BCE positive weight >= 0.0 for soft (pp, velocity < 0.5) note attacks "
-            f"(default: {DEFAULT_LOSS_OPTIONS.soft_onset_boost}; recommended: 1.0)."
+            "Per-attack onset BCE positive boost in [0.0, 1e6] for soft (pp, velocity < 0.5) "
+            "note attacks on explicit velocity_mask frames (legacy 355/356 targets fall back to a "
+            f"frame/onset heuristic) (default: {DEFAULT_LOSS_OPTIONS.soft_onset_boost}; recommended: 1.0)."
         ),
     )
     parser.add_argument(
@@ -2680,6 +2681,9 @@ def parse_args(
                 held_key_onset_weight=args.held_key_onset_weight,
                 soft_onset_boost=args.soft_onset_boost,
                 pedal_edge_weight=args.pedal_edge_weight,
+                label_smoothing_alpha=(
+                    0.0 if args.label_smoothing is None else args.label_smoothing
+                ),
             )
         )
     except ValueError as exc:
@@ -2824,6 +2828,7 @@ def main():
             held_key_onset_weight=args.held_key_onset_weight,
             soft_onset_boost=args.soft_onset_boost,
             pedal_edge_weight=args.pedal_edge_weight,
+            label_smoothing_alpha=float(transform_settings.label_smoothing_alpha),
         )
     )
 

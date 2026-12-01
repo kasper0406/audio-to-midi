@@ -151,37 +151,48 @@ def _resolve_loss_weights(
     return resolved
 
 
+MAX_LOSS_OPTION_WEIGHT: float = 1e6
+MAX_LABEL_SMOOTHING_ALPHA: float = 0.25
+
+
 @dataclass(frozen=True)
 class LossOptions:
-    velocity_corr_weight: float = 0.0   # >= 0.0 (recommended: 0.02)
-    held_key_onset_weight: float = 1.0  # > 0.0 (recommended: 2.5)
-    soft_onset_boost: float = 0.0       # >= 0.0 (recommended: 1.0)
-    pedal_edge_weight: float = 1.0      # > 0.0 (recommended: 2.0)
+    velocity_corr_weight: float = 0.0   # >= 0.0, <= 1e6 (recommended: 0.02)
+    held_key_onset_weight: float = 1.0  # > 0.0, <= 1e6 (recommended: 2.5)
+    soft_onset_boost: float = 0.0       # >= 0.0, <= 1e6 (recommended: 1.0)
+    pedal_edge_weight: float = 1.0      # > 0.0, <= 1e6 (recommended: 2.0)
+    label_smoothing_alpha: float = 0.0  # in [0.0, 0.25]
 
 
 DEFAULT_LOSS_OPTIONS: LossOptions = LossOptions()
 
 
-def _validate_loss_option_float(name: str, raw_value, *, strictly_positive: bool) -> float:
-    bound_desc = "> 0.0" if strictly_positive else ">= 0.0"
+def _validate_loss_option_float(
+    name: str,
+    raw_value,
+    *,
+    strictly_positive: bool,
+    max_value: float = MAX_LOSS_OPTION_WEIGHT,
+) -> float:
+    bound_desc = f"(0.0, {max_value:g}]" if strictly_positive else f"[0.0, {max_value:g}]"
     if _is_bool_like(raw_value):
         raise ValueError(
-            f"LossOptions.{name} must be a finite float {bound_desc}, got bool {raw_value!r}"
+            f"LossOptions.{name} must be a finite float in {bound_desc}, got bool {raw_value!r}"
         )
     value = float(raw_value)
-    if not math.isfinite(value) or value > _FLOAT32_MAX:
+    if not math.isfinite(value) or value > max_value or value > _FLOAT32_MAX:
         raise ValueError(
-            f"LossOptions.{name} must be finite in float32 and {bound_desc}, got {raw_value}"
+            f"LossOptions.{name} must be finite in float32 and in {bound_desc}, got {raw_value}"
         )
     if strictly_positive:
         if value <= 0.0 or float(np.float32(value)) <= 0.0:
             raise ValueError(
-                f"LossOptions.{name} must be > 0.0 in float32, got {raw_value}"
+                f"LossOptions.{name} must be > 0.0 in float32 and <= {max_value:g}, got {raw_value}"
             )
     else:
         if value < 0.0:
             raise ValueError(
-                f"LossOptions.{name} must be >= 0.0, got {raw_value}"
+                f"LossOptions.{name} must be in {bound_desc}, got {raw_value}"
             )
     if not np.isfinite(np.float32(value)):
         raise ValueError(
@@ -210,6 +221,12 @@ def validate_loss_options(options: Optional[LossOptions]) -> LossOptions:
         ),
         pedal_edge_weight=_validate_loss_option_float(
             "pedal_edge_weight", options.pedal_edge_weight, strictly_positive=True
+        ),
+        label_smoothing_alpha=_validate_loss_option_float(
+            "label_smoothing_alpha",
+            options.label_smoothing_alpha,
+            strictly_positive=False,
+            max_value=MAX_LABEL_SMOOTHING_ALPHA,
         ),
     )
 
@@ -363,16 +380,17 @@ def compute_factored_loss_breakdown(
     onset_bce = optax.losses.sigmoid_binary_cross_entropy(pred_onset, tgt_onset)
     if opts.held_key_onset_weight != 1.0 or opts.soft_onset_boost > 0.0:
         onset_weight = jnp.ones_like(onset_bce)
+        onset_neg_thresh = jnp.float32(max(0.055, float(opts.label_smoothing_alpha) + 0.02))
         if opts.held_key_onset_weight != 1.0:
-            held_neg_mask = (tgt_frame > 0.5) & (tgt_onset <= 0.05)
+            held_neg_mask = (tgt_frame > 0.5) & (tgt_onset <= onset_neg_thresh)
             if tgt_velocity_mask is not None:
                 held_neg_mask = held_neg_mask & (tgt_velocity_mask <= 0.5)
-            onset_weight = onset_weight + (
-                jnp.float32(opts.held_key_onset_weight) - jnp.float32(1.0)
-            ) * held_neg_mask.astype(jnp.float32)
+            onset_weight = jnp.where(
+                held_neg_mask, jnp.float32(opts.held_key_onset_weight), onset_weight
+            )
         if opts.soft_onset_boost > 0.0:
             if tgt_velocity_mask is not None:
-                soft_pos_mask = (tgt_velocity_mask > 0.5) & (tgt_onset > 0.05)
+                soft_pos_mask = (tgt_velocity_mask > 0.5) & (tgt_onset > onset_neg_thresh)
             else:
                 soft_pos_mask = (tgt_frame > 0.5) & (tgt_onset > 0.5)
             softness = jnp.clip(
@@ -411,28 +429,37 @@ def compute_factored_loss_breakdown(
         var_t = jnp.sum(dt * dt, axis=(-2, -1)) / count_sq
         cov = jnp.sum(dp * dt, axis=(-2, -1)) / count_sq
         valid_win = (jnp.squeeze(count, axis=(-2, -1)) >= 2.0) & (var_t >= 4e-4)
-        eps = jnp.float32(1e-3)
-        corr = jnp.clip(cov / jnp.sqrt((var_p + eps) * (var_t + eps)), -1.0, 1.0)
-        per_win_loss = jnp.where(valid_win, jnp.float32(1.0) - corr, jnp.float32(0.0))
-        loss_vel_corr = jnp.sum(per_win_loss) / jnp.maximum(
-            jnp.sum(valid_win.astype(jnp.float32)), jnp.float32(1.0)
+        non_degen = var_p > jnp.float32(1e-8)
+        safe_var_p = jnp.where(non_degen, var_p, jnp.float32(1.0))
+        safe_var_t = jnp.where(valid_win, var_t, jnp.float32(1.0))
+        denom_exact = jnp.sqrt(safe_var_p * safe_var_t)
+        corr_exact = jnp.clip(cov / denom_exact, -1.0, 1.0)
+        corr_degenerate = jnp.clip(
+            cov / jnp.sqrt(jnp.float32(1e-4) * safe_var_t), -1.0, 1.0
         )
+        corr = jnp.where(non_degen, corr_exact, corr_degenerate)
+        per_win_loss = jnp.where(valid_win, jnp.float32(1.0) - corr, jnp.float32(0.0))
+        loss_vel_corr = jnp.mean(per_win_loss)
         loss_velocity = loss_velocity + jnp.float32(opts.velocity_corr_weight) * loss_vel_corr
 
     # Masked sustain-pedal BCE normalized per (T * K) element (K = NUM_PIANO_KEYS = 88), matching
     # onset/offset/frame per-element scaling so 3 pedal channels are not over-weighted ~29.3x.
     # Zero loss & zero gradient when dataset lacks pedal annotations (pedal_mask == 0).
     pedal_bce = optax.losses.sigmoid_binary_cross_entropy(pred_pedal, tgt_pedal)
+    pedal_weight = jnp.broadcast_to(pedal_mask, pedal_bce.shape)
+    valid_pedal_frames = jnp.sum(pedal_mask)
     if opts.pedal_edge_weight != 1.0:
         pedal_ch_weight = jnp.array(
             [opts.pedal_edge_weight, opts.pedal_edge_weight, 1.0], dtype=jnp.float32
         )
-        pedal_bce = pedal_bce * pedal_ch_weight
-    pedal_weight = jnp.broadcast_to(pedal_mask, pedal_bce.shape)
-    valid_pedal_frames = jnp.sum(pedal_mask)
-    loss_pedal = jnp.sum(pedal_bce * pedal_weight) / jnp.maximum(
-        valid_pedal_frames * NUM_PIANO_KEYS, 1.0
-    )
+        masked_pedal_bce = jnp.where(pedal_weight > 0.5, pedal_bce, jnp.float32(0.0))
+        loss_pedal = jnp.sum(masked_pedal_bce * pedal_weight * pedal_ch_weight) / jnp.maximum(
+            valid_pedal_frames * NUM_PIANO_KEYS, 1.0
+        )
+    else:
+        loss_pedal = jnp.sum(pedal_bce * pedal_weight) / jnp.maximum(
+            valid_pedal_frames * NUM_PIANO_KEYS, 1.0
+        )
 
     total = (
         w["onset"] * loss_onset
