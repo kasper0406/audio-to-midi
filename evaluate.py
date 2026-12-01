@@ -38,7 +38,14 @@ from eval_metrics import (
     load_notes_from_csv,
     notes_to_frame_roll,
 )
-from infer import compute_stitch_layout, get_model_attention_size, load_newest_checkpoint, stitch_output_probs
+from infer import (
+    compute_stitch_layout,
+    get_model_attention_size,
+    get_model_rope_length,
+    get_model_sample_rate,
+    load_newest_checkpoint,
+    stitch_output_probs,
+)
 from labels import (
     DecodeConfig,
     DecodedTranscription,
@@ -85,7 +92,8 @@ def predict_and_stitch(
     """
     if windows.shape[0] == 0:
         raise ValueError("Expected at least one audio window")
-    rope_freqs = precompute_frequencies(get_model_attention_size(model), 512)
+    rope_len = get_model_rope_length(model, window_samples=int(windows.shape[-1]))
+    rope_freqs = precompute_frequencies(get_model_attention_size(model), rope_len)
     chunk_size = max(1, min(int(batch_size), windows.shape[0]))
     chunks = []
     for start in range(0, windows.shape[0], chunk_size):

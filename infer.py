@@ -128,16 +128,60 @@ def stitch_output_probs(
 
 
 def get_model_attention_size(model, default: int | None = None) -> int:
-    """Resolve the RoPE per-head attention dimension from a loaded model instance."""
+    """Resolve the RoPE per-head time-attention dimension from a loaded model instance."""
     transformer = getattr(model, "transformer", None)
     layers = getattr(transformer, "layers", None)
+    # 1D TransformerLayer uses `attention_block`; DualAxisLayer uses `time_attn`
     attn = getattr(layers, "attention_block", None)
+    if attn is None:
+        attn = getattr(layers, "time_attn", None)
     head_dim = getattr(attn, "head_dim", None)
     if head_dim is not None:
         return int(head_dim)
     if default is not None:
         return int(default)
     return int(model_config["attention_size"])
+
+
+DEFAULT_INFERENCE_BATCH_SIZE = 16
+
+
+@eqx.filter_jit
+def _predict_window_batch(model, state, windows, rope_freqs):
+    return jax.vmap(model.predict, in_axes=(None, 0, None))(state, windows, rope_freqs)
+
+
+def get_model_sample_rate(model, default: int = AudioToMidiDatasetLoader.SAMPLE_RATE) -> int:
+    """Resolve the model's expected audio sample rate from its DFT stem when available."""
+    dft_stem = getattr(model, "dft_stem", None)
+    sr = getattr(dft_stem, "sample_rate", None)
+    if sr is not None and int(sr) > 0:
+        return int(sr)
+    return int(default)
+
+
+def get_model_rope_length(
+    model,
+    window_samples: Optional[int] = None,
+    *,
+    min_length: int = 512,
+) -> int:
+    """Compute a safe RoPE table length covering any configured stem hop length."""
+    target_len = int(min_length)
+    dft_stem = getattr(model, "dft_stem", None)
+    hop = None
+    if dft_stem is not None:
+        stft = getattr(dft_stem, "stft", None) or getattr(dft_stem, "long_stft", None)
+        hop = getattr(stft, "hop_length", None)
+    if window_samples is None:
+        sr = get_model_sample_rate(model)
+        window_samples = int(round(MODEL_AUDIO_LENGTH * sr))
+    if hop is not None and int(hop) > 0:
+        est_frames = int(math.ceil(int(window_samples) / int(hop))) + 16
+        target_len = max(target_len, est_frames)
+    elif window_samples is not None and int(window_samples) > 0:
+        target_len = max(target_len, int(math.ceil(int(window_samples) / 128)) + 16)
+    return target_len
 
 
 def predict_and_stitch(
@@ -149,16 +193,32 @@ def predict_and_stitch(
     *,
     valid_samples: Optional[int] = None,
     sample_rate: Optional[int] = None,
+    batch_size: int = DEFAULT_INFERENCE_BATCH_SIZE,
 ):
-    rope_freqs = precompute_frequencies(get_model_attention_size(model), 512)
-    # samples = samples.astype(np.float16)
-    _logits, probs = jax.vmap(model.predict, in_axes=(None, 0, None))(state, samples, rope_freqs)
-    packed_probs = probs.to_packed() if hasattr(probs, "to_packed") else probs
-    packed_probs = np.asarray(packed_probs, dtype=np.float32)  # Convert probs to f32 for stitching/decoding
+    samples_arr = np.asarray(samples)
+    if samples_arr.shape[0] == 0:
+        raise ValueError("Expected at least one audio window")
+    if int(batch_size) < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+
+    rope_len = get_model_rope_length(model, window_samples=int(samples_arr.shape[-1]))
+    rope_freqs = precompute_frequencies(get_model_attention_size(model), rope_len)
+    chunk_size = max(1, min(int(batch_size), int(samples_arr.shape[0])))
+    chunks = []
+    for start in range(0, int(samples_arr.shape[0]), chunk_size):
+        chunk = samples_arr[start : start + chunk_size]
+        num_valid = int(chunk.shape[0])
+        if num_valid < chunk_size:
+            padding = np.zeros((chunk_size - num_valid, *chunk.shape[1:]), dtype=chunk.dtype)
+            chunk = np.concatenate([chunk, padding], axis=0)
+        _logits, probs = _predict_window_batch(model, state, jnp.asarray(chunk), rope_freqs)
+        chunk_packed = probs.to_packed() if hasattr(probs, "to_packed") else probs
+        chunks.append(np.asarray(chunk_packed, dtype=np.float32)[:num_valid])
+    packed_probs = np.concatenate(chunks, axis=0)  # Convert probs to f32 for stitching/decoding
     duration_per_frame = window_duration / packed_probs.shape[1]
     print(f"Duration per frame: {duration_per_frame}")
     if valid_samples is not None:
-        window_samples = int(samples.shape[-1])
+        window_samples = int(samples_arr.shape[-1])
         sr = int(sample_rate) if sample_rate is not None else int(round(window_samples / window_duration))
         overlap_samples = int(round(overlap * sr))
         window_frame_starts, valid_frames = compute_stitch_layout(
@@ -411,17 +471,18 @@ def infer_checkpoint_ensemble_size(
 def resolve_checkpoint_model_config(ckpt_metadata) -> dict:
     """Return the model config a checkpoint was saved with (its `"model"` metadata entry).
 
-    Checkpoints written before the `stem` or `conditioned_heads` options existed were
-    raw-ConvNeXt models with independent linear heads, so a saved config missing those
-    keys resolves to `stem="raw"` and `conditioned_heads=False` rather than the current
-    defaults so legacy checkpoints load bit-identically. When metadata has no `"model"`
-    dict at all, `conditioned_heads` also defaults to `False`.
+    Checkpoints written before the `stem`, `backbone`, or `conditioned_heads` options
+    existed were raw-ConvNeXt + 1D Transformer models with independent linear heads, so
+    a saved config missing those keys resolves to `stem="raw"`, `backbone="transformer"`,
+    and `conditioned_heads=False` rather than the current defaults so legacy checkpoints
+    load bit-identically. When metadata has no `"model"` dict at all, `conditioned_heads`
+    also defaults to `False`.
     """
     ckpt_metadata = getattr(ckpt_metadata, "custom_metadata", ckpt_metadata)
     saved = ckpt_metadata.get("model") if isinstance(ckpt_metadata, dict) else None
     if not isinstance(saved, dict):
-        return {**model_config, "conditioned_heads": False}
-    return {**model_config, "stem": "raw", "conditioned_heads": False, **saved}
+        return {**model_config, "backbone": "transformer", "conditioned_heads": False}
+    return {**model_config, "stem": "raw", "backbone": "transformer", "conditioned_heads": False, **saved}
 
 
 def load_newest_checkpoint(
@@ -681,7 +742,10 @@ def main(argv: Optional[Sequence[str]] = None):
     if args.validation:
         # Calculate and report the validation loss for the directory
         print(f"Calculating validation loss for {input_file}")
-        rope_freqs = precompute_frequencies(get_model_attention_size(model), 512)
+        rope_freqs = precompute_frequencies(
+            get_model_attention_size(model),
+            get_model_rope_length(model),
+        )
         window_size = int(MODEL_AUDIO_LENGTH * AudioToMidiDatasetLoader.SAMPLE_RATE)
         pred_probs = model.predict(state, jnp.zeros((2, window_size), jnp.float32), rope_freqs)[1]
         num_model_output_frames = pred_probs.frame.shape[0] if hasattr(pred_probs, "frame") else pred_probs.shape[0]
@@ -703,7 +767,7 @@ def main(argv: Optional[Sequence[str]] = None):
 
     # Infer a single file using hop-aligned overlap (0.5 s = 25 frames at 50 fps) and exact tail trimming
     overlap = 0.5
-    sample_rate = AudioToMidiDatasetLoader.SAMPLE_RATE
+    sample_rate = get_model_sample_rate(model)
     audio_samples = modelutil.load_full_audio(str(input_file), sample_rate)
     valid_samples = int(audio_samples.shape[1])
     window_size = round(MODEL_AUDIO_LENGTH * sample_rate)

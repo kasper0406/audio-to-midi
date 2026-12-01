@@ -2,7 +2,13 @@ import argparse
 from pathlib import Path
 import jax
 import jax.numpy as jnp
-from infer import load_newest_checkpoint, predict_and_stitch, write_midi_file
+from infer import (
+    get_model_attention_size,
+    get_model_rope_length,
+    load_newest_checkpoint,
+    predict_and_stitch,
+    write_midi_file,
+)
 from labels import decode_packed_probs
 from model import model_config
 from rope import precompute_frequencies
@@ -62,7 +68,10 @@ if not args.validation:
 if args.validation:
     audio_to_midi, state = load_newest_checkpoint(checkpoint_path, ensemble_select=None)
     validation_dir = Path(args.path)
-    rope_freqs = precompute_frequencies(model_config["attention_size"], 300)
+    rope_freqs = precompute_frequencies(
+        get_model_attention_size(audio_to_midi),
+        get_model_rope_length(audio_to_midi),
+    )
 
     num_model_output_frames = compute_model_output_frames(
         1,
