@@ -6,12 +6,11 @@
 //! fingerprint validation so worker processes stay memory-bounded while preserving 100%
 //! bit-identical determinism across Rayon thread counts.
 
-use crate::common::{
-    NUM_PIANO_KEYS, PACKED_HEAD_DIM, PEDAL_MASK_INDEX, VELOCITY_MASK_OFFSET,
-};
+use crate::common::PEDAL_MASK_INDEX;
 
 use once_cell::sync::Lazy;
 use rand::prelude::*;
+use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::f64::consts::PI;
 use std::io::Read;
@@ -24,7 +23,6 @@ use std::time::UNIX_EPOCH;
 // Safety & memory-budget constants
 // ---------------------------------------------------------------------------
 
-const MAX_JSON_DEPTH: usize = 32;
 const MIN_SAMPLE_RATE_HZ: u32 = 1_000;
 const MAX_SAMPLE_RATE_HZ: u32 = 384_000;
 const MAX_CLIP_FILE_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB on-disk cap per clip
@@ -35,350 +33,29 @@ const MIN_VALID_SNR_DB: f64 = -60.0;
 const MAX_VALID_SNR_DB: f64 = 100.0;
 const MAX_NON_SILENT_RETRIES: usize = 4;
 
-// ---------------------------------------------------------------------------
-// Minimal RFC-8259 JSON parser (depth-bounded, O(n) UTF-8 string decoding)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq)]
-enum JsonValue {
-    Null,
-    Bool(bool),
-    Number(f64),
-    String(String),
-    Array(Vec<JsonValue>),
-    Object(BTreeMap<String, JsonValue>),
+#[derive(Deserialize)]
+struct Manifest {
+    version: f64,
+    #[serde(default)]
+    category_weights: BTreeMap<String, f64>,
+    entries: Vec<ManifestEntry>,
 }
 
-impl JsonValue {
-    fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
-        match self {
-            JsonValue::Object(m) => Some(m),
-            _ => None,
-        }
-    }
-
-    fn as_array(&self) -> Option<&[JsonValue]> {
-        match self {
-            JsonValue::Array(a) => Some(a),
-            _ => None,
-        }
-    }
-
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            JsonValue::String(s) => Some(s),
-            _ => None,
-        }
-    }
-
-    fn as_f64(&self) -> Option<f64> {
-        match self {
-            JsonValue::Number(n) => Some(*n),
-            _ => None,
-        }
-    }
+#[derive(Deserialize)]
+struct ManifestEntry {
+    path: String,
+    category: String,
+    #[serde(default = "training_split")]
+    split: String,
+    mode: Option<String>,
+    snr_min_db: Option<f64>,
+    snr_max_db: Option<f64>,
+    weight: Option<f64>,
 }
 
-struct JsonParser<'a> {
-    input: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
-    depth: usize,
+fn training_split() -> String {
+    "train".to_owned()
 }
-
-impl<'a> JsonParser<'a> {
-    fn new(input: &'a str) -> Self {
-        Self {
-            input,
-            bytes: input.as_bytes(),
-            pos: 0,
-            depth: 0,
-        }
-    }
-
-    fn parse(mut self) -> Result<JsonValue, String> {
-        self.skip_ws();
-        let val = self.parse_value()?;
-        self.skip_ws();
-        if self.pos != self.bytes.len() {
-            return Err(format!("Unexpected trailing characters at byte {}", self.pos));
-        }
-        Ok(val)
-    }
-
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() {
-            match self.bytes[self.pos] {
-                b' ' | b'\t' | b'\n' | b'\r' => self.pos += 1,
-                _ => break,
-            }
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn parse_value(&mut self) -> Result<JsonValue, String> {
-        self.skip_ws();
-        let b = self
-            .peek()
-            .ok_or_else(|| "Unexpected end of JSON input".to_string())?;
-        match b {
-            b'{' => self.parse_object(),
-            b'[' => self.parse_array(),
-            b'"' => self.parse_string().map(JsonValue::String),
-            b't' => self.expect_literal(b"true").map(|()| JsonValue::Bool(true)),
-            b'f' => self.expect_literal(b"false").map(|()| JsonValue::Bool(false)),
-            b'n' => self.expect_literal(b"null").map(|()| JsonValue::Null),
-            b'-' | b'0'..=b'9' => self.parse_number(),
-            other => Err(format!(
-                "Unexpected byte '{}' at position {}",
-                other as char, self.pos
-            )),
-        }
-    }
-
-    fn expect_literal(&mut self, lit: &[u8]) -> Result<(), String> {
-        if self.bytes[self.pos..].starts_with(lit) {
-            self.pos += lit.len();
-            Ok(())
-        } else {
-            Err(format!("Invalid JSON literal at position {}", self.pos))
-        }
-    }
-
-    fn parse_string(&mut self) -> Result<String, String> {
-        if self.peek() != Some(b'"') {
-            return Err(format!("Expected '\"' at position {}", self.pos));
-        }
-        self.pos += 1;
-        let mut out = String::new();
-        let mut chunk_start = self.pos;
-
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            match b {
-                b'"' => {
-                    // `self.input` is already validated UTF-8, and `chunk_start..self.pos`
-                    // starts and ends on ASCII delimiters, so slicing is O(1) and infallible.
-                    out.push_str(&self.input[chunk_start..self.pos]);
-                    self.pos += 1;
-                    return Ok(out);
-                }
-                b'\\' => {
-                    out.push_str(&self.input[chunk_start..self.pos]);
-                    self.pos += 1;
-                    if self.pos >= self.bytes.len() {
-                        return Err("Unterminated escape in JSON string".to_string());
-                    }
-                    let esc = self.bytes[self.pos];
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{0008}'),
-                        b'f' => out.push('\u{000C}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let code = self.parse_hex4()?;
-                            if (0xD800..=0xDBFF).contains(&code) {
-                                if self.pos + 2 <= self.bytes.len()
-                                    && self.bytes[self.pos] == b'\\'
-                                    && self.bytes[self.pos + 1] == b'u'
-                                {
-                                    self.pos += 2;
-                                    let low = self.parse_hex4()?;
-                                    if (0xDC00..=0xDFFF).contains(&low) {
-                                        let combined = 0x10000
-                                            + (((code as u32 - 0xD800) << 10)
-                                                | (low as u32 - 0xDC00));
-                                        if let Some(ch) = char::from_u32(combined) {
-                                            out.push(ch);
-                                            chunk_start = self.pos;
-                                            continue;
-                                        }
-                                    }
-                                }
-                                return Err("Invalid UTF-16 surrogate pair in JSON string".to_string());
-                            }
-                            let ch = char::from_u32(code as u32)
-                                .ok_or_else(|| "Invalid Unicode scalar in JSON string".to_string())?;
-                            out.push(ch);
-                        }
-                        other => {
-                            return Err(format!("Invalid escape '\\{}' in JSON string", other as char));
-                        }
-                    }
-                    chunk_start = self.pos;
-                }
-                0x00..=0x1F => {
-                    return Err(format!(
-                        "Unescaped control character in JSON string at {}",
-                        self.pos
-                    ));
-                }
-                _ => {
-                    // Valid UTF-8 continuation/leading bytes never contain ASCII 0x00..0x7F,
-                    // so advancing byte-by-byte is strictly O(n) with zero suffix re-validation.
-                    self.pos += 1;
-                }
-            }
-        }
-        Err("Unterminated JSON string".to_string())
-    }
-
-    fn parse_hex4(&mut self) -> Result<u16, String> {
-        if self.pos + 4 > self.bytes.len() {
-            return Err("Truncated \\uXXXX escape in JSON string".to_string());
-        }
-        let mut val: u16 = 0;
-        for &b in &self.bytes[self.pos..self.pos + 4] {
-            let digit = match b {
-                b'0'..=b'9' => (b - b'0') as u16,
-                b'a'..=b'f' => (b - b'a' + 10) as u16,
-                b'A'..=b'F' => (b - b'A' + 10) as u16,
-                _ => {
-                    return Err(format!(
-                        "Invalid hex byte 0x{:02X} in \\uXXXX escape at position {}",
-                        b, self.pos
-                    ));
-                }
-            };
-            val = (val << 4) | digit;
-        }
-        self.pos += 4;
-        Ok(val)
-    }
-
-    fn parse_number(&mut self) -> Result<JsonValue, String> {
-        let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        match self.peek() {
-            Some(b'0') => self.pos += 1,
-            Some(b'1'..=b'9') => {
-                self.pos += 1;
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
-                }
-            }
-            _ => return Err(format!("Invalid JSON number at position {}", start)),
-        }
-        if self.peek() == Some(b'.') {
-            self.pos += 1;
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(format!("Expected digit after decimal point at {}", self.pos));
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(format!("Expected exponent digits at {}", self.pos));
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-        let num_str = &self.input[start..self.pos];
-        let val: f64 = num_str
-            .parse()
-            .map_err(|_| format!("Failed to parse JSON number '{}'", num_str))?;
-        if !val.is_finite() {
-            return Err(format!("Non-finite JSON number '{}'", num_str));
-        }
-        Ok(JsonValue::Number(val))
-    }
-
-    fn parse_array(&mut self) -> Result<JsonValue, String> {
-        self.depth += 1;
-        if self.depth > MAX_JSON_DEPTH {
-            return Err(format!(
-                "JSON nesting depth exceeded maximum allowed limit ({})",
-                MAX_JSON_DEPTH
-            ));
-        }
-        self.pos += 1; // '['
-        let mut items = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            self.depth -= 1;
-            return Ok(JsonValue::Array(items));
-        }
-        loop {
-            let v = self.parse_value()?;
-            items.push(v);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b']') => {
-                    self.pos += 1;
-                    self.depth -= 1;
-                    return Ok(JsonValue::Array(items));
-                }
-                _ => return Err(format!("Expected ',' or ']' in JSON array at {}", self.pos)),
-            }
-        }
-    }
-
-    fn parse_object(&mut self) -> Result<JsonValue, String> {
-        self.depth += 1;
-        if self.depth > MAX_JSON_DEPTH {
-            return Err(format!(
-                "JSON nesting depth exceeded maximum allowed limit ({})",
-                MAX_JSON_DEPTH
-            ));
-        }
-        self.pos += 1; // '{'
-        let mut map = BTreeMap::new();
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            self.depth -= 1;
-            return Ok(JsonValue::Object(map));
-        }
-        loop {
-            self.skip_ws();
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err(format!("Expected ':' after object key at {}", self.pos));
-            }
-            self.pos += 1;
-            let val = self.parse_value()?;
-            map.insert(key, val);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b'}') => {
-                    self.pos += 1;
-                    self.depth -= 1;
-                    return Ok(JsonValue::Object(map));
-                }
-                _ => return Err(format!("Expected ',' or '}}' in JSON object at {}", self.pos)),
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Plain PCM WAV / FLAC reader (NO peak trimming, NO 2 s truncation, NO norm)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub(crate) enum ClipAudio {
@@ -1092,7 +769,7 @@ impl DistractorBank {
                 canonical_dir.display()
             ));
         }
-        let manifest_path = canonical_dir.join("manifest.json");
+        let manifest_path = resolve_confined_path(&canonical_dir, "manifest.json")?;
         let fp = file_fingerprint(&manifest_path)?;
         let cache_key = (canonical_dir.clone(), split.to_string(), target_sample_rate);
 
@@ -1148,119 +825,45 @@ impl DistractorBank {
                 e
             )
         })?;
-        let root = JsonParser::new(&raw)
-            .parse()
+        let manifest: Manifest = serde_json::from_str(&raw)
             .map_err(|e| format!("Failed to parse '{}': {}", manifest_path.display(), e))?;
-        let obj = root.as_object().ok_or_else(|| {
-            format!(
-                "Manifest '{}' root must be a JSON object",
-                manifest_path.display()
-            )
-        })?;
-
-        // Validate manifest version == 1
-        let version = obj
-            .get("version")
-            .and_then(|v| v.as_f64())
-            .ok_or_else(|| {
-                format!(
-                    "Manifest '{}' missing numeric 'version' field (expected 1)",
-                    manifest_path.display()
-                )
-            })?;
-        if (version - 1.0).abs() > 1e-9 {
+        if manifest.version != 1.0 {
             return Err(format!(
                 "Unsupported distractor manifest version {} in '{}' (expected 1)",
-                version,
+                manifest.version,
                 manifest_path.display()
             ));
         }
 
-        let mut custom_cat_weights: BTreeMap<String, f64> = BTreeMap::new();
-        if let Some(cw_val) = obj.get("category_weights") {
-            let cw_obj = cw_val.as_object().ok_or_else(|| {
-                "Manifest 'category_weights' must be a JSON object mapping category -> weight"
-                    .to_string()
-            })?;
-            for (k, v) in cw_obj {
-                let w = v.as_f64().ok_or_else(|| {
-                    format!("Manifest category_weights['{}'] must be a finite number", k)
-                })?;
-                if !w.is_finite() || w < 0.0 {
-                    return Err(format!(
-                        "Manifest category_weights['{}'] must be finite and >= 0, got {}",
-                        k, w
-                    ));
-                }
-                custom_cat_weights.insert(k.clone(), w);
+        for (category, &weight) in &manifest.category_weights {
+            if category.trim().is_empty() || !weight.is_finite() || weight < 0.0 {
+                return Err(format!(
+                    "Manifest category_weights['{}'] needs a category and a finite weight >= 0, got {}",
+                    category, weight
+                ));
             }
         }
 
-        let entries_val = obj
-            .get("entries")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| {
-                format!(
-                    "Manifest '{}' must contain an 'entries' array",
-                    manifest_path.display()
-                )
-            })?;
-
-        let mut entries: Vec<DistractorEntry> = Vec::new();
-        for (i, item) in entries_val.iter().enumerate() {
-            let item_obj = item
-                .as_object()
-                .ok_or_else(|| format!("Manifest entries[{}] must be an object", i))?;
-
-            let entry_split = match item_obj.get("split") {
-                None => "train",
-                Some(v) => v.as_str().ok_or_else(|| {
-                    format!("Manifest entries[{}].split must be a string", i)
-                })?,
-            };
-            if entry_split != split {
+        let mut entries = Vec::new();
+        for (i, entry) in manifest.entries.into_iter().enumerate() {
+            if !matches!(entry.split.as_str(), "train" | "val" | "test") {
+                return Err(format!("Manifest entries[{}] has invalid split '{}'", i, entry.split));
+            }
+            if entry.split != split {
                 continue;
             }
 
-            let rel_path = item_obj
-                .get("path")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| format!("Manifest entries[{}] missing string 'path'", i))?
-                .to_string();
-            let _resolved_path = resolve_confined_path(canonical_dir, &rel_path)?;
-
-            let category = item_obj
-                .get("category")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| format!("Manifest entries[{}] missing string 'category'", i))?
-                .to_string();
-            if category.is_empty() {
+            let rel_path = entry.path;
+            resolve_confined_path(canonical_dir, &rel_path)?;
+            let category = entry.category;
+            if category.trim().is_empty() {
                 return Err(format!("Manifest entries[{}] has empty 'category'", i));
             }
-
-            let mode = match item_obj.get("mode") {
-                None | Some(JsonValue::Null) => ClipMode::Continuous,
-                Some(v) => {
-                    let s = v.as_str().ok_or_else(|| {
-                        format!("Manifest entries[{}].mode must be a string", i)
-                    })?;
-                    ClipMode::from_str(s)?
-                }
-            };
-
-            let (def_min, def_max) = default_category_snr_range(&category);
-            let snr_min_db = match item_obj.get("snr_min_db") {
-                Some(v) if !matches!(v, JsonValue::Null) => v
-                    .as_f64()
-                    .ok_or_else(|| format!("Manifest entries[{}].snr_min_db must be a number", i))?,
-                _ => def_min,
-            };
-            let snr_max_db = match item_obj.get("snr_max_db") {
-                Some(v) if !matches!(v, JsonValue::Null) => v
-                    .as_f64()
-                    .ok_or_else(|| format!("Manifest entries[{}].snr_max_db must be a number", i))?,
-                _ => def_max,
-            };
+            let mode = entry.mode.as_deref().map(ClipMode::from_str).transpose()?
+                .unwrap_or(ClipMode::Continuous);
+            let (default_min, default_max) = default_category_snr_range(&category);
+            let snr_min_db = entry.snr_min_db.unwrap_or(default_min);
+            let snr_max_db = entry.snr_max_db.unwrap_or(default_max);
             if !snr_min_db.is_finite()
                 || !snr_max_db.is_finite()
                 || snr_min_db < MIN_VALID_SNR_DB
@@ -1273,12 +876,7 @@ impl DistractorBank {
                 ));
             }
 
-            let weight = match item_obj.get("weight") {
-                Some(v) if !matches!(v, JsonValue::Null) => v
-                    .as_f64()
-                    .ok_or_else(|| format!("Manifest entries[{}].weight must be a number", i))?,
-                _ => 1.0,
-            };
+            let weight = entry.weight.unwrap_or(1.0);
             if !weight.is_finite() || weight <= 0.0 {
                 return Err(format!(
                     "Manifest entries[{}].weight must be finite and > 0, got {}",
@@ -1321,7 +919,7 @@ impl DistractorBank {
         let mut cat_total = 0.0f64;
 
         for (cat_name, idxs) in by_cat {
-            let cat_weight = custom_cat_weights
+            let cat_weight = manifest.category_weights
                 .get(&cat_name)
                 .copied()
                 .unwrap_or_else(|| default_category_weight(&cat_name));
@@ -1352,7 +950,7 @@ impl DistractorBank {
             });
         }
 
-        if categories.is_empty() || !cat_total.is_finite() || cat_total <= 0.0 {
+        if categories.is_empty() {
             return Err(format!(
                 "Distractor manifest '{}' has zero total positive category weight for split '{}'",
                 manifest_path.display(),
@@ -1847,21 +1445,9 @@ pub(crate) fn replace_with_negative_distractor_sample(
     sample.0 = out_l;
     sample.1 = out_r;
 
-    // Write fresh hard-zero targets:
-    // - All onset/offset/frame/velocity/pedal targets = 0.0
-    // - pedal_mask (col 355) = 1.0 when present (356-col or 444-col targets)
-    // - velocity_mask (cols 356..444) = 0.0 when present (444-col targets)
     for frame in events.iter_mut() {
-        let num_cols = frame.len();
         frame.fill(0.0);
-        if num_cols > PEDAL_MASK_INDEX && num_cols >= PACKED_HEAD_DIM {
-            frame[PEDAL_MASK_INDEX] = 1.0;
-        }
-        if num_cols >= VELOCITY_MASK_OFFSET + NUM_PIANO_KEYS {
-            for col in VELOCITY_MASK_OFFSET..(VELOCITY_MASK_OFFSET + NUM_PIANO_KEYS) {
-                frame[col] = 0.0;
-            }
-        }
+        frame[PEDAL_MASK_INDEX] = 1.0;
     }
 
     Ok(true)
@@ -1971,38 +1557,6 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
-    }
-
-    #[test]
-    fn json_parser_handles_manifest_structures_depth_limit_and_utf8() {
-        let raw = r#"{
-            "version": 1,
-            "sample_rate": 16000,
-            "category_weights": {"speech": 0.5, "room_hum": 0.5},
-            "entries": [
-                {
-                    "path": "audio/train/clip_1.wav",
-                    "category": "speech",
-                    "mode": "continuous",
-                    "split": "train",
-                    "duration_s": 5.25,
-                    "snr_min_db": 12.0,
-                    "snr_max_db": 28.0,
-                    "license": "CC-BY \"4.0\" \u0041 café 🎹"
-                }
-            ]
-        }"#;
-        let parsed = JsonParser::new(raw).parse().unwrap();
-        let obj = parsed.as_object().unwrap();
-        assert_eq!(obj["version"].as_f64(), Some(1.0));
-        let entries = obj["entries"].as_array().unwrap();
-        assert_eq!(entries.len(), 1);
-        let e0 = entries[0].as_object().unwrap();
-        assert_eq!(e0["license"].as_str(), Some("CC-BY \"4.0\" A café 🎹"));
-
-        // Deeply nested JSON must fail cleanly (no stack overflow)
-        let deep = format!("{}{}", "[".repeat(MAX_JSON_DEPTH + 4), "]".repeat(MAX_JSON_DEPTH + 4));
-        assert!(JsonParser::new(&deep).parse().is_err());
     }
 
     #[test]
@@ -2181,15 +1735,6 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
-    }
-
-    #[test]
-    fn json_parser_rejects_malformed_unicode_escape_before_multibyte_utf8_without_panic() {
-        // Malformed \u followed immediately by a 4-byte emoji + ASCII must return Err, never panic
-        let malformed = "\"\\u\u{1F3B9}ab\"";
-        assert!(JsonParser::new(malformed).parse().is_err());
-        let malformed_mid = "\"\\u12\u{00E9}\"";
-        assert!(JsonParser::new(malformed_mid).parse().is_err());
     }
 
     #[test]

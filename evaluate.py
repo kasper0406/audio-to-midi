@@ -32,7 +32,6 @@ from eval_metrics import (
     NoteList,
     TranscriptionMetrics,
     aggregate_metrics,
-    evaluate_decoded_events,
     evaluate_notes,
     factored_notes_to_note_list,
     load_notes_from_csv,
@@ -49,12 +48,10 @@ from infer import (
 from labels import (
     DecodeConfig,
     DecodedTranscription,
-    NUM_PIANO_KEYS,
     NoteEvent,
     PACKED_HEAD_DIM,
     PedalEvent,
     VALID_VELOCITY_READOUTS,
-    VELOCITY_OFFSET,
     decode_packed_probs,
     validate_decode_config,
 )
@@ -103,7 +100,7 @@ def predict_and_stitch(
             padding = np.zeros((chunk_size - num_valid, *chunk.shape[1:]), dtype=chunk.dtype)
             chunk = np.concatenate([chunk, padding], axis=0)
         _logits, probs = _predict_window_batch(model, state, jnp.asarray(chunk), rope_freqs)
-        packed_probs = probs.to_packed() if hasattr(probs, "to_packed") else probs
+        packed_probs = probs.to_packed()
         chunks.append(np.asarray(packed_probs, dtype=np.float32)[:num_valid])
     probs = np.concatenate(chunks, axis=0)
     duration_per_frame = window_duration / probs.shape[1]
@@ -232,34 +229,6 @@ def slice_audio_windows(
             chunk = np.pad(chunk, ((0, 0), (0, window_size - chunk.shape[1])), mode="constant")
         windows.append(chunk)
     return np.stack(windows, axis=0).astype(np.float32), window_duration
-
-
-def _compute_legacy_hit_rate(
-    est_events: Sequence[Tuple[int, int, int, int]],
-    ref_notes: NoteList,
-    num_frames: int,
-    duration_per_frame: float,
-) -> float:
-    """Compute the legacy frame-IoU ``hit_rate`` for continuity."""
-    est_roll = notes_to_frame_roll(
-        NoteList.empty() if not est_events else _events_to_quick_notes(est_events, duration_per_frame),
-        frame_hop=duration_per_frame,
-        num_frames=num_frames,
-    )
-    ref_roll = notes_to_frame_roll(ref_notes, frame_hop=duration_per_frame, num_frames=num_frames)
-    tp = float(np.sum(est_roll & ref_roll))
-    fp = float(np.sum(est_roll & ~ref_roll))
-    fn = float(np.sum(~est_roll & ref_roll))
-    denom = tp + fp + fn
-    return 1.0 if denom == 0.0 else float(tp / denom)
-
-
-def _events_to_quick_notes(
-    events: Sequence[Tuple[int, int, int, int]], duration_per_frame: float
-) -> NoteList:
-    from eval_metrics import events_to_notes
-
-    return events_to_notes(events, duration_per_frame, include_velocity=False)
 
 
 def _validate_decode_config(cfg: DecodeConfig) -> DecodeConfig:
@@ -436,7 +405,6 @@ def evaluate_audio_array(
     decode_config: Optional[DecodeConfig] = None,
     decoder: str = "python",
     predict_fn: Optional[Callable] = None,
-    extract_events_fn: Optional[Callable] = None,
     normalize_audio: bool = False,
 ) -> TranscriptionMetrics:
     """Run inference on an in-memory stereo/mono audio array and evaluate against ``ref_notes``."""
@@ -456,58 +424,31 @@ def evaluate_audio_array(
     )
     num_frames = int(stitched_probs_np.shape[0])
 
-    if extract_events_fn is None and stitched_probs_np.shape[-1] >= VELOCITY_OFFSET + NUM_PIANO_KEYS:
-        decoded = _decode_packed_with_backend(
-            stitched_probs_np,
-            duration_per_frame=dpf,
-            config=active_decode_config,
-            decoder=active_decoder,
-        )
-        est_notes = factored_notes_to_note_list(decoded.notes, include_velocity=include_velocity)
-        ref_roll = notes_to_frame_roll(ref_notes, frame_hop=dpf, num_frames=num_frames)
-        est_roll = notes_to_frame_roll(est_notes, frame_hop=dpf, num_frames=num_frames)
-        tp = float(np.sum(est_roll & ref_roll))
-        fp = float(np.sum(est_roll & ~ref_roll))
-        fn = float(np.sum(~est_roll & ref_roll))
-        denom = tp + fp + fn
-        hit_rate = 1.0 if denom == 0.0 else float(tp / denom)
-        return evaluate_notes(
-            ref_notes,
-            est_notes,
-            ref_frames=ref_roll,
-            est_frames=est_roll,
-            frame_hop=dpf,
-            onset_tolerance=onset_tolerance,
-            offset_ratio=offset_ratio,
-            offset_min_tolerance=offset_min_tolerance,
-            hit_rate=hit_rate,
-        )
-
-    extractor = extract_events_fn or modelutil.extract_events
-    est_events = extractor(stitched_probs_np)
-
-    hit_rate = _compute_legacy_hit_rate(est_events, ref_notes, num_frames, dpf)
-
-    ref_roll = notes_to_frame_roll(ref_notes, frame_hop=dpf, num_frames=num_frames)
-    est_roll = notes_to_frame_roll(
-        _events_to_quick_notes(est_events, dpf),
-        frame_hop=dpf,
-        num_frames=num_frames,
-    )
-
-    return evaluate_decoded_events(
-        est_events,
+    decoded = _decode_packed_with_backend(
+        stitched_probs_np,
         duration_per_frame=dpf,
-        ref_notes=ref_notes,
-        ref_frame_targets=ref_roll,
-        est_frame_roll=est_roll,
-        include_velocity=include_velocity,
-        hit_rate=hit_rate,
+        config=active_decode_config,
+        decoder=active_decoder,
+    )
+    est_notes = factored_notes_to_note_list(decoded.notes, include_velocity=include_velocity)
+    ref_roll = notes_to_frame_roll(ref_notes, frame_hop=dpf, num_frames=num_frames)
+    est_roll = notes_to_frame_roll(est_notes, frame_hop=dpf, num_frames=num_frames)
+    tp = float(np.sum(est_roll & ref_roll))
+    fp = float(np.sum(est_roll & ~ref_roll))
+    fn = float(np.sum(~est_roll & ref_roll))
+    denom = tp + fp + fn
+    hit_rate = 1.0 if denom == 0.0 else float(tp / denom)
+    return evaluate_notes(
+        ref_notes,
+        est_notes,
+        ref_frames=ref_roll,
+        est_frames=est_roll,
+        frame_hop=dpf,
         onset_tolerance=onset_tolerance,
         offset_ratio=offset_ratio,
         offset_min_tolerance=offset_min_tolerance,
+        hit_rate=hit_rate,
     )
-
 
 def evaluate_sample(
     model,
@@ -525,7 +466,6 @@ def evaluate_sample(
     decode_config: Optional[DecodeConfig] = None,
     decoder: str = "python",
     predict_fn: Optional[Callable] = None,
-    extract_events_fn: Optional[Callable] = None,
 ) -> TranscriptionMetrics:
     """Run inference on a single audio file and evaluate against ``ref_notes``."""
     active_decode_config = _validate_decode_config(
@@ -548,7 +488,6 @@ def evaluate_sample(
         decode_config=active_decode_config,
         decoder=active_decoder,
         predict_fn=predict_fn,
-        extract_events_fn=extract_events_fn,
         normalize_audio=False,
     )
 
@@ -568,7 +507,6 @@ def evaluate_dataset(
     decode_config: Optional[DecodeConfig] = None,
     decoder: str = "python",
     predict_fn: Optional[Callable] = None,
-    extract_events_fn: Optional[Callable] = None,
 ) -> Tuple[TranscriptionMetrics, Dict[str, TranscriptionMetrics]]:
     """Evaluate a checkpoint over a SwiftMidiBouncer-layout dataset directory.
 
@@ -599,7 +537,6 @@ def evaluate_dataset(
             decode_config=decode_config,
             decoder=decoder,
             predict_fn=predict_fn,
-            extract_events_fn=extract_events_fn,
         )
         per_sample[sample_name] = metrics
 
@@ -624,7 +561,6 @@ def evaluate_maestro_split(
     decoder: str = "python",
     metadata_file: Optional[Path] = None,
     predict_fn: Optional[Callable] = None,
-    extract_events_fn: Optional[Callable] = None,
 ) -> Tuple[TranscriptionMetrics, Dict[str, TranscriptionMetrics]]:
     """Evaluate a checkpoint over a MAESTRO v3.0.0 split (default: ``test``).
 
@@ -656,7 +592,6 @@ def evaluate_maestro_split(
             decode_config=decode_config,
             decoder=decoder,
             predict_fn=predict_fn,
-            extract_events_fn=extract_events_fn,
         )
         per_sample[entry.entry_id] = metrics
 

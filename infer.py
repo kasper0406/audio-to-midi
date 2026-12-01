@@ -23,13 +23,12 @@ import matplotlib
 import optax
 
 from losses import compute_transcription_loss
-from model import OutputSequenceGenerator, model_config, get_model_metadata
+from model import OutputSequenceGenerator, model_config
 from audio_to_midi_dataset import NUM_VELOCITY_CATEGORIES, MIDI_EVENT_VOCCAB_SIZE, plot_output_probs, AudioToMidiDatasetLoader, MODEL_AUDIO_LENGTH
 from labels import (
     FRAME_SLICE,
     MIDI_KEY_MIN,
     NUM_PIANO_KEYS,
-    PACKED_HEAD_DIM,
     SUSTAIN_PEDAL_CC,
     NoteEvent,
     PedalEvent,
@@ -41,8 +40,6 @@ from eval_metrics import (
     TranscriptionMetrics,
     aggregate_metrics,
     evaluate_notes,
-    events_to_notes,
-    extract_reference_events_from_frames,
     factored_notes_to_note_list,
     load_notes_from_csv,
 )
@@ -212,7 +209,7 @@ def predict_and_stitch(
             padding = np.zeros((chunk_size - num_valid, *chunk.shape[1:]), dtype=chunk.dtype)
             chunk = np.concatenate([chunk, padding], axis=0)
         _logits, probs = _predict_window_batch(model, state, jnp.asarray(chunk), rope_freqs)
-        chunk_packed = probs.to_packed() if hasattr(probs, "to_packed") else probs
+        chunk_packed = probs.to_packed()
         chunks.append(np.asarray(chunk_packed, dtype=np.float32)[:num_valid])
     packed_probs = np.concatenate(chunks, axis=0)  # Convert probs to f32 for stitching/decoding
     duration_per_frame = window_duration / packed_probs.shape[1]
@@ -362,16 +359,12 @@ def detailed_event_loss(
         est_notes = factored_notes_to_note_list(decoded.notes, include_velocity=include_velocity)
         resolved_ref_notes = ref_notes
         if resolved_ref_notes is None:
-            if expected_np.shape[-1] >= PACKED_HEAD_DIM:
-                ref_decoded = decode_packed_probs(
-                    expected_np[:predicted_frame.shape[0]], duration_per_frame=dpf
-                )
-                resolved_ref_notes = factored_notes_to_note_list(
-                    ref_decoded.notes, include_velocity=include_velocity
-                )
-            else:
-                ref_events = extract_reference_events_from_frames(expected_frame)
-                resolved_ref_notes = events_to_notes(ref_events, dpf, include_velocity=False)
+            ref_decoded = decode_packed_probs(
+                expected_np[:predicted_frame.shape[0]], duration_per_frame=dpf
+            )
+            resolved_ref_notes = factored_notes_to_note_list(
+                ref_decoded.notes, include_velocity=include_velocity
+            )
         mir_eval_metrics = evaluate_notes(
             resolved_ref_notes,
             est_notes,
@@ -469,20 +462,49 @@ def infer_checkpoint_ensemble_size(
 
 
 def resolve_checkpoint_model_config(ckpt_metadata) -> dict:
-    """Return the model config a checkpoint was saved with (its `"model"` metadata entry).
+    """Read the architecture and translate the dimensions used by older DFT checkpoints."""
+    metadata = getattr(ckpt_metadata, "custom_metadata", ckpt_metadata) or {}
+    saved = metadata.get("model", {})
+    config = {**model_config, **{key: saved[key] for key in model_config.keys() & saved.keys()}}
+    if "dims" in saved:
+        if "transformer_hidden_dim" not in saved:
+            config["transformer_hidden_dim"] = saved["dims"][-1]
+        if config["dft_hop_length"] is None:
+            config["dft_hop_length"] = saved.get("raw_stem_kernel_size", 5) * 2 ** (len(saved["dims"]) - 1)
+    return config
 
-    Checkpoints written before the `stem`, `backbone`, or `conditioned_heads` options
-    existed were raw-ConvNeXt + 1D Transformer models with independent linear heads, so
-    a saved config missing those keys resolves to `stem="raw"`, `backbone="transformer"`,
-    and `conditioned_heads=False` rather than the current defaults so legacy checkpoints
-    load bit-identically. When metadata has no `"model"` dict at all, `conditioned_heads`
-    also defaults to `False`.
-    """
-    ckpt_metadata = getattr(ckpt_metadata, "custom_metadata", ckpt_metadata)
-    saved = ckpt_metadata.get("model") if isinstance(ckpt_metadata, dict) else None
-    if not isinstance(saved, dict):
-        return {**model_config, "backbone": "transformer", "conditioned_heads": False}
-    return {**model_config, "stem": "raw", "backbone": "transformer", "conditioned_heads": False, **saved}
+
+def restore_model_parameters(item_path: Path, target):
+    """Match saved array paths and shapes, ignoring Orbax's empty module entries."""
+    arrays = ocp.tree.serialize_tree(target)
+    target_shapes = {key: value.shape for key, value in ocp.tree.to_flat_dict(arrays).items()}
+    handler = ocp.PyTreeCheckpointHandler()
+    try:
+        saved = handler.metadata(item_path).tree
+        saved_shapes = {key: value.shape for key, value in ocp.tree.to_flat_dict(saved).items()}
+        if saved_shapes != target_shapes:
+            missing = target_shapes.keys() - saved_shapes.keys()
+            extra = saved_shapes.keys() - target_shapes.keys()
+            wrong_shape = {
+                key: (saved_shapes[key], target_shapes[key])
+                for key in target_shapes.keys() & saved_shapes.keys()
+                if saved_shapes[key] != target_shapes[key]
+            }
+            raise ValueError(
+                f"Checkpoint parameter mismatch in {item_path}: "
+                f"missing={sorted(missing)}, extra={sorted(extra)}, shapes={wrong_shape}"
+            )
+        restored = handler.restore(
+            item_path,
+            args=ocp.args.PyTreeRestore(
+                item=arrays,
+                restore_args=ocp.checkpoint_utils.construct_restore_args(arrays),
+                partial_restore=True,
+            ),
+        )
+    finally:
+        handler.close()
+    return ocp.tree.deserialize_tree(restored, target)
 
 
 def load_newest_checkpoint(
@@ -494,9 +516,13 @@ def load_newest_checkpoint(
     use_ema: bool = False,
 ):
     num_devices = len(jax.devices())
+    checkpoint_path = Path(checkpoint_path).resolve()
 
-    item_names = ("params", "state", "ema_params", "ema_state") if use_ema else ("params", "state")
-    checkpoint_manager = ocp.CheckpointManager(checkpoint_path, item_names=item_names)
+    checkpoint_manager = ocp.CheckpointManager(
+        checkpoint_path,
+        item_names=("params", "state", "ema_params", "ema_state"),
+        options=ocp.CheckpointManagerOptions(read_only=True, create=False, save_interval_steps=0),
+    )
     step_to_restore = checkpoint_manager.latest_step()
     if step_to_restore is None:
         raise FileNotFoundError("There is no checkpoint to load! Inference will be useless")
@@ -531,12 +557,7 @@ def load_newest_checkpoint(
     ckpt_metadata = checkpoint_manager.metadata()
     # orbax >= 0.11 returns a RootMetadata wrapping the dict passed at save time
     ckpt_metadata = getattr(ckpt_metadata, "custom_metadata", ckpt_metadata)
-    active_config = config if config is not None else resolve_checkpoint_model_config(ckpt_metadata)
-
-    current_metadata = get_model_metadata(active_config)
-    if current_metadata != ckpt_metadata:
-        print(f"WARNING: The loaded model has metadata {ckpt_metadata}")
-        print(f"Current configuration is {current_metadata}")
+    active_config = resolve_checkpoint_model_config({"model": config} if config is not None else ckpt_metadata)
 
     # The randomness does not matter as we will load a checkpoint model anyways
     key = jax.random.PRNGKey(1234)
@@ -548,8 +569,8 @@ def load_newest_checkpoint(
     ensemble_keys = jax.random.split(key, ensemble_size)
     audio_to_midi, state = make_ensemble(ensemble_keys)
 
-    weight_source = "EMA ('ema_params')" if use_ema else "raw ('params')"
-    print(f"Restoring saved model at step {step_to_restore} using {weight_source}")
+    item_name = "ema_params" if use_ema else "params"
+    print(f"Restoring saved model at step {step_to_restore} using {item_name}")
     model_params, static_model = eqx.partition(audio_to_midi, eqx.is_inexact_array)
 
     if model_replication:
@@ -557,32 +578,18 @@ def load_newest_checkpoint(
     else:
         restore_mesh = Mesh(mesh_utils.create_device_mesh((1,), devices=[jax.devices()[0]]), axis_names=("_",))
     restore_sharding = NamedSharding(restore_mesh, PartitionSpec())
-    if use_ema:
-        ema_target = change_fp_precision(model_params, dtype=jnp.float32)
-        model_params_restore = make_sharded_restore_target(ema_target, restore_sharding)
-        state_restore = make_sharded_restore_target(state, restore_sharding)
-        restored_map = checkpoint_manager.restore(
+    params = change_fp_precision(model_params, dtype=jnp.float32) if use_ema else model_params
+    target = make_sharded_restore_target(params, restore_sharding)
+    item_path = Path(checkpoint_path) / str(step_to_restore) / item_name
+    model_params = restore_model_parameters(item_path, target)
+    if jax.tree.leaves(state):
+        state = checkpoint_manager.restore(
             step_to_restore,
             args=ocp.args.Composite(
-                ema_params=ocp.args.StandardRestore(model_params_restore),
-                state=ocp.args.StandardRestore(state_restore),
+                state=ocp.args.StandardRestore(make_sharded_restore_target(state, restore_sharding)),
             ),
-        )
-        print(f"Read EMA model parameters...")
-        model_params = restored_map["ema_params"]
-    else:
-        model_params_restore = make_sharded_restore_target(model_params, restore_sharding)
-        state_restore = make_sharded_restore_target(state, restore_sharding)
-        restored_map = checkpoint_manager.restore(
-            step_to_restore,
-            args=ocp.args.Composite(
-                params=ocp.args.StandardRestore(model_params_restore),
-                state=ocp.args.StandardRestore(state_restore),
-            ),
-        )
-        print(f"Read model parameters...")
-        model_params = restored_map["params"]
-    state = restored_map["state"]
+        )["state"]
+    checkpoint_manager.close()
 
     # Select the ensemble member to use
     if ensemble_select is not None:
@@ -658,8 +665,8 @@ def compute_testset_loss(
 
         (logits, probs), _new_state = jax.vmap(inference_model, in_axes=(0, None, None), out_axes=(0, None), axis_name="batch")(pretend_batch_audio, state, rope_freqs)
         test_losses = jax.vmap(testset_loss_function)(logits, pretend_batch_midi_events)
-        packed_logits = logits.to_packed() if hasattr(logits, "to_packed") else logits
-        packed_probs = probs.to_packed() if hasattr(probs, "to_packed") else probs
+        packed_logits = logits.to_packed()
+        packed_probs = probs.to_packed()
         return packed_logits, packed_probs, test_losses
 
     generate_visualizations = len(batches) < 30
@@ -748,7 +755,7 @@ def main(argv: Optional[Sequence[str]] = None):
         )
         window_size = int(MODEL_AUDIO_LENGTH * AudioToMidiDatasetLoader.SAMPLE_RATE)
         pred_probs = model.predict(state, jnp.zeros((2, window_size), jnp.float32), rope_freqs)[1]
-        num_model_output_frames = pred_probs.frame.shape[0] if hasattr(pred_probs, "frame") else pred_probs.shape[0]
+        num_model_output_frames = pred_probs.frame.shape[0]
         # print(f"Model output frames: {num_model_output_frames}")
         loss_map = compute_testset_loss(
             model,

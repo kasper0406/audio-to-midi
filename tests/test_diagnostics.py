@@ -213,8 +213,11 @@ def test_train_logs_diagnostics_without_changing_training_behaviour(monkeypatch)
     """Diagnostics must log to TensorBoard while leaving trained weights bit-for-bit identical."""
     cfg = dict(model_config)
     cfg.update(
-        dims=[4],
-        depths=[1],
+        transformer_hidden_dim=4,
+        dft_hop_length=5,
+        dft_n_fft=64,
+        dft_n_bins=16,
+        dft_backbone_channels=[4, 8],
         num_transformer_layers=1,
         num_transformer_heads=2,
         attention_size=8,
@@ -333,12 +336,15 @@ def test_train_logs_diagnostics_without_changing_training_behaviour(monkeypatch)
         assert jnp.array_equal(a, b)
 
 
-def test_train_logs_per_head_losses_for_multi_ensemble_and_legacy_stub(capsys):
-    """Per-head loss logging works for multi-member ensembles and legacy raw (T, 90) model stubs."""
+def test_train_logs_per_head_losses_for_multi_ensemble(capsys):
+    """Per-head loss logging works for multi-member ensembles."""
     cfg = dict(model_config)
     cfg.update(
-        dims=[4],
-        depths=[1],
+        transformer_hidden_dim=4,
+        dft_hop_length=5,
+        dft_n_fft=64,
+        dft_n_bins=16,
+        dft_backbone_channels=[4, 8],
         num_transformer_layers=1,
         num_transformer_heads=2,
         attention_size=8,
@@ -400,94 +406,3 @@ def test_train_logs_per_head_losses_for_multi_ensemble_and_legacy_stub(capsys):
 
     stdout = capsys.readouterr().out
     assert "onset=" in stdout and "offset=" in stdout and "frame=" in stdout and "vel=" in stdout and "pedal=" in stdout
-
-    # Legacy non-factored test stub returning raw (T, 90) tensor
-    class LegacyRawModel(eqx.Module):
-        bias: jax.Array
-
-        def __call__(self, x, state, rope_freqs, key=None, enable_dropout=False):
-            logits = jnp.broadcast_to(self.bias[None, :], (10, 90)) + jnp.mean(x) * 0.0
-            return (logits, jax.nn.sigmoid(logits)), state
-
-    legacy_ens = eqx.filter_vmap(lambda b: LegacyRawModel(bias=b))(jnp.zeros((1, 90), dtype=jnp.float32))
-    legacy_state = jnp.zeros((1,), dtype=jnp.float32)
-    legacy_opt = eqx.filter_vmap(lambda x: tx.init(eqx.filter(x, eqx.is_inexact_array)))(legacy_ens)
-    legacy_events = jnp.zeros((2, 10, 90), dtype=jnp.float32)
-    legacy_audio = jnp.zeros((2, 2, 100), dtype=jnp.float32)
-
-    writer_legacy = _RecordingWriter()
-    train_module.train(
-        summary_writer=writer_legacy,
-        model_ensemble=legacy_ens,
-        state_ensemble=legacy_state,
-        tx=tx,
-        data_loader=[(legacy_events, legacy_audio)],
-        opt_state_ensemble=legacy_opt,
-        checkpoint_manager=_DummyCheckpointManager(),
-        learning_rate_schedule=lambda step: 1e-3,
-        device_mesh=mesh,
-        num_model_output_frames=10,
-        rope_freqs=rope,
-        testset_dirs={},
-        minibatch_size=1,
-        num_steps=1,
-        print_every=1,
-        testset_loss_every=100,
-        key=jax.random.PRNGKey(45),
-    )
-    assert writer_legacy.scalars["train/loss_frame"][0][1] == pytest.approx(np.log(2.0), abs=1e-4)
-    assert writer_legacy.scalars["train/loss"][0][1] == pytest.approx(np.log(2.0), abs=1e-4)
-
-    # Custom frame weight scales legacy loss while keeping raw train/loss_frame unweighted
-    legacy_ens_w = eqx.filter_vmap(lambda b: LegacyRawModel(bias=b))(jnp.zeros((1, 90), dtype=jnp.float32))
-    legacy_state_w = jnp.zeros((1,), dtype=jnp.float32)
-    legacy_opt_w = eqx.filter_vmap(lambda x: tx.init(eqx.filter(x, eqx.is_inexact_array)))(legacy_ens_w)
-    writer_legacy_w = _RecordingWriter()
-    train_module.train(
-        summary_writer=writer_legacy_w,
-        model_ensemble=legacy_ens_w,
-        state_ensemble=legacy_state_w,
-        tx=tx,
-        data_loader=[(legacy_events, legacy_audio)],
-        opt_state_ensemble=legacy_opt_w,
-        checkpoint_manager=_DummyCheckpointManager(),
-        learning_rate_schedule=lambda step: 1e-3,
-        device_mesh=mesh,
-        num_model_output_frames=10,
-        rope_freqs=rope,
-        testset_dirs={},
-        minibatch_size=1,
-        num_steps=1,
-        print_every=1,
-        testset_loss_every=100,
-        key=jax.random.PRNGKey(46),
-        loss_weights={"frame": 3.0},
-    )
-    assert writer_legacy_w.scalars["train/loss_frame"][0][1] == pytest.approx(np.log(2.0), abs=1e-4)
-    assert writer_legacy_w.scalars["train/loss"][0][1] == pytest.approx(3.0 * np.log(2.0), abs=1e-4)
-
-    # Custom weights with frame=0.0 on a legacy non-factored model must raise ValueError
-    legacy_ens_zero = eqx.filter_vmap(lambda b: LegacyRawModel(bias=b))(jnp.zeros((1, 90), dtype=jnp.float32))
-    legacy_state_zero = jnp.zeros((1,), dtype=jnp.float32)
-    legacy_opt_zero = eqx.filter_vmap(lambda x: tx.init(eqx.filter(x, eqx.is_inexact_array)))(legacy_ens_zero)
-    with pytest.raises(ValueError, match="frame"):
-        train_module.train(
-            summary_writer=_RecordingWriter(),
-            model_ensemble=legacy_ens_zero,
-            state_ensemble=legacy_state_zero,
-            tx=tx,
-            data_loader=[(legacy_events, legacy_audio)],
-            opt_state_ensemble=legacy_opt_zero,
-            checkpoint_manager=_DummyCheckpointManager(),
-            learning_rate_schedule=lambda step: 1e-3,
-            device_mesh=mesh,
-            num_model_output_frames=10,
-            rope_freqs=rope,
-            testset_dirs={},
-            minibatch_size=1,
-            num_steps=1,
-            print_every=1,
-            testset_loss_every=100,
-            key=jax.random.PRNGKey(47),
-            loss_weights={"onset": 2.0, "frame": 0.0},
-        )

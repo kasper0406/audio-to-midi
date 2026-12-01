@@ -1,6 +1,6 @@
 """In-graph Fourier-transform stems and 2D log-frequency acoustic backbones.
 
-Implements strided-Conv1d STFT front ends (using fixed or learnable Hann-windowed
+Implements strided-Conv1d STFT front ends (using fixed Hann-windowed
 cosine/sine kernels), log1p magnitude compression, mel/CQT-style triangular
 log-frequency projections, and translation-invariant 2D convolutional backbones
 that flatten frequency into channels for the Transformer sequence mixer.
@@ -24,13 +24,8 @@ import jax.numpy as jnp
 from jaxtyping import Array, Float, PRNGKeyArray
 import numpy as np
 
-VALID_STEMS: Tuple[str, ...] = (
-    "raw",
-    "dft",
-    "dft-learnable",
-    "dft-multires",
-    "hybrid",
-)
+VALID_STEMS = ("dft", "dft-multires")
+DEFAULT_HOP_LENGTH = 320
 VALID_FILTERBANKS: Tuple[str, ...] = ("mel", "cqt")
 
 DEFAULT_SAMPLE_RATE: int = 16_000
@@ -41,21 +36,8 @@ DEFAULT_SHORT_N_BINS: int = 128
 DEFAULT_FMIN: float = 27.5  # A0 (MIDI 21)
 DEFAULT_FMAX: float = 8000.0
 DEFAULT_LOG_SCALE: float = 1.0
-DEFAULT_DFT_LR_SCALE: float = 0.1
 DEFAULT_BACKBONE_CHANNELS: Tuple[int, ...] = (32, 48, 64)
 STFT_MAG_EPS: float = 1e-8
-
-# Submodule names under `OutputSequenceGenerator.dft_stem` that carry learnable
-# DFT kernels and log-frequency projections (routed to a lower LR via optax).
-DFT_FRONTEND_SUBMODULES: Tuple[str, ...] = (
-    "stft",
-    "freq_proj",
-    "long_stft",
-    "long_freq_proj",
-    "short_stft",
-    "short_freq_proj",
-)
-
 
 def _split_key(key, num: int = 2):
     if key is None:
@@ -121,13 +103,6 @@ def scale_fft_size(
     return 1 << log2_val
 
 
-def compute_raw_hop_length(conf: Mapping[str, Any]) -> int:
-    """Total sample hop of the raw 1D ConvNeXt front end (`Stem` stride * 2^(stages - 1))."""
-    dims = conf["dims"]
-    stem_stride = int(conf.get("raw_stem_kernel_size", 5))
-    return stem_stride * (2 ** max(len(dims) - 1, 0))
-
-
 def resolve_dft_config(conf: Mapping[str, Any]) -> Dict[str, Any]:
     """Resolve and validate DFT stem parameters from a model config dict."""
     stem = conf.get("stem", "dft")
@@ -156,16 +131,10 @@ def resolve_dft_config(conf: Mapping[str, Any]) -> Dict[str, Any]:
     if short_n_fft < 2 or short_n_fft % 2 != 0:
         raise ValueError(f"dft_short_n_fft must be an even integer >= 2, got {short_n_fft}")
 
-    raw_hop = compute_raw_hop_length(conf)
     hop_cfg = conf.get("dft_hop_length", None)
-    hop_length = raw_hop if hop_cfg is None else int(hop_cfg)
+    hop_length = DEFAULT_HOP_LENGTH if hop_cfg is None else int(hop_cfg)
     if hop_length <= 0:
         raise ValueError(f"dft_hop_length must be positive, got {hop_length}")
-    if stem == "hybrid" and hop_length != raw_hop:
-        raise ValueError(
-            f"hybrid stem requires dft_hop_length ({hop_length}) to match raw model hop ({raw_hop})"
-        )
-
     n_bins = int(conf.get("dft_n_bins", DEFAULT_N_BINS))
     short_n_bins = int(conf.get("dft_short_n_bins", DEFAULT_SHORT_N_BINS))
     if n_bins <= 0 or short_n_bins <= 0:
@@ -188,10 +157,6 @@ def resolve_dft_config(conf: Mapping[str, Any]) -> Dict[str, Any]:
     if log_scale <= 0.0:
         raise ValueError(f"dft_log_scale must be positive, got {log_scale}")
 
-    dft_lr_scale = float(conf.get("dft_lr_scale", DEFAULT_DFT_LR_SCALE))
-    if dft_lr_scale < 0.0:
-        raise ValueError(f"dft_lr_scale must be non-negative, got {dft_lr_scale}")
-
     mono = bool(conf.get("stem_mono", True))
     backbone_channels = tuple(int(c) for c in conf.get("dft_backbone_channels", DEFAULT_BACKBONE_CHANNELS))
     if len(backbone_channels) == 0 or any(c <= 0 for c in backbone_channels):
@@ -203,14 +168,12 @@ def resolve_dft_config(conf: Mapping[str, Any]) -> Dict[str, Any]:
         "n_fft": n_fft,
         "short_n_fft": short_n_fft,
         "hop_length": hop_length,
-        "raw_hop_length": raw_hop,
         "n_bins": n_bins,
         "short_n_bins": short_n_bins,
         "fmin": fmin,
         "fmax": fmax,
         "filterbank": filterbank,
         "log_scale": log_scale,
-        "dft_lr_scale": dft_lr_scale,
         "mono": mono,
         "backbone_channels": backbone_channels,
     }
@@ -427,28 +390,15 @@ def stft_frame_padding(num_samples: int, n_fft: int, hop_length: int) -> Tuple[i
 class STFTConv1d(eqx.Module):
     """In-graph Hann-windowed STFT with fast ``jnp.fft.rfft`` training path and Conv1d export path.
 
-    When ``trainable=False`` and ``use_fft=True`` (default), computes the exact same
-    Hann-windowed STFT via ``jnp.fft.rfft`` in O(N log N) time. When ``trainable=True``
-    or ``use_fft=False`` (set explicitly during CoreML/StableHLO export in ``export.py``),
-    computes ``(real, imag)`` via ``jax.lax.conv_general_dilated`` so export lowers cleanly
-    through standard convolutions with zero FFT ops.
-
-    Magnitude ``sqrt(real^2 + imag^2 + eps)`` and ``log1p(log_scale * mag)`` are always
-    computed in float32 to prevent float16 overflow on squared DFT magnitudes.
-
-    When ``trainable=False`` (default), DFT kernels are fetched as compile-time
-    constants (``stablehlo.constant`` on export) and excluded from trainable
-    PyTree leaves (immune to weight decay and optimizer state allocation).
-    When ``trainable=True``, ``kernel`` is a trainable JAX array initialized to the
-    exact Hann-windowed cos/sin basis.
+    The FFT path computes the Hann-windowed STFT in O(N log N) time. The
+    Conv1d path uses fixed real and imaginary kernels for StableHLO export.
+    Magnitude and log compression use float32 to avoid float16 overflow.
     """
 
-    kernel: Optional[Array]
     n_fft: int = eqx.field(static=True)
     hop_length: int = eqx.field(static=True)
     log_scale: float = eqx.field(static=True)
     periodic: bool = eqx.field(static=True)
-    trainable: bool = eqx.field(static=True)
     eps: float = eqx.field(static=True)
     use_fft: bool = eqx.field(static=True)
 
@@ -459,7 +409,6 @@ class STFTConv1d(eqx.Module):
         *,
         log_scale: float = DEFAULT_LOG_SCALE,
         periodic: bool = True,
-        trainable: bool = False,
         eps: float = STFT_MAG_EPS,
         use_fft: bool = True,
     ):
@@ -471,13 +420,8 @@ class STFTConv1d(eqx.Module):
         self.hop_length = int(hop_length)
         self.log_scale = float(log_scale)
         self.periodic = bool(periodic)
-        self.trainable = bool(trainable)
         self.eps = float(eps)
         self.use_fft = bool(use_fft)
-        if self.trainable:
-            self.kernel = jnp.asarray(build_dft_kernels(self.n_fft, periodic=self.periodic), dtype=jnp.float32)
-        else:
-            self.kernel = None
 
     @property
     def n_freqs(self) -> int:
@@ -485,11 +429,9 @@ class STFTConv1d(eqx.Module):
 
     @property
     def num_buffer_elements(self) -> int:
-        return 0 if self.trainable else 2 * self.n_freqs * self.n_fft
+        return 2 * self.n_freqs * self.n_fft
 
     def get_kernel(self) -> Array:
-        if self.kernel is not None:
-            return self.kernel.astype(jnp.float32)
         return jnp.asarray(_cached_dft_kernels_np(self.n_fft, self.periodic), dtype=jnp.float32)
 
     def _stft_conv1d(self, waveform_1d: Float[Array, "num_samples"]) -> Tuple[Array, Array]:
@@ -532,7 +474,7 @@ class STFTConv1d(eqx.Module):
     ) -> Tuple[Array, Array]:
         """Compute `(real, imag)` of shape `(T, n_freqs)` in float32 for a 1D waveform."""
         effective_use_fft = self.use_fft if use_fft is None else bool(use_fft)
-        if effective_use_fft and not self.trainable:
+        if effective_use_fft:
             return self._stft_rfft(waveform_1d)
         return self._stft_conv1d(waveform_1d)
 
@@ -561,17 +503,15 @@ class LogFreqProjection(eqx.Module):
     """Linear projection from linear FFT bins to log-spaced (mel or CQT) bins.
 
     Initialized to row-normalized triangular filters covering `[fmin, fmax]`
-    (default 27.5 Hz .. 8000 Hz, 229 bins). Frozen by default (`trainable=False`).
+    (default 27.5 Hz .. 8000 Hz, 229 bins). The filters are frozen.
     """
 
-    weight: Optional[Array]
     sample_rate: int = eqx.field(static=True)
     n_fft: int = eqx.field(static=True)
     n_bins: int = eqx.field(static=True)
     fmin: float = eqx.field(static=True)
     fmax: float = eqx.field(static=True)
     scale: str = eqx.field(static=True)
-    trainable: bool = eqx.field(static=True)
 
     def __init__(
         self,
@@ -582,7 +522,6 @@ class LogFreqProjection(eqx.Module):
         fmin: float = DEFAULT_FMIN,
         fmax: Optional[float] = DEFAULT_FMAX,
         scale: str = "mel",
-        trainable: bool = False,
     ):
         nyquist = sample_rate / 2.0
         fmax_eff = nyquist if fmax is None else min(float(fmax), nyquist)
@@ -592,10 +531,9 @@ class LogFreqProjection(eqx.Module):
         self.fmin = float(fmin)
         self.fmax = float(fmax_eff)
         self.scale = str(scale).lower()
-        self.trainable = bool(trainable)
 
         # Validate early via filterbank construction
-        fb = build_logfreq_filterbank(
+        _cached_filterbank_np(
             sample_rate=self.sample_rate,
             n_fft=self.n_fft,
             n_bins=self.n_bins,
@@ -603,10 +541,6 @@ class LogFreqProjection(eqx.Module):
             fmax=self.fmax,
             scale=self.scale,
         )
-        if self.trainable:
-            self.weight = jnp.asarray(fb, dtype=jnp.float32)
-        else:
-            self.weight = None
 
     @property
     def n_freqs(self) -> int:
@@ -614,11 +548,9 @@ class LogFreqProjection(eqx.Module):
 
     @property
     def num_buffer_elements(self) -> int:
-        return 0 if self.trainable else self.n_bins * self.n_freqs
+        return self.n_bins * self.n_freqs
 
     def get_weight(self) -> Array:
-        if self.weight is not None:
-            return self.weight.astype(jnp.float32)
         return jnp.asarray(
             _cached_filterbank_np(
                 self.sample_rate,
@@ -917,7 +849,6 @@ class DFTStem(eqx.Module):
     backbone: AcousticConv2dBackbone
     sample_rate: int = eqx.field(static=True)
     mono: bool = eqx.field(static=True)
-    trainable_frontend: bool = eqx.field(static=True)
     preserve_freq: bool = eqx.field(static=True)
 
     def __init__(
@@ -932,7 +863,6 @@ class DFTStem(eqx.Module):
         filterbank: str = "mel",
         log_scale: float = DEFAULT_LOG_SCALE,
         mono: bool = True,
-        trainable_frontend: bool = False,
         use_fft: bool = True,
         backbone_channels: Sequence[int] = DEFAULT_BACKBONE_CHANNELS,
         out_dim: int = 256,
@@ -946,13 +876,11 @@ class DFTStem(eqx.Module):
             key = jax.random.PRNGKey(0)
         self.sample_rate = int(sample_rate)
         self.mono = bool(mono)
-        self.trainable_frontend = bool(trainable_frontend)
         self.preserve_freq = bool(preserve_freq)
         self.stft = STFTConv1d(
             n_fft=n_fft,
             hop_length=hop_length,
             log_scale=log_scale,
-            trainable=self.trainable_frontend,
             use_fft=use_fft,
         )
         self.freq_proj = LogFreqProjection(
@@ -962,7 +890,6 @@ class DFTStem(eqx.Module):
             fmin=fmin,
             fmax=fmax,
             scale=filterbank,
-            trainable=self.trainable_frontend,
         )
         in_channels = 1 if self.mono else 2
         self.backbone = AcousticConv2dBackbone(
@@ -1027,7 +954,6 @@ class MultiResDFTStem(eqx.Module):
     backbone: AcousticConv2dBackbone
     sample_rate: int = eqx.field(static=True)
     mono: bool = eqx.field(static=True)
-    trainable_frontend: bool = eqx.field(static=True)
     fuse_channels: bool = eqx.field(static=True)
     preserve_freq: bool = eqx.field(static=True)
 
@@ -1045,7 +971,6 @@ class MultiResDFTStem(eqx.Module):
         filterbank: str = "mel",
         log_scale: float = DEFAULT_LOG_SCALE,
         mono: bool = True,
-        trainable_frontend: bool = False,
         use_fft: bool = True,
         backbone_channels: Sequence[int] = DEFAULT_BACKBONE_CHANNELS,
         out_dim: int = 256,
@@ -1060,7 +985,6 @@ class MultiResDFTStem(eqx.Module):
             key = jax.random.PRNGKey(0)
         self.sample_rate = int(sample_rate)
         self.mono = bool(mono)
-        self.trainable_frontend = bool(trainable_frontend)
         self.fuse_channels = bool(fuse_channels)
         self.preserve_freq = bool(preserve_freq)
         effective_short_bins = int(long_n_bins) if self.fuse_channels else int(short_n_bins)
@@ -1068,7 +992,6 @@ class MultiResDFTStem(eqx.Module):
             n_fft=long_n_fft,
             hop_length=hop_length,
             log_scale=log_scale,
-            trainable=self.trainable_frontend,
             use_fft=use_fft,
         )
         self.long_freq_proj = LogFreqProjection(
@@ -1078,13 +1001,11 @@ class MultiResDFTStem(eqx.Module):
             fmin=fmin,
             fmax=fmax,
             scale=filterbank,
-            trainable=self.trainable_frontend,
         )
         self.short_stft = STFTConv1d(
             n_fft=short_n_fft,
             hop_length=hop_length,
             log_scale=log_scale,
-            trainable=self.trainable_frontend,
             use_fft=use_fft,
         )
         self.short_freq_proj = LogFreqProjection(
@@ -1094,7 +1015,6 @@ class MultiResDFTStem(eqx.Module):
             fmin=fmin,
             fmax=fmax,
             scale=filterbank,
-            trainable=self.trainable_frontend,
         )
         base_channels = 1 if self.mono else 2
         in_channels = (2 * base_channels) if self.fuse_channels else base_channels
@@ -1145,12 +1065,3 @@ class MultiResDFTStem(eqx.Module):
         backbone_dtype = self.backbone.blocks[0].conv1.weight.dtype
         spec = self.extract_spectrogram(samples, use_fft=use_fft).astype(backbone_dtype)
         return self.backbone(spec, enable_dropout=enable_dropout, key=key)
-
-
-def is_dft_frontend_path(path) -> bool:
-    """Return True if a JAX PyTree key path belongs to learnable DFT/projection weights."""
-    return (
-        len(path) >= 2
-        and getattr(path[0], "name", None) == "dft_stem"
-        and getattr(path[1], "name", None) in DFT_FRONTEND_SUBMODULES
-    )

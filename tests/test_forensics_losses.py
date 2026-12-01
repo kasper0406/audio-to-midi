@@ -16,7 +16,6 @@ import pytest
 import train as train_module
 from labels import (
     FRAME_OFFSET,
-    LEGACY_PACKED_TARGET_DIM,
     NUM_PEDAL_CHANNELS,
     NUM_PIANO_KEYS,
     OFFSET_OFFSET,
@@ -38,16 +37,19 @@ from losses import (
     compute_transcription_loss,
     validate_loss_options,
 )
-from model import OutputSequenceGenerator, TranscriptionHeads, model_config
+from model import OutputSequenceGenerator, model_config
 from rope import precompute_frequencies
 
 
 def _small_model_config(**overrides):
     cfg = dict(model_config)
     cfg.update(
-        stem="raw",
-        dims=[4, 8],
-        depths=[1, 1],
+        stem="dft",
+        transformer_hidden_dim=8,
+        dft_hop_length=10,
+        dft_n_fft=64,
+        dft_n_bins=16,
+        dft_backbone_channels=[4, 8],
         num_transformer_layers=2,
         num_transformer_heads=2,
         attention_size=8,
@@ -96,30 +98,26 @@ def _make_random_logits_and_targets(seed: int = 0, batch_shape=(2,), T: int = 16
 def test_default_loss_options_bit_exact_parity():
     """Default LossOptions() must be 100% bit-exact identical to loss_options=None."""
     for batch_shape in ((), (2,)):
-        logits, targets_444 = _make_random_logits_and_targets(seed=7, batch_shape=batch_shape, T=16)
-        targets_356 = targets_444[..., :LEGACY_PACKED_TARGET_DIM]
-        targets_355 = targets_444[..., :PACKED_HEAD_DIM]
+        logits, targets = _make_random_logits_and_targets(seed=7, batch_shape=batch_shape, T=16)
+        b_none = compute_factored_loss_breakdown(logits, targets, loss_options=None)
+        b_def = compute_factored_loss_breakdown(logits, targets, loss_options=LossOptions())
+        b_const = compute_factored_loss_breakdown(
+            logits, targets, loss_options=DEFAULT_LOSS_OPTIONS
+        )
+        for field in ("total", "onset", "offset", "frame", "velocity", "pedal"):
+            v_none = np.asarray(getattr(b_none, field))
+            v_def = np.asarray(getattr(b_def, field))
+            v_const = np.asarray(getattr(b_const, field))
+            assert np.array_equal(v_none, v_def)
+            assert np.array_equal(v_none, v_const)
 
-        for targets in (targets_444, targets_356, targets_355):
-            b_none = compute_factored_loss_breakdown(logits, targets, loss_options=None)
-            b_def = compute_factored_loss_breakdown(logits, targets, loss_options=LossOptions())
-            b_const = compute_factored_loss_breakdown(
-                logits, targets, loss_options=DEFAULT_LOSS_OPTIONS
-            )
-            for field in ("total", "onset", "offset", "frame", "velocity", "pedal"):
-                v_none = np.asarray(getattr(b_none, field))
-                v_def = np.asarray(getattr(b_def, field))
-                v_const = np.asarray(getattr(b_const, field))
-                assert np.array_equal(v_none, v_def)
-                assert np.array_equal(v_none, v_const)
-
-            g_none = jax.grad(lambda l: compute_transcription_loss(l, targets, loss_options=None))(
-                logits
-            )
-            g_def = jax.grad(
-                lambda l: compute_transcription_loss(l, targets, loss_options=LossOptions())
-            )(logits)
-            assert np.array_equal(np.asarray(g_none), np.asarray(g_def))
+        g_none = jax.grad(lambda l: compute_transcription_loss(l, targets, loss_options=None))(
+            logits
+        )
+        g_def = jax.grad(
+            lambda l: compute_transcription_loss(l, targets, loss_options=LossOptions())
+        )(logits)
+        assert np.array_equal(np.asarray(g_none), np.asarray(g_def))
 
 
 def test_validate_loss_options():
@@ -531,24 +529,6 @@ def test_held_key_onset_weight_selective_masking():
     assert float(g_held[4, ONSET_OFFSET + 10]) == pytest.approx(float(g_base[4, ONSET_OFFSET + 10]), rel=1e-6)
     assert float(g_held[7, ONSET_OFFSET + 20]) == pytest.approx(float(g_base[7, ONSET_OFFSET + 20]), rel=1e-6)
 
-    # Also verify legacy 356-wide packed targets (no explicit velocity_mask) still weight held sustains
-    targets_356 = targets_j[..., :LEGACY_PACKED_TARGET_DIM]
-    g_base_356 = jax.grad(lambda l: compute_factored_loss_breakdown(l, targets_356).onset)(logits)
-    g_held_356 = jax.grad(
-        lambda l: compute_factored_loss_breakdown(
-            l, targets_356, loss_options=LossOptions(held_key_onset_weight=w)
-        ).onset
-    )(logits)
-    assert float(g_held_356[5, ONSET_OFFSET + 10]) == pytest.approx(
-        w * float(g_base_356[5, ONSET_OFFSET + 10]), rel=1e-5
-    )
-    assert float(g_held_356[2, ONSET_OFFSET + 15]) == pytest.approx(
-        float(g_base_356[2, ONSET_OFFSET + 15]), rel=1e-6
-    )
-    assert float(g_held_356[4, ONSET_OFFSET + 10]) == pytest.approx(
-        float(g_base_356[4, ONSET_OFFSET + 10]), rel=1e-6
-    )
-
     # P2-3: Tiny positive weight (1e-8) must NOT be cancelled to 0.0 in float32 via (1 + (w - 1))
     tiny_w = 1e-8
     g_tiny = jax.grad(
@@ -693,27 +673,6 @@ def test_soft_onset_boost_selective_masking():
     )
     assert float(g_soft[3, ONSET_OFFSET + 10]) == pytest.approx(
         float(g_base[3, ONSET_OFFSET + 10]), rel=1e-6
-    )
-
-    # Verify fallback when tgt_velocity_mask is None (TranscriptionHeads target): pre-ramp STILL never boosted
-    tgt_heads = TranscriptionHeads(
-        onset=targets_j[:, :88],
-        offset=targets_j[:, 88:176],
-        frame=targets_j[:, 176:264],
-        velocity=targets_j[:, 264:352],
-        pedal=targets_j[:, 352:355],
-    )
-    g_base_h = jax.grad(lambda l: compute_factored_loss_breakdown(l, tgt_heads).onset)(logits)
-    g_soft_h = jax.grad(
-        lambda l: compute_factored_loss_breakdown(
-            l, tgt_heads, loss_options=LossOptions(soft_onset_boost=boost)
-        ).onset
-    )(logits)
-    assert float(g_soft_h[2, ONSET_OFFSET + 10]) == pytest.approx(
-        (1.0 + 0.8 * boost) * float(g_base_h[2, ONSET_OFFSET + 10]), rel=1e-5
-    )
-    assert float(g_soft_h[1, ONSET_OFFSET + 10]) == pytest.approx(
-        float(g_base_h[1, ONSET_OFFSET + 10]), rel=1e-6
     )
 
 

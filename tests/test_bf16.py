@@ -22,8 +22,11 @@ import train as train_module
 def _tiny_model_config():
     cfg = dict(model_config)
     cfg.update(
-        dims=[4],
-        depths=[1],
+        transformer_hidden_dim=4,
+        dft_hop_length=5,
+        dft_n_fft=64,
+        dft_n_bins=16,
+        dft_backbone_channels=[4, 8],
         num_transformer_layers=1,
         num_transformer_heads=2,
         attention_size=8,

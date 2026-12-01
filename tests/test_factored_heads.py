@@ -19,7 +19,6 @@ from export import COREML_OUTPUT_NAMES, export_model_to_stablehlo
 from labels import (
     FRAME_OFFSET,
     FRAME_SLICE,
-    LEGACY_PACKED_TARGET_DIM,
     NUM_PEDAL_CHANNELS,
     NUM_PIANO_KEYS,
     OFFSET_SLICE,
@@ -50,9 +49,12 @@ from rope import precompute_frequencies
 def _small_model_config(**overrides):
     cfg = dict(model_config)
     cfg.update(
-        stem="raw",
-        dims=[4, 8],
-        depths=[1, 1],
+        stem="dft",
+        transformer_hidden_dim=8,
+        dft_hop_length=10,
+        dft_n_fft=64,
+        dft_n_bins=16,
+        dft_backbone_channels=[4, 8],
         num_transformer_layers=2,
         num_transformer_heads=2,
         attention_size=8,
@@ -214,7 +216,7 @@ def test_midi_write_and_parse_roundtrip_with_velocity_and_sustain_pedal(tmp_path
     assert abs(decoded.pedals[0].offset_sec - orig_pedals[0].offset_sec) < 0.02
 
 
-def test_velocity_loss_is_strictly_masked_to_active_notes_and_pedal_mask_gates_pedal_loss():
+def test_velocity_loss_is_attack_masked_and_pedal_mask_gates_pedal_loss():
     targets = jnp.zeros((8, PACKED_TARGET_DIM), dtype=jnp.float32)
     # Single active note: attack at frame 2, sustain frames 3..4, key 10, velocity 0.8
     targets = targets.at[2:5, FRAME_OFFSET + 10].set(1.0)
@@ -237,7 +239,7 @@ def test_velocity_loss_is_strictly_masked_to_active_notes_and_pedal_mask_gates_p
     # Pedal mask is 0 -> pedal loss is strictly 0.0
     assert float(breakdown.pedal) == pytest.approx(0.0, abs=1e-6)
 
-    # Default 'attack' mode: velocity gradient is non-zero ONLY at attack frame (frame 2, key 10),
+    # Velocity gradient is non-zero only at the attack frame (frame 2, key 10),
     # and EXACTLY 0.0 on sustain-tail frames (frames 3..4) and all inactive cells!
     grads_attack = jax.grad(lambda l: compute_transcription_loss(l, targets))(logits)
     attack_mask = targets[:, VELOCITY_MASK_SLICE] > 0.5
@@ -246,14 +248,6 @@ def test_velocity_loss_is_strictly_masked_to_active_notes_and_pedal_mask_gates_p
     assert float(grads_attack.velocity[3, 10]) == 0.0
     assert float(grads_attack.velocity[4, 10]) == 0.0
     assert jnp.all(grads_attack.pedal == 0.0)
-
-    # 'frame' mode: velocity gradient is non-zero on all active frames (2..4, key 10)
-    grads_frame = jax.grad(
-        lambda l: compute_transcription_loss(l, targets, velocity_mask_mode="frame")
-    )(logits)
-    active_mask = targets[:, FRAME_SLICE] > 0.5
-    assert jnp.all(grads_frame.velocity[~active_mask] == 0.0)
-    assert jnp.all(grads_frame.velocity[active_mask] != 0.0)
 
     # Silent window (zero active notes): velocity loss == 0.0 and all gradients finite
     silent_targets = jnp.zeros((8, PACKED_TARGET_DIM), dtype=jnp.float32)
@@ -374,7 +368,6 @@ def test_python_vs_rust_build_factored_targets_444_channel_parity(tmp_path):
         pytest.skip("Compiled modelutil extension not available")
 
     assert PACKED_HEAD_DIM == 355
-    assert LEGACY_PACKED_TARGET_DIM == 356
     assert PACKED_TARGET_DIM == 444
 
     # 8.5s audio at 16 kHz -> window 0: [0.0, 5.0) full 250 frames;

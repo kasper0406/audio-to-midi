@@ -64,7 +64,6 @@ from losses import (
 from model import (
     BatchedSelfAttention,
     DualAxisConditionedDecoder,
-    DualAxisDecoder,
     DualAxisFeedForward,
     DualAxisLayer,
     DualAxisTransformerStack,
@@ -103,7 +102,6 @@ def _small_dual_axis_config(stem: str = "dft-multires", **overrides):
         dual_axis_dropout_rate=0.0,
         dual_axis_max_freq_downsamples=2,
         sdd_rate=0.0,
-        conditioned_heads=True,
     )
     cfg.update(overrides)
     return cfg
@@ -246,12 +244,6 @@ def test_multires_channel_fusion_and_fft_conv_parity():
 
 def test_dual_axis_config_validation():
     """Invalid stem/backbone combinations and invalid head dimensions fail loudly."""
-    for bad_stem in ("raw", "hybrid"):
-        with pytest.raises(ValueError, match="dual-axis"):
-            eqx.nn.make_with_state(OutputSequenceGenerator)(
-                _small_dual_axis_config(stem=bad_stem), jax.random.PRNGKey(0)
-            )
-
     with pytest.raises(ValueError, match="divisible"):
         resolve_config_attention_size({"backbone": "dual-axis", "dual_axis_dim": 64, "dual_axis_heads": 3})
 
@@ -269,15 +261,11 @@ def test_dual_axis_config_validation():
 # =============================================================================
 
 
-@pytest.mark.parametrize("conditioned_heads", [True, False])
-def test_dual_axis_gradient_flow_and_stop_gradient_isolation(conditioned_heads):
+def test_dual_axis_gradient_flow_and_stop_gradient_isolation():
     """All dual-axis components get finite non-zero grads; stop_gradient isolates onset/pedal heads."""
-    cfg = _small_dual_axis_config("dft-multires", conditioned_heads=conditioned_heads)
+    cfg = _small_dual_axis_config("dft-multires")
     model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(201))
-    assert isinstance(
-        model.decoder,
-        DualAxisConditionedDecoder if conditioned_heads else DualAxisDecoder,
-    )
+    assert isinstance(model.decoder, DualAxisConditionedDecoder)
     rope = precompute_frequencies(infer_module.get_model_attention_size(model), 64)
 
     audio = jax.random.normal(jax.random.PRNGKey(202), (2, 200), dtype=jnp.float32)  # 10 frames
@@ -320,55 +308,53 @@ def test_dual_axis_gradient_flow_and_stop_gradient_isolation(conditioned_heads):
         grads.decoder.frame_head.weight,
         grads.decoder.velocity_head.weight,
     ]
-    if conditioned_heads:
-        must_be_nonzero.extend(
-            [
-                grads.decoder.cond_conv.weight,
-                grads.decoder.cond_norm.weight,
-                grads.decoder.cond_gamma,
-            ]
-        )
+    must_be_nonzero.extend(
+        [
+            grads.decoder.cond_conv.weight,
+            grads.decoder.cond_norm.weight,
+            grads.decoder.cond_gamma,
+        ]
+    )
 
     for g in must_be_nonzero:
         assert jnp.all(jnp.isfinite(g))
         assert float(jnp.linalg.norm(g)) > 0.0
 
-    if conditioned_heads:
-        # 1. Conditioning dependence: perturbing onset/pedal biases changes frame/offset/velocity logits
-        (base_logits, _), _ = model(audio, state, rope)
-        m_onset_bump = eqx.tree_at(
-            lambda m: m.decoder.onset_head.bias, model, model.decoder.onset_head.bias + 5.0
+    # 1. Conditioning dependence: perturbing onset/pedal biases changes frame/offset/velocity logits
+    (base_logits, _), _ = model(audio, state, rope)
+    m_onset_bump = eqx.tree_at(
+        lambda m: m.decoder.onset_head.bias, model, model.decoder.onset_head.bias + 5.0
+    )
+    (onset_bump_logits, _), _ = m_onset_bump(audio, state, rope)
+    assert float(jnp.max(jnp.abs(onset_bump_logits.frame - base_logits.frame))) > 1e-5
+    assert float(jnp.max(jnp.abs(onset_bump_logits.offset - base_logits.offset))) > 1e-5
+
+    m_pedal_bump = eqx.tree_at(
+        lambda m: m.decoder.pedal_head.bias, model, model.decoder.pedal_head.bias + 5.0
+    )
+    (pedal_bump_logits, _), _ = m_pedal_bump(audio, state, rope)
+    assert float(jnp.max(jnp.abs(pedal_bump_logits.frame - base_logits.frame))) > 1e-5
+
+    # 2. stop_gradient isolation: conditioned-head-only loss has EXACT ZERO grad on onset & pedal heads
+    def conditioned_only_loss(m):
+        (logits, _), _ = m(audio, state, rope)
+        return (
+            jnp.mean(logits.frame ** 2)
+            + jnp.mean(logits.offset ** 2)
+            + jnp.mean(logits.velocity ** 2)
         )
-        (onset_bump_logits, _), _ = m_onset_bump(audio, state, rope)
-        assert float(jnp.max(jnp.abs(onset_bump_logits.frame - base_logits.frame))) > 1e-5
-        assert float(jnp.max(jnp.abs(onset_bump_logits.offset - base_logits.offset))) > 1e-5
 
-        m_pedal_bump = eqx.tree_at(
-            lambda m: m.decoder.pedal_head.bias, model, model.decoder.pedal_head.bias + 5.0
-        )
-        (pedal_bump_logits, _), _ = m_pedal_bump(audio, state, rope)
-        assert float(jnp.max(jnp.abs(pedal_bump_logits.frame - base_logits.frame))) > 1e-5
-
-        # 2. stop_gradient isolation: conditioned-head-only loss has EXACT ZERO grad on onset & pedal heads
-        def conditioned_only_loss(m):
-            (logits, _), _ = m(audio, state, rope)
-            return (
-                jnp.mean(logits.frame ** 2)
-                + jnp.mean(logits.offset ** 2)
-                + jnp.mean(logits.velocity ** 2)
-            )
-
-        c_grads = eqx.filter_grad(conditioned_only_loss)(model)
-        assert float(jnp.max(jnp.abs(c_grads.decoder.onset_head.weight))) == 0.0
-        assert float(jnp.max(jnp.abs(c_grads.decoder.onset_head.bias))) == 0.0
-        assert float(jnp.max(jnp.abs(c_grads.decoder.pedal_head.weight))) == 0.0
-        assert float(jnp.max(jnp.abs(c_grads.decoder.pedal_head.bias))) == 0.0
-        assert float(jnp.max(jnp.abs(c_grads.decoder.pedal_conv.weight))) == 0.0
-        # Meanwhile conditioned branch & shared dual-axis trunk still receive non-zero gradients
-        assert float(jnp.linalg.norm(c_grads.decoder.cond_conv.weight)) > 0.0
-        assert float(jnp.linalg.norm(c_grads.decoder.cond_gamma)) > 0.0
-        assert float(jnp.linalg.norm(c_grads.decoder.frame_head.weight)) > 0.0
-        assert float(jnp.linalg.norm(c_grads.transformer.layers.time_attn.query_proj.weight)) > 0.0
+    c_grads = eqx.filter_grad(conditioned_only_loss)(model)
+    assert float(jnp.max(jnp.abs(c_grads.decoder.onset_head.weight))) == 0.0
+    assert float(jnp.max(jnp.abs(c_grads.decoder.onset_head.bias))) == 0.0
+    assert float(jnp.max(jnp.abs(c_grads.decoder.pedal_head.weight))) == 0.0
+    assert float(jnp.max(jnp.abs(c_grads.decoder.pedal_head.bias))) == 0.0
+    assert float(jnp.max(jnp.abs(c_grads.decoder.pedal_conv.weight))) == 0.0
+    # Meanwhile conditioned branch & shared dual-axis trunk still receive non-zero gradients
+    assert float(jnp.linalg.norm(c_grads.decoder.cond_conv.weight)) > 0.0
+    assert float(jnp.linalg.norm(c_grads.decoder.cond_gamma)) > 0.0
+    assert float(jnp.linalg.norm(c_grads.decoder.frame_head.weight)) > 0.0
+    assert float(jnp.linalg.norm(c_grads.transformer.layers.time_attn.query_proj.weight)) > 0.0
 
 
 def test_dual_axis_cpu_smoke_training_reduces_loss():
@@ -394,9 +380,7 @@ def test_dual_axis_cpu_smoke_training_reduces_loss():
     )
 
     tx, _ = train_module.setup_optimizers(
-        model,
         base_learning_rate=2e-2,
-        layer_lr_decay=1.0,
         weight_decay=1e-4,
         warmup_steps=1,
         num_steps=12,
@@ -499,8 +483,6 @@ def test_dual_axis_cli_checkpoint_ema_and_evaluate_roundtrip(tmp_path):
     assert parsed.dual_axis_layers == 3
 
     with pytest.raises(SystemExit):
-        train_module.parse_args(["--stem", "raw", "--backbone", "dual-axis"])
-    with pytest.raises(SystemExit):
         train_module.parse_args(["--backbone", "dual-axis", "--dual-axis-dim", "64", "--dual-axis-heads", "3"])
 
     # Build an ensemble checkpoint with raw params AND distinct FP32 EMA params
@@ -558,7 +540,6 @@ def test_dual_axis_cli_checkpoint_ema_and_evaluate_roundtrip(tmp_path):
     resolved_cfg, step = train_module.resolve_training_model_config(
         ckpt_dir,
         stem="dft",
-        conditioned_heads=False,
         backbone="transformer",
         explicit_args=(),
     )
@@ -568,13 +549,11 @@ def test_dual_axis_cli_checkpoint_ema_and_evaluate_roundtrip(tmp_path):
     assert resolved_cfg["dual_axis_dim"] == 16
     assert resolved_cfg["dual_axis_heads"] == 2
     assert resolved_cfg["num_dual_axis_layers"] == 2
-    assert resolved_cfg["conditioned_heads"] is True
 
     with pytest.raises(ValueError, match="--backbone"):
         train_module.resolve_training_model_config(
             ckpt_dir,
             stem="dft-multires",
-            conditioned_heads=True,
             backbone="transformer",
             explicit_args={"backbone"},
         )
@@ -582,7 +561,6 @@ def test_dual_axis_cli_checkpoint_ema_and_evaluate_roundtrip(tmp_path):
         train_module.resolve_training_model_config(
             ckpt_dir,
             stem="dft-multires",
-            conditioned_heads=True,
             backbone="dual-axis",
             dual_axis_dim=32,
             explicit_args={"dual_axis_dim"},
@@ -800,7 +778,6 @@ def test_stale_root_metadata_cleared_on_empty_checkpoint_dir(tmp_path):
     active_cfg, existing_step = train_module.resolve_training_model_config(
         ckpt_dir,
         stem="dft-multires",
-        conditioned_heads=True,
         backbone="dual-axis",
         dual_axis_dim=16,
         dual_axis_heads=2,
@@ -936,7 +913,6 @@ def test_resume_saved_nondefault_dim_with_only_heads_flag(tmp_path):
     resolved, step = train_module.resolve_training_model_config(
         ckpt_dir,
         stem=parsed.stem,
-        conditioned_heads=bool(parsed.conditioned_heads),
         backbone=parsed.backbone,
         dual_axis_dim=parsed.dual_axis_dim,
         dual_axis_heads=parsed.dual_axis_heads,
@@ -954,7 +930,6 @@ def test_resume_saved_nondefault_dim_with_only_heads_flag(tmp_path):
         train_module.resolve_training_model_config(
             empty_dir,
             stem=parsed_fresh.stem,
-            conditioned_heads=bool(parsed_fresh.conditioned_heads),
             backbone=parsed_fresh.backbone,
             dual_axis_dim=parsed_fresh.dual_axis_dim,
             dual_axis_heads=parsed_fresh.dual_axis_heads,
@@ -1008,10 +983,8 @@ def test_key_none_full_dual_axis_model_and_components():
         out_freq_tokens=88,
         key=None,
     )
-    dec_plain = DualAxisDecoder(dim=16, key=None)
     dec_cond = DualAxisConditionedDecoder(dim=16, key=None)
     x_feat = jnp.zeros((6, 88, 16), dtype=jnp.float32)
-    assert jnp.all(jnp.isfinite(dec_plain(x_feat)[1].to_packed()))
     assert jnp.all(jnp.isfinite(dec_cond(x_feat)[1].to_packed()))
 
     cfg = _small_dual_axis_config(
@@ -1049,12 +1022,12 @@ def test_clear_stale_root_metadata_respects_custom_step_prefix(tmp_path):
     """R2 P2: custom step_prefix checkpoints are never treated as empty by metadata cleanup."""
     ckpt_dir = tmp_path / "prefixed_ckpt"
     opts = ocp.CheckpointManagerOptions(step_prefix="step")
-    raw_cfg = {**model_config, "stem": "raw"}
+    multires_cfg = {**model_config, "stem": "dft-multires"}
     mgr1 = ocp.CheckpointManager(
         ckpt_dir,
         options=opts,
         item_names=("params",),
-        metadata=get_model_metadata(raw_cfg),
+        metadata=get_model_metadata(multires_cfg),
     )
     mgr1.save(1, args=ocp.args.Composite(params=ocp.args.StandardSave({"w": jnp.ones((2,))})))
     mgr1.wait_until_finished()
@@ -1068,47 +1041,5 @@ def test_clear_stale_root_metadata_respects_custom_step_prefix(tmp_path):
         existing_step=None,
     )
     saved_meta = getattr(mgr2.metadata(), "custom_metadata", mgr2.metadata())
-    assert saved_meta["model"]["stem"] == "raw"
+    assert saved_meta["model"]["stem"] == "dft-multires"
     assert mgr2.latest_step() == 1
-
-
-def test_estimate_model_macs_covers_raw_and_hybrid_stems():
-    """P2-4: estimate_model_macs accurately accounts for raw ConvNeXt and hybrid fusion MACs."""
-    # Compact non-320 hop (raw hop = 5 * 2^(3-1) = 20 -> 200 samples = 10 frames)
-    base_compact = {
-        **model_config,
-        "backbone": "transformer",
-        "sample_rate": 1600,
-        "dft_n_fft": 64,
-        "dft_hop_length": None,
-        "dft_n_bins": 24,
-        "dft_fmax": 800.0,
-        "dft_backbone_channels": [8, 12],
-        "dims": [4, 8, 16],
-        "depths": [1, 1, 1],
-        "num_transformer_layers": 2,
-        "num_transformer_heads": 2,
-        "attention_size": 8,
-        "transformer_dropout_rate": 0.0,
-        "sdd_rate": 0.0,
-    }
-    m_raw, _ = eqx.nn.make_with_state(OutputSequenceGenerator)({**base_compact, "stem": "raw"}, jax.random.PRNGKey(740))
-    m_hyb, _ = eqx.nn.make_with_state(OutputSequenceGenerator)({**base_compact, "stem": "hybrid"}, jax.random.PRNGKey(741))
-
-    macs_raw = estimate_model_macs(m_raw, num_samples=200)
-    assert macs_raw["raw_cnn"] > 0
-    assert macs_raw["dft_frontend"] == 0
-    assert macs_raw["dft_backbone"] == 0
-    assert macs_raw["hybrid_fusion"] == 0
-    assert macs_raw["transformer"] > 0
-    assert macs_raw["decoder"] > 0
-    assert macs_raw["total_macs"] == (
-        macs_raw["raw_cnn"] + macs_raw["transformer"] + macs_raw["decoder"]
-    )
-
-    macs_hyb = estimate_model_macs(m_hyb, num_samples=200)
-    assert macs_hyb["raw_cnn"] == macs_raw["raw_cnn"]
-    assert macs_hyb["dft_frontend"] > 0
-    assert macs_hyb["dft_backbone"] > 0
-    assert macs_hyb["hybrid_fusion"] == 10 * (2 * 16) * 16
-    assert macs_hyb["total_macs"] > macs_raw["total_macs"]

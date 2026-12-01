@@ -34,8 +34,6 @@ pub const VELOCITY_MASK_OFFSET: usize = PEDAL_MASK_INDEX + 1;
 
 /// Model prediction width: 4 * 88 + 3 = 355 (unchanged).
 pub const PACKED_HEAD_DIM: usize = PEDAL_MASK_INDEX;
-/// Legacy training target width: 355 + 1 (pedal_mask) = 356.
-pub const LEGACY_PACKED_TARGET_DIM: usize = PACKED_HEAD_DIM + 1;
 /// Training target width: 356 + 88 (attack-only velocity_mask) = 444.
 pub const PACKED_TARGET_DIM: usize = VELOCITY_MASK_OFFSET + NUM_PIANO_KEYS;
 

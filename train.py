@@ -29,28 +29,22 @@ import einops
 
 from audio_to_midi_dataset import AudioToMidiDatasetLoader, visualize_sample, MODEL_AUDIO_LENGTH
 from eval_metrics import aggregate_metrics, load_notes_from_csv
-from labels import FRAME_SLICE, LEGACY_PACKED_TARGET_DIM, PACKED_HEAD_DIM, PACKED_TARGET_DIM
+from labels import FRAME_SLICE
 from losses import (
     DEFAULT_FRAME_PRIOR,
     DEFAULT_LOSS_OPTIONS,
     DEFAULT_LOSS_WEIGHTS,
-    DEFAULT_VELOCITY_MASK_MODE,
     LOSS_HEAD_NAMES,
     LossOptions,
-    VALID_VELOCITY_MASK_MODES,
     compute_factored_loss_breakdown,
     compute_transcription_loss,
     estimate_class_prior,
     prior_to_bias,
     validate_loss_options,
     validate_loss_weights,
-    validate_velocity_mask_mode,
 )
 from model import (
-    BatchedSelfAttention,
-    DUAL_AXIS_COMPATIBLE_STEMS,
     OutputSequenceGenerator,
-    SelfAttention,
     VALID_ATTENTION_IMPLEMENTATIONS,
     VALID_BACKBONES,
     get_model_metadata,
@@ -59,10 +53,11 @@ from model import (
     resolve_training_attention_implementation,
     validate_model_config,
 )
-from stems import DEFAULT_DFT_LR_SCALE, VALID_STEMS, is_dft_frontend_path
+from stems import DEFAULT_HOP_LENGTH, VALID_STEMS
 from infer import (
     change_fp_precision,
     checkpoint_has_item,
+    restore_model_parameters,
     detailed_event_loss,
     get_model_attention_size,
     infer_checkpoint_ensemble_size,
@@ -90,7 +85,7 @@ MODEL_DTYPE = jnp.float32
 FORWARD_DTYPE = jnp.bfloat16
 BACKWARD_DTYPE = jnp.bfloat16
 
-VALID_AUG_PRESETS = ("mild", "clean", "legacy")
+VALID_AUG_PRESETS = ("mild", "clean")
 DEFAULT_AUG_PRESET = "mild"
 DEFAULT_BATCH_SIZE = 64
 DEFAULT_LR_MIN_RATIO = 0.05
@@ -311,12 +306,9 @@ def prefetch_to_device(iterable, size: int = 2, device=None) -> _DevicePrefetchI
 
 def validate_ema_decay(ema_decay: float) -> float:
     """Validate EMA decay in [0.0, 1.0); 0.0 disables EMA."""
-    if isinstance(ema_decay, bool):
-        raise ValueError(f"ema_decay must be a float in [0.0, 1.0), got bool {ema_decay!r}")
-    val = float(ema_decay)
-    if not math.isfinite(val) or not (0.0 <= val < 1.0):
-        raise ValueError(f"ema_decay must be finite and in [0.0, 1.0), got {ema_decay}")
-    return val
+    if isinstance(ema_decay, (bool, np.bool_)) or not 0.0 <= float(ema_decay) < 1.0:
+        raise ValueError(f"ema_decay must be finite and in [0.0, 1.0), got {ema_decay!r}")
+    return float(ema_decay)
 
 
 def init_ema_params(model_or_params):
@@ -470,7 +462,6 @@ def resolve_training_model_config(
     checkpoint_path: Path,
     *,
     stem: str,
-    conditioned_heads: bool,
     backbone: Optional[str] = None,
     dual_axis_dim: Optional[int] = None,
     dual_axis_heads: Optional[int] = None,
@@ -479,11 +470,7 @@ def resolve_training_model_config(
 ) -> tuple[dict, int | None]:
     """Resolve the model config before constructing the model, honoring any existing checkpoint.
 
-    If ``checkpoint_path`` already contains a saved checkpoint, its saved model metadata
-    (with legacy defaults ``stem="raw"``, ``backbone="transformer"``, and
-    ``conditioned_heads=False`` when absent) is resolved first so legacy checkpoints
-    instantiate a compatible architecture cleanly. If the caller explicitly passed a
-    conflicting CLI flag, raises ``ValueError`` with a clear explanation.
+    Explicit architecture flags must agree with the saved model configuration.
     """
     explicit = set(explicit_args)
     resolved_backbone = model_config["backbone"] if backbone is None else str(backbone)
@@ -511,7 +498,6 @@ def resolve_training_model_config(
         active_config = dict(model_config)
         active_config["stem"] = stem
         active_config["backbone"] = resolved_backbone
-        active_config["conditioned_heads"] = bool(conditioned_heads)
         active_config["dual_axis_dim"] = resolved_da_dim
         active_config["dual_axis_heads"] = resolved_da_heads
         active_config["num_dual_axis_layers"] = resolved_da_layers
@@ -528,12 +514,6 @@ def resolve_training_model_config(
         raise ValueError(
             f"Cannot resume checkpoint at {ckpt_dir} (step {step_to_restore}) with "
             f"--backbone={resolved_backbone!r}: checkpoint was saved with backbone={resolved['backbone']!r}."
-        )
-    if "conditioned_heads" in explicit and bool(conditioned_heads) != bool(resolved["conditioned_heads"]):
-        raise ValueError(
-            f"Cannot resume checkpoint at {ckpt_dir} (step {step_to_restore}) with "
-            f"conditioned_heads={bool(conditioned_heads)}: checkpoint was saved with "
-            f"conditioned_heads={bool(resolved['conditioned_heads'])}."
         )
     if "dual_axis_dim" in explicit and resolved_da_dim != int(resolved["dual_axis_dim"]):
         raise ValueError(
@@ -584,30 +564,26 @@ def restore_training_checkpoint(
     has_ema_params = use_ema and checkpoint_has_item(checkpoint_path, step_to_restore, "ema_params")
     has_ema_state = has_ema_params and checkpoint_has_item(checkpoint_path, step_to_restore, "ema_state")
 
-    restore_args = {
-        "params": ocp.args.StandardRestore(filtered_model_restore),
-        "state": ocp.args.StandardRestore(model_states_restore),
-    }
-    if has_ema_params:
-        ema_target = init_ema_params(filtered_model)
-        restore_args["ema_params"] = ocp.args.StandardRestore(
-            make_sharded_restore_target(ema_target, sharding)
-        )
+    step_dir = Path(checkpoint_path) / str(step_to_restore)
+    restored_params = restore_model_parameters(step_dir / "params", filtered_model_restore)
+    restore_args = {}
+    if jax.tree.leaves(model_states):
+        restore_args["state"] = ocp.args.StandardRestore(model_states_restore)
     if has_ema_state:
         restore_args["ema_state"] = ocp.args.JsonRestore()
-
-    restored_map = checkpoint_manager.restore(
-        step_to_restore,
-        args=ocp.args.Composite(**restore_args),
+    restored_map = (
+        checkpoint_manager.restore(step_to_restore, args=ocp.args.Composite(**restore_args))
+        if restore_args else {}
     )
-    restored_model = eqx.combine(restored_map["params"], static_model)
-    restored_states = restored_map["state"]
+    restored_model = eqx.combine(restored_params, static_model)
+    restored_states = restored_map["state"] if "state" in restore_args else model_states
 
     if not use_ema:
         return restored_model, restored_states, None, None
 
     if has_ema_params:
-        ema_params_ensemble = init_ema_params(restored_map["ema_params"])
+        ema_target = make_sharded_restore_target(init_ema_params(filtered_model), sharding)
+        ema_params_ensemble = restore_model_parameters(step_dir / "ema_params", ema_target)
         ema_step_list = None
         if has_ema_state and isinstance(restored_map["ema_state"], dict):
             raw_steps = restored_map["ema_state"].get("ema_step")
@@ -654,7 +630,7 @@ def build_transform_settings(
             reverb_probability=0.0,
             eq_probability=0.0,
         )
-    elif aug_preset == "mild":
+    else:
         settings = TransformSettings(
             pan_probability=0.15,
             channel_switch_probability=0.0,
@@ -672,25 +648,6 @@ def build_transform_settings(
             reverb_max_wet=0.35,
             reverb_max_rt60=0.60,
         )
-    else:  # "legacy"
-        settings = TransformSettings(
-            pan_probability=0.8,
-            channel_switch_probability=0.5,
-            random_erasing_probability=0.2,
-            mixup_probability=0.6,
-            gain_probability=0.8,
-            noise_probability=0.8,
-            label_smoothing_alpha=0.005,
-            tuning_jitter_probability=0.5,
-            reverb_probability=0.5,
-            eq_probability=0.5,
-            gain_max_db=6.0,
-            eq_max_db=9.0,
-            reverb_min_wet=0.15,
-            reverb_max_wet=0.70,
-            reverb_max_rt60=1.20,
-        )
-
     if label_smoothing is not None:
         alpha = float(label_smoothing)
         if not math.isfinite(alpha) or not (0.0 <= alpha <= 0.25):
@@ -736,7 +693,6 @@ def compute_loss(model_back_precision, state, audio, rope_freqs, expected_output
 def make_loss_fn(
     loss_weights: Optional[Mapping[str, float]] = None,
     *,
-    velocity_mask_mode: str = DEFAULT_VELOCITY_MASK_MODE,
     loss_options: Optional[LossOptions] = None,
     remat_transformer: bool = False,
     attention_implementation: Optional[str] = "auto",
@@ -746,8 +702,6 @@ def make_loss_fn(
     Returns `(total_loss, (new_state, head_losses_dict)), grads` where `head_losses_dict`
     contains the raw unweighted per-head losses (`onset`, `offset`, `frame`, `velocity`, `pedal`).
     """
-    resolved_vel_mode = validate_velocity_mask_mode(velocity_mask_mode)
-    is_custom_weights = loss_weights is not None
     resolved_weights = validate_loss_weights(loss_weights)
     resolved_loss_options = validate_loss_options(loss_options)
     use_remat = bool(remat_transformer)
@@ -765,53 +719,20 @@ def make_loss_fn(
     weights_dict = dict(static_weights)
 
     def _per_sample_loss_and_heads(logits, expected_output):
-        is_factored = (
-            (hasattr(logits, "onset") and hasattr(logits, "frame"))
-            or (
-                hasattr(logits, "shape")
-                and len(logits.shape) > 0
-                and logits.shape[-1] in (PACKED_HEAD_DIM, LEGACY_PACKED_TARGET_DIM, PACKED_TARGET_DIM)
-            )
+        breakdown = compute_factored_loss_breakdown(
+            logits,
+            expected_output,
+            weights=weights_dict,
+            loss_options=resolved_loss_options,
         )
-        if is_factored:
-            breakdown = compute_factored_loss_breakdown(
-                logits,
-                expected_output,
-                weights=weights_dict,
-                velocity_mask_mode=resolved_vel_mode,
-                loss_options=resolved_loss_options,
-            )
-            head_losses = {
-                "onset": breakdown.onset,
-                "offset": breakdown.offset,
-                "frame": breakdown.frame,
-                "velocity": breakdown.velocity,
-                "pedal": breakdown.pedal,
-            }
-            return breakdown.total, head_losses
-
-        # Fallback for legacy non-factored test stubs returning a raw (T, C) tensor
-        frame_weight = weights_dict["frame"]
-        if is_custom_weights and float(np.float32(frame_weight)) <= 0.0:
-            raise ValueError(
-                "Legacy non-factored models only expose a frame head; "
-                "custom loss_weights cannot set frame weight to 0.0."
-            )
-        bce = jnp.mean(
-            optax.losses.sigmoid_binary_cross_entropy(
-                logits.astype(jnp.float32),
-                expected_output.astype(jnp.float32),
-            )
-        )
-        zero = jnp.array(0.0, dtype=jnp.float32)
         head_losses = {
-            "onset": zero,
-            "offset": zero,
-            "frame": bce,
-            "velocity": zero,
-            "pedal": zero,
+            "onset": breakdown.onset,
+            "offset": breakdown.offset,
+            "frame": breakdown.frame,
+            "velocity": breakdown.velocity,
+            "pedal": breakdown.pedal,
         }
-        return frame_weight * bce, head_losses
+        return breakdown.total, head_losses
 
     @eqx.filter_jit(donate="all-except-first")
     @eqx.filter_value_and_grad(has_aux=True)
@@ -861,7 +782,7 @@ def compute_model_output_frames(batch_size, sample_rate: int, audio_duration: fl
         state,
         rope_freqs,
     )
-    frame_logits = find_shape_output_logits.frame if hasattr(find_shape_output_logits, "frame") else find_shape_output_logits
+    frame_logits = find_shape_output_logits.frame
     num_model_output_frames = frame_logits.shape[1]  # Output 0 is the batch size
     return num_model_output_frames
 
@@ -900,13 +821,11 @@ def compute_testset_loss_individual(
     sharding,
     batch_size: int = 32,
     loss_weights: Optional[Mapping[str, float]] = None,
-    velocity_mask_mode: str = DEFAULT_VELOCITY_MASK_MODE,
     apply_sustain: bool = True,
     attention_implementation: Optional[str] = None,
     loss_options: Optional[LossOptions] = None,
 ):
     resolved_loss_weights = None if loss_weights is None else validate_loss_weights(loss_weights)
-    resolved_vel_mode = validate_velocity_mask_mode(velocity_mask_mode)
     resolved_loss_options = validate_loss_options(loss_options)
     if apply_sustain:
         batches = load_test_set(testset_dir, num_model_output_frames, sharding, batch_size=batch_size)
@@ -926,7 +845,6 @@ def compute_testset_loss_individual(
             logits,
             expected_output,
             weights=resolved_loss_weights,
-            velocity_mask_mode=resolved_vel_mode,
             loss_options=resolved_loss_options,
         )
 
@@ -959,8 +877,8 @@ def compute_testset_loss_individual(
         logits = jax.tree_util.tree_map(lambda x: x.astype(MODEL_DTYPE), logits)
         probs = jax.tree_util.tree_map(lambda x: x.astype(MODEL_DTYPE), probs)
         test_losses = jax.vmap(testset_loss_function)(logits, pretend_batch_midi_events)
-        packed_logits = logits.to_packed() if hasattr(logits, "to_packed") else logits
-        packed_probs = probs.to_packed() if hasattr(probs, "to_packed") else probs
+        packed_logits = logits.to_packed()
+        packed_probs = probs.to_packed()
         return packed_logits[0, ...], packed_probs[0, ...], test_losses[0, ...]
 
     generate_visualizations = len(batches) < 30
@@ -1049,7 +967,6 @@ def compute_testset_loss(
     batch_size: int = 32,
     return_detailed: bool = False,
     loss_weights: Optional[Mapping[str, float]] = None,
-    velocity_mask_mode: str = DEFAULT_VELOCITY_MASK_MODE,
     apply_sustain: bool = True,
     attention_implementation: Optional[str] = None,
     loss_options: Optional[LossOptions] = None,
@@ -1064,7 +981,6 @@ def compute_testset_loss(
         sharding,
         batch_size,
         loss_weights=loss_weights,
-        velocity_mask_mode=velocity_mask_mode,
         apply_sustain=apply_sustain,
         attention_implementation=attention_implementation,
         loss_options=loss_options,
@@ -1123,7 +1039,6 @@ def train(
     testset_loss_every: int = 1000,
     key: Optional[jax.random.PRNGKey] = None,
     loss_weights: Optional[Mapping[str, float]] = None,
-    velocity_mask_mode: str = DEFAULT_VELOCITY_MASK_MODE,
     ema_decay: float = 0.0,
     ema_params_ensemble=None,
     ema_step_ensemble=None,
@@ -1138,7 +1053,6 @@ def train(
         raise ValueError(f"minibatch_size must be >= 1, got {minibatch_size}")
     minibatch_size = int(minibatch_size)
     resolved_loss_weights = validate_loss_weights(loss_weights)
-    resolved_vel_mode = validate_velocity_mask_mode(velocity_mask_mode)
     resolved_loss_options = validate_loss_options(loss_options)
     ema_decay = validate_ema_decay(ema_decay)
     use_ema = ema_decay > 0.0
@@ -1149,7 +1063,6 @@ def train(
     )
     step_compute_loss = make_loss_fn(
         resolved_loss_weights if loss_weights is not None else None,
-        velocity_mask_mode=resolved_vel_mode,
         loss_options=resolved_loss_options,
         remat_transformer=remat_transformer,
         attention_implementation=resolved_attn_impl,
@@ -1474,7 +1387,6 @@ def train(
                     resolved_attn_impl = "xla"
                     step_compute_loss = make_loss_fn(
                         resolved_loss_weights if loss_weights is not None else None,
-                        velocity_mask_mode=resolved_vel_mode,
                         loss_options=resolved_loss_options,
                         remat_transformer=remat_transformer,
                         attention_implementation="xla",
@@ -1642,7 +1554,6 @@ def train(
                     eval_kwargs = dict(
                         return_detailed=True,
                         loss_weights=resolved_loss_weights,
-                        velocity_mask_mode=resolved_vel_mode,
                         apply_sustain=apply_sustain,
                     )
                     if eval_accepts_attn:
@@ -1914,215 +1825,24 @@ def evolve_model_ensemble(model_ensemble, ensemble_scores, key: jax.random.PRNGK
     return recombined_ensemble
 
 
-def init_model(model, key: jax.random.PRNGKey):
-    head_weight_std = 0.2
-    cnn_weight_std = 0.2
-    cnn_bias_std = 0.01
-
-    def flatten(lst):
-        return [item for sublist in lst for item in sublist]
-    
-    head_weight_key, head_bias_key, cnn_weight_key, cnn_bias_key = jax.random.split(key, num=4)
-
-    def extract_field(objs, field: str):
-        res = []
-        for obj in objs:
-            if hasattr(obj, field):
-                value = getattr(obj, field)
-                if value is not None:
-                    res.append(value)
-        return res
-
-    # Initialize head weights
-    def is_self_attention(node):
-        return isinstance(node, (SelfAttention, BatchedSelfAttention))
-    get_head_weights = lambda m: flatten([
-        extract_field([x.query_proj, x.key_proj, x.value_proj, x.output_proj], "weight")
-        for x in jax.tree_util.tree_leaves(m, is_leaf=is_self_attention) if is_self_attention(x)
-    ])
-    head_weights = get_head_weights(model)
-    new_head_weights = [
-        jax.random.normal(subkey, weight.shape) * head_weight_std
-        for weight, subkey in zip(head_weights, jax.random.split(head_weight_key, len(head_weights)))
-    ]
-    model = eqx.tree_at(get_head_weights, model, new_head_weights)
-
-    # Initialize head biases
-    get_head_biases = lambda m: flatten([
-        extract_field([x.query_proj, x.key_proj, x.value_proj, x.output_proj], "bias")
-        for x in jax.tree_util.tree_leaves(m, is_leaf=is_self_attention) if is_self_attention(x)
-    ])
-    head_biases = get_head_biases(model)
-    new_head_biases = [
-        jnp.zeros_like(bias)
-        for bias in head_biases
-    ]
-    model = eqx.tree_at(get_head_biases, model, new_head_biases)
-
-    # Initialize raw 1D CNN weights (only under `model.layers` so DFT front-end kernels are preserved)
-    def is_conv_1d(node):
-        return isinstance(node, eqx.nn.Conv1d)
-    get_cnn_weights = lambda m: flatten([
-        [x.weight]
-        for x in jax.tree_util.tree_leaves(m.layers, is_leaf=is_conv_1d) if is_conv_1d(x)
-    ])
-    cnn_weights = get_cnn_weights(model)
-    if cnn_weights:
-        new_cnn_weights = [
-            jax.random.normal(subkey, weight.shape) * cnn_weight_std
-            for weight, subkey in zip(cnn_weights, jax.random.split(cnn_weight_key, len(cnn_weights)))
-        ]
-        model = eqx.tree_at(get_cnn_weights, model, new_cnn_weights)
-
-    # Initialize raw 1D CNN biases
-    get_cnn_biases = lambda m: flatten([
-        [x.bias]
-        for x in jax.tree_util.tree_leaves(m.layers, is_leaf=is_conv_1d)
-        if is_conv_1d(x) and x.bias is not None
-    ])
-    cnn_biases = get_cnn_biases(model)
-    if cnn_biases:
-        new_cnn_biases = [
-            jax.random.normal(subkey, weight.shape) * cnn_bias_std
-            for weight, subkey in zip(cnn_biases, jax.random.split(cnn_bias_key, len(cnn_biases)))
-        ]
-        model = eqx.tree_at(get_cnn_biases, model, new_cnn_biases)
-
-    return model
-
-
-def build_optimizer_label_fn(depths: Optional[list[int]] = None):
-    """Build the optax.multi_transform label function for OutputSequenceGenerator PyTrees.
-
-    Routes:
-      - learnable DFT kernels & log-frequency projections -> `"dft_stem|0"`
-      - raw 1D ConvNeXt stages (`model.layers`)           -> `"conv_layer|{depth}"`
-      - 2D acoustic backbone, transformer, fusion, decoder -> `"default|0"`
-    """
-    stage_depths = model_config["depths"] if depths is None else depths
-
-    def depth_extracting_label_fn(tree):
-        def map_fn(path, value):
-            if is_dft_frontend_path(path):
-                return "dft_stem|0"
-            if len(path) >= 4 and getattr(path[0], "name", None) == "layers":
-                # We are inside our raw 1D ConvNeXt blocks
-                conv_depth = path[1].idx
-                layer_depth = path[3].idx
-
-                # Compute the prefix sum, and add the current layer depth
-                computed_depth = 0
-                for i in range(conv_depth):
-                    computed_depth += stage_depths[i]
-                computed_depth += layer_depth
-
-                return f"conv_layer|{computed_depth}"
-            return "default|0"
-
-        return jax.tree_util.tree_map_with_path(map_fn, tree)
-
-    return depth_extracting_label_fn
-
-
 def setup_optimizers(
-    model,
     base_learning_rate: float,
-    layer_lr_decay: float,
     weight_decay: float,
     warmup_steps: int,
     num_steps: int,
-    dft_lr_scale: Optional[float] = None,
     lr_min_ratio: float = DEFAULT_LR_MIN_RATIO,
 ):
-    if not math.isfinite(lr_min_ratio) or not (0.0 <= lr_min_ratio <= 1.0):
-        raise ValueError(f"lr_min_ratio must be finite and in [0.0, 1.0], got {lr_min_ratio}")
-    # Implement layer learning-rate decay and lower DFT front-end LR via optax.multi_transform
-    stage_depths = (
-        [max(len(stage.layers) - 1, 1) for stage in model.layers]
-        if getattr(model, "layers", None)
-        else model_config["depths"]
+    schedule = create_learning_rate_schedule(
+        base_learning_rate,
+        warmup_steps,
+        max(1, num_steps - warmup_steps),
+        lr_min_ratio=lr_min_ratio,
     )
-    depth_extracting_label_fn = build_optimizer_label_fn(stage_depths)
-
-    def max_depth(acc, value: str):
-        layername, depth = value.split("|")
-        depth = int(depth)
-
-        if layername == "conv_layer":
-            return max(acc[0], depth), acc[1]
-        return acc
-
-    max_conv_depth, _max_transformer_depth = jax.tree_util.tree_reduce(
-        max_depth,
-        depth_extracting_label_fn(model), (0, 0),
+    optimizer = optax.chain(
+        optax.clip_by_global_norm(1.0),
+        optax.adamw(schedule, weight_decay=weight_decay),
     )
-    print(f"Max conv depth: {max_conv_depth}")
-
-    # Standard Adam eps=1e-8 for all optimizer groups: mean-normalized BCE reduces gradient
-    # magnitudes by ~T*C (~22,500x) compared to the old summed loss, so the previous eps=1e-3
-    # would dominate sqrt(v) and shrink effective step sizes once grad-norm < 1.
-    eps = 1e-8
-    b1 = 0.9
-    b2 = 0.999
-
-    effective_dft_lr_scale = (
-        float(getattr(model, "dft_lr_scale", DEFAULT_DFT_LR_SCALE))
-        if dft_lr_scale is None
-        else float(dft_lr_scale)
-    )
-
-    base_cnn_rate = base_learning_rate
-    decay_steps = max(1, num_steps - warmup_steps)
-    conv_lr_by_depth = {
-        f"conv_layer|{depth}": optax.adamw(
-            create_learning_rate_schedule(
-                base_cnn_rate * (layer_lr_decay ** (max_conv_depth - depth)),
-                warmup_steps,
-                decay_steps,
-                lr_min_ratio=lr_min_ratio,
-            ),
-            weight_decay=weight_decay, eps=eps, b1=b1, b2=b2,
-        )
-        for depth in range(max_conv_depth + 1)
-    }
-    dft_stem_tx = (
-        optax.set_to_zero()
-        if effective_dft_lr_scale <= 0.0
-        else optax.adamw(
-            create_learning_rate_schedule(
-                base_learning_rate * effective_dft_lr_scale,
-                warmup_steps,
-                decay_steps,
-                lr_min_ratio=lr_min_ratio,
-            ),
-            weight_decay=weight_decay, eps=eps, b1=b1, b2=b2,
-        )
-    )
-    dft_lr = {"dft_stem|0": dft_stem_tx}
-    default_lr = {
-        "default|0": optax.adamw(
-            create_learning_rate_schedule(
-                base_learning_rate,
-                warmup_steps,
-                decay_steps,
-                lr_min_ratio=lr_min_ratio,
-            ),
-            weight_decay=weight_decay, eps=eps, b1=b1, b2=b2,
-        )
-    }
-    optimizers_by_depth = conv_lr_by_depth | dft_lr | default_lr
-    tx = optax.multi_transform({
-        depth: optimizer
-        for depth, optimizer in optimizers_by_depth.items()
-    }, depth_extracting_label_fn)
-    # Clip the raw gradients *before* the optimizer. Clipping after AdamW would clip the
-    # (tiny, lr-scaled) updates, which never reach norm 1.0, so it was a no-op.
-    tx = optax.chain(optax.clip_by_global_norm(1.0), tx)
-
-    base_lr_schedule = create_learning_rate_schedule(
-        base_learning_rate, warmup_steps, decay_steps, lr_min_ratio=lr_min_ratio
-    )
-    return tx, base_lr_schedule
+    return optimizer, schedule
 
 
 def estimate_prior_from_dataset(
@@ -2168,12 +1888,7 @@ def estimate_prior_from_dataset(
             )
         if midi_events.size == 0:
             return fallback
-        frame_targets = (
-            midi_events[..., FRAME_SLICE]
-            if midi_events.shape[-1] >= PACKED_HEAD_DIM
-            else midi_events
-        )
-        return estimate_class_prior(frame_targets)
+        return estimate_class_prior(midi_events[..., FRAME_SLICE])
     except Exception as exc:
         print(f"WARNING: Failed to estimate class prior from {dataset_path} ({exc}); using fallback {fallback}")
         return fallback
@@ -2269,12 +1984,9 @@ def should_mono_downmix_before_resample(
     ``transform_settings is None``) so stereo-dependent augmentations (pan, channel switch,
     reverb, EQ, tuning jitter, and audio-hash seeding) never diverge when augmentation is enabled.
     """
-    stem = str(active_config.get("stem", "dft"))
-    if stem in ("raw", "hybrid"):
-        return False
-    if not bool(active_config.get("stem_mono", True)):
-        return False
-    return (not augment_maestro) or (transform_settings is None)
+    return bool(active_config.get("stem_mono", True)) and (
+        not augment_maestro or transform_settings is None
+    )
 
 
 def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.ArgumentParser:
@@ -2475,15 +2187,6 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         help=f"Number of Dual-Axis (Freq+Time) blocks for --backbone dual-axis (default: {model_config['num_dual_axis_layers']}).",
     )
     parser.add_argument(
-        "--conditioned-heads",
-        action=_TrackExplicitBooleanOptionalAction,
-        default=bool(model_config["conditioned_heads"]),
-        help=(
-            "Enable ANE-friendly onset/pedal-conditioned frame, offset, and velocity decoder heads "
-            "(default: enabled; pass --no-conditioned-heads for independent linear heads)."
-        ),
-    )
-    parser.add_argument(
         "--ema-decay",
         type=float,
         default=DEFAULT_EMA_DECAY,
@@ -2546,8 +2249,7 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         default=DEFAULT_LOSS_OPTIONS.soft_onset_boost,
         help=(
             "Per-attack onset BCE positive boost in [0.0, 1e6] for soft (pp, velocity < 0.5) "
-            "note attacks on explicit velocity_mask frames (legacy 355/356 targets fall back to a "
-            f"frame/onset heuristic) (default: {DEFAULT_LOSS_OPTIONS.soft_onset_boost}; recommended: 1.0)."
+            f"note attacks (default: {DEFAULT_LOSS_OPTIONS.soft_onset_boost}; recommended: 1.0)."
         ),
     )
     parser.add_argument(
@@ -2560,16 +2262,10 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         ),
     )
     parser.add_argument(
-        "--velocity-mask-mode",
-        choices=VALID_VELOCITY_MASK_MODES,
-        default=DEFAULT_VELOCITY_MASK_MODE,
-        help=f"Velocity loss masking mode: 'attack' (attack frames only) or 'frame' (all active frames) (default: {DEFAULT_VELOCITY_MASK_MODE}).",
-    )
-    parser.add_argument(
         "--aug-preset",
         choices=VALID_AUG_PRESETS,
         default=DEFAULT_AUG_PRESET,
-        help=f"Audio/label augmentation preset: 'mild', 'clean', or 'legacy' (default: {DEFAULT_AUG_PRESET}).",
+        help=f"Audio/label augmentation preset: 'mild' or 'clean' (default: {DEFAULT_AUG_PRESET}).",
     )
     parser.add_argument(
         "--label-smoothing",
@@ -2710,15 +2406,6 @@ def parse_args(
             parser.error(
                 f"Dual-axis head_dim ({args.dual_axis_dim // args.dual_axis_heads}) must be even for RoPE"
             )
-    if (
-        "backbone" in explicit_args
-        and "stem" in explicit_args
-        and args.backbone == "dual-axis"
-        and args.stem not in DUAL_AXIS_COMPATIBLE_STEMS
-    ):
-        parser.error(
-            f"--backbone dual-axis requires --stem in {DUAL_AXIS_COMPATIBLE_STEMS}, got {args.stem!r}"
-        )
 
     if "warmup_steps" in explicit_args:
         if args.warmup_steps > args.num_steps:
@@ -2747,7 +2434,6 @@ def main():
         checkpoint_path,
         stem=args.stem,
         backbone=args.backbone,
-        conditioned_heads=bool(args.conditioned_heads),
         dual_axis_dim=int(args.dual_axis_dim),
         dual_axis_heads=int(args.dual_axis_heads),
         num_dual_axis_layers=int(args.dual_axis_layers),
@@ -2757,8 +2443,7 @@ def main():
         print(
             f"Found existing checkpoint at {checkpoint_path} (step {existing_step}); "
             f"using resolved architecture stem={active_config['stem']}, "
-            f"backbone={active_config['backbone']}, "
-            f"conditioned_heads={active_config['conditioned_heads']}"
+            f"backbone={active_config['backbone']}"
         )
 
     dataset_dir = args.dataset_dir
@@ -2782,9 +2467,6 @@ def main():
     num_steps = args.num_steps
     warmup_steps = args.warmup_steps
     base_learning_rate = 1 * 1e-4
-    # Applied per conv *block* (39 blocks): 0.7 would scale the stem's LR by 0.7**38 ~ 1e-6,
-    # effectively freezing the early CNN. kn/local-attention also uses 1.0.
-    layer_lr_decay = 1.0
     weight_decay = 0.005
     if existing_step is not None:
         saved_ensemble_size = infer_checkpoint_ensemble_size(checkpoint_path, existing_step, item_name="params")
@@ -2843,7 +2525,6 @@ def main():
     h_params["train/attention_impl"] = str(args.attention_impl)
     h_params["train/total_steps"] = num_steps
     h_params["train/warmup_steps"] = warmup_steps
-    h_params["train/velocity_mask_mode"] = args.velocity_mask_mode
     h_params["train/aug_preset"] = args.aug_preset
     h_params["train/label_smoothing"] = float(transform_settings.label_smoothing_alpha)
     h_params["train/lr_min_ratio"] = float(args.lr_min_ratio)
@@ -2864,7 +2545,7 @@ def main():
 
     sample_rate = AudioToMidiDatasetLoader.SAMPLE_RATE
     audio_duration = MODEL_AUDIO_LENGTH
-    hop_length = int(active_config.get("dft_hop_length") or 320)
+    hop_length = int(active_config.get("dft_hop_length") or DEFAULT_HOP_LENGTH)
     rope_max_len = max(
         512,
         int(math.ceil(sample_rate * audio_duration / max(1, hop_length))) + 16,
@@ -2873,9 +2554,8 @@ def main():
 
     @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
     def make_ensemble(key):
-        init_key_1, init_key_2 = jax.random.split(key, num=2)
+        init_key_1, _ = jax.random.split(key, num=2)
         model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(active_config, init_key_1)
-        # model = init_model(model, key=init_key_2)
         return model, state
 
     audio_to_midi_ensemble, model_states = make_ensemble(model_init_keys)
@@ -2917,7 +2597,9 @@ def main():
     if step_to_restore is not None:
         current_metadata = get_model_metadata(active_config)
         saved_metadata = getattr(checkpoint_manager.metadata(), "custom_metadata", checkpoint_manager.metadata())
-        if current_metadata != saved_metadata:
+        if current_metadata != {
+            **(saved_metadata or {}), "model": resolve_checkpoint_model_config(saved_metadata)
+        }:
             print(f"WARNING: The loaded model has metadata {saved_metadata}")
             print(f"Current configuration is {current_metadata}")
 
@@ -2961,9 +2643,7 @@ def main():
 
     print("Setting up optimizers...")
     tx, base_learning_rate_schedule = setup_optimizers(
-        audio_to_midi_ensemble,
         base_learning_rate,
-        layer_lr_decay,
         weight_decay,
         warmup_steps,
         num_steps,
@@ -3021,10 +2701,9 @@ def main():
 
     print(
         f"Starting training with loss weights: {loss_weights}, "
-        f"loss_options={loss_options}, "
-        f"velocity_mask_mode={args.velocity_mask_mode}, aug_preset={args.aug_preset}, "
+        f"loss_options={loss_options}, aug_preset={args.aug_preset}, "
         f"label_smoothing={transform_settings.label_smoothing_alpha}, lr_min_ratio={args.lr_min_ratio}, "
-        f"ema_decay={args.ema_decay}, conditioned_heads={active_config['conditioned_heads']}, "
+        f"ema_decay={args.ema_decay}, "
         f"apply_sustain={args.maestro_apply_sustain}, minibatch_size={minibatch_size}, "
         f"remat_transformer={bool(args.remat_transformer)}, "
         f"attention_impl={args.attention_impl}, "
@@ -3049,7 +2728,6 @@ def main():
         testset_loss_every=args.testset_loss_every,
         minibatch_size=minibatch_size,
         loss_weights=loss_weights,
-        velocity_mask_mode=args.velocity_mask_mode,
         ema_decay=args.ema_decay,
         ema_params_ensemble=ema_params_ensemble,
         ema_step_ensemble=ema_step_ensemble,

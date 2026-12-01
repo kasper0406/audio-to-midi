@@ -19,6 +19,7 @@ import evaluate as evaluate_module
 import infer as infer_module
 import train as train_module
 from audio_to_midi_dataset import MIDI_EVENT_VOCCAB_SIZE
+from labels import PACKED_HEAD_DIM
 from eval_metrics import (
     NoteList,
     TranscriptionMetrics,
@@ -264,8 +265,10 @@ def test_batched_predict_and_stitch_matches_single_batch(monkeypatch):
     class FakeModel:
         def predict(self, state, samples, rope_freqs):
             frames = samples[0, ::100].reshape(20, 4).mean(axis=1, keepdims=True)
-            probs = jax.nn.sigmoid(jnp.tile(frames, (1, MIDI_EVENT_VOCCAB_SIZE)))
-            return probs, probs
+            probs = jax.nn.sigmoid(jnp.tile(frames, (1, PACKED_HEAD_DIM)))
+            from model import TranscriptionHeads
+            heads = TranscriptionHeads.from_packed(probs)
+            return heads, heads
 
     rng = np.random.default_rng(0)
     windows = rng.standard_normal((7, 2, 8000)).astype(np.float32)
@@ -304,10 +307,8 @@ def test_evaluate_dataset_smoke_and_json_output(tmp_path, monkeypatch):
             num_frames=num_frames,
             duration_per_frame=dpf,
         )
+        probs = probs[:, :PACKED_HEAD_DIM]
         return probs[None, ...], probs, dpf
-
-    def fake_extract_events(probs):
-        return [(10, 69 - 21, 30, 7), (50, 60 - 21, 25, 7)]
 
     summary, per_sample = evaluate_module.evaluate_dataset(
         model=None,
@@ -315,7 +316,6 @@ def test_evaluate_dataset_smoke_and_json_output(tmp_path, monkeypatch):
         dataset_dir=tmp_path,
         overlap=0.5,
         predict_fn=fake_predict_and_stitch,
-        extract_events_fn=fake_extract_events,
     )
     assert "clip1" in per_sample
     assert summary.note_onset_f1 == pytest.approx(1.0)
@@ -356,8 +356,11 @@ def test_validation_loop_reports_mir_eval_and_hit_rate(monkeypatch):
     key = jax.random.PRNGKey(0)
     cfg = dict(model_config)
     cfg.update(
-        dims=[4],
-        depths=[1],
+        transformer_hidden_dim=4,
+        dft_hop_length=5,
+        dft_n_fft=64,
+        dft_n_bins=16,
+        dft_backbone_channels=[4, 8],
         num_transformer_layers=1,
         num_transformer_heads=2,
         attention_size=8,
@@ -609,4 +612,3 @@ def test_evaluate_decode_threshold_cli_wiring_validation_and_json_report(tmp_pat
                 decode_config=bad_cfg,
                 predict_fn=fake_predict_and_stitch,
             )
-

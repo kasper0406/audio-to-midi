@@ -60,8 +60,7 @@ def test_resolve_checkpoint_model_config_reads_orbax_metadata(tmp_path):
     metadata = ocp.CheckpointManager(tmp_path / "ckpt", item_names=("params", "state")).metadata()
     resolved = infer.resolve_checkpoint_model_config(metadata)
     assert resolved["sdd_rate"] == 0.123
-    # Pre-stem checkpoints are raw ConvNeXt models, not the new `dft` default
-    assert resolved["stem"] == "raw"
+    assert resolved["stem"] == "dft"
     assert infer.resolve_checkpoint_model_config({"model": {**saved, "stem": "dft-multires"}})["stem"] == "dft-multires"
     assert infer.resolve_checkpoint_model_config(None)["stem"] == model_config["stem"]
 
