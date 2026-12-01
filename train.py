@@ -32,14 +32,17 @@ from eval_metrics import aggregate_metrics, load_notes_from_csv
 from labels import FRAME_SLICE, LEGACY_PACKED_TARGET_DIM, PACKED_HEAD_DIM, PACKED_TARGET_DIM
 from losses import (
     DEFAULT_FRAME_PRIOR,
+    DEFAULT_LOSS_OPTIONS,
     DEFAULT_LOSS_WEIGHTS,
     DEFAULT_VELOCITY_MASK_MODE,
     LOSS_HEAD_NAMES,
+    LossOptions,
     VALID_VELOCITY_MASK_MODES,
     compute_factored_loss_breakdown,
     compute_transcription_loss,
     estimate_class_prior,
     prior_to_bias,
+    validate_loss_options,
     validate_loss_weights,
     validate_velocity_mask_mode,
 )
@@ -734,6 +737,7 @@ def make_loss_fn(
     loss_weights: Optional[Mapping[str, float]] = None,
     *,
     velocity_mask_mode: str = DEFAULT_VELOCITY_MASK_MODE,
+    loss_options: Optional[LossOptions] = None,
     remat_transformer: bool = False,
     attention_implementation: Optional[str] = "auto",
 ):
@@ -745,6 +749,7 @@ def make_loss_fn(
     resolved_vel_mode = validate_velocity_mask_mode(velocity_mask_mode)
     is_custom_weights = loss_weights is not None
     resolved_weights = validate_loss_weights(loss_weights)
+    resolved_loss_options = validate_loss_options(loss_options)
     use_remat = bool(remat_transformer)
     if (
         attention_implementation is not None
@@ -774,6 +779,7 @@ def make_loss_fn(
                 expected_output,
                 weights=weights_dict,
                 velocity_mask_mode=resolved_vel_mode,
+                loss_options=resolved_loss_options,
             )
             head_losses = {
                 "onset": breakdown.onset,
@@ -897,9 +903,11 @@ def compute_testset_loss_individual(
     velocity_mask_mode: str = DEFAULT_VELOCITY_MASK_MODE,
     apply_sustain: bool = True,
     attention_implementation: Optional[str] = None,
+    loss_options: Optional[LossOptions] = None,
 ):
     resolved_loss_weights = None if loss_weights is None else validate_loss_weights(loss_weights)
     resolved_vel_mode = validate_velocity_mask_mode(velocity_mask_mode)
+    resolved_loss_options = validate_loss_options(loss_options)
     if apply_sustain:
         batches = load_test_set(testset_dir, num_model_output_frames, sharding, batch_size=batch_size)
     else:
@@ -919,6 +927,7 @@ def compute_testset_loss_individual(
             expected_output,
             weights=resolved_loss_weights,
             velocity_mask_mode=resolved_vel_mode,
+            loss_options=resolved_loss_options,
         )
 
     @eqx.filter_jit
@@ -1043,6 +1052,7 @@ def compute_testset_loss(
     velocity_mask_mode: str = DEFAULT_VELOCITY_MASK_MODE,
     apply_sustain: bool = True,
     attention_implementation: Optional[str] = None,
+    loss_options: Optional[LossOptions] = None,
 ):
     per_sample_map = compute_testset_loss_individual(
         model_ensemble,
@@ -1057,6 +1067,7 @@ def compute_testset_loss(
         velocity_mask_mode=velocity_mask_mode,
         apply_sustain=apply_sustain,
         attention_implementation=attention_implementation,
+        loss_options=loss_options,
     )
 
     first_entry = list(per_sample_map.values())[0]
@@ -1120,6 +1131,7 @@ def train(
     remat_transformer: bool = False,
     prefetch_size: int = 2,
     attention_implementation: str = "auto",
+    loss_options: Optional[LossOptions] = None,
 ):
     start_time = time.time()
     if int(minibatch_size) < 1:
@@ -1127,6 +1139,7 @@ def train(
     minibatch_size = int(minibatch_size)
     resolved_loss_weights = validate_loss_weights(loss_weights)
     resolved_vel_mode = validate_velocity_mask_mode(velocity_mask_mode)
+    resolved_loss_options = validate_loss_options(loss_options)
     ema_decay = validate_ema_decay(ema_decay)
     use_ema = ema_decay > 0.0
     resolved_attn_impl = resolve_training_attention_implementation(
@@ -1137,6 +1150,7 @@ def train(
     step_compute_loss = make_loss_fn(
         resolved_loss_weights if loss_weights is not None else None,
         velocity_mask_mode=resolved_vel_mode,
+        loss_options=resolved_loss_options,
         remat_transformer=remat_transformer,
         attention_implementation=resolved_attn_impl,
     )
@@ -1461,6 +1475,7 @@ def train(
                     step_compute_loss = make_loss_fn(
                         resolved_loss_weights if loss_weights is not None else None,
                         velocity_mask_mode=resolved_vel_mode,
+                        loss_options=resolved_loss_options,
                         remat_transformer=remat_transformer,
                         attention_implementation="xla",
                     )
@@ -1612,12 +1627,15 @@ def train(
                 testset_losses = []
                 per_domain_metrics: dict[str, DomainMetrics] = {}
                 eval_sig = inspect.signature(compute_testset_loss)
+                eval_has_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in eval_sig.parameters.values()
+                )
                 eval_accepts_attn = (
-                    "attention_implementation" in eval_sig.parameters
-                    or any(
-                        p.kind == inspect.Parameter.VAR_KEYWORD
-                        for p in eval_sig.parameters.values()
-                    )
+                    "attention_implementation" in eval_sig.parameters or eval_has_var_kw
+                )
+                eval_accepts_loss_options = (
+                    "loss_options" in eval_sig.parameters or eval_has_var_kw
                 )
                 for (name, testset_dir) in testset_dirs.items():
                     eval_key, key = jax.random.split(key, num=2)
@@ -1629,6 +1647,8 @@ def train(
                     )
                     if eval_accepts_attn:
                         eval_kwargs["attention_implementation"] = resolved_attn_impl
+                    if eval_accepts_loss_options:
+                        eval_kwargs["loss_options"] = resolved_loss_options
                     eval_result = compute_testset_loss(
                         model_ensemble,
                         state_ensemble,
@@ -2503,6 +2523,43 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         help=f"Loss weight for the pedal head (default: {DEFAULT_LOSS_WEIGHTS['pedal']}).",
     )
     parser.add_argument(
+        "--velocity-corr-weight",
+        type=float,
+        default=DEFAULT_LOSS_OPTIONS.velocity_corr_weight,
+        help=(
+            "Weight for within-window Pearson velocity correlation loss >= 0.0 "
+            f"(default: {DEFAULT_LOSS_OPTIONS.velocity_corr_weight}; recommended: 0.02)."
+        ),
+    )
+    parser.add_argument(
+        "--held-key-onset-weight",
+        type=float,
+        default=DEFAULT_LOSS_OPTIONS.held_key_onset_weight,
+        help=(
+            "Onset BCE negative weight > 0.0 while a key is already sustaining "
+            f"(default: {DEFAULT_LOSS_OPTIONS.held_key_onset_weight}; recommended: 2.5)."
+        ),
+    )
+    parser.add_argument(
+        "--soft-onset-boost",
+        type=float,
+        default=DEFAULT_LOSS_OPTIONS.soft_onset_boost,
+        help=(
+            "Per-attack onset BCE positive boost in [0.0, 1e6] for soft (pp, velocity < 0.5) "
+            "note attacks on explicit velocity_mask frames (legacy 355/356 targets fall back to a "
+            f"frame/onset heuristic) (default: {DEFAULT_LOSS_OPTIONS.soft_onset_boost}; recommended: 1.0)."
+        ),
+    )
+    parser.add_argument(
+        "--pedal-edge-weight",
+        type=float,
+        default=DEFAULT_LOSS_OPTIONS.pedal_edge_weight,
+        help=(
+            "Channel weight > 0.0 for pedal onset/offset edges relative to pedal frame "
+            f"(default: {DEFAULT_LOSS_OPTIONS.pedal_edge_weight}; recommended: 2.0)."
+        ),
+    )
+    parser.add_argument(
         "--velocity-mask-mode",
         choices=VALID_VELOCITY_MASK_MODES,
         default=DEFAULT_VELOCITY_MASK_MODE,
@@ -2614,6 +2671,21 @@ def parse_args(
     }
     try:
         validate_loss_weights(head_weights)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    try:
+        validate_loss_options(
+            LossOptions(
+                velocity_corr_weight=args.velocity_corr_weight,
+                held_key_onset_weight=args.held_key_onset_weight,
+                soft_onset_boost=args.soft_onset_boost,
+                pedal_edge_weight=args.pedal_edge_weight,
+                label_smoothing_alpha=(
+                    0.0 if args.label_smoothing is None else args.label_smoothing
+                ),
+            )
+        )
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -2750,6 +2822,15 @@ def main():
         "velocity": args.velocity_weight,
         "pedal": args.pedal_weight,
     })
+    loss_options = validate_loss_options(
+        LossOptions(
+            velocity_corr_weight=args.velocity_corr_weight,
+            held_key_onset_weight=args.held_key_onset_weight,
+            soft_onset_boost=args.soft_onset_boost,
+            pedal_edge_weight=args.pedal_edge_weight,
+            label_smoothing_alpha=float(transform_settings.label_smoothing_alpha),
+        )
+    )
 
     summary_writer = configure_tensorboard()
     h_params = {
@@ -2775,6 +2856,10 @@ def main():
     h_params["train/apply_sustain"] = bool(args.maestro_apply_sustain)
     for head_name in LOSS_HEAD_NAMES:
         h_params[f"train/weight_{head_name}"] = float(loss_weights[head_name])
+    h_params["train/velocity_corr_weight"] = float(loss_options.velocity_corr_weight)
+    h_params["train/held_key_onset_weight"] = float(loss_options.held_key_onset_weight)
+    h_params["train/soft_onset_boost"] = float(loss_options.soft_onset_boost)
+    h_params["train/pedal_edge_weight"] = float(loss_options.pedal_edge_weight)
     summary_writer.add_hparams(h_params, {})
 
     sample_rate = AudioToMidiDatasetLoader.SAMPLE_RATE
@@ -2935,6 +3020,7 @@ def main():
 
     print(
         f"Starting training with loss weights: {loss_weights}, "
+        f"loss_options={loss_options}, "
         f"velocity_mask_mode={args.velocity_mask_mode}, aug_preset={args.aug_preset}, "
         f"label_smoothing={transform_settings.label_smoothing_alpha}, lr_min_ratio={args.lr_min_ratio}, "
         f"ema_decay={args.ema_decay}, conditioned_heads={active_config['conditioned_heads']}, "
@@ -2969,6 +3055,7 @@ def main():
         apply_sustain=args.maestro_apply_sustain,
         remat_transformer=bool(args.remat_transformer),
         attention_implementation=str(args.attention_impl),
+        loss_options=loss_options,
     )
 
     checkpoint_manager.wait_until_finished()
