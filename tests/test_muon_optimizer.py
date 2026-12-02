@@ -508,6 +508,89 @@ def test_optimizer_cli_flag_defaults_and_validation():
         )
 
 
+def test_muon_lr_multiplier_scales_muon_partition_and_keeps_adam_at_base_lr():
+    assert train_module.DEFAULT_MUON_LR_MULTIPLIER == 30.0
+
+    # Returned schedule reflects Muon peak LR for muon and base LR for adamw
+    _, muon_sched = train_module.setup_optimizers(
+        base_learning_rate=1e-4,
+        weight_decay=0.0,
+        warmup_steps=10,
+        num_steps=100,
+        optimizer="muon",
+    )
+    _, adam_sched = train_module.setup_optimizers(
+        base_learning_rate=1e-4,
+        weight_decay=0.0,
+        warmup_steps=10,
+        num_steps=100,
+        optimizer="adamw",
+    )
+    assert np.isclose(float(muon_sched(10)), 1e-4 * train_module.DEFAULT_MUON_LR_MULTIPLIER, rtol=1e-6)
+    assert np.isclose(float(adam_sched(10)), 1e-4, rtol=1e-6)
+
+    # Comparing multiplier=1.0 vs default (30.0): Muon updates scale by 30x, Adam updates stay identical
+    cfg = _tiny_dual_axis_config()
+    model, _ = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(77))
+    params = eqx.filter(model, eqx.is_inexact_array)
+    grads = jax.tree_util.tree_map(
+        lambda x: jax.random.normal(jax.random.PRNGKey(78), x.shape, dtype=jnp.float32) * 1e-3,
+        params,
+    )
+
+    tx_1x, _ = train_module.setup_optimizers(
+        base_learning_rate=1e-4,
+        weight_decay=0.0,
+        warmup_steps=0,
+        num_steps=10,
+        optimizer="muon",
+        muon_lr_multiplier=1.0,
+    )
+    tx_def, _ = train_module.setup_optimizers(
+        base_learning_rate=1e-4,
+        weight_decay=0.0,
+        warmup_steps=0,
+        num_steps=10,
+        optimizer="muon",
+    )
+    upd_1x, _ = tx_1x.update(grads, tx_1x.init(params), params)
+    upd_def, _ = tx_def.update(grads, tx_def.init(params), params)
+
+    # Muon-routed matrices scale by DEFAULT_MUON_LR_MULTIPLIER
+    for getter in (
+        lambda u: u.transformer.layers.freq_attn.query_proj.weight,
+        lambda u: u.dft_stem.backbone.blocks[0].conv1.weight,
+        lambda u: u.dft_stem.backbone.freq_to_key.freq_weight,
+    ):
+        u1 = np.asarray(getter(upd_1x))
+        ud = np.asarray(getter(upd_def))
+        assert float(np.max(np.abs(u1))) > 0.0
+        np.testing.assert_allclose(ud, u1 * train_module.DEFAULT_MUON_LR_MULTIPLIER, rtol=1e-5, atol=1e-8)
+
+    # Adam-routed leaves stay pinned to base_learning_rate
+    for getter in (
+        lambda u: u.decoder.onset_head.weight,
+        lambda u: u.decoder.onset_head.bias,
+        lambda u: u.transformer.freq_pos_emb,
+        lambda u: u.transformer.layers.freq_attn_norm.weight,
+    ):
+        u1 = np.asarray(getter(upd_1x))
+        ud = np.asarray(getter(upd_def))
+        assert float(np.max(np.abs(u1))) > 0.0
+        np.testing.assert_allclose(ud, u1, rtol=1e-6, atol=1e-8)
+
+    for bad in (0.0, -2.0, float("nan"), float("inf"), True, False):
+        with pytest.raises(ValueError, match="muon_lr_multiplier"):
+            train_module.setup_optimizers(
+                base_learning_rate=1e-4,
+                weight_decay=5e-3,
+                warmup_steps=0,
+                num_steps=10,
+                optimizer="muon",
+                muon_lr_multiplier=bad,
+            )
+
+
 def test_muon_end_to_end_train_loop_with_lax_cond_and_vmap_ensemble():
     """Verify train.train() flattens/unflattens Muon opt_state cleanly inside lax.cond + vmap."""
     cfg = _tiny_dual_axis_config()
@@ -580,4 +663,92 @@ def test_muon_end_to_end_train_loop_with_lax_cond_and_vmap_ensemble():
     assert all(bool(jnp.all(jnp.isfinite(x))) for x in model_leaves)
     muon_count = updated_opt_state[1].inner_states["muon"].inner_state[0].count
     assert int(np.asarray(muon_count).reshape(-1)[0]) == 2
+
+
+def test_lr_logging_uses_optimizer_update_count_and_logs_partition_scalars():
+    """Verify resume warmup LR logging tracks optimizer update count (not global step) and logs both partitions."""
+    cfg = _tiny_dual_axis_config()
+
+    @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
+    def make_ens(k):
+        return eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, k)
+
+    model_ens, state_ens = make_ens(jax.random.split(jax.random.PRNGKey(81), 1))
+    model_ens = change_fp_precision(model_ens, dtype=train_module.MODEL_DTYPE)
+    tx, muon_schedule = train_module.setup_optimizers(
+        base_learning_rate=1e-4,
+        weight_decay=5e-3,
+        warmup_steps=10,
+        num_steps=100,
+        optimizer="muon",
+    )
+    adam_schedule = train_module.create_learning_rate_schedule(1e-4, 10, 90)
+
+    @eqx.filter_vmap
+    def init_opt(m):
+        return tx.init(eqx.filter(m, eqx.is_inexact_array))
+
+    opt_state_ens = init_opt(model_ens)
+    assert train_module.extract_optimizer_update_count(opt_state_ens, 0) == 0
+
+    rope = precompute_frequencies(cfg["dual_axis_dim"] // cfg["dual_axis_heads"], 64)
+    device_mesh = jax.experimental.mesh_utils.create_device_mesh((len(jax.devices()),))
+
+    recorded = {}
+
+    class _RecordingWriter:
+        def add_scalar(self, tag, value, step):
+            recorded.setdefault(tag, []).append((int(step), float(value)))
+
+        def add_figure(self, *args, **kwargs):
+            pass
+
+        def flush(self):
+            pass
+
+    class _ResumedCkptManager:
+        def latest_step(self):
+            return 50
+
+        def should_save(self, step):
+            return False
+
+    def _batch_iter():
+        audio = np.zeros((2, 2, 200), dtype=np.float32)
+        events = np.zeros((2, 10, PACKED_TARGET_DIM), dtype=np.float32)
+        while True:
+            yield (events, audio)
+
+    _, _, updated_opt_state = train_module.train(
+        _RecordingWriter(),
+        model_ens,
+        state_ens,
+        tx,
+        _batch_iter(),
+        opt_state_ens,
+        _ResumedCkptManager(),
+        learning_rate_schedule=muon_schedule,
+        adam_learning_rate_schedule=adam_schedule,
+        device_mesh=device_mesh,
+        rope_freqs=rope,
+        num_model_output_frames=10,
+        testset_dirs={},
+        num_steps=52,
+        print_every=1,
+        key=jax.random.PRNGKey(82),
+        testset_loss_every=100,
+        minibatch_size=2,
+    )
+    assert train_module.extract_optimizer_update_count(updated_opt_state, 0) == 2
+
+    # Global steps 51 and 52 executed optimizer updates 0 and 1 (restarted warmup), not schedule(51)/schedule(52)
+    assert recorded["train/learning_rate"] == recorded["train/learning_rate_muon"]
+    assert len(recorded["train/learning_rate_muon"]) == 2
+    assert len(recorded["train/learning_rate_adam"]) == 2
+    for idx, expected_step in enumerate((51, 52)):
+        step_m, val_m = recorded["train/learning_rate_muon"][idx]
+        step_a, val_a = recorded["train/learning_rate_adam"][idx]
+        assert step_m == expected_step and step_a == expected_step
+        assert np.isclose(val_m, float(muon_schedule(idx)), rtol=1e-6, atol=1e-9)
+        assert np.isclose(val_a, float(adam_schedule(idx)), rtol=1e-6, atol=1e-9)
 
