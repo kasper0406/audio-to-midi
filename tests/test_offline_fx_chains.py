@@ -454,6 +454,56 @@ def test_build_fx_pool_prunes_stale_removed_clips_on_rebuild(tmp_path):
     assert AudioToMidiDatasetLoader.load_sample_names(dst) == ["default/clip_00/performance"]
 
 
+def test_build_fx_pool_rejects_source_file_symlinked_inside_output(tmp_path):
+    src = tmp_path / "src_pool"
+    dst = tmp_path / "dst_pool"
+    audio = _make_piano_burst(1.0, sr=fx.SR_OUT, scale=0.30).astype(np.float32)
+    _write_clip(dst / "old", audio, with_pedal=False)
+    (src / "current").mkdir(parents=True)
+    for fname in ("performance.flac", "performance.csv"):
+        os.symlink(dst / "old" / fname, src / "current" / fname)
+
+    with pytest.raises(ValueError, match="lies inside output_dir"):
+        pool.build_fx_pool(src, dst, wet_fraction=0.0, seed=1, workers=1)
+    assert (dst / "old" / "performance.flac").exists()
+
+
+def test_build_fx_pool_pruning_preserves_child_clip_when_parent_was_old_clip(tmp_path):
+    src = tmp_path / "src_pool"
+    dst = tmp_path / "dst_pool"
+    audio = _make_piano_burst(1.0, sr=fx.SR_OUT, scale=0.30).astype(np.float32)
+    _write_clip(dst / "group", audio, with_pedal=False)
+    _write_clip(src / "group" / "clip", audio, with_pedal=False)
+
+    manifest = pool.build_fx_pool(src, dst, wet_fraction=0.0, seed=1, workers=1)
+    assert manifest["total_clips"] == 1
+    assert (dst / "group" / "clip" / "performance.flac").exists()
+    assert not (dst / "group" / "performance.flac").exists()
+    assert AudioToMidiDatasetLoader.load_sample_names(dst) == ["group/clip/performance"]
+
+
+def test_publish_clip_atomically_rolls_back_symlink_on_install_failure(tmp_path, monkeypatch):
+    src = tmp_path / "src_clip"
+    dst = tmp_path / "dst_clip"
+    audio = _make_piano_burst(1.0, sr=fx.SR_OUT, scale=0.30).astype(np.float32)
+    _write_clip(src, audio, with_pedal=False)
+    os.symlink(src, dst)
+
+    real_replace = pool.os.replace
+
+    def _fail_install(old, new):
+        if Path(new) == dst and Path(old).name.startswith(".stage_"):
+            raise OSError("install failed")
+        return real_replace(old, new)
+
+    monkeypatch.setattr(pool.os, "replace", _fail_install)
+    with pytest.raises(OSError, match="install failed"):
+        pool._publish_clip_atomically(src, dst, audio, {"ok": True})
+
+    assert dst.is_symlink()
+    assert dst.resolve() == src.resolve()
+
+
 def test_cli_argument_validation():
     with pytest.raises(SystemExit):
         fx.main(["--input", "a.wav", "--output", "b.flac", "--chain", fx.VALID_CHAINS[0], "--lead-in", "-0.5"])

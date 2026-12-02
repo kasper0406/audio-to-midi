@@ -423,11 +423,8 @@ def _publish_clip_atomically(
             _atomic_copy_file(src_ped, stage_dir / PEDAL_CSV_NAME)
         _atomic_write_json(stage_dir / ".provenance.json", provenance)
 
-        if dst_dir.is_symlink() or dst_dir.is_file():
-            dst_dir.unlink()
-            os.replace(str(stage_dir), str(dst_dir))
-        elif dst_dir.exists():
-            # Swap via sibling backup dir so an error never drops dst_dir
+        if dst_dir.is_symlink() or dst_dir.exists():
+            # Swap via sibling backup path so an install error rolls back without losing dst_dir
             backup_candidate = Path(
                 tempfile.mktemp(prefix=".old_", dir=str(dst_dir.parent))
             )
@@ -436,8 +433,12 @@ def _publish_clip_atomically(
             try:
                 os.replace(str(stage_dir), str(dst_dir))
             except Exception:
-                os.replace(str(old_backup), str(dst_dir))
-                old_backup = None
+                try:
+                    os.replace(str(old_backup), str(dst_dir))
+                    old_backup = None
+                except Exception:
+                    # Keep old_backup intact on disk if rollback itself fails
+                    old_backup = None
                 raise
         else:
             os.replace(str(stage_dir), str(dst_dir))
@@ -446,8 +447,11 @@ def _publish_clip_atomically(
             shutil.rmtree(stage_dir, ignore_errors=True)
         raise
     finally:
-        if old_backup is not None and old_backup.exists():
-            shutil.rmtree(old_backup, ignore_errors=True)
+        if old_backup is not None and (old_backup.is_symlink() or old_backup.exists()):
+            if old_backup.is_symlink() or old_backup.is_file():
+                old_backup.unlink(missing_ok=True)
+            else:
+                shutil.rmtree(old_backup, ignore_errors=True)
 
 
 def _prune_stale_output_clips(
@@ -456,11 +460,19 @@ def _prune_stale_output_clips(
     source_root: Path,
 ) -> int:
     """Remove previously published clip directories under `output_root` no longer in `expected_rels`."""
+    expected_ancestors: set[str] = set()
+    for rel_posix in expected_rels:
+        parts = Path(rel_posix).parts
+        for i in range(1, len(parts)):
+            expected_ancestors.add(Path(*parts[:i]).as_posix())
+
     removed = 0
     stale_dirs: List[Path] = []
+    stale_files_in_ancestors: List[Path] = []
+    clip_artifact_names = (*AUDIO_FILENAMES, "performance.csv", PEDAL_CSV_NAME, ".provenance.json")
+
     for root, dirs, files in os.walk(output_root, followlinks=False):
         root_path = Path(root)
-        # Inspect symlinked clip directories directly without traversing into them
         kept_dirs: List[str] = []
         for d in sorted(dirs):
             if d.startswith("."):
@@ -482,8 +494,19 @@ def _prune_stale_output_clips(
         ):
             rel_posix = root_path.relative_to(output_root).as_posix()
             if rel_posix not in expected_rels:
-                stale_dirs.append(root_path)
-                dirs[:] = []
+                if rel_posix in expected_ancestors:
+                    # Directory now hosts active child clips; remove only stray parent clip files
+                    for fname in clip_artifact_names:
+                        fpath = root_path / fname
+                        if fpath.is_symlink() or fpath.exists():
+                            stale_files_in_ancestors.append(fpath)
+                else:
+                    stale_dirs.append(root_path)
+                    dirs[:] = []
+
+    for fpath in stale_files_in_ancestors:
+        fpath.unlink(missing_ok=True)
+        removed += 1
 
     for stale in stale_dirs:
         if stale.is_symlink():
@@ -499,7 +522,6 @@ def _prune_stale_output_clips(
                 continue
             shutil.rmtree(stale)
             removed += 1
-        # Prune now-empty ancestor directories up to output_root
         parent = stale.parent
         while parent != output_root:
             try:
@@ -747,11 +769,21 @@ def build_fx_pool(
             preset_shas[p.stem] = (p.resolve(), sha256_file(p))
 
     output_root.mkdir(parents=True, exist_ok=True)
-    # Validate ALL source & destination paths before mutating any file or directory
+    # Validate ALL source clips, source file targets, and destination paths before mutating anything
     tasks: List[Dict[str, Any]] = []
     for rel in clip_rels:
-        src_clip_real = (source_root / rel).resolve()
+        src_clip_dir = source_root / rel
+        src_clip_real = src_clip_dir.resolve()
         dst_dir = _assert_safe_output_path(output_root, rel, source_root, src_clip_real)
+        for fname in (*AUDIO_FILENAMES, "performance.csv", PEDAL_CSV_NAME):
+            fpath = src_clip_dir / fname
+            if fpath.exists() or fpath.is_symlink():
+                freal = fpath.resolve()
+                if freal == output_root or output_root in freal.parents:
+                    raise ValueError(
+                        f"Refusing to build: source file '{rel / fname}' resolves to {freal}, "
+                        f"which lies inside output_dir {output_root}"
+                    )
         posix = rel.as_posix()
         chain_id, style, clip_seed = wet_map.get(posix, (None, None, deterministic_clip_seed(posix, seed)))
         preset_path_str: Optional[str] = None
