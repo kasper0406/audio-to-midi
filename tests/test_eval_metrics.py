@@ -612,3 +612,224 @@ def test_evaluate_decode_threshold_cli_wiring_validation_and_json_report(tmp_pat
                 decode_config=bad_cfg,
                 predict_fn=fake_predict_and_stitch,
             )
+
+
+def test_predict_and_stitch_pads_short_inputs_to_fixed_batch_size(monkeypatch):
+    """Short recordings (n_windows < batch_size) pad to fixed batch_size so XLA compiles once."""
+    def fake_stitch(all_probs, duration_per_frame, overlap):
+        return np.concatenate(list(np.asarray(all_probs)), axis=0)
+
+    monkeypatch.setattr(infer_module, "stitch_output_probs", fake_stitch)
+    monkeypatch.setattr(evaluate_module, "stitch_output_probs", fake_stitch)
+
+    observed_batch_shapes = []
+    real_predict_window_batch = evaluate_module._predict_window_batch
+
+    def recording_predict_window_batch(model, state, windows, rope_freqs):
+        observed_batch_shapes.append(tuple(windows.shape))
+        return real_predict_window_batch(model, state, windows, rope_freqs)
+
+    monkeypatch.setattr(evaluate_module, "_predict_window_batch", recording_predict_window_batch)
+
+    class FakeModel:
+        def predict(self, state, samples, rope_freqs):
+            frames = samples[0, ::100].reshape(20, 4).mean(axis=1, keepdims=True)
+            probs = jax.nn.sigmoid(jnp.tile(frames, (1, PACKED_HEAD_DIM)))
+            from model import TranscriptionHeads
+            heads = TranscriptionHeads.from_packed(probs)
+            return heads, heads
+
+    rng = np.random.default_rng(7)
+    for n_windows, expected_calls in ((3, 1), (11, 2)):
+        observed_batch_shapes.clear()
+        windows = rng.standard_normal((n_windows, 2, 8000)).astype(np.float32)
+        ref_probs, ref_stitched, ref_dpf = infer_module.predict_and_stitch(
+            FakeModel(), None, windows, 0.5, overlap=0.1
+        )
+        probs, stitched, dpf = evaluate_module.predict_and_stitch(
+            FakeModel(), None, windows, 0.5, overlap=0.1, batch_size=8
+        )
+        assert observed_batch_shapes == [(8, 2, 8000)] * expected_calls
+        assert probs.shape[0] == n_windows
+        assert dpf == pytest.approx(ref_dpf)
+        np.testing.assert_allclose(probs, np.asarray(ref_probs), rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(stitched, ref_stitched, rtol=1e-6, atol=1e-6)
+
+    dummy_windows = np.zeros((2, 2, 8000), dtype=np.float32)
+    for bad_bs in (0, -2, True):
+        with pytest.raises(ValueError):
+            evaluate_module.predict_and_stitch(FakeModel(), None, dummy_windows, 0.5, batch_size=bad_bs)
+
+
+def test_pipelined_eval_workers_bit_identical_to_serial_and_cli_defaults(tmp_path, monkeypatch):
+    """eval_workers > 0 matches eval_workers == 0 bit-for-bit on bouncer & MAESTRO datasets."""
+    import mido
+    from labels import DecodeConfig, NoteEvent, build_factored_targets
+
+    sr = 16000
+    dpf = 0.02
+
+    # Build a 4-clip bouncer dataset with varied non-trivial precision/recall/velocity outcomes.
+    bouncer_dir = tmp_path / "bouncer"
+    bouncer_dir.mkdir()
+    clip_specs = [
+        ("clip_a", 2.0, [(0.20, 0.80, 60, 0.70), (1.00, 1.50, 64, 0.80)], [(0.20, 0.80, 60, 0.70), (1.00, 1.50, 64, 0.80)]),
+        ("clip_b", 2.5, [(0.30, 0.90, 67, 0.65), (1.20, 1.80, 72, 0.90)], [(0.32, 0.88, 67, 0.60), (1.40, 1.80, 72, 0.90)]),
+        ("clip_c", 1.8, [(0.10, 0.50, 55, 0.50), (0.70, 1.20, 62, 0.85)], [(0.10, 0.50, 55, 0.50), (0.70, 1.40, 62, 0.85), (1.30, 1.60, 69, 0.40)]),
+        ("clip_d", 2.2, [(0.40, 1.00, 65, 0.75)], [(0.40, 1.00, 65, 0.75)]),
+    ]
+    pred_by_len = {}
+    for idx, (name, dur_sec, ref_list, est_list) in enumerate(clip_specs):
+        n_samples = int(sr * dur_sec) + idx * 17  # unique sample count identifies each clip deterministically
+        t = np.linspace(0.0, dur_sec, n_samples, endpoint=False, dtype=np.float32)
+        wave = 0.2 * np.sin(2.0 * np.pi * (220.0 + 40.0 * idx) * t)
+        sf.write(str(bouncer_dir / f"{name}.wav"), np.stack([wave, wave], axis=1), sr)
+        lines = ["time,duration,key,velocity\n"]
+        for onset, offset, midi_k, vel in ref_list:
+            lines.append(f"{onset:.3f},{offset - onset:.3f},{midi_k},{vel:.3f}\n")
+        (bouncer_dir / f"{name}.csv").write_text("".join(lines), encoding="utf-8")
+        pred_by_len[n_samples] = est_list
+
+    observed_batch_sizes = []
+
+    def fake_predict_and_stitch(
+        model, state, windows, window_duration, overlap=0.5, batch_size=16, valid_samples=None, sample_rate=None
+    ):
+        observed_batch_sizes.append(batch_size)
+        num_frames = int(round(window_duration / dpf))
+        est_list = pred_by_len[int(valid_samples)]
+        probs = build_factored_targets(
+            [NoteEvent(onset_sec=on, offset_sec=off, key=k - 21, velocity=v) for on, off, k, v in est_list],
+            num_frames=num_frames,
+            duration_per_frame=dpf,
+        )[:, :PACKED_HEAD_DIM]
+        return probs[None, ...], probs, dpf
+
+    backends = ["python"]
+    try:
+        import modelutil as _mu
+        if hasattr(_mu, "decode_factored_events_rust"):
+            backends.append("rust")
+    except ImportError:
+        pass
+
+    cfg = DecodeConfig(min_gap_frames=2, velocity_readout="attack_window")
+    for backend in backends:
+        sum_ser, per_ser = evaluate_module.evaluate_dataset(
+            model=None,
+            state=None,
+            dataset_dir=bouncer_dir,
+            batch_size=8,
+            eval_workers=0,
+            include_velocity=True,
+            decode_config=cfg,
+            decoder=backend,
+            predict_fn=fake_predict_and_stitch,
+        )
+        sum_par, per_par = evaluate_module.evaluate_dataset(
+            model=None,
+            state=None,
+            dataset_dir=bouncer_dir,
+            batch_size=8,
+            eval_workers=2,
+            include_velocity=True,
+            decode_config=cfg,
+            decoder=backend,
+            predict_fn=fake_predict_and_stitch,
+        )
+        assert list(per_par.keys()) == list(per_ser.keys()) == [c[0] for c in clip_specs]
+        assert per_par == per_ser
+        assert sum_par == sum_ser
+        assert all(bs == 8 for bs in observed_batch_sizes)
+
+    # Build a tiny 3-piece MAESTRO split and verify eval_workers=0 vs eval_workers=2 parity.
+    maestro_dir = tmp_path / "maestro"
+    (maestro_dir / "2018").mkdir(parents=True)
+    meta_rows = [
+        "canonical_composer,canonical_title,split,year,midi_filename,audio_filename,duration\n"
+    ]
+    for idx, (name, dur_sec, ref_list, _est_list) in enumerate(clip_specs[:3]):
+        n_samples = int(sr * dur_sec) + idx * 17
+        t = np.linspace(0.0, dur_sec, n_samples, endpoint=False, dtype=np.float32)
+        wave = 0.2 * np.sin(2.0 * np.pi * (330.0 + 30.0 * idx) * t)
+        wav_rel = f"2018/{name}.wav"
+        mid_rel = f"2018/{name}.midi"
+        sf.write(str(maestro_dir / wav_rel), np.stack([wave, wave], axis=1), sr)
+
+        mid = mido.MidiFile(ticks_per_beat=500)
+        track = mido.MidiTrack()
+        mid.tracks.append(track)
+        track.append(mido.MetaMessage("set_tempo", tempo=500_000, time=0))  # 1000 ticks/sec
+        events = []
+        for onset, offset, midi_k, vel in ref_list:
+            events.append((int(round(onset * 1000)), "note_on", midi_k, max(1, int(round(vel * 127)))))
+            events.append((int(round(offset * 1000)), "note_off", midi_k, 0))
+        events.sort(key=lambda e: (e[0], 0 if e[1] == "note_off" else 1))
+        cur_tick = 0
+        for tick, kind, midi_k, vel in events:
+            track.append(mido.Message(kind, note=midi_k, velocity=vel, time=tick - cur_tick))
+            cur_tick = tick
+        mid.save(str(maestro_dir / mid_rel))
+        meta_rows.append(f"Composer,Piece {idx},test,2018,{mid_rel},{wav_rel},{dur_sec:.3f}\n")
+    (maestro_dir / "maestro-v3.0.0.csv").write_text("".join(meta_rows), encoding="utf-8")
+
+    m_sum_ser, m_per_ser = evaluate_module.evaluate_maestro_split(
+        model=None,
+        state=None,
+        maestro_dir=maestro_dir,
+        split="test",
+        eval_workers=0,
+        include_velocity=True,
+        predict_fn=fake_predict_and_stitch,
+    )
+    m_sum_par, m_per_par = evaluate_module.evaluate_maestro_split(
+        model=None,
+        state=None,
+        maestro_dir=maestro_dir,
+        split="test",
+        eval_workers=2,
+        include_velocity=True,
+        predict_fn=fake_predict_and_stitch,
+    )
+    assert list(m_per_par.keys()) == list(m_per_ser.keys())
+    assert m_per_par == m_per_ser
+    assert m_sum_par == m_sum_ser
+
+    # Validation for programmatic callers and CLI flags
+    for bad_bs in (0, -1, True):
+        with pytest.raises(ValueError):
+            evaluate_module.evaluate_dataset(None, None, bouncer_dir, batch_size=bad_bs, predict_fn=fake_predict_and_stitch)
+    for bad_w in (-1, True):
+        with pytest.raises(ValueError):
+            evaluate_module.evaluate_dataset(None, None, bouncer_dir, eval_workers=bad_w, predict_fn=fake_predict_and_stitch)
+
+    parsed_default = evaluate_module.parse_args([str(bouncer_dir)])
+    assert parsed_default.batch_size == 16
+    assert parsed_default.eval_workers == 4
+    for bad_argv in (
+        [str(bouncer_dir), "--batch-size", "0"],
+        [str(bouncer_dir), "--batch-size", "-4"],
+        [str(bouncer_dir), "--eval-workers", "-1"],
+    ):
+        with pytest.raises(SystemExit):
+            evaluate_module.parse_args(bad_argv)
+
+    # CLI main() end-to-end with default --eval-workers=4 and --batch-size=8
+    monkeypatch.setattr(evaluate_module, "load_newest_checkpoint", lambda p: (None, None))
+    monkeypatch.setattr(evaluate_module, "predict_and_stitch", fake_predict_and_stitch)
+    json_out = tmp_path / "pipelined_cli.json"
+    evaluate_module.main([
+        str(bouncer_dir),
+        "--checkpoint", str(bouncer_dir),
+        "--batch-size", "8",
+        "--include-velocity",
+        "--json-out", str(json_out),
+    ])
+    report = json.loads(json_out.read_text(encoding="utf-8"))
+    assert report["num_samples"] == 4
+    assert list(report["per_sample"].keys()) == [c[0] for c in clip_specs]
+    default_sum_ser, default_per_ser = evaluate_module.evaluate_dataset(
+        None, None, bouncer_dir, eval_workers=0, include_velocity=True, predict_fn=fake_predict_and_stitch
+    )
+    assert report["summary"] == default_sum_ser.to_dict()
+    assert report["per_sample"] == {k: v.to_dict() for k, v in default_per_ser.items()}
