@@ -19,8 +19,9 @@ import inspect
 import json
 import math
 import multiprocessing
+import os
 from pathlib import Path
-import threading
+import signal
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -33,7 +34,10 @@ from eval_metrics import (
     TranscriptionMetrics,
     aggregate_metrics,
     decode_packed_with_backend,
+    init_prefetch_worker,
+    load_full_audio_fallback as _load_full_audio_fallback,
     load_notes_from_csv,
+    normalize_stereo_rms as _normalize_stereo_rms,
     score_stitched_probs,
 )
 from labels import (
@@ -189,58 +193,6 @@ def discover_dataset_samples(dataset_dir: Path) -> List[Tuple[str, Path, Path]]:
         )
 
     return [(name, audio_by_name[name], csv_by_name[name]) for name in sorted(audio_by_name)]
-
-
-def _normalize_stereo_rms(stereo: np.ndarray) -> np.ndarray:
-    """Match ``rust-plugins/src/python.rs::normalize_stereo_samples`` RMS normalization."""
-    if stereo.size == 0:
-        return stereo.astype(np.float32)
-    max_abs = float(np.max(np.abs(stereo)))
-    if max_abs <= 0.05 or not np.isfinite(max_abs):
-        return stereo.astype(np.float32)
-    variance = float(np.mean(stereo.astype(np.float64) ** 2))
-    if variance <= 0.0 or not np.isfinite(variance):
-        return stereo.astype(np.float32)
-    return (stereo.astype(np.float64) * math.sqrt(1.0 / variance)).astype(np.float32)
-
-
-def _load_full_audio_fallback(audio_path: Path, sample_rate: int) -> np.ndarray:
-    """Load stereo ``(2, N)`` float32 audio via ``modelutil`` or ``soundfile``/``wave``."""
-    if hasattr(modelutil, "load_full_audio"):
-        try:
-            return np.asarray(modelutil.load_full_audio(str(audio_path), sample_rate), dtype=np.float32)
-        except Exception:
-            # Fall back to Python audio decoding when e.g. ffmpeg is unavailable for WAV/FLAC
-            if audio_path.suffix.lower() not in (".wav", ".flac", ".aif", ".aiff"):
-                raise
-
-    try:
-        import soundfile as sf  # type: ignore[import-untyped]
-    except ImportError as exc:
-        raise RuntimeError(
-            f"Failed to load {audio_path}: modelutil/ffmpeg unavailable and soundfile not installed"
-        ) from exc
-
-    data, file_sr = sf.read(str(audio_path), dtype="float32", always_2d=True)
-    # data has shape (num_samples, channels)
-    if data.shape[1] == 1:
-        stereo = np.stack([data[:, 0], data[:, 0]], axis=0)
-    elif data.shape[1] >= 2:
-        stereo = data[:, :2].T.copy()
-    else:
-        stereo = np.zeros((2, 0), dtype=np.float32)
-
-    if file_sr != sample_rate and stereo.shape[1] > 0:
-        from scipy.signal import resample_poly  # type: ignore[import-untyped]
-
-        gcd = math.gcd(int(file_sr), int(sample_rate))
-        up = int(sample_rate) // gcd
-        down = int(file_sr) // gcd
-        left = resample_poly(stereo[0], up, down)
-        right = resample_poly(stereo[1], up, down)
-        stereo = np.stack([left, right], axis=0).astype(np.float32)
-
-    return _normalize_stereo_rms(stereo)
 
 
 def slice_audio_windows(
@@ -486,14 +438,35 @@ def evaluate_sample(
     )
 
 
-def _load_sample_inputs(
-    audio_path: Path,
-    sample_rate: int,
-    ref_loader: Callable[[], NoteList],
-) -> Tuple[np.ndarray, NoteList]:
-    audio = _load_full_audio_fallback(audio_path, sample_rate)
-    ref_notes = ref_loader()
-    return audio, ref_notes
+def _terminate_pool_processes(
+    pool: ProcessPoolExecutor,
+    *,
+    kill_process_groups: bool = False,
+) -> None:
+    """Forcibly terminate and reap worker processes (and optionally their process groups)."""
+    processes = list((getattr(pool, "_processes", None) or {}).values())
+    pool.shutdown(wait=False, cancel_futures=True)
+    for proc in processes:
+        pid = proc.pid
+        if (
+            kill_process_groups
+            and pid is not None
+            and hasattr(os, "killpg")
+            and hasattr(os, "getpgid")
+            and hasattr(os, "getpgrp")
+        ):
+            try:
+                if os.getpgid(pid) == pid and pid != os.getpgrp():
+                    os.killpg(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        if proc.is_alive():
+            proc.terminate()
+    for proc in processes:
+        proc.join(timeout=1.0)
+        if proc.is_alive():
+            proc.kill()
+            proc.join(timeout=1.0)
 
 
 def _evaluate_items(
@@ -561,59 +534,37 @@ def _evaluate_items(
     max_in_flight_scores = max(2, score_workers * 2)
     mp_ctx = multiprocessing.get_context("spawn")
 
-    # Use plain daemon threads (not ThreadPoolExecutor) for audio prefetch so a blocked
-    # background loader never triggers concurrent.futures.thread's atexit join hang on error.
-    slots: List[Optional[Tuple[bool, object]]] = [None] * len(items)
-    ready_events = [threading.Event() for _ in range(len(items))]
-    stop_event = threading.Event()
-    budget = threading.Semaphore(prefetch_limit)
-    index_lock = threading.Lock()
-    next_idx = 0
-
-    def _prefetch_worker() -> None:
-        nonlocal next_idx
-        while not stop_event.is_set():
-            if not budget.acquire(timeout=0.05):
-                continue
-            if stop_event.is_set():
-                budget.release()
-                return
-            with index_lock:
-                if next_idx >= len(items):
-                    budget.release()
-                    return
-                idx = next_idx
-                next_idx += 1
-            _, a_path, r_loader = items[idx]
-            try:
-                loaded = _load_sample_inputs(a_path, sample_rate, r_loader)
-                slots[idx] = (True, loaded)
-            except BaseException as exc:
-                slots[idx] = (False, exc)
-            finally:
-                ready_events[idx].set()
-
-    io_threads = [
-        threading.Thread(target=_prefetch_worker, name=f"eval-prefetch-{i}", daemon=True)
-        for i in range(io_workers)
-    ]
-    pending_scores: deque = deque()
+    # Run audio prefetch in JAX-free spawned processes with their own process groups so any
+    # blocked decoder subprocess (e.g. ffprobe/ffmpeg on a broken file) is cleanly killed on error.
+    io_pool = ProcessPoolExecutor(
+        max_workers=io_workers,
+        mp_context=mp_ctx,
+        initializer=init_prefetch_worker,
+    )
     score_pool = ProcessPoolExecutor(max_workers=score_workers, mp_context=mp_ctx)
+    io_queue: deque = deque()
+    pending_scores: deque = deque()
+    next_to_submit = 0
     failed = False
     try:
-        for thread in io_threads:
-            thread.start()
+        while next_to_submit < len(items) and len(io_queue) < prefetch_limit:
+            s_name, a_path, r_loader = items[next_to_submit]
+            io_queue.append(
+                (s_name, r_loader, io_pool.submit(_load_full_audio_fallback, a_path, sample_rate))
+            )
+            next_to_submit += 1
 
-        for idx, (sample_name, _, _) in enumerate(items):
-            ready_events[idx].wait()
-            entry = slots[idx]
-            slots[idx] = None
-            budget.release()
-            assert entry is not None
-            ok, payload = entry
-            if not ok:
-                raise payload  # type: ignore[misc]
-            audio, ref_notes = payload  # type: ignore[misc]
+        while io_queue:
+            sample_name, ref_loader, io_fut = io_queue.popleft()
+            if next_to_submit < len(items):
+                s_name, a_path, r_loader = items[next_to_submit]
+                io_queue.append(
+                    (s_name, r_loader, io_pool.submit(_load_full_audio_fallback, a_path, sample_rate))
+                )
+                next_to_submit += 1
+
+            audio = io_fut.result()
+            ref_notes = ref_loader()
 
             stitched_probs_np, dpf, _valid_samples = predict_stitched_audio_array(
                 model,
@@ -653,25 +604,17 @@ def _evaluate_items(
             per_sample[done_name] = done_fut.result()
     except BaseException:
         failed = True
-        stop_event.set()
+        for _, _, fut in io_queue:
+            fut.cancel()
         for _, fut in pending_scores:
             fut.cancel()
         raise
     finally:
-        stop_event.set()
         if failed:
-            processes = list((getattr(score_pool, "_processes", None) or {}).values())
-            score_pool.shutdown(wait=False, cancel_futures=True)
-            for proc in processes:
-                if proc.is_alive():
-                    proc.terminate()
-            for proc in processes:
-                proc.join(timeout=1.0)
-                if proc.is_alive():
-                    proc.kill()
+            _terminate_pool_processes(io_pool, kill_process_groups=True)
+            _terminate_pool_processes(score_pool)
         else:
-            for thread in io_threads:
-                thread.join()
+            io_pool.shutdown(wait=True)
             score_pool.shutdown(wait=True)
 
     summary = aggregate_metrics(list(per_sample.values()))

@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import csv
 from dataclasses import dataclass
+import math
+import os
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 import warnings
@@ -720,3 +722,68 @@ def score_stitched_probs(
         offset_min_tolerance=offset_min_tolerance,
         hit_rate=hit_rate,
     )
+
+
+def init_prefetch_worker() -> None:
+    """Place an audio prefetch worker in its own process group so error cleanup kills child decoders."""
+    if hasattr(os, "setpgrp"):
+        try:
+            os.setpgrp()
+        except OSError:
+            pass
+
+
+def normalize_stereo_rms(stereo: np.ndarray) -> np.ndarray:
+    """Match ``rust-plugins/src/python.rs::normalize_stereo_samples`` RMS normalization."""
+    if stereo.size == 0:
+        return stereo.astype(np.float32)
+    max_abs = float(np.max(np.abs(stereo)))
+    if max_abs <= 0.05 or not np.isfinite(max_abs):
+        return stereo.astype(np.float32)
+    variance = float(np.mean(stereo.astype(np.float64) ** 2))
+    if variance <= 0.0 or not np.isfinite(variance):
+        return stereo.astype(np.float32)
+    return (stereo.astype(np.float64) * math.sqrt(1.0 / variance)).astype(np.float32)
+
+
+def load_full_audio_fallback(audio_path: Path, sample_rate: int) -> np.ndarray:
+    """Load stereo ``(2, N)`` float32 audio via ``modelutil`` or ``soundfile``/``wave`` (JAX-free)."""
+    try:
+        import modelutil
+    except ImportError:
+        modelutil = None  # type: ignore[assignment]
+    if modelutil is not None and hasattr(modelutil, "load_full_audio"):
+        try:
+            return np.asarray(modelutil.load_full_audio(str(audio_path), sample_rate), dtype=np.float32)
+        except Exception:
+            # Fall back to Python audio decoding when e.g. ffmpeg is unavailable for WAV/FLAC
+            if audio_path.suffix.lower() not in (".wav", ".flac", ".aif", ".aiff"):
+                raise
+
+    try:
+        import soundfile as sf  # type: ignore[import-untyped]
+    except ImportError as exc:
+        raise RuntimeError(
+            f"Failed to load {audio_path}: modelutil/ffmpeg unavailable and soundfile not installed"
+        ) from exc
+
+    data, file_sr = sf.read(str(audio_path), dtype="float32", always_2d=True)
+    # data has shape (num_samples, channels)
+    if data.shape[1] == 1:
+        stereo = np.stack([data[:, 0], data[:, 0]], axis=0)
+    elif data.shape[1] >= 2:
+        stereo = data[:, :2].T.copy()
+    else:
+        stereo = np.zeros((2, 0), dtype=np.float32)
+
+    if file_sr != sample_rate and stereo.shape[1] > 0:
+        from scipy.signal import resample_poly  # type: ignore[import-untyped]
+
+        gcd = math.gcd(int(file_sr), int(sample_rate))
+        up = int(sample_rate) // gcd
+        down = int(file_sr) // gcd
+        left = resample_poly(stereo[0], up, down)
+        right = resample_poly(stereo[1], up, down)
+        stereo = np.stack([left, right], axis=0).astype(np.float32)
+
+    return normalize_stereo_rms(stereo)

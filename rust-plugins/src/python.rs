@@ -126,7 +126,9 @@ async fn get_aac_sample_rate(input_file: &str) -> Result<f64, AudioLoadingError>
         .arg("default=noprint_wrappers=1:nokey=1")
         .arg("-v")
         .arg("quiet")
-        .stdout(std::process::Stdio::piped())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|err| AudioLoadingError::IoError(err, String::from(input_file)))?;
 
@@ -297,6 +299,7 @@ async fn generate_raw_audio_using_ffmpeg_piped(
 
     let mut child = Command::new("ffmpeg")
         .args(&args)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()

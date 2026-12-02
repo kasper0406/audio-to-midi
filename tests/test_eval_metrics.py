@@ -1080,10 +1080,12 @@ def test_subprocess_evaluate_py_spawned_workers_never_import_jax(tmp_path):
         assert info["equinox"] is False, f"Spawned worker {info['pid']} imported equinox!"
 
 
-def test_subprocess_evaluate_py_exits_promptly_when_prefetch_blocked_on_fifo(tmp_path):
-    """Blocked I/O prefetch thread (e.g. unreadable FIFO) must not hang interpreter exit on failure."""
+@pytest.mark.parametrize("hang_ext", [".wav", ".aac"])
+def test_subprocess_evaluate_py_exits_promptly_when_prefetch_blocked_on_fifo(tmp_path, hang_ext):
+    """Blocked I/O prefetch (unread WAV or AAC FIFO) must close pipes, exit promptly, and reap decoders."""
     import os
     import subprocess
+    import time
     import orbax.checkpoint as ocp
     from model import get_model_metadata
 
@@ -1128,11 +1130,12 @@ def test_subprocess_evaluate_py_exits_promptly_when_prefetch_blocked_on_fifo(tmp
     mgr.wait_until_finished()
 
     # Sample 0: corrupt AAC that fails immediately; Sample 1: unread FIFO that blocks indefinitely.
-    ds_dir = tmp_path / "ds_fifo"
+    ds_dir = tmp_path / f"ds_fifo_{hang_ext.lstrip('.')}"
     ds_dir.mkdir()
     (ds_dir / "00_bad.aac").write_bytes(b"not a valid aac stream")
     (ds_dir / "00_bad.csv").write_text("time,duration,key,velocity\n0.1,0.2,60,0.8\n", encoding="utf-8")
-    os.mkfifo(ds_dir / "01_hang.wav")
+    hang_fifo = ds_dir / f"01_hang{hang_ext}"
+    os.mkfifo(hang_fifo)
     (ds_dir / "01_hang.csv").write_text("time,duration,key,velocity\n0.1,0.2,60,0.8\n", encoding="utf-8")
 
     env = os.environ.copy()
@@ -1140,8 +1143,8 @@ def test_subprocess_evaluate_py_exits_promptly_when_prefetch_blocked_on_fifo(tmp
     existing_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = str(repo_root) + (f"{os.pathsep}{existing_pp}" if existing_pp else "")
 
-    # Must fail and exit non-zero promptly rather than hanging in atexit joining a blocked thread.
-    proc = subprocess.run(
+    # Must fail, close stdout/stderr pipes, and exit non-zero promptly without leaving orphan decoders.
+    proc = subprocess.Popen(
         [
             sys.executable,
             str(repo_root / "evaluate.py"),
@@ -1155,8 +1158,41 @@ def test_subprocess_evaluate_py_exits_promptly_when_prefetch_blocked_on_fifo(tmp
         ],
         cwd=str(repo_root),
         env=env,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=20,
     )
+    try:
+        _stdout, stderr = proc.communicate(timeout=20)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise
+
     assert proc.returncode != 0, "Expected non-zero exit on corrupt AAC input"
+    assert any(
+        token in stderr
+        for token in (
+            "ParseSampleRateError",
+            "Failed to read sample",
+            "LibsndfileError",
+            "Format not recognised",
+            "Failed to load",
+        )
+    ), f"Expected audio decode error in stderr (not an unrelated failure), got:\n{stderr}"
+
+    # Verify no orphaned ffprobe/ffmpeg process referencing the FIFO survives after CLI exit.
+    hang_token = str(hang_fifo)
+    deadline = time.monotonic() + 2.0
+    lingering = []
+    while True:
+        ps = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True, check=True)
+        lingering = [
+            line.strip()
+            for line in ps.stdout.splitlines()
+            if hang_token in line and ("ffprobe" in line or "ffmpeg" in line)
+        ]
+        if not lingering or time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+    assert not lingering, f"Orphaned decoder process(es) survived CLI exit: {lingering}"
