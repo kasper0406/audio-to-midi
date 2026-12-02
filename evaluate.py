@@ -12,19 +12,20 @@ layout) and reports:
 from __future__ import annotations
 
 import argparse
+from collections import deque
+from concurrent.futures import ProcessPoolExecutor
 import glob
 import inspect
 import json
 import math
+import multiprocessing
+import os
 from pathlib import Path
+import signal
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-import equinox as eqx
-import jax
-import jax.numpy as jnp
 import numpy as np
 
-from audio_to_midi_dataset import AudioToMidiDatasetLoader, MODEL_AUDIO_LENGTH
 from eval_metrics import (
     DEFAULT_OFFSET_MIN_TOLERANCE,
     DEFAULT_OFFSET_RATIO,
@@ -32,42 +33,81 @@ from eval_metrics import (
     NoteList,
     TranscriptionMetrics,
     aggregate_metrics,
-    evaluate_notes,
-    factored_notes_to_note_list,
+    decode_packed_with_backend,
+    init_prefetch_worker,
+    load_full_audio_fallback as _load_full_audio_fallback,
     load_notes_from_csv,
-    notes_to_frame_roll,
-)
-from infer import (
-    compute_stitch_layout,
-    get_model_attention_size,
-    get_model_rope_length,
-    get_model_sample_rate,
-    load_newest_checkpoint,
-    stitch_output_probs,
+    normalize_stereo_rms as _normalize_stereo_rms,
+    score_stitched_probs,
 )
 from labels import (
     DecodeConfig,
     DecodedTranscription,
-    NoteEvent,
     PACKED_HEAD_DIM,
-    PedalEvent,
     VALID_VELOCITY_READOUTS,
-    decode_packed_probs,
     validate_decode_config,
 )
-from maestro_dataset import is_maestro_dir, load_maestro_metadata, parse_midi_file
-from model import model_config
-from rope import precompute_frequencies
-import modelutil
+
+_IS_MAIN_PROCESS = multiprocessing.current_process().name == "MainProcess"
+
+if _IS_MAIN_PROCESS:
+    import equinox as eqx
+    import jax
+    import jax.numpy as jnp
+
+    from audio_to_midi_dataset import AudioToMidiDatasetLoader, MODEL_AUDIO_LENGTH
+    from infer import (
+        compute_stitch_layout,
+        get_model_attention_size,
+        get_model_rope_length,
+        get_model_sample_rate,
+        load_newest_checkpoint,
+        stitch_output_probs,
+    )
+    from maestro_dataset import is_maestro_dir, load_maestro_metadata, parse_midi_file
+    from model import model_config
+    from rope import precompute_frequencies
+    import modelutil
+
+    DEFAULT_SAMPLE_RATE: int = AudioToMidiDatasetLoader.SAMPLE_RATE
+    DEFAULT_WINDOW_DURATION: float = MODEL_AUDIO_LENGTH
+else:
+    # Spawned multiprocessing workers (whether launched from `python evaluate.py` or from
+    # an external script importing `evaluate`) skip JAX/CUDA imports so CPU prefetch and
+    # scoring workers never initialize JAX or allocate GPU memory.
+    DEFAULT_SAMPLE_RATE = 16000
+    DEFAULT_WINDOW_DURATION = 5.0
 
 SUPPORTED_AUDIO_EXTENSIONS = (".aif", ".aac", ".wav", ".flac")
-DEFAULT_EVAL_BATCH_SIZE = 8
+DEFAULT_EVAL_BATCH_SIZE = 16
+DEFAULT_CLI_EVAL_WORKERS = 4
 VALID_DECODERS = ("python", "rust")
 
 
-@eqx.filter_jit
+def _validate_batch_size(batch_size: int) -> int:
+    if isinstance(batch_size, (bool, np.bool_)) or not isinstance(batch_size, (int, np.integer)):
+        raise ValueError(f"batch_size must be a positive int, got {batch_size!r}")
+    val = int(batch_size)
+    if val <= 0:
+        raise ValueError(f"batch_size must be positive, got {batch_size!r}")
+    return val
+
+
+def _validate_eval_workers(eval_workers: int) -> int:
+    if isinstance(eval_workers, (bool, np.bool_)) or not isinstance(eval_workers, (int, np.integer)):
+        raise ValueError(f"eval_workers must be a non-negative int, got {eval_workers!r}")
+    val = int(eval_workers)
+    if val < 0:
+        raise ValueError(f"eval_workers must be >= 0, got {eval_workers!r}")
+    return val
+
+
 def _predict_window_batch(model, state, windows, rope_freqs):
     return jax.vmap(model.predict, in_axes=(None, 0, None))(state, windows, rope_freqs)
+
+
+if _IS_MAIN_PROCESS:
+    _predict_window_batch = eqx.filter_jit(_predict_window_batch)
 
 
 def predict_and_stitch(
@@ -83,15 +123,17 @@ def predict_and_stitch(
 ):
     """Batched variant of ``infer.predict_and_stitch`` returning ``(probs, stitched_probs, dpf)``.
 
-    Runs the model over fixed-size chunks of windows (the last chunk zero-padded so every call
-    has the same shape) instead of one batch holding every window of the recording, so long
-    pieces such as 20+ minute MAESTRO performances fit in memory.
+    Runs the model over fixed-size ``batch_size`` chunks of windows (zero-padding any partial
+    chunk — including short recordings with fewer than ``batch_size`` windows — and slicing
+    back to the valid window count) so XLA compiles a single batch shape across the entire
+    evaluation run while maintaining float32 numerical parity (tested to ``rtol=1e-5, atol=1e-5``)
+    across batch sizes.
     """
     if windows.shape[0] == 0:
         raise ValueError("Expected at least one audio window")
+    chunk_size = _validate_batch_size(batch_size)
     rope_len = get_model_rope_length(model, window_samples=int(windows.shape[-1]))
     rope_freqs = precompute_frequencies(get_model_attention_size(model), rope_len)
-    chunk_size = max(1, min(int(batch_size), windows.shape[0]))
     chunks = []
     for start in range(0, windows.shape[0], chunk_size):
         chunk = windows[start : start + chunk_size]
@@ -156,62 +198,10 @@ def discover_dataset_samples(dataset_dir: Path) -> List[Tuple[str, Path, Path]]:
     return [(name, audio_by_name[name], csv_by_name[name]) for name in sorted(audio_by_name)]
 
 
-def _normalize_stereo_rms(stereo: np.ndarray) -> np.ndarray:
-    """Match ``rust-plugins/src/python.rs::normalize_stereo_samples`` RMS normalization."""
-    if stereo.size == 0:
-        return stereo.astype(np.float32)
-    max_abs = float(np.max(np.abs(stereo)))
-    if max_abs <= 0.05 or not np.isfinite(max_abs):
-        return stereo.astype(np.float32)
-    variance = float(np.mean(stereo.astype(np.float64) ** 2))
-    if variance <= 0.0 or not np.isfinite(variance):
-        return stereo.astype(np.float32)
-    return (stereo.astype(np.float64) * math.sqrt(1.0 / variance)).astype(np.float32)
-
-
-def _load_full_audio_fallback(audio_path: Path, sample_rate: int) -> np.ndarray:
-    """Load stereo ``(2, N)`` float32 audio via ``modelutil`` or ``soundfile``/``wave``."""
-    if hasattr(modelutil, "load_full_audio"):
-        try:
-            return np.asarray(modelutil.load_full_audio(str(audio_path), sample_rate), dtype=np.float32)
-        except Exception:
-            # Fall back to Python audio decoding when e.g. ffmpeg is unavailable for WAV/FLAC
-            if audio_path.suffix.lower() not in (".wav", ".flac", ".aif", ".aiff"):
-                raise
-
-    try:
-        import soundfile as sf  # type: ignore[import-untyped]
-    except ImportError as exc:
-        raise RuntimeError(
-            f"Failed to load {audio_path}: modelutil/ffmpeg unavailable and soundfile not installed"
-        ) from exc
-
-    data, file_sr = sf.read(str(audio_path), dtype="float32", always_2d=True)
-    # data has shape (num_samples, channels)
-    if data.shape[1] == 1:
-        stereo = np.stack([data[:, 0], data[:, 0]], axis=0)
-    elif data.shape[1] >= 2:
-        stereo = data[:, :2].T.copy()
-    else:
-        stereo = np.zeros((2, 0), dtype=np.float32)
-
-    if file_sr != sample_rate and stereo.shape[1] > 0:
-        from scipy.signal import resample_poly  # type: ignore[import-untyped]
-
-        gcd = math.gcd(int(file_sr), int(sample_rate))
-        up = int(sample_rate) // gcd
-        down = int(file_sr) // gcd
-        left = resample_poly(stereo[0], up, down)
-        right = resample_poly(stereo[1], up, down)
-        stereo = np.stack([left, right], axis=0).astype(np.float32)
-
-    return _normalize_stereo_rms(stereo)
-
-
 def slice_audio_windows(
     audio_samples: np.ndarray,
     sample_rate: int,
-    window_duration: float = MODEL_AUDIO_LENGTH,
+    window_duration: float = DEFAULT_WINDOW_DURATION,
     overlap: float = 0.5,
 ) -> Tuple[np.ndarray, float]:
     """Slice ``(2, N)`` stereo audio into ``(num_windows, 2, window_samples)``."""
@@ -242,53 +232,17 @@ def _validate_decoder(decoder: str) -> str:
     return decoder
 
 
-def _decode_packed_with_backend(
-    stitched_probs_np: np.ndarray,
-    *,
-    duration_per_frame: float,
-    config: DecodeConfig,
-    decoder: str,
-) -> DecodedTranscription:
-    if decoder == "python":
-        return decode_packed_probs(
-            stitched_probs_np,
-            duration_per_frame=duration_per_frame,
-            config=config,
-        )
-    if not hasattr(modelutil, "decode_factored_events_rust"):
-        raise RuntimeError(
-            "decoder='rust' requested, but compiled modelutil.decode_factored_events_rust is unavailable"
-        )
-    raw_notes, raw_pedals = modelutil.decode_factored_events_rust(
-        np.ascontiguousarray(stitched_probs_np, dtype=np.float32),
-        duration_per_frame=float(duration_per_frame),
-        onset_threshold=float(config.onset_threshold),
-        offset_threshold=float(config.offset_threshold),
-        frame_threshold=float(config.frame_threshold),
-        pedal_onset_threshold=float(config.pedal_onset_threshold),
-        pedal_offset_threshold=float(config.pedal_offset_threshold),
-        pedal_frame_threshold=float(config.pedal_frame_threshold),
-        min_gap_frames=int(config.min_gap_frames),
-        velocity_readout=str(config.velocity_readout),
-        pedal_extend_threshold=(
-            None if config.pedal_extend_threshold is None else float(config.pedal_extend_threshold)
-        ),
-    )
-    return DecodedTranscription(
-        notes=[
-            NoteEvent(onset_sec=float(on), offset_sec=float(off), key=int(k), velocity=float(v))
-            for on, off, k, v in raw_notes
-        ],
-        pedals=[PedalEvent(onset_sec=float(on), offset_sec=float(off)) for on, off in raw_pedals],
-    )
-
-
 def _runner_accepts_kwarg(fn: Callable, kwarg: str) -> bool:
     try:
         params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
         return False
-    return kwarg in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if kwarg in params:
+        return params[kwarg].kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def coerce_stereo_audio_array(
@@ -314,9 +268,10 @@ def predict_stitched_audio_array(
     state,
     audio: np.ndarray,
     *,
-    sample_rate: int = AudioToMidiDatasetLoader.SAMPLE_RATE,
-    window_duration: float = MODEL_AUDIO_LENGTH,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    window_duration: float = DEFAULT_WINDOW_DURATION,
     overlap: float = 0.5,
+    batch_size: int = DEFAULT_EVAL_BATCH_SIZE,
     predict_fn: Optional[Callable] = None,
     normalize_audio: bool = False,
 ) -> Tuple[np.ndarray, float, int]:
@@ -324,6 +279,7 @@ def predict_stitched_audio_array(
 
     Returns ``(stitched_probs_np, duration_per_frame, valid_samples)``.
     """
+    batch_size_int = _validate_batch_size(batch_size)
     stereo = coerce_stereo_audio_array(audio, normalize=normalize_audio)
     valid_samples = int(stereo.shape[1])
     if valid_samples == 0:
@@ -339,6 +295,8 @@ def predict_stitched_audio_array(
         extra_kwargs["valid_samples"] = valid_samples
     if _runner_accepts_kwarg(runner, "sample_rate"):
         extra_kwargs["sample_rate"] = sample_rate
+    if _runner_accepts_kwarg(runner, "batch_size"):
+        extra_kwargs["batch_size"] = batch_size_int
     _individual_probs, stitched_probs, duration_per_frame = runner(
         model, state, windows, win_dur, overlap=overlap, **extra_kwargs
     )
@@ -357,9 +315,10 @@ def decode_audio_array(
     state,
     audio: np.ndarray,
     *,
-    sample_rate: int = AudioToMidiDatasetLoader.SAMPLE_RATE,
-    window_duration: float = MODEL_AUDIO_LENGTH,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    window_duration: float = DEFAULT_WINDOW_DURATION,
     overlap: float = 0.5,
+    batch_size: int = DEFAULT_EVAL_BATCH_SIZE,
     decode_config: Optional[DecodeConfig] = None,
     decoder: str = "python",
     predict_fn: Optional[Callable] = None,
@@ -377,10 +336,11 @@ def decode_audio_array(
         sample_rate=sample_rate,
         window_duration=window_duration,
         overlap=overlap,
+        batch_size=batch_size,
         predict_fn=predict_fn,
         normalize_audio=normalize_audio,
     )
-    decoded = _decode_packed_with_backend(
+    decoded = decode_packed_with_backend(
         stitched_probs_np,
         duration_per_frame=dpf,
         config=active_decode_config,
@@ -395,9 +355,10 @@ def evaluate_audio_array(
     audio: np.ndarray,
     ref_notes: NoteList,
     *,
-    sample_rate: int = AudioToMidiDatasetLoader.SAMPLE_RATE,
-    window_duration: float = MODEL_AUDIO_LENGTH,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    window_duration: float = DEFAULT_WINDOW_DURATION,
     overlap: float = 0.5,
+    batch_size: int = DEFAULT_EVAL_BATCH_SIZE,
     include_velocity: bool = False,
     onset_tolerance: float = DEFAULT_ONSET_TOLERANCE,
     offset_ratio: float = DEFAULT_OFFSET_RATIO,
@@ -419,36 +380,22 @@ def evaluate_audio_array(
         sample_rate=sample_rate,
         window_duration=window_duration,
         overlap=overlap,
+        batch_size=batch_size,
         predict_fn=predict_fn,
         normalize_audio=normalize_audio,
     )
-    num_frames = int(stitched_probs_np.shape[0])
-
-    decoded = _decode_packed_with_backend(
+    return score_stitched_probs(
         stitched_probs_np,
-        duration_per_frame=dpf,
-        config=active_decode_config,
-        decoder=active_decoder,
-    )
-    est_notes = factored_notes_to_note_list(decoded.notes, include_velocity=include_velocity)
-    ref_roll = notes_to_frame_roll(ref_notes, frame_hop=dpf, num_frames=num_frames)
-    est_roll = notes_to_frame_roll(est_notes, frame_hop=dpf, num_frames=num_frames)
-    tp = float(np.sum(est_roll & ref_roll))
-    fp = float(np.sum(est_roll & ~ref_roll))
-    fn = float(np.sum(~est_roll & ref_roll))
-    denom = tp + fp + fn
-    hit_rate = 1.0 if denom == 0.0 else float(tp / denom)
-    return evaluate_notes(
+        dpf,
         ref_notes,
-        est_notes,
-        ref_frames=ref_roll,
-        est_frames=est_roll,
-        frame_hop=dpf,
+        decode_config=active_decode_config,
+        decoder=active_decoder,
+        include_velocity=include_velocity,
         onset_tolerance=onset_tolerance,
         offset_ratio=offset_ratio,
         offset_min_tolerance=offset_min_tolerance,
-        hit_rate=hit_rate,
     )
+
 
 def evaluate_sample(
     model,
@@ -456,9 +403,10 @@ def evaluate_sample(
     audio_path: Path,
     ref_notes: NoteList,
     *,
-    sample_rate: int = AudioToMidiDatasetLoader.SAMPLE_RATE,
-    window_duration: float = MODEL_AUDIO_LENGTH,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    window_duration: float = DEFAULT_WINDOW_DURATION,
     overlap: float = 0.5,
+    batch_size: int = DEFAULT_EVAL_BATCH_SIZE,
     include_velocity: bool = False,
     onset_tolerance: float = DEFAULT_ONSET_TOLERANCE,
     offset_ratio: float = DEFAULT_OFFSET_RATIO,
@@ -481,6 +429,7 @@ def evaluate_sample(
         sample_rate=sample_rate,
         window_duration=window_duration,
         overlap=overlap,
+        batch_size=batch_size,
         include_velocity=include_velocity,
         onset_tolerance=onset_tolerance,
         offset_ratio=offset_ratio,
@@ -492,12 +441,221 @@ def evaluate_sample(
     )
 
 
+def _terminate_pool_processes(
+    pool: ProcessPoolExecutor,
+    *,
+    kill_process_groups: bool = False,
+) -> None:
+    """Forcibly terminate and reap worker processes (and optionally their process groups)."""
+    processes = list((getattr(pool, "_processes", None) or {}).values())
+    result_queue = getattr(pool, "_result_queue", None)
+    call_queue = getattr(pool, "_call_queue", None)
+    pool.shutdown(wait=False, cancel_futures=True)
+    for proc in processes:
+        pid = proc.pid
+        if (
+            kill_process_groups
+            and pid is not None
+            and hasattr(os, "killpg")
+            and hasattr(os, "getpgid")
+            and hasattr(os, "getpgrp")
+        ):
+            try:
+                if os.getpgid(pid) == pid and pid != os.getpgrp():
+                    os.killpg(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        if proc.is_alive():
+            proc.terminate()
+    for proc in processes:
+        proc.join(timeout=1.0)
+        if proc.is_alive():
+            proc.kill()
+            proc.join(timeout=1.0)
+    # Close parent-held pipe ends after all workers are reaped so _ExecutorManagerThread
+    # (blocked in result_queue._reader.recv() on a partial write) or call_queue's feeder
+    # thread receives immediate EOF / BrokenPipeError instead of hanging at atexit.
+    if result_queue is not None:
+        writer = getattr(result_queue, "_writer", None)
+        if writer is not None:
+            try:
+                writer.close()
+            except OSError:
+                pass
+    if call_queue is not None:
+        reader = getattr(call_queue, "_reader", None)
+        if reader is not None:
+            try:
+                reader.close()
+            except OSError:
+                pass
+        if hasattr(call_queue, "cancel_join_thread"):
+            try:
+                call_queue.cancel_join_thread()
+            except Exception:
+                pass
+
+
+def _evaluate_items(
+    model,
+    state,
+    items: Sequence[Tuple[str, Path, Callable[[], NoteList]]],
+    *,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    window_duration: float = DEFAULT_WINDOW_DURATION,
+    overlap: float = 0.5,
+    batch_size: int = DEFAULT_EVAL_BATCH_SIZE,
+    eval_workers: int = 0,
+    include_velocity: bool = False,
+    onset_tolerance: float = DEFAULT_ONSET_TOLERANCE,
+    offset_ratio: float = DEFAULT_OFFSET_RATIO,
+    offset_min_tolerance: float = DEFAULT_OFFSET_MIN_TOLERANCE,
+    decode_config: Optional[DecodeConfig] = None,
+    decoder: str = "python",
+    predict_fn: Optional[Callable] = None,
+) -> Tuple[TranscriptionMetrics, Dict[str, TranscriptionMetrics]]:
+    """Evaluate ordered ``(sample_name, audio_path, ref_loader)`` items.
+
+    At matched ``batch_size``, ``eval_workers > 0`` produces bit-exact ``TranscriptionMetrics``
+    and identical ``per_sample`` ordering to ``eval_workers == 0``.
+    """
+    active_decode_config = _validate_decode_config(
+        decode_config if decode_config is not None else DecodeConfig()
+    )
+    active_decoder = _validate_decoder(decoder)
+    batch_size_int = _validate_batch_size(batch_size)
+    workers_int = _validate_eval_workers(eval_workers)
+
+    per_sample: Dict[str, TranscriptionMetrics] = {}
+    if workers_int == 0 or len(items) <= 1:
+        for sample_name, audio_path, ref_loader in items:
+            ref_notes = ref_loader()
+            metrics = evaluate_sample(
+                model,
+                state,
+                audio_path,
+                ref_notes,
+                sample_rate=sample_rate,
+                window_duration=window_duration,
+                overlap=overlap,
+                batch_size=batch_size_int,
+                include_velocity=include_velocity,
+                onset_tolerance=onset_tolerance,
+                offset_ratio=offset_ratio,
+                offset_min_tolerance=offset_min_tolerance,
+                decode_config=active_decode_config,
+                decoder=active_decoder,
+                predict_fn=predict_fn,
+            )
+            per_sample[sample_name] = metrics
+        return aggregate_metrics(list(per_sample.values())), per_sample
+
+    if active_decoder == "rust" and not hasattr(modelutil, "decode_factored_events_rust"):
+        raise RuntimeError(
+            "decoder='rust' requested, but compiled modelutil.decode_factored_events_rust is unavailable"
+        )
+
+    score_workers = min(workers_int, len(items))
+    io_workers = min(score_workers, 4)
+    prefetch_limit = min(len(items), max(2, io_workers))
+    max_in_flight_scores = max(2, score_workers * 2)
+    mp_ctx = multiprocessing.get_context("spawn")
+
+    # Run audio prefetch in JAX-free spawned processes with their own process groups so any
+    # blocked decoder subprocess (e.g. ffprobe/ffmpeg on a broken file) is cleanly killed on error.
+    io_pool = ProcessPoolExecutor(
+        max_workers=io_workers,
+        mp_context=mp_ctx,
+        initializer=init_prefetch_worker,
+    )
+    score_pool = ProcessPoolExecutor(max_workers=score_workers, mp_context=mp_ctx)
+    io_queue: deque = deque()
+    pending_scores: deque = deque()
+    next_to_submit = 0
+    failed = False
+    try:
+        while next_to_submit < len(items) and len(io_queue) < prefetch_limit:
+            s_name, a_path, r_loader = items[next_to_submit]
+            io_queue.append(
+                (s_name, r_loader, io_pool.submit(_load_full_audio_fallback, a_path, sample_rate))
+            )
+            next_to_submit += 1
+
+        while io_queue:
+            sample_name, ref_loader, io_fut = io_queue.popleft()
+            if next_to_submit < len(items):
+                s_name, a_path, r_loader = items[next_to_submit]
+                io_queue.append(
+                    (s_name, r_loader, io_pool.submit(_load_full_audio_fallback, a_path, sample_rate))
+                )
+                next_to_submit += 1
+
+            audio = io_fut.result()
+            ref_notes = ref_loader()
+
+            stitched_probs_np, dpf, _valid_samples = predict_stitched_audio_array(
+                model,
+                state,
+                audio,
+                sample_rate=sample_rate,
+                window_duration=window_duration,
+                overlap=overlap,
+                batch_size=batch_size_int,
+                predict_fn=predict_fn,
+                normalize_audio=False,
+            )
+            del audio
+            probs_snapshot = np.array(stitched_probs_np, dtype=np.float32, copy=True)
+            del stitched_probs_np
+
+            score_fut = score_pool.submit(
+                score_stitched_probs,
+                probs_snapshot,
+                dpf,
+                ref_notes,
+                decode_config=active_decode_config,
+                decoder=active_decoder,
+                include_velocity=include_velocity,
+                onset_tolerance=onset_tolerance,
+                offset_ratio=offset_ratio,
+                offset_min_tolerance=offset_min_tolerance,
+            )
+            pending_scores.append((sample_name, score_fut))
+            del probs_snapshot
+            if len(pending_scores) >= max_in_flight_scores:
+                done_name, done_fut = pending_scores.popleft()
+                per_sample[done_name] = done_fut.result()
+
+        while pending_scores:
+            done_name, done_fut = pending_scores.popleft()
+            per_sample[done_name] = done_fut.result()
+    except BaseException:
+        failed = True
+        for _, _, fut in io_queue:
+            fut.cancel()
+        for _, fut in pending_scores:
+            fut.cancel()
+        raise
+    finally:
+        if failed:
+            _terminate_pool_processes(io_pool, kill_process_groups=True)
+            _terminate_pool_processes(score_pool)
+        else:
+            io_pool.shutdown(wait=True)
+            score_pool.shutdown(wait=True)
+
+    summary = aggregate_metrics(list(per_sample.values()))
+    return summary, per_sample
+
+
 def evaluate_dataset(
     model,
     state,
     dataset_dir: Path,
     *,
     overlap: float = 0.5,
+    batch_size: int = DEFAULT_EVAL_BATCH_SIZE,
+    eval_workers: int = 0,
     include_velocity: bool = False,
     apply_sustain: bool = True,
     max_samples: Optional[int] = None,
@@ -517,31 +675,35 @@ def evaluate_dataset(
     if decode_config is not None:
         _validate_decode_config(decode_config)
     _validate_decoder(decoder)
+    _validate_batch_size(batch_size)
+    _validate_eval_workers(eval_workers)
     samples = discover_dataset_samples(dataset_dir)
     if max_samples is not None:
         samples = samples[:max_samples]
 
-    per_sample: Dict[str, TranscriptionMetrics] = {}
-    for sample_name, audio_path, csv_path in samples:
-        ref_notes = load_notes_from_csv(csv_path, include_velocity=True, apply_sustain=apply_sustain)
-        metrics = evaluate_sample(
-            model,
-            state,
+    items = [
+        (
+            sample_name,
             audio_path,
-            ref_notes,
-            overlap=overlap,
-            include_velocity=include_velocity,
-            onset_tolerance=onset_tolerance,
-            offset_ratio=offset_ratio,
-            offset_min_tolerance=offset_min_tolerance,
-            decode_config=decode_config,
-            decoder=decoder,
-            predict_fn=predict_fn,
+            lambda p=csv_path: load_notes_from_csv(p, include_velocity=True, apply_sustain=apply_sustain),
         )
-        per_sample[sample_name] = metrics
-
-    summary = aggregate_metrics(list(per_sample.values()))
-    return summary, per_sample
+        for sample_name, audio_path, csv_path in samples
+    ]
+    return _evaluate_items(
+        model,
+        state,
+        items,
+        overlap=overlap,
+        batch_size=batch_size,
+        eval_workers=eval_workers,
+        include_velocity=include_velocity,
+        onset_tolerance=onset_tolerance,
+        offset_ratio=offset_ratio,
+        offset_min_tolerance=offset_min_tolerance,
+        decode_config=decode_config,
+        decoder=decoder,
+        predict_fn=predict_fn,
+    )
 
 
 def evaluate_maestro_split(
@@ -551,6 +713,8 @@ def evaluate_maestro_split(
     *,
     split: str = "test",
     overlap: float = 0.5,
+    batch_size: int = DEFAULT_EVAL_BATCH_SIZE,
+    eval_workers: int = 0,
     include_velocity: bool = False,
     apply_sustain: bool = True,
     max_samples: Optional[int] = None,
@@ -571,32 +735,37 @@ def evaluate_maestro_split(
     if decode_config is not None:
         _validate_decode_config(decode_config)
     _validate_decoder(decoder)
+    _validate_batch_size(batch_size)
+    _validate_eval_workers(eval_workers)
     entries = load_maestro_metadata(maestro_dir, split=split, metadata_file=metadata_file)
     if max_samples is not None:
         entries = entries[:max_samples]
 
-    per_sample: Dict[str, TranscriptionMetrics] = {}
-    for entry in entries:
-        parsed = parse_midi_file(entry.midi_path)
-        ref_notes = parsed.to_note_list(apply_sustain=apply_sustain, include_velocity=True)
-        metrics = evaluate_sample(
-            model,
-            state,
+    items = [
+        (
+            entry.entry_id,
             entry.audio_path,
-            ref_notes,
-            overlap=overlap,
-            include_velocity=include_velocity,
-            onset_tolerance=onset_tolerance,
-            offset_ratio=offset_ratio,
-            offset_min_tolerance=offset_min_tolerance,
-            decode_config=decode_config,
-            decoder=decoder,
-            predict_fn=predict_fn,
+            lambda p=entry.midi_path: parse_midi_file(p).to_note_list(
+                apply_sustain=apply_sustain, include_velocity=True
+            ),
         )
-        per_sample[entry.entry_id] = metrics
-
-    summary = aggregate_metrics(list(per_sample.values()))
-    return summary, per_sample
+        for entry in entries
+    ]
+    return _evaluate_items(
+        model,
+        state,
+        items,
+        overlap=overlap,
+        batch_size=batch_size,
+        eval_workers=eval_workers,
+        include_velocity=include_velocity,
+        onset_tolerance=onset_tolerance,
+        offset_ratio=offset_ratio,
+        offset_min_tolerance=offset_min_tolerance,
+        decode_config=decode_config,
+        decoder=decoder,
+        predict_fn=predict_fn,
+    )
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -649,6 +818,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.5,
         help="Window overlap in seconds for stitched inference (default: 0.5).",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=DEFAULT_EVAL_BATCH_SIZE,
+        help=(
+            "Fixed window batch size per XLA inference call; partial chunks are zero-padded "
+            f"to avoid recompilation on short recordings (default: {DEFAULT_EVAL_BATCH_SIZE})."
+        ),
+    )
+    parser.add_argument(
+        "--eval-workers",
+        type=int,
+        default=DEFAULT_CLI_EVAL_WORKERS,
+        help=(
+            "Number of CPU worker processes for pipelined decoding and mir_eval scoring "
+            "(also enables bounded background audio prefetching; 0 runs serially; "
+            f"default: {DEFAULT_CLI_EVAL_WORKERS})."
+        ),
     )
     parser.add_argument(
         "--include-velocity",
@@ -767,6 +955,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
             parser.error(f"{flag} must be finite and in (0.0, 1.0), got {value}")
     if args.min_gap_frames is not None and args.min_gap_frames < 0:
         parser.error(f"--min-gap-frames must be >= 0, got {args.min_gap_frames}")
+    if args.batch_size <= 0:
+        parser.error(f"--batch-size must be >= 1, got {args.batch_size}")
+    if args.eval_workers < 0:
+        parser.error(f"--eval-workers must be >= 0, got {args.eval_workers}")
     return args
 
 
@@ -822,6 +1014,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             args.dataset_dir,
             split=args.split,
             overlap=args.overlap,
+            batch_size=args.batch_size,
+            eval_workers=args.eval_workers,
             include_velocity=args.include_velocity,
             apply_sustain=args.apply_sustain,
             max_samples=args.max_samples,
@@ -837,6 +1031,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             state,
             args.dataset_dir,
             overlap=args.overlap,
+            batch_size=args.batch_size,
+            eval_workers=args.eval_workers,
             include_velocity=args.include_velocity,
             apply_sustain=args.apply_sustain,
             max_samples=args.max_samples,

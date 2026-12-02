@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import csv
 from dataclasses import dataclass
+import math
+import os
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 import warnings
@@ -623,3 +625,165 @@ def aggregate_metrics(metrics_list: Sequence[TranscriptionMetrics]) -> Transcrip
         frame_f1=_mean([m.frame_f1 for m in metrics_list]),
         hit_rate=hit_rate,
     )
+
+
+def decode_packed_with_backend(
+    stitched_probs_np: np.ndarray,
+    *,
+    duration_per_frame: float,
+    config: Any,
+    decoder: str,
+) -> Any:
+    """Decode stitched packed probabilities via the Python or Rust factored decoder."""
+    from labels import DecodedTranscription, NoteEvent, PedalEvent, decode_packed_probs
+
+    if decoder == "python":
+        return decode_packed_probs(
+            stitched_probs_np,
+            duration_per_frame=duration_per_frame,
+            config=config,
+        )
+    if decoder != "rust":
+        raise ValueError(f"decoder must be 'python' or 'rust', got {decoder!r}")
+    try:
+        import modelutil
+    except ImportError as exc:
+        raise RuntimeError(
+            "decoder='rust' requested, but compiled modelutil extension is unavailable"
+        ) from exc
+    if not hasattr(modelutil, "decode_factored_events_rust"):
+        raise RuntimeError(
+            "decoder='rust' requested, but compiled modelutil.decode_factored_events_rust is unavailable"
+        )
+    raw_notes, raw_pedals = modelutil.decode_factored_events_rust(
+        np.ascontiguousarray(stitched_probs_np, dtype=np.float32),
+        duration_per_frame=float(duration_per_frame),
+        onset_threshold=float(config.onset_threshold),
+        offset_threshold=float(config.offset_threshold),
+        frame_threshold=float(config.frame_threshold),
+        pedal_onset_threshold=float(config.pedal_onset_threshold),
+        pedal_offset_threshold=float(config.pedal_offset_threshold),
+        pedal_frame_threshold=float(config.pedal_frame_threshold),
+        min_gap_frames=int(config.min_gap_frames),
+        velocity_readout=str(config.velocity_readout),
+        pedal_extend_threshold=(
+            None if config.pedal_extend_threshold is None else float(config.pedal_extend_threshold)
+        ),
+    )
+    return DecodedTranscription(
+        notes=[
+            NoteEvent(onset_sec=float(on), offset_sec=float(off), key=int(k), velocity=float(v))
+            for on, off, k, v in raw_notes
+        ],
+        pedals=[PedalEvent(onset_sec=float(on), offset_sec=float(off)) for on, off in raw_pedals],
+    )
+
+
+def score_stitched_probs(
+    stitched_probs_np: np.ndarray,
+    duration_per_frame: float,
+    ref_notes: NoteList,
+    *,
+    decode_config: Any,
+    decoder: str = "python",
+    include_velocity: bool = False,
+    onset_tolerance: float = DEFAULT_ONSET_TOLERANCE,
+    offset_ratio: float = DEFAULT_OFFSET_RATIO,
+    offset_min_tolerance: float = DEFAULT_OFFSET_MIN_TOLERANCE,
+) -> TranscriptionMetrics:
+    """Decode stitched packed probabilities and score against ``ref_notes``.
+
+    Lives in ``eval_metrics`` (JAX-free) so ``ProcessPoolExecutor`` workers using the
+    ``spawn`` start method never import JAX or allocate GPU memory.
+    """
+    num_frames = int(stitched_probs_np.shape[0])
+    decoded = decode_packed_with_backend(
+        stitched_probs_np,
+        duration_per_frame=duration_per_frame,
+        config=decode_config,
+        decoder=decoder,
+    )
+    est_notes = factored_notes_to_note_list(decoded.notes, include_velocity=include_velocity)
+    ref_roll = notes_to_frame_roll(ref_notes, frame_hop=duration_per_frame, num_frames=num_frames)
+    est_roll = notes_to_frame_roll(est_notes, frame_hop=duration_per_frame, num_frames=num_frames)
+    tp = float(np.sum(est_roll & ref_roll))
+    fp = float(np.sum(est_roll & ~ref_roll))
+    fn = float(np.sum(~est_roll & ref_roll))
+    denom = tp + fp + fn
+    hit_rate = 1.0 if denom == 0.0 else float(tp / denom)
+    return evaluate_notes(
+        ref_notes,
+        est_notes,
+        ref_frames=ref_roll,
+        est_frames=est_roll,
+        frame_hop=duration_per_frame,
+        onset_tolerance=onset_tolerance,
+        offset_ratio=offset_ratio,
+        offset_min_tolerance=offset_min_tolerance,
+        hit_rate=hit_rate,
+    )
+
+
+def init_prefetch_worker() -> None:
+    """Place an audio prefetch worker in its own process group so error cleanup kills child decoders."""
+    if hasattr(os, "setpgrp"):
+        try:
+            os.setpgrp()
+        except OSError:
+            pass
+
+
+def normalize_stereo_rms(stereo: np.ndarray) -> np.ndarray:
+    """Match ``rust-plugins/src/python.rs::normalize_stereo_samples`` RMS normalization."""
+    if stereo.size == 0:
+        return stereo.astype(np.float32)
+    max_abs = float(np.max(np.abs(stereo)))
+    if max_abs <= 0.05 or not np.isfinite(max_abs):
+        return stereo.astype(np.float32)
+    variance = float(np.mean(stereo.astype(np.float64) ** 2))
+    if variance <= 0.0 or not np.isfinite(variance):
+        return stereo.astype(np.float32)
+    return (stereo.astype(np.float64) * math.sqrt(1.0 / variance)).astype(np.float32)
+
+
+def load_full_audio_fallback(audio_path: Path, sample_rate: int) -> np.ndarray:
+    """Load stereo ``(2, N)`` float32 audio via ``modelutil`` or ``soundfile``/``wave`` (JAX-free)."""
+    try:
+        import modelutil
+    except ImportError:
+        modelutil = None  # type: ignore[assignment]
+    if modelutil is not None and hasattr(modelutil, "load_full_audio"):
+        try:
+            return np.asarray(modelutil.load_full_audio(str(audio_path), sample_rate), dtype=np.float32)
+        except Exception:
+            # Fall back to Python audio decoding when e.g. ffmpeg is unavailable for WAV/FLAC
+            if audio_path.suffix.lower() not in (".wav", ".flac", ".aif", ".aiff"):
+                raise
+
+    try:
+        import soundfile as sf  # type: ignore[import-untyped]
+    except ImportError as exc:
+        raise RuntimeError(
+            f"Failed to load {audio_path}: modelutil/ffmpeg unavailable and soundfile not installed"
+        ) from exc
+
+    data, file_sr = sf.read(str(audio_path), dtype="float32", always_2d=True)
+    # data has shape (num_samples, channels)
+    if data.shape[1] == 1:
+        stereo = np.stack([data[:, 0], data[:, 0]], axis=0)
+    elif data.shape[1] >= 2:
+        stereo = data[:, :2].T.copy()
+    else:
+        stereo = np.zeros((2, 0), dtype=np.float32)
+
+    if file_sr != sample_rate and stereo.shape[1] > 0:
+        from scipy.signal import resample_poly  # type: ignore[import-untyped]
+
+        gcd = math.gcd(int(file_sr), int(sample_rate))
+        up = int(sample_rate) // gcd
+        down = int(file_sr) // gcd
+        left = resample_poly(stereo[0], up, down)
+        right = resample_poly(stereo[1], up, down)
+        stereo = np.stack([left, right], axis=0).astype(np.float32)
+
+    return normalize_stereo_rms(stereo)
