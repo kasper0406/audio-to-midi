@@ -833,3 +833,244 @@ def test_pipelined_eval_workers_bit_identical_to_serial_and_cli_defaults(tmp_pat
     )
     assert report["summary"] == default_sum_ser.to_dict()
     assert report["per_sample"] == {k: v.to_dict() for k, v in default_per_ser.items()}
+
+
+def test_real_output_sequence_generator_fixed_batch_padding_parity(monkeypatch):
+    """Real OutputSequenceGenerator: padding n_windows=3 to batch_size=8 matches batch_size=3 within float32 ULP."""
+    def fake_stitch(all_probs, duration_per_frame, overlap):
+        return np.concatenate(list(np.asarray(all_probs)), axis=0)
+
+    monkeypatch.setattr(evaluate_module, "stitch_output_probs", fake_stitch)
+
+    cfg = dict(model_config)
+    cfg.update(
+        transformer_hidden_dim=4,
+        dft_hop_length=5,
+        dft_n_fft=64,
+        dft_n_bins=16,
+        dft_backbone_channels=[4, 8],
+        num_transformer_layers=1,
+        num_transformer_heads=2,
+        attention_size=8,
+        transformer_dropout_rate=0.0,
+        sdd_rate=0.0,
+    )
+    model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(123))
+
+    rng = np.random.default_rng(123)
+    windows = rng.standard_normal((3, 2, 100)).astype(np.float32)
+
+    probs_unpadded, stitched_unpadded, dpf_unpadded = evaluate_module.predict_and_stitch(
+        model, state, windows, window_duration=0.4, overlap=0.0, batch_size=3
+    )
+    probs_padded, stitched_padded, dpf_padded = evaluate_module.predict_and_stitch(
+        model, state, windows, window_duration=0.4, overlap=0.0, batch_size=8
+    )
+
+    assert probs_padded.shape == probs_unpadded.shape
+    assert stitched_padded.shape == stitched_unpadded.shape
+    assert dpf_padded == pytest.approx(dpf_unpadded)
+    assert np.isfinite(probs_padded).all()
+    assert np.isfinite(stitched_padded).all()
+    np.testing.assert_allclose(probs_padded, probs_unpadded, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(stitched_padded, stitched_unpadded, rtol=1e-5, atol=1e-5)
+
+
+def test_runner_accepts_kwarg_snapshot_and_clean_failure_shutdown(tmp_path):
+    """Verify positional-only kwarg rejection, mutable-buffer snapshot safety, and fast error cleanup."""
+    from labels import NoteEvent, build_factored_targets
+
+    def pos_only_runner(model, state, windows, window_duration, overlap=0.5, batch_size=16, /):
+        raise AssertionError("not called")
+
+    def kw_runner(model, state, windows, window_duration, overlap=0.5, *, batch_size=16):
+        raise AssertionError("not called")
+
+    def varkw_runner(model, state, windows, window_duration, **kwargs):
+        raise AssertionError("not called")
+
+    assert not evaluate_module._runner_accepts_kwarg(pos_only_runner, "batch_size")
+    assert evaluate_module._runner_accepts_kwarg(kw_runner, "batch_size")
+    assert evaluate_module._runner_accepts_kwarg(varkw_runner, "batch_size")
+
+    sr = 16000
+    dpf = 0.02
+    dataset_dir = tmp_path / "ds"
+    dataset_dir.mkdir()
+    clips = [
+        ("c0", [(0.20, 0.80, 60, 0.80)]),
+        ("c1", [(0.40, 1.00, 64, 0.70)]),
+        ("c2", [(0.60, 1.20, 67, 0.90)]),
+    ]
+    note_by_len = {}
+    for idx, (name, notes) in enumerate(clips):
+        n_samples = sr * 2 + idx * 13
+        t = np.linspace(0.0, 2.0, n_samples, endpoint=False, dtype=np.float32)
+        wave = 0.2 * np.sin(2.0 * np.pi * (440.0 + 20.0 * idx) * t)
+        sf.write(str(dataset_dir / f"{name}.wav"), np.stack([wave, wave], axis=1), sr)
+        lines = ["time,duration,key,velocity\n"]
+        for on, off, k, v in notes:
+            lines.append(f"{on:.3f},{off - on:.3f},{k},{v:.3f}\n")
+        (dataset_dir / f"{name}.csv").write_text("".join(lines), encoding="utf-8")
+        note_by_len[n_samples] = notes
+
+    # Predictor that mutates a single shared output buffer in-place across consecutive pieces.
+    shared_buf = np.zeros((250, PACKED_HEAD_DIM), dtype=np.float32)
+
+    def mutating_predict(model, state, windows, window_duration, overlap=0.5, valid_samples=None):
+        shared_buf.fill(0.0)
+        notes = note_by_len[int(valid_samples)]
+        built = build_factored_targets(
+            [NoteEvent(onset_sec=on, offset_sec=off, key=k - 21, velocity=v) for on, off, k, v in notes],
+            num_frames=shared_buf.shape[0],
+            duration_per_frame=dpf,
+        )[:, :PACKED_HEAD_DIM]
+        shared_buf[:] = built
+        return shared_buf[None, ...], shared_buf, dpf
+
+    sum_ser, per_ser = evaluate_module.evaluate_dataset(
+        None, None, dataset_dir, eval_workers=0, predict_fn=mutating_predict
+    )
+    sum_par, per_par = evaluate_module.evaluate_dataset(
+        None, None, dataset_dir, eval_workers=2, predict_fn=mutating_predict
+    )
+    assert per_par == per_ser
+    assert sum_par == sum_ser
+    assert sum_par.note_onset_f1 == pytest.approx(1.0)
+
+    # Mid-run failure in predict_fn must fail promptly and cleanly tear down worker pools.
+    calls = 0
+
+    def failing_predict(model, state, windows, window_duration, overlap=0.5, valid_samples=None):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("boom during inference")
+        return mutating_predict(model, state, windows, window_duration, overlap=overlap, valid_samples=valid_samples)
+
+    with pytest.raises(RuntimeError, match="boom during inference"):
+        evaluate_module.evaluate_dataset(
+            None, None, dataset_dir, eval_workers=2, predict_fn=failing_predict
+        )
+
+
+def test_subprocess_evaluate_py_spawned_workers_never_import_jax(tmp_path):
+    """Running `python evaluate.py ... --eval-workers 2` must NOT import JAX in spawned scoring workers."""
+    import os
+    import subprocess
+    import orbax.checkpoint as ocp
+    from model import get_model_metadata
+
+    repo_root = Path(__file__).resolve().parent.parent
+    sr = 16000
+
+    # Save a tiny real OutputSequenceGenerator checkpoint so `python evaluate.py` runs end-to-end.
+    cfg = dict(model_config)
+    cfg.update(
+        transformer_hidden_dim=4,
+        dft_hop_length=320,
+        dft_n_fft=64,
+        dft_n_bins=16,
+        dft_backbone_channels=[4, 8],
+        num_transformer_layers=1,
+        num_transformer_heads=2,
+        attention_size=8,
+        transformer_dropout_rate=0.0,
+        sdd_rate=0.0,
+    )
+
+    @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
+    def make_ens(k):
+        return eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, k)
+
+    ens, st = make_ens(jnp.stack([jax.random.PRNGKey(0)]))
+    ckpt_dir = tmp_path / "ckpt"
+    mgr = ocp.CheckpointManager(
+        ckpt_dir,
+        item_names=("params", "state"),
+        metadata=get_model_metadata(cfg),
+    )
+    mgr.save(
+        step=1,
+        args=ocp.args.Composite(
+            params=ocp.args.StandardSave(eqx.filter(ens, eqx.is_inexact_array)),
+            state=ocp.args.StandardSave(st),
+        ),
+    )
+    mgr.wait_until_finished()
+
+    # Build a 2-clip dataset so `--eval-workers 2` actually spawns worker processes.
+    ds_dir = tmp_path / "ds"
+    ds_dir.mkdir()
+    for idx in range(2):
+        t = np.linspace(0.0, 1.0, sr, endpoint=False, dtype=np.float32)
+        wave = 0.2 * np.sin(2.0 * np.pi * (440.0 + 50.0 * idx) * t)
+        sf.write(str(ds_dir / f"clip_{idx}.wav"), np.stack([wave, wave], axis=1), sr)
+        (ds_dir / f"clip_{idx}.csv").write_text(
+            "time,duration,key,velocity\n0.20,0.40,60,0.80\n",
+            encoding="utf-8",
+        )
+
+    audit_dir = tmp_path / "worker_audit"
+    audit_dir.mkdir()
+    hook_dir = tmp_path / "hook"
+    hook_dir.mkdir()
+    (hook_dir / "sitecustomize.py").write_text(
+        "import atexit, json, multiprocessing, os, pathlib, sys\n"
+        "def _record_worker_modules():\n"
+        "    if multiprocessing.current_process().name == 'MainProcess':\n"
+        "        return\n"
+        "    out_dir = os.environ.get('A2M_WORKER_AUDIT_DIR')\n"
+        "    if not out_dir:\n"
+        "        return\n"
+        "    p = pathlib.Path(out_dir) / f'worker_{os.getpid()}.json'\n"
+        "    p.write_text(json.dumps({\n"
+        "        'pid': os.getpid(),\n"
+        "        'jax': 'jax' in sys.modules,\n"
+        "        'equinox': 'equinox' in sys.modules,\n"
+        "    }), encoding='utf-8')\n"
+        "atexit.register(_record_worker_modules)\n",
+        encoding="utf-8",
+    )
+
+    json_out = tmp_path / "cli_out.json"
+    env = os.environ.copy()
+    env["JAX_PLATFORMS"] = "cpu"
+    env["A2M_WORKER_AUDIT_DIR"] = str(audit_dir)
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{hook_dir}{os.pathsep}{repo_root}" + (
+        f"{os.pathsep}{existing_pp}" if existing_pp else ""
+    )
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / "evaluate.py"),
+            str(ds_dir),
+            "--checkpoint",
+            str(ckpt_dir),
+            "--batch-size",
+            "2",
+            "--eval-workers",
+            "2",
+            "--json-out",
+            str(json_out),
+        ],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, f"evaluate.py failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+    report = json.loads(json_out.read_text(encoding="utf-8"))
+    assert report["num_samples"] == 2
+    assert list(report["per_sample"].keys()) == ["clip_0", "clip_1"]
+
+    audit_files = sorted(audit_dir.glob("worker_*.json"))
+    assert len(audit_files) >= 1, "Expected at least one spawned worker audit file"
+    for audit_file in audit_files:
+        info = json.loads(audit_file.read_text(encoding="utf-8"))
+        assert info["jax"] is False, f"Spawned worker {info['pid']} imported jax!"
+        assert info["equinox"] is False, f"Spawned worker {info['pid']} imported equinox!"

@@ -368,19 +368,32 @@ fn path_to_string_lossy<P: AsRef<Path>>(path: P) -> String {
     path.as_ref().to_string_lossy().into_owned()
 }
 
-async fn load_audio_sample(file_path: &str, sample_rate: u32, skip_cache: bool) -> Result<(Vec<f32>, Vec<f32>), AudioLoadingError> {
-    match env::var("SAMPLE_CACHE_DIR") {
-        Ok(cache_dir) => {
+async fn load_audio_sample_with_cache_dir(
+    file_path: &str,
+    sample_rate: u32,
+    skip_cache: bool,
+    cache_dir: Option<&str>,
+) -> Result<(Vec<f32>, Vec<f32>), AudioLoadingError> {
+    if skip_cache {
+        let (left_samples, right_samples) = load_audio_sample_uncached(file_path, sample_rate).await?;
+        return Ok((
+            left_samples.iter().map(|sample| sample.to_f32()).collect(),
+            right_samples.iter().map(|sample| sample.to_f32()).collect(),
+        ));
+    }
+
+    match cache_dir {
+        Some(cache_dir) => {
             let cache_filename = generate_cache_filename(file_path, sample_rate);
-            let left_cache_file = Path::new(&cache_dir).join(&cache_filename[..4]).join(format!["{}_left.raw", cache_filename]);
-            let right_cache_file = Path::new(&cache_dir).join(&cache_filename[..4]).join(format!["{}_right.raw", cache_filename]);
+            let left_cache_file = Path::new(cache_dir).join(&cache_filename[..4]).join(format!["{}_left.raw", cache_filename]);
+            let right_cache_file = Path::new(cache_dir).join(&cache_filename[..4]).join(format!["{}_right.raw", cache_filename]);
 
             tokio::fs::create_dir_all(left_cache_file.parent().unwrap()).await
                 .map_err(|err| AudioLoadingError::IoError(err, path_to_string_lossy(&left_cache_file)))?;
             tokio::fs::create_dir_all(right_cache_file.parent().unwrap()).await
                 .map_err(|err| AudioLoadingError::IoError(err, path_to_string_lossy(&right_cache_file)))?;
 
-            if left_cache_file.exists() && right_cache_file.exists() && !skip_cache {
+            if left_cache_file.exists() && right_cache_file.exists() {
                 debug!["Reading samples from cache {} {}", file_path, sample_rate];
 
                 // Read the cached files
@@ -407,31 +420,31 @@ async fn load_audio_sample(file_path: &str, sample_rate: u32, skip_cache: bool) 
                     }
                 }
 
+                // Remove corrupt cache entry and fall through to decode and rewrite below.
                 tokio::fs::remove_file(left_cache_file.clone()).await
                     .map_err(|err| AudioLoadingError::IoError(err, path_to_string_lossy(&left_cache_file)))?;
                 tokio::fs::remove_file(right_cache_file.clone()).await
                     .map_err(|err| AudioLoadingError::IoError(err, path_to_string_lossy(&right_cache_file)))?;
-                return Box::pin(load_audio_sample(file_path, sample_rate, true)).await
-            } else {
-                let (left_samples, right_samples) = load_audio_sample_uncached(file_path, sample_rate).await?;
-
-                // Update the cache
-                File::create(&left_cache_file).await
-                    .map_err(|err| AudioLoadingError::IoError(err, path_to_string_lossy(&left_cache_file)))?
-                    .write_all(&bincode::serialize(&left_samples).unwrap()).await
-                    .map_err(|err| AudioLoadingError::IoError(err, path_to_string_lossy(&left_cache_file)))?;
-                File::create(&right_cache_file).await
-                    .map_err(|err| AudioLoadingError::IoError(err, path_to_string_lossy(&right_cache_file)))?
-                    .write_all(&bincode::serialize(&right_samples).unwrap()).await
-                    .map_err(|err| AudioLoadingError::IoError(err, path_to_string_lossy(&right_cache_file)))?;
-
-                Ok((
-                    left_samples.iter().map(|sample| sample.to_f32()).collect(),
-                    right_samples.iter().map(|sample| sample.to_f32()).collect()
-                ))
             }
+
+            let (left_samples, right_samples) = load_audio_sample_uncached(file_path, sample_rate).await?;
+
+            // Update the cache
+            File::create(&left_cache_file).await
+                .map_err(|err| AudioLoadingError::IoError(err, path_to_string_lossy(&left_cache_file)))?
+                .write_all(&bincode::serialize(&left_samples).unwrap()).await
+                .map_err(|err| AudioLoadingError::IoError(err, path_to_string_lossy(&left_cache_file)))?;
+            File::create(&right_cache_file).await
+                .map_err(|err| AudioLoadingError::IoError(err, path_to_string_lossy(&right_cache_file)))?
+                .write_all(&bincode::serialize(&right_samples).unwrap()).await
+                .map_err(|err| AudioLoadingError::IoError(err, path_to_string_lossy(&right_cache_file)))?;
+
+            Ok((
+                left_samples.iter().map(|sample| sample.to_f32()).collect(),
+                right_samples.iter().map(|sample| sample.to_f32()).collect()
+            ))
         },
-        Err(e) => {
+        None => {
             let (left_samples, right_samples) = load_audio_sample_uncached(file_path, sample_rate).await?;
             Ok((
                 left_samples.iter().map(|sample| sample.to_f32()).collect(),
@@ -439,6 +452,11 @@ async fn load_audio_sample(file_path: &str, sample_rate: u32, skip_cache: bool) 
             ))
         }
     }
+}
+
+async fn load_audio_sample(file_path: &str, sample_rate: u32, skip_cache: bool) -> Result<(Vec<f32>, Vec<f32>), AudioLoadingError> {
+    let cache_dir = if skip_cache { None } else { env::var("SAMPLE_CACHE_DIR").ok() };
+    load_audio_sample_with_cache_dir(file_path, sample_rate, skip_cache, cache_dir.as_deref()).await
 }
 
 #[pyfunction]
@@ -5012,5 +5030,71 @@ mod tests {
         let mut padded = vec![1.0f32, 0.5, 0.25];
         padded.extend(std::iter::repeat(0.0f32).take(1024));
         assert_eq!(effective_rir_len(&padded), 3);
+    }
+
+    #[test]
+    fn skip_cache_never_writes_or_races_on_sample_cache_dir() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "a2m_skip_cache_test_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        let cache_dir = tmp_dir.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let wav_path = tmp_dir.join("tone.wav");
+
+        // Write a tiny valid 16 kHz stereo 16-bit PCM WAV (0.1 s = 1600 frames).
+        let sr = 16_000u32;
+        let num_frames = 1600usize;
+        let mut pcm_bytes = Vec::with_capacity(num_frames * 4);
+        for i in 0..num_frames {
+            let s = ((2.0 * std::f64::consts::PI * 440.0 * (i as f64) / (sr as f64)).sin() * 8000.0) as i16;
+            pcm_bytes.extend_from_slice(&s.to_le_bytes());
+            pcm_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        let data_len = pcm_bytes.len() as u32;
+        let mut wav_bytes = Vec::with_capacity(44 + pcm_bytes.len());
+        wav_bytes.extend_from_slice(b"RIFF");
+        wav_bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav_bytes.extend_from_slice(b"WAVE");
+        wav_bytes.extend_from_slice(b"fmt ");
+        wav_bytes.extend_from_slice(&16u32.to_le_bytes());
+        wav_bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav_bytes.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        wav_bytes.extend_from_slice(&sr.to_le_bytes());
+        wav_bytes.extend_from_slice(&(sr * 4).to_le_bytes());
+        wav_bytes.extend_from_slice(&4u16.to_le_bytes());
+        wav_bytes.extend_from_slice(&16u16.to_le_bytes());
+        wav_bytes.extend_from_slice(b"data");
+        wav_bytes.extend_from_slice(&data_len.to_le_bytes());
+        wav_bytes.extend_from_slice(&pcm_bytes);
+        std::fs::write(&wav_path, &wav_bytes).unwrap();
+
+        let wav_str = wav_path.to_string_lossy().into_owned();
+        let cache_str = cache_dir.to_string_lossy().into_owned();
+
+        TOKIO_RUNTIME.block_on(async {
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let p = wav_str.clone();
+                let c = cache_str.clone();
+                handles.push(TOKIO_RUNTIME.spawn(async move {
+                    load_audio_sample_with_cache_dir(&p, sr, true, Some(&c)).await
+                }));
+            }
+            for h in handles {
+                let (left, right) = h.await.unwrap().unwrap();
+                assert_eq!(left.len(), num_frames);
+                assert_eq!(right.len(), num_frames);
+            }
+        });
+
+        // Cache directory must remain completely empty when skip_cache=true.
+        assert_eq!(std::fs::read_dir(&cache_dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

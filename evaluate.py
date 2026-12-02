@@ -22,12 +22,8 @@ import multiprocessing
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-import equinox as eqx
-import jax
-import jax.numpy as jnp
 import numpy as np
 
-from audio_to_midi_dataset import AudioToMidiDatasetLoader, MODEL_AUDIO_LENGTH
 from eval_metrics import (
     DEFAULT_OFFSET_MIN_TOLERANCE,
     DEFAULT_OFFSET_RATIO,
@@ -39,14 +35,6 @@ from eval_metrics import (
     load_notes_from_csv,
     score_stitched_probs,
 )
-from infer import (
-    compute_stitch_layout,
-    get_model_attention_size,
-    get_model_rope_length,
-    get_model_sample_rate,
-    load_newest_checkpoint,
-    stitch_output_probs,
-)
 from labels import (
     DecodeConfig,
     DecodedTranscription,
@@ -54,26 +42,38 @@ from labels import (
     VALID_VELOCITY_READOUTS,
     validate_decode_config,
 )
-from maestro_dataset import is_maestro_dir, load_maestro_metadata, parse_midi_file
-from model import model_config
-from rope import precompute_frequencies
-import modelutil
+
+if __name__ != "__mp_main__":
+    import equinox as eqx
+    import jax
+    import jax.numpy as jnp
+
+    from audio_to_midi_dataset import AudioToMidiDatasetLoader, MODEL_AUDIO_LENGTH
+    from infer import (
+        compute_stitch_layout,
+        get_model_attention_size,
+        get_model_rope_length,
+        get_model_sample_rate,
+        load_newest_checkpoint,
+        stitch_output_probs,
+    )
+    from maestro_dataset import is_maestro_dir, load_maestro_metadata, parse_midi_file
+    from model import model_config
+    from rope import precompute_frequencies
+    import modelutil
+
+    DEFAULT_SAMPLE_RATE: int = AudioToMidiDatasetLoader.SAMPLE_RATE
+    DEFAULT_WINDOW_DURATION: float = MODEL_AUDIO_LENGTH
+else:
+    # Spawned multiprocessing workers re-execute __main__ as __mp_main__; skip JAX/CUDA
+    # imports so CPU scoring workers never initialize JAX or allocate GPU memory.
+    DEFAULT_SAMPLE_RATE = 16000
+    DEFAULT_WINDOW_DURATION = 5.0
 
 SUPPORTED_AUDIO_EXTENSIONS = (".aif", ".aac", ".wav", ".flac")
 DEFAULT_EVAL_BATCH_SIZE = 16
 DEFAULT_CLI_EVAL_WORKERS = 4
 VALID_DECODERS = ("python", "rust")
-
-_ROPE_FREQS_CACHE: Dict[Tuple[int, int, str], object] = {}
-
-
-def _get_cached_rope_freqs(attention_size: int, rope_len: int):
-    key = (int(attention_size), int(rope_len), jax.default_backend())
-    cached = _ROPE_FREQS_CACHE.get(key)
-    if cached is None:
-        cached = precompute_frequencies(int(attention_size), int(rope_len))
-        _ROPE_FREQS_CACHE[key] = cached
-    return cached
 
 
 def _validate_batch_size(batch_size: int) -> int:
@@ -94,9 +94,12 @@ def _validate_eval_workers(eval_workers: int) -> int:
     return val
 
 
-@eqx.filter_jit
 def _predict_window_batch(model, state, windows, rope_freqs):
     return jax.vmap(model.predict, in_axes=(None, 0, None))(state, windows, rope_freqs)
+
+
+if __name__ != "__mp_main__":
+    _predict_window_batch = eqx.filter_jit(_predict_window_batch)
 
 
 def predict_and_stitch(
@@ -109,21 +112,19 @@ def predict_and_stitch(
     *,
     valid_samples: Optional[int] = None,
     sample_rate: Optional[int] = None,
-    rope_freqs=None,
 ):
     """Batched variant of ``infer.predict_and_stitch`` returning ``(probs, stitched_probs, dpf)``.
 
     Runs the model over fixed-size ``batch_size`` chunks of windows (zero-padding any partial
     chunk — including short recordings with fewer than ``batch_size`` windows — and slicing
     back to the valid window count) so XLA compiles a single batch shape across the entire
-    evaluation run and long pieces fit cleanly in GPU memory.
+    evaluation run while maintaining float32 ULP parity across batch sizes.
     """
     if windows.shape[0] == 0:
         raise ValueError("Expected at least one audio window")
     chunk_size = _validate_batch_size(batch_size)
-    if rope_freqs is None:
-        rope_len = get_model_rope_length(model, window_samples=int(windows.shape[-1]))
-        rope_freqs = _get_cached_rope_freqs(get_model_attention_size(model), rope_len)
+    rope_len = get_model_rope_length(model, window_samples=int(windows.shape[-1]))
+    rope_freqs = precompute_frequencies(get_model_attention_size(model), rope_len)
     chunks = []
     for start in range(0, windows.shape[0], chunk_size):
         chunk = windows[start : start + chunk_size]
@@ -243,7 +244,7 @@ def _load_full_audio_fallback(audio_path: Path, sample_rate: int) -> np.ndarray:
 def slice_audio_windows(
     audio_samples: np.ndarray,
     sample_rate: int,
-    window_duration: float = MODEL_AUDIO_LENGTH,
+    window_duration: float = DEFAULT_WINDOW_DURATION,
     overlap: float = 0.5,
 ) -> Tuple[np.ndarray, float]:
     """Slice ``(2, N)`` stereo audio into ``(num_windows, 2, window_samples)``."""
@@ -274,27 +275,18 @@ def _validate_decoder(decoder: str) -> str:
     return decoder
 
 
-def _decode_packed_with_backend(
-    stitched_probs_np: np.ndarray,
-    *,
-    duration_per_frame: float,
-    config: DecodeConfig,
-    decoder: str,
-) -> DecodedTranscription:
-    return decode_packed_with_backend(
-        stitched_probs_np,
-        duration_per_frame=duration_per_frame,
-        config=config,
-        decoder=decoder,
-    )
-
-
 def _runner_accepts_kwarg(fn: Callable, kwarg: str) -> bool:
     try:
         params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
         return False
-    return kwarg in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    param = params.get(kwarg)
+    if param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def coerce_stereo_audio_array(
@@ -320,8 +312,8 @@ def predict_stitched_audio_array(
     state,
     audio: np.ndarray,
     *,
-    sample_rate: int = AudioToMidiDatasetLoader.SAMPLE_RATE,
-    window_duration: float = MODEL_AUDIO_LENGTH,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    window_duration: float = DEFAULT_WINDOW_DURATION,
     overlap: float = 0.5,
     batch_size: int = DEFAULT_EVAL_BATCH_SIZE,
     predict_fn: Optional[Callable] = None,
@@ -367,8 +359,8 @@ def decode_audio_array(
     state,
     audio: np.ndarray,
     *,
-    sample_rate: int = AudioToMidiDatasetLoader.SAMPLE_RATE,
-    window_duration: float = MODEL_AUDIO_LENGTH,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    window_duration: float = DEFAULT_WINDOW_DURATION,
     overlap: float = 0.5,
     batch_size: int = DEFAULT_EVAL_BATCH_SIZE,
     decode_config: Optional[DecodeConfig] = None,
@@ -392,7 +384,7 @@ def decode_audio_array(
         predict_fn=predict_fn,
         normalize_audio=normalize_audio,
     )
-    decoded = _decode_packed_with_backend(
+    decoded = decode_packed_with_backend(
         stitched_probs_np,
         duration_per_frame=dpf,
         config=active_decode_config,
@@ -407,8 +399,8 @@ def evaluate_audio_array(
     audio: np.ndarray,
     ref_notes: NoteList,
     *,
-    sample_rate: int = AudioToMidiDatasetLoader.SAMPLE_RATE,
-    window_duration: float = MODEL_AUDIO_LENGTH,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    window_duration: float = DEFAULT_WINDOW_DURATION,
     overlap: float = 0.5,
     batch_size: int = DEFAULT_EVAL_BATCH_SIZE,
     include_velocity: bool = False,
@@ -455,8 +447,8 @@ def evaluate_sample(
     audio_path: Path,
     ref_notes: NoteList,
     *,
-    sample_rate: int = AudioToMidiDatasetLoader.SAMPLE_RATE,
-    window_duration: float = MODEL_AUDIO_LENGTH,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    window_duration: float = DEFAULT_WINDOW_DURATION,
     overlap: float = 0.5,
     batch_size: int = DEFAULT_EVAL_BATCH_SIZE,
     include_velocity: bool = False,
@@ -493,10 +485,6 @@ def evaluate_sample(
     )
 
 
-_DEFAULT_EVALUATE_AUDIO_ARRAY = evaluate_audio_array
-_DEFAULT_EVALUATE_SAMPLE = evaluate_sample
-
-
 def _load_sample_inputs(
     audio_path: Path,
     sample_rate: int,
@@ -512,8 +500,8 @@ def _evaluate_items(
     state,
     items: Sequence[Tuple[str, Path, Callable[[], NoteList]]],
     *,
-    sample_rate: int = AudioToMidiDatasetLoader.SAMPLE_RATE,
-    window_duration: float = MODEL_AUDIO_LENGTH,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    window_duration: float = DEFAULT_WINDOW_DURATION,
     overlap: float = 0.5,
     batch_size: int = DEFAULT_EVAL_BATCH_SIZE,
     eval_workers: int = 0,
@@ -525,6 +513,11 @@ def _evaluate_items(
     decoder: str = "python",
     predict_fn: Optional[Callable] = None,
 ) -> Tuple[TranscriptionMetrics, Dict[str, TranscriptionMetrics]]:
+    """Evaluate ordered ``(sample_name, audio_path, ref_loader)`` items.
+
+    At matched ``batch_size``, ``eval_workers > 0`` produces bit-exact ``TranscriptionMetrics``
+    and identical ``per_sample`` ordering to ``eval_workers == 0``.
+    """
     active_decode_config = _validate_decode_config(
         decode_config if decode_config is not None else DecodeConfig()
     )
@@ -533,12 +526,7 @@ def _evaluate_items(
     workers_int = _validate_eval_workers(eval_workers)
 
     per_sample: Dict[str, TranscriptionMetrics] = {}
-    if (
-        workers_int == 0
-        or len(items) <= 1
-        or evaluate_sample is not _DEFAULT_EVALUATE_SAMPLE
-        or evaluate_audio_array is not _DEFAULT_EVALUATE_AUDIO_ARRAY
-    ):
+    if workers_int == 0 or len(items) <= 1:
         for sample_name, audio_path, ref_loader in items:
             ref_notes = ref_loader()
             metrics = evaluate_sample(
@@ -576,68 +564,85 @@ def _evaluate_items(
     pending_scores: deque = deque()
     next_to_submit = 0
 
-    with (
-        ThreadPoolExecutor(max_workers=io_workers) as io_pool,
-        ProcessPoolExecutor(max_workers=score_workers, mp_context=mp_ctx) as score_pool,
-    ):
-        try:
-            while next_to_submit < len(items) and len(io_queue) < prefetch_limit:
+    io_pool = ThreadPoolExecutor(max_workers=io_workers)
+    score_pool = ProcessPoolExecutor(max_workers=score_workers, mp_context=mp_ctx)
+    failed = False
+    try:
+        while next_to_submit < len(items) and len(io_queue) < prefetch_limit:
+            s_name, a_path, r_loader = items[next_to_submit]
+            io_queue.append(
+                (s_name, io_pool.submit(_load_sample_inputs, a_path, sample_rate, r_loader))
+            )
+            next_to_submit += 1
+
+        while io_queue:
+            sample_name, io_fut = io_queue.popleft()
+            if next_to_submit < len(items):
                 s_name, a_path, r_loader = items[next_to_submit]
                 io_queue.append(
                     (s_name, io_pool.submit(_load_sample_inputs, a_path, sample_rate, r_loader))
                 )
                 next_to_submit += 1
 
-            while io_queue:
-                sample_name, io_fut = io_queue.popleft()
-                if next_to_submit < len(items):
-                    s_name, a_path, r_loader = items[next_to_submit]
-                    io_queue.append(
-                        (s_name, io_pool.submit(_load_sample_inputs, a_path, sample_rate, r_loader))
-                    )
-                    next_to_submit += 1
+            audio, ref_notes = io_fut.result()
+            stitched_probs_np, dpf, _valid_samples = predict_stitched_audio_array(
+                model,
+                state,
+                audio,
+                sample_rate=sample_rate,
+                window_duration=window_duration,
+                overlap=overlap,
+                batch_size=batch_size_int,
+                predict_fn=predict_fn,
+                normalize_audio=False,
+            )
+            del audio
+            probs_snapshot = np.array(stitched_probs_np, dtype=np.float32, copy=True)
+            del stitched_probs_np
 
-                audio, ref_notes = io_fut.result()
-                stitched_probs_np, dpf, _valid_samples = predict_stitched_audio_array(
-                    model,
-                    state,
-                    audio,
-                    sample_rate=sample_rate,
-                    window_duration=window_duration,
-                    overlap=overlap,
-                    batch_size=batch_size_int,
-                    predict_fn=predict_fn,
-                    normalize_audio=False,
-                )
-                del audio
-
-                score_fut = score_pool.submit(
-                    score_stitched_probs,
-                    stitched_probs_np,
-                    dpf,
-                    ref_notes,
-                    decode_config=active_decode_config,
-                    decoder=active_decoder,
-                    include_velocity=include_velocity,
-                    onset_tolerance=onset_tolerance,
-                    offset_ratio=offset_ratio,
-                    offset_min_tolerance=offset_min_tolerance,
-                )
-                pending_scores.append((sample_name, score_fut))
-                del stitched_probs_np
-                if len(pending_scores) >= max_in_flight_scores:
-                    done_name, done_fut = pending_scores.popleft()
-                    per_sample[done_name] = done_fut.result()
-
-            while pending_scores:
+            score_fut = score_pool.submit(
+                score_stitched_probs,
+                probs_snapshot,
+                dpf,
+                ref_notes,
+                decode_config=active_decode_config,
+                decoder=active_decoder,
+                include_velocity=include_velocity,
+                onset_tolerance=onset_tolerance,
+                offset_ratio=offset_ratio,
+                offset_min_tolerance=offset_min_tolerance,
+            )
+            pending_scores.append((sample_name, score_fut))
+            del probs_snapshot
+            if len(pending_scores) >= max_in_flight_scores:
                 done_name, done_fut = pending_scores.popleft()
                 per_sample[done_name] = done_fut.result()
-        except BaseException:
-            for _, fut in io_queue:
-                fut.cancel()
-            for _, fut in pending_scores:
-                fut.cancel()
-            raise
+
+        while pending_scores:
+            done_name, done_fut = pending_scores.popleft()
+            per_sample[done_name] = done_fut.result()
+    except BaseException:
+        failed = True
+        for _, fut in io_queue:
+            fut.cancel()
+        for _, fut in pending_scores:
+            fut.cancel()
+        raise
+    finally:
+        if failed:
+            processes = list((getattr(score_pool, "_processes", None) or {}).values())
+            io_pool.shutdown(wait=False, cancel_futures=True)
+            score_pool.shutdown(wait=False, cancel_futures=True)
+            for proc in processes:
+                if proc.is_alive():
+                    proc.terminate()
+            for proc in processes:
+                proc.join(timeout=1.0)
+                if proc.is_alive():
+                    proc.kill()
+        else:
+            io_pool.shutdown(wait=True)
+            score_pool.shutdown(wait=True)
 
     summary = aggregate_metrics(list(per_sample.values()))
     return summary, per_sample
