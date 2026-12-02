@@ -358,7 +358,7 @@ def test_dual_axis_gradient_flow_and_stop_gradient_isolation():
 
 
 def test_dual_axis_cpu_smoke_training_reduces_loss():
-    """A few AdamW steps via train.setup_optimizers must reduce loss on dft-multires + dual-axis."""
+    """A few default-optimizer steps via train.setup_optimizers must reduce loss on dft-multires + dual-axis."""
     cfg = _small_dual_axis_config("dft-multires")
     model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(210))
     rope = precompute_frequencies(infer_module.get_model_attention_size(model), 64)
@@ -380,7 +380,7 @@ def test_dual_axis_cpu_smoke_training_reduces_loss():
     )
 
     tx, _ = train_module.setup_optimizers(
-        base_learning_rate=2e-2,
+        base_learning_rate=1e-3,
         weight_decay=1e-4,
         warmup_steps=1,
         num_steps=12,
@@ -753,6 +753,79 @@ def test_parameter_count_and_macs_accounting():
     # Dual-axis with default C=96, H=3, L=4 should stay very lightweight (< 3M params)
     da_counts = count_model_parameters(m_da)
     assert 500_000 < da_counts["trainable_total"] < 3_000_000
+
+
+def test_freq_rel_bias_and_attn_res_init_gradients_and_muon_routing():
+    """Verify freq_rel_bias & AttnRes depth queries init to zero, receive grads, and route to AdamW no-decay."""
+    from model import _attn_res_mix
+
+    # 1. _attn_res_mix uniform at zero query and dynamic per-(t,k) when query is non-zero
+    v0 = jnp.ones((4, 8, 16), dtype=jnp.float32) * 2.0
+    v1 = jnp.ones((4, 8, 16), dtype=jnp.float32) * -2.0
+    zero_q = jnp.zeros((16,), dtype=jnp.float32)
+    np.testing.assert_allclose(np.asarray(_attn_res_mix([v0, v1], zero_q)), 0.0, atol=1e-6)
+    pos_q = jnp.ones((16,), dtype=jnp.float32) * 5.0
+    mixed_pos = np.asarray(_attn_res_mix([v0, v1], pos_q))
+    assert float(np.mean(mixed_pos)) > 1.9
+
+    # 2. Shapes, zero init, and Muon/weight-decay routing on Dual-Axis 128/4/6
+    cfg_prod = {
+        **model_config,
+        "stem": "dft-multires",
+        "backbone": "dual-axis",
+        "dual_axis_dim": 128,
+        "dual_axis_heads": 4,
+        "num_dual_axis_layers": 6,
+    }
+    m_prod, _ = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg_prod, jax.random.PRNGKey(301))
+    assert m_prod.transformer.layers.freq_rel_bias.shape == (6, 4, 2 * NUM_PIANO_KEYS - 1)
+    assert float(jnp.max(jnp.abs(m_prod.transformer.layers.freq_rel_bias))) == 0.0
+    assert len(m_prod.transformer.depth_attn_queries) == 6
+    for q in m_prod.transformer.depth_attn_queries:
+        assert q.shape == (128,)
+        assert float(jnp.max(jnp.abs(q))) == 0.0
+
+    params_prod = eqx.filter(m_prod, eqx.is_inexact_array)
+    dim_nums = train_module.build_muon_dimension_numbers(params_prod)
+    wd_mask = train_module.build_weight_decay_mask(params_prod)
+    assert dim_nums.transformer.layers.freq_rel_bias is None
+    assert wd_mask.transformer.layers.freq_rel_bias is False
+    for dn_q, wd_q in zip(dim_nums.transformer.depth_attn_queries, wd_mask.transformer.depth_attn_queries):
+        assert dn_q is None
+        assert wd_q is False
+    muon_n, adamw_n = train_module.summarize_muon_param_routing(params_prod)
+    assert muon_n / (muon_n + adamw_n) > 0.98
+
+    # 3. Non-zero finite gradients flow into freq_rel_bias and every depth_attn_queries[i]
+    cfg_small = _small_dual_axis_config("dft-multires", num_dual_axis_layers=3)
+    m_small, st_small = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg_small, jax.random.PRNGKey(302))
+    rope = precompute_frequencies(infer_module.get_model_attention_size(m_small), 64)
+    tgt = build_factored_targets(
+        [NoteEvent(0.04, 0.14, key=39, velocity=0.7)],
+        num_frames=10,
+        duration_per_frame=0.02,
+        pedals=[PedalEvent(0.04, 0.16, value=1.0)],
+        has_pedal=True,
+    )
+    y = jnp.asarray(tgt[None, ...], dtype=jnp.float32)
+    t_axis = np.arange(200, dtype=np.float32) / float(cfg_small["sample_rate"])
+    tone = np.sin(2.0 * np.pi * 261.63 * t_axis)
+    x = jnp.asarray(np.stack([tone, tone])[None, ...], dtype=jnp.float32)
+
+    def loss_fn(m):
+        (logits, _), _ = jax.vmap(m, in_axes=(0, None, None), out_axes=(0, None))(x, st_small, rope)
+        return compute_transcription_loss(logits, y)
+
+    loss, grads = eqx.filter_value_and_grad(loss_fn)(m_small)
+    assert np.isfinite(float(loss))
+    rel_grad = np.asarray(grads.transformer.layers.freq_rel_bias)
+    assert bool(np.all(np.isfinite(rel_grad)))
+    for layer_idx in range(3):
+        assert float(np.max(np.abs(rel_grad[layer_idx]))) > 0.0
+    for idx, qg in enumerate(grads.transformer.depth_attn_queries):
+        qg_np = np.asarray(qg)
+        assert bool(np.all(np.isfinite(qg_np)))
+        assert float(np.max(np.abs(qg_np))) > 0.0, f"Zero grad on depth_attn_queries[{idx}]"
 
 
 # =============================================================================

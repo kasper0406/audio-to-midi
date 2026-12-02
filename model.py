@@ -1001,6 +1001,7 @@ class BatchedSelfAttention(eqx.Module, strict=True):
         inputs: Float[Array, "batch seq hidden_dim"],
         rope_freqs: Optional[RopeFreqs] = None,
         *,
+        attn_bias: Optional[Array] = None,
         key: Optional[PRNGKeyArray] = None,
         enable_dropout: bool = False,
         attention_implementation: Optional[str] = "auto",
@@ -1022,13 +1023,20 @@ class BatchedSelfAttention(eqx.Module, strict=True):
             self.head_dim,
             unroll=unroll,
         )
+        # Additive attention bias (e.g. 88-key relative-interval frequency bias) uses XLA
+        # attention directly to avoid cuDNN bias-broadcast lowering gaps while keeping
+        # unbiased long-sequence time attention on native cuDNN FlashAttention.
+        if attn_bias is not None and resolved_impl == "cudnn":
+            resolved_impl = "xla"
 
         if query_heads.dtype == jnp.float16:
             fp32_impl = None if resolved_impl == "cudnn" else resolved_impl
+            bias_fp32 = None if attn_bias is None else attn_bias.astype(jnp.float32)
             attn = jax.nn.dot_product_attention(
                 query_heads.astype(jnp.float32),
                 key_heads.astype(jnp.float32),
                 value_heads.astype(jnp.float32),
+                bias=bias_fp32,
                 is_causal=False,
                 implementation=fp32_impl,
             ).astype(inputs.dtype)
@@ -1050,10 +1058,12 @@ class BatchedSelfAttention(eqx.Module, strict=True):
                     implementation=None,
                 )
         else:
+            bias_typed = None if attn_bias is None else attn_bias.astype(query_heads.dtype)
             attn = jax.nn.dot_product_attention(
                 query_heads,
                 key_heads,
                 value_heads,
+                bias=bias_typed,
                 is_causal=False,
                 implementation=resolved_impl,
             )
@@ -1099,23 +1109,44 @@ class DualAxisFeedForward(eqx.Module):
         return self.dropout(out, inference=inference, key=key)
 
 
+def _attn_res_mix(values: list[Array], query: Array) -> Array:
+    """Depth-wise Attention Residuals (AttnRes) mixing over prior depth representations.
+
+    Computes per-(frame, key) softmax weights over RMS-normalized depth sources:
+        alpha_i(t, k) = softmax_i( dot(RMSNorm(v_i[t, k]), query) )
+        out[t, k]     = sum_i alpha_i(t, k) * v_i[t, k]
+    Zero-initialized `query = 0` yields uniform convex weights `1 / len(values)`.
+    """
+    stacked = jnp.stack(values, axis=0)  # (D, T, K, C)
+    stacked_f32 = stacked.astype(jnp.float32)
+    rms = jnp.sqrt(jnp.mean(jnp.square(stacked_f32), axis=-1, keepdims=True) + 1e-6)
+    normed = stacked_f32 / rms
+    logits = jnp.einsum("dtkc,c->dtk", normed, query.astype(jnp.float32))
+    weights = jax.nn.softmax(logits, axis=0)
+    mixed = jnp.einsum("dtk,dtkc->tkc", weights, stacked_f32)
+    return mixed.astype(values[0].dtype)
+
+
 class DualAxisLayer(eqx.Module):
     """Single Dual-Axis Transformer block: Frequency Attention + FFN, then Time Attention + FFN.
 
-    - Frequency Attention runs across the `K=88` piano keys per frame `(T, K, C)` (no RoPE;
-      relying on learnable 88-key positional embeddings to capture harmonic/chord intervals).
+    - Frequency Attention runs across the `K=88` piano keys per frame `(T, K, C)` with a learned
+      per-head relative-interval attention bias (`freq_rel_bias[h, i - j + K - 1]`) capturing
+      translation-invariant harmonic overtones and musical intervals.
     - Time Attention runs across the `T=250` frames per key `(K, T, C)` with RoPE along time
       so each key tracks its onset -> sustain -> release trajectory.
     """
 
     freq_attn_norm: eqx.nn.LayerNorm
     freq_attn: BatchedSelfAttention
+    freq_rel_bias: Array
     freq_ffn_norm: eqx.nn.LayerNorm
     freq_ffn: DualAxisFeedForward
     time_attn_norm: eqx.nn.LayerNorm
     time_attn: BatchedSelfAttention
     time_ffn_norm: eqx.nn.LayerNorm
     time_ffn: DualAxisFeedForward
+    num_keys: int = eqx.field(static=True)
 
     def __init__(
         self,
@@ -1124,11 +1155,13 @@ class DualAxisLayer(eqx.Module):
         head_dim: int,
         intermediate_dim: int,
         dropout_rate: float,
+        num_keys: int = NUM_PIANO_KEYS,
         key: Optional[PRNGKeyArray] = None,
     ):
         if key is None:
             key = jax.random.PRNGKey(0)
         k_fa, k_ff, k_ta, k_tf = _split_key(key, 4)
+        self.num_keys = int(num_keys)
         self.freq_attn_norm = eqx.nn.LayerNorm(hidden_dim)
         self.freq_attn = BatchedSelfAttention(
             input_size=hidden_dim,
@@ -1138,6 +1171,7 @@ class DualAxisLayer(eqx.Module):
             dropout_rate=dropout_rate,
             key=k_fa,
         )
+        self.freq_rel_bias = jnp.zeros((int(num_heads), 2 * self.num_keys - 1), dtype=jnp.float32)
         self.freq_ffn_norm = eqx.nn.LayerNorm(hidden_dim)
         self.freq_ffn = DualAxisFeedForward(
             hidden_dim=hidden_dim,
@@ -1171,13 +1205,19 @@ class DualAxisLayer(eqx.Module):
         *,
         attention_implementation: Optional[str] = "auto",
         unroll: bool = False,
+        return_delta: bool = False,
     ) -> Float[Array, "frames keys hidden_dim"]:
         k_fa, k_ff, k_ta, k_tf = _split_key(key, 4)
 
-        # 1. Frequency Attention + FFN over (T, K, C)
+        # 1. Frequency Attention (with relative semitone interval bias) + FFN over (T, K, C)
+        key_idx = jnp.arange(self.num_keys, dtype=jnp.int32)
+        rel_idx = (key_idx[:, None] - key_idx[None, :]) + (self.num_keys - 1)
+        freq_bias = self.freq_rel_bias[:, rel_idx][None, :, :, :]
+
         h = inputs + self.freq_attn(
             _layer_norm_3d(self.freq_attn_norm, inputs),
             rope_freqs=None,
+            attn_bias=freq_bias,
             enable_dropout=enable_dropout,
             key=k_fa,
             attention_implementation=attention_implementation,
@@ -1204,18 +1244,23 @@ class DualAxisLayer(eqx.Module):
             enable_dropout=enable_dropout,
             key=k_tf,
         )
-        return jnp.transpose(h_kt, (1, 0, 2))
+        out = jnp.transpose(h_kt, (1, 0, 2))
+        return (out - inputs) if return_delta else out
 
 
 class DualAxisTransformerStack(eqx.Module):
-    """Stack of `num_layers` DualAxisLayers with learnable 88-key positional embeddings.
+    """Stack of `num_layers` DualAxisLayers with 88-key positional embeddings and AttnRes.
 
-    Supports both `jax.lax.scan` (with optional `remat=True` via `jax.checkpoint`) for
-    memory-efficient training and `unroll=True` for static loop-free CoreML/StableHLO export.
+    Uses Moonshot-style depth-wise Attention Residuals (`depth_attn_queries`) over the stem
+    representation `v_0` and each layer delta `v_1..v_L`, allowing upper layers and the
+    conditioned decoder heads to pull early transient/harmonic features alongside deep context.
+    Supports both per-layer `jax.checkpoint` (`remat=True`) for memory-efficient training and
+    `unroll=True` for static loop-free CoreML/StableHLO export.
     """
 
     freq_pos_emb: Array
     layers: DualAxisLayer
+    depth_attn_queries: tuple[Array, ...]
     num_layers: int = eqx.field(static=True)
     num_keys: int = eqx.field(static=True)
     hidden_dim: int = eqx.field(static=True)
@@ -1232,6 +1277,8 @@ class DualAxisTransformerStack(eqx.Module):
         key: Optional[PRNGKeyArray] = None,
     ):
         self.num_layers = int(num_layers)
+        if self.num_layers < 1:
+            raise ValueError(f"num_layers must be >= 1, got {self.num_layers}")
         self.num_keys = int(num_keys)
         self.hidden_dim = int(hidden_dim)
 
@@ -1250,11 +1297,17 @@ class DualAxisTransformerStack(eqx.Module):
                 head_dim=head_dim,
                 intermediate_dim=intermediate_dim,
                 dropout_rate=dropout_rate,
+                num_keys=self.num_keys,
                 key=layer_key,
             )
 
         keys = _split_key(layers_key, num=self.num_layers)
         self.layers = eqx.filter_vmap(make_layer)(keys)
+        # 1D zero-initialized depth queries: indices 0..L-2 mix inputs to layers 1..L-1;
+        # index L-1 mixes the final representation passed to the decoder.
+        self.depth_attn_queries = tuple(
+            jnp.zeros((self.hidden_dim,), dtype=jnp.float32) for _ in range(self.num_layers)
+        )
 
     def __call__(
         self,
@@ -1267,7 +1320,7 @@ class DualAxisTransformerStack(eqx.Module):
         remat: bool = False,
         attention_implementation: Optional[str] = "auto",
     ) -> Float[Array, "frames keys hidden_dim"]:
-        x = inputs + self.freq_pos_emb[None, :, :].astype(inputs.dtype)
+        v0 = inputs + self.freq_pos_emb[None, :, :].astype(inputs.dtype)
         dynamic_layers, static_layer = eqx.partition(self.layers, eqx.is_inexact_array)
 
         if key is None:
@@ -1275,47 +1328,40 @@ class DualAxisTransformerStack(eqx.Module):
         else:
             layer_keys = jnp.stack(_split_key(key, num=self.num_layers))
 
-        if unroll:
-            for i in range(self.num_layers):
-                dynamic_layer = jax.tree_util.tree_map(lambda a: a[i], dynamic_layers)
-                layer_key = None if layer_keys is None else layer_keys[i]
-                layer = eqx.combine(dynamic_layer, static_layer)
-                x = layer(
-                    x,
-                    rope_freqs=rope_freqs,
-                    enable_dropout=enable_dropout,
-                    key=layer_key,
-                    attention_implementation=attention_implementation,
-                    unroll=True,
-                )
-            return x
-
-        def _scan_body(carry, spec):
-            dynamic_layer, layer_key = spec
+        def _run_layer(dynamic_layer, h_in, layer_key):
             layer = eqx.combine(dynamic_layer, static_layer)
-            return (
-                layer(
-                    carry,
-                    rope_freqs=rope_freqs,
-                    enable_dropout=enable_dropout,
-                    key=layer_key,
-                    attention_implementation=attention_implementation,
-                    unroll=False,
-                ),
-                None,
+            return layer(
+                h_in,
+                rope_freqs=rope_freqs,
+                enable_dropout=enable_dropout,
+                key=layer_key,
+                attention_implementation=attention_implementation,
+                unroll=unroll,
+                return_delta=True,
             )
 
-        f = (
+        layer_fn = (
             jax.checkpoint(
-                _scan_body,
+                _run_layer,
                 policy=jax.checkpoint_policies.dots_with_no_batch_dims_saveable,
             )
-            if remat
-            else _scan_body
+            if (remat and not unroll)
+            else _run_layer
         )
 
-        output, _ = jax.lax.scan(f, x, (dynamic_layers, layer_keys))
-        return output
+        depth_values: list[Array] = [v0]
+        for i in range(self.num_layers):
+            h_in = (
+                depth_values[0]
+                if i == 0
+                else _attn_res_mix(depth_values, self.depth_attn_queries[i - 1])
+            )
+            dynamic_layer = jax.tree_util.tree_map(lambda a: a[i], dynamic_layers)
+            layer_key = None if layer_keys is None else layer_keys[i]
+            delta = layer_fn(dynamic_layer, h_in, layer_key)
+            depth_values.append(delta)
+
+        return _attn_res_mix(depth_values, self.depth_attn_queries[self.num_layers - 1])
 
 
 class OutputSequenceGenerator(eqx.Module):
