@@ -466,6 +466,8 @@ def resolve_checkpoint_model_config(ckpt_metadata) -> dict:
     metadata = getattr(ckpt_metadata, "custom_metadata", ckpt_metadata) or {}
     saved = metadata.get("model", {})
     config = {**model_config, **{key: saved[key] for key in model_config.keys() & saved.keys()}}
+    if saved.get("backbone") == "dual-axis" and "dual_axis_version" not in saved:
+        config["dual_axis_version"] = 1
     if "dims" in saved:
         if "transformer_hidden_dim" not in saved:
             config["transformer_hidden_dim"] = saved["dims"][-1]

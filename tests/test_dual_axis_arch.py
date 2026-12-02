@@ -828,6 +828,77 @@ def test_freq_rel_bias_and_attn_res_init_gradients_and_muon_routing():
         assert float(np.max(np.abs(qg_np))) > 0.0, f"Zero grad on depth_attn_queries[{idx}]"
 
 
+def test_legacy_v1_dual_axis_checkpoint_restore_and_key_validation(tmp_path):
+    """Legacy checkpoints omitting dual_axis_version restore cleanly as v1; key count is validated."""
+    # 1. Legacy v1 checkpoint round-trip (metadata omits dual_axis_version)
+    v1_cfg = _small_dual_axis_config("dft-multires", dual_axis_version=1)
+    ckpt_dir = tmp_path / "legacy_v1_ckpt"
+
+    @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
+    def make_ens(k):
+        return eqx.nn.make_with_state(OutputSequenceGenerator)(v1_cfg, k)
+
+    ens, st = make_ens(jnp.stack([jax.random.PRNGKey(801)]))
+    legacy_meta = get_model_metadata(v1_cfg)
+    legacy_meta["model"].pop("dual_axis_version", None)
+    assert "dual_axis_version" not in legacy_meta["model"]
+
+    mgr = ocp.CheckpointManager(
+        ckpt_dir,
+        item_names=("params", "state"),
+        metadata=legacy_meta,
+    )
+    mgr.save(
+        step=1,
+        args=ocp.args.Composite(
+            params=ocp.args.StandardSave(eqx.filter(ens, eqx.is_inexact_array)),
+            state=ocp.args.StandardSave(st),
+        ),
+    )
+    mgr.wait_until_finished()
+
+    restored, restored_st = infer_module.load_newest_checkpoint(ckpt_dir, model_replication=False)
+    assert restored.transformer.dual_axis_version == 1
+    assert restored.transformer.depth_attn_queries is None
+    assert restored.transformer.layers.freq_rel_bias is None
+    rope = precompute_frequencies(infer_module.get_model_attention_size(restored), 64)
+    (logits, _), _ = restored(jnp.zeros((2, 200), dtype=jnp.float32), restored_st, rope)
+    packed = logits.to_packed()
+    assert packed.shape == (10, PACKED_HEAD_DIM)
+    assert bool(jnp.all(jnp.isfinite(packed)))
+
+    # 2. Positional key slot preserved and mismatched key count rejected
+    layer = DualAxisLayer(16, 2, 8, 32, 0.0, jax.random.PRNGKey(802), num_keys=4)
+    with pytest.raises(ValueError, match="expected key axis of size 4"):
+        layer(jnp.zeros((5, 7, 16), dtype=jnp.float32), rope)
+
+    # 3. BF16 return_delta accumulates branch outputs directly without subtracting inputs
+    layer_bf16 = eqx.tree_at(
+        lambda m: (
+            m.freq_attn.output_proj.weight,
+            m.freq_ffn.out_proj.weight,
+            m.freq_ffn.out_proj.bias,
+            m.time_attn.output_proj.weight,
+            m.time_ffn.out_proj.weight,
+            m.time_ffn.out_proj.bias,
+        ),
+        layer,
+        (
+            jnp.zeros_like(layer.freq_attn.output_proj.weight, dtype=jnp.bfloat16),
+            jnp.zeros_like(layer.freq_ffn.out_proj.weight, dtype=jnp.bfloat16),
+            jnp.full_like(layer.freq_ffn.out_proj.bias, 1e-3, dtype=jnp.bfloat16),
+            jnp.zeros_like(layer.time_attn.output_proj.weight, dtype=jnp.bfloat16),
+            jnp.zeros_like(layer.time_ffn.out_proj.weight, dtype=jnp.bfloat16),
+            jnp.zeros_like(layer.time_ffn.out_proj.bias, dtype=jnp.bfloat16),
+        ),
+    )
+    layer_bf16 = infer_module.change_fp_precision(layer_bf16, dtype=jnp.bfloat16)
+    x_ones = jnp.ones((5, 4, 16), dtype=jnp.bfloat16)
+    delta = layer_bf16(x_ones, rope, return_delta=True)
+    # In BF16, (1.0 + 1e-3) - 1.0 == 0.0, but direct branch accumulation preserves ~1e-3
+    assert float(jnp.mean(jnp.abs(delta.astype(jnp.float32)))) > 5e-4
+
+
 # =============================================================================
 # 7. Codex Review Regression Tests (P1 & P2 Fixes)
 # =============================================================================
