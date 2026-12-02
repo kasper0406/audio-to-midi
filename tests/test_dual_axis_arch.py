@@ -896,6 +896,11 @@ def test_legacy_v1_dual_axis_checkpoint_restore_and_key_validation(tmp_path):
     assert restored_v2.transformer.dual_axis_version == 2
     assert restored_v2.transformer.depth_attn_queries is not None
     assert restored_v2.transformer.layers.freq_rel_bias is not None
+    # Passing the original config dict (omitting dual_axis_version) inherits saved version=2
+    restored_v2_override, _ = infer_module.load_newest_checkpoint(
+        v2_ckpt_dir, config=v2_partial_cfg, model_replication=False
+    )
+    assert restored_v2_override.transformer.dual_axis_version == 2
 
     # 2. Positional key slot preserved and mismatched key count rejected
     layer = DualAxisLayer(16, 2, 8, 32, 0.0, jax.random.PRNGKey(802), num_keys=4)

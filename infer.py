@@ -564,7 +564,14 @@ def load_newest_checkpoint(
     ckpt_metadata = checkpoint_manager.metadata()
     # orbax >= 0.11 returns a RootMetadata wrapping the dict passed at save time
     ckpt_metadata = getattr(ckpt_metadata, "custom_metadata", ckpt_metadata)
-    active_config = resolve_checkpoint_model_config({"model": config} if config is not None else ckpt_metadata)
+    saved_config = resolve_checkpoint_model_config(ckpt_metadata)
+    if config is not None:
+        override = dict(config)
+        if override.get("backbone") == "dual-axis" and "dual_axis_version" not in override:
+            override["dual_axis_version"] = saved_config["dual_axis_version"]
+        active_config = resolve_checkpoint_model_config({"model": override})
+    else:
+        active_config = saved_config
 
     # The randomness does not matter as we will load a checkpoint model anyways
     key = jax.random.PRNGKey(1234)
