@@ -1,0 +1,803 @@
+"""Prepare a paired dry + offline-FX synthetic piano training pool (pure CPU, deterministic).
+
+Takes any existing synthetic piano dataset folder (`<clip_dir>/performance.{flac,wav}` +
+`performance.csv` + optional `performance.pedal.csv`) and produces a clean training pool where:
+  - Non-quiet dry clips (`peak > 0.05`) are symlinked zero-copy; quiet dry clips (`peak <= 0.05`)
+    are active-RMS normalized to -23 dBFS (peak cap 0.94) so zero clips trip the Rust loader's
+    0.05 silence gate (truly silent clips that cannot clear 0.05 raise ValueError).
+  - A deterministic stratified `--wet-fraction` (default 0.20) of clips are processed through
+    versioned Option 2 v1.1 downstream FX chains (`scripts/offline_fx_chains.py`), keeping
+    identical clip names and MIDI labels.
+  - Optional `--piano-emulator-bin` + `--presets-dir` re-renders each wet clip cleanly at 48 kHz
+    from high-resolution (12,000 TPB, zero same-key overlap) reconstructed MIDI before applying
+    the downstream FX chain, preserving exact acoustic lead-in and post-roll.
+  - Strict content-fingerprinted `.provenance.json` stamping + staged atomic publication ensure
+    safe resumability without stale or partially written clips.
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import csv
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import mido
+import numpy as np
+import soundfile as sf
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+import offline_fx_chains as fx  # noqa: E402
+
+BUILDER_VERSION = "fx_pool_v1.1"
+LEAD_IN_SEC = 1.0
+POST_ROLL_SEC = 2.5
+TICKS_PER_BEAT = 12_000  # @ 120 BPM (500_000 us/beat) -> 24,000 ticks/sec (0.0417 ms/tick)
+TICKS_PER_SEC = 24_000.0
+QUIET_PEAK_THRESHOLD = 0.05
+AUDIO_FILENAMES = ("performance.flac", "performance.wav")
+PEDAL_CSV_NAME = "performance.pedal.csv"
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def eligible_windows_16k(num_samples: int) -> int:
+    """Exact match to rust-plugins/src/python.rs::build_windowed_events_and_audio (5.0s @ 16 kHz)."""
+    return (num_samples + 39_999) // 80_000 if num_samples > 40_000 else 0
+
+
+def find_clip_audio(clip_dir: Path) -> Optional[Path]:
+    for name in AUDIO_FILENAMES:
+        p = clip_dir / name
+        if p.exists():
+            return p
+    return None
+
+
+def discover_clips(source_dir: Path) -> List[Path]:
+    """Return sorted relative clip directories containing performance.{flac,wav} + performance.csv."""
+    source_root = source_dir.resolve()
+    clips: List[Path] = []
+    for root, dirs, files in os.walk(source_root, followlinks=True):
+        dirs.sort()
+        file_set = set(files)
+        if "performance.csv" in file_set and any(name in file_set for name in AUDIO_FILENAMES):
+            rel = Path(root).relative_to(source_root)
+            if rel != Path("."):
+                clips.append(rel)
+    clips.sort(key=lambda p: p.as_posix())
+    return clips
+
+
+def _assert_safe_output_path(output_root: Path, rel: Path, source_root: Path) -> Path:
+    """Ensure every parent component under `output_root` is a real dir strictly inside `output_root`."""
+    cur = output_root
+    for part in rel.parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(
+                f"Refusing to traverse symlinked output ancestor {cur} -> {cur.resolve()}"
+            )
+    dst_dir = output_root / rel
+    resolved_parent = dst_dir.parent.resolve()
+    try:
+        resolved_parent.relative_to(output_root)
+    except ValueError as exc:
+        raise ValueError(
+            f"Destination parent {resolved_parent} escapes output_dir {output_root}"
+        ) from exc
+    if not dst_dir.is_symlink() and dst_dir.exists():
+        resolved_dst = dst_dir.resolve()
+        if resolved_dst == source_root or source_root in resolved_dst.parents or resolved_dst in source_root.parents:
+            raise ValueError(
+                f"Refusing to mutate destination {dst_dir} overlapping source_dir {source_root}"
+            )
+    return dst_dir
+
+
+def csv_to_midi(
+    csv_path: Path,
+    pedal_csv_path: Optional[Path],
+    dst_midi: Path,
+    lead_in_sec: float = LEAD_IN_SEC,
+) -> Dict[str, Any]:
+    """Reconstruct high-resolution MIDI from performance.csv (+ optional pedal CSV) with 0 overlaps.
+
+    Invariants:
+      - Exact note & pedal durations with 2 ms floor (`max(0.002, dur)`), except when a tight
+        same-key re-strike requires clipping `note_off` to `< next_note_on` (strict non-overlap
+        takes precedence over the 2 ms floor, keeping `>= 1 tick` duration).
+      - Sorts per-key notes, merges identical-tick duplicate-key strikes (`<= 1 tick = 0.042 ms`),
+        clips any remaining same-key overlaps (`t_off = min(t_off, next_onset - 0.002)`), and
+        verifies at tick level (`note_off_tick < next_note_on_tick`) that zero overlaps remain.
+      - Uses 12,000 TPB @ 500,000 us/beat = 24,000 ticks/sec (+/- 0.021 ms quantization).
+    """
+    notes_by_key: Dict[int, List[Tuple[float, float, int]]] = collections.defaultdict(list)
+    with csv_path.open("r", newline="") as f:
+        for row in csv.DictReader(f):
+            t_on = float(row["time"])
+            dur = max(0.002, float(row["duration"]))
+            key = int(round(float(row["key"])))
+            vel = max(1, min(127, int(round(float(row["velocity"]) * 127.0))))
+            if 21 <= key <= 108:
+                notes_by_key[key].append((t_on, t_on + dur, vel))
+
+    events: List[Tuple[int, int, str, int, int]] = []  # (tick, prio, kind, a, b)
+    overlaps_clipped = 0
+    duplicates_merged = 0
+    total_notes = 0
+    max_t = 0.0
+
+    for key, nlist in notes_by_key.items():
+        nlist.sort(key=lambda item: (item[0], item[1]))
+        # Convert to ticks and merge any physically impossible <= 1-tick duplicate-key re-strikes
+        raw_ticks: List[Tuple[int, int, int]] = []
+        for t_on, t_off, vel in nlist:
+            tk_on = max(0, int(round((t_on + lead_in_sec) * TICKS_PER_SEC)))
+            tk_off = max(tk_on + 1, int(round((t_off + lead_in_sec) * TICKS_PER_SEC)))
+            if raw_ticks and tk_on <= raw_ticks[-1][0] + 1:
+                prev_on, prev_off, prev_vel = raw_ticks[-1]
+                raw_ticks[-1] = (prev_on, max(prev_off, tk_off), max(prev_vel, vel))
+                duplicates_merged += 1
+            else:
+                raw_ticks.append((tk_on, tk_off, vel))
+            max_t = max(max_t, t_off)
+
+        # Guarantee strict tick-level non-overlap with 2 ms separation target when possible
+        min_gap_ticks = int(round(0.002 * TICKS_PER_SEC))
+        for i, (tk_on, tk_off, vel) in enumerate(raw_ticks):
+            if i + 1 < len(raw_ticks):
+                next_tk_on = raw_ticks[i + 1][0]
+                if tk_off > next_tk_on - min_gap_ticks:
+                    tk_off = max(tk_on + 1, min(next_tk_on - 1, next_tk_on - min_gap_ticks))
+                    overlaps_clipped += 1
+                if tk_off >= next_tk_on:
+                    raise AssertionError(
+                        f"Same-key overlap remained in {csv_path} key={key}: "
+                        f"[{tk_on}, {tk_off}] vs next_on={next_tk_on}"
+                    )
+            events.append((tk_on, 3, "note_on", key, vel))
+            events.append((tk_off, 0, "note_off", key, 0))
+            total_notes += 1
+
+    # Sustain pedal intervals (CC64) with 2 ms floor & overlap clipping
+    if pedal_csv_path is not None and pedal_csv_path.exists():
+        pedals: List[Tuple[float, float, int]] = []
+        with pedal_csv_path.open("r", newline="") as f:
+            for row in csv.DictReader(f):
+                t_on = float(row["time"])
+                dur = max(0.002, float(row["duration"]))
+                val = max(64, min(127, int(round(float(row["value"]) * 127.0))))
+                pedals.append((t_on, t_on + dur, val))
+        pedals.sort(key=lambda item: (item[0], item[1]))
+        pedal_ticks: List[Tuple[int, int, int]] = []
+        for t_on, t_off, val in pedals:
+            tk_on = max(0, int(round((t_on + lead_in_sec) * TICKS_PER_SEC)))
+            tk_off = max(tk_on + 1, int(round((t_off + lead_in_sec) * TICKS_PER_SEC)))
+            if pedal_ticks and tk_on <= pedal_ticks[-1][0]:
+                prev_on, prev_off, prev_val = pedal_ticks[-1]
+                pedal_ticks[-1] = (prev_on, max(prev_off, tk_off), max(prev_val, val))
+            else:
+                pedal_ticks.append((tk_on, tk_off, val))
+            max_t = max(max_t, t_off)
+
+        min_ped_gap = int(round(0.001 * TICKS_PER_SEC))
+        for i, (tk_on, tk_off, val) in enumerate(pedal_ticks):
+            if i + 1 < len(pedal_ticks):
+                next_tk_on = pedal_ticks[i + 1][0]
+                if tk_off > next_tk_on - min_ped_gap:
+                    tk_off = max(tk_on + 1, min(next_tk_on, next_tk_on - min_ped_gap))
+            events.append((tk_on, 2, "cc", 64, val))
+            events.append((tk_off, 1, "cc", 64, 0))
+
+    # Sort by (tick, priority): note_off (0) < cc_off (1) < cc_on (2) < note_on (3)
+    events.sort(key=lambda e: (e[0], e[1]))
+
+    active_keys: set[int] = set()
+    overlaps_remaining = 0
+    for _tk, _prio, kind, a, _b in events:
+        if kind == "note_on":
+            if a in active_keys:
+                overlaps_remaining += 1
+            active_keys.add(a)
+        elif kind == "note_off":
+            active_keys.discard(a)
+    if overlaps_remaining != 0:
+        raise AssertionError(f"Detected {overlaps_remaining} same-key overlaps in {csv_path}")
+
+    mf = mido.MidiFile(ticks_per_beat=TICKS_PER_BEAT)
+    tr = mido.MidiTrack()
+    mf.tracks.append(tr)
+    tr.append(mido.MetaMessage("set_tempo", tempo=500_000, time=0))
+    cur_tick = 0
+    for tick, _prio, kind, a, b in events:
+        dt = max(0, tick - cur_tick)
+        cur_tick = max(cur_tick, tick)
+        if kind == "cc":
+            tr.append(mido.Message("control_change", control=a, value=b, time=dt))
+        else:
+            tr.append(mido.Message(kind, note=a, velocity=b, time=dt))
+    tr.append(mido.MetaMessage("end_of_track", time=int(TICKS_PER_SEC)))
+    dst_midi.parent.mkdir(parents=True, exist_ok=True)
+    mf.save(str(dst_midi))
+    return {
+        "max_t": max_t,
+        "total_notes": total_notes,
+        "overlaps_clipped": overlaps_clipped,
+        "duplicates_merged": duplicates_merged,
+        "overlaps_remaining": overlaps_remaining,
+    }
+
+
+def deterministic_clip_seed(rel_path: str, global_seed: int) -> int:
+    digest = hashlib.sha256(f"{global_seed}:{rel_path}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:4], "big")
+
+
+def assign_wet_chains(
+    clip_rels: Sequence[Path],
+    *,
+    wet_fraction: float,
+    chains: Sequence[str],
+    seed: int = 42,
+) -> Dict[str, Tuple[str, Optional[str], int]]:
+    """Deterministically assign a stratified `wet_fraction` of clips to `(chain_id, style, seed)`.
+
+    Balances chain selection evenly across the selected wet clips and stratifies `pop_stage_bus`
+    styles (`bright_mono` / `squeeze`) per parent group (e.g., source preset directory) so style
+    is never confounded with source preset parity.
+    """
+    if not (0.0 <= wet_fraction <= 1.0):
+        raise ValueError(f"wet_fraction must be in [0, 1], got {wet_fraction}")
+    if wet_fraction == 0.0 or not clip_rels:
+        return {}
+    if not chains:
+        raise ValueError("chains must be non-empty when wet_fraction > 0")
+    for c in chains:
+        if c not in fx.VALID_CHAINS:
+            raise ValueError(f"Unknown chain {c!r}; expected one of {fx.VALID_CHAINS}")
+
+    by_group: Dict[str, List[str]] = collections.defaultdict(list)
+    for rel in clip_rels:
+        posix = rel.as_posix()
+        group = rel.parts[0] if len(rel.parts) > 1 else ""
+        by_group[group].append(posix)
+
+    selected: List[Tuple[str, str]] = []
+    for group in sorted(by_group.keys()):
+        items = sorted(by_group[group], key=lambda p: deterministic_clip_seed(p, seed))
+        n_wet = int(round(len(items) * wet_fraction))
+        for posix in items[:n_wet]:
+            selected.append((group, posix))
+
+    selected.sort(key=lambda pair: (deterministic_clip_seed(pair[1], seed + 1), pair[1]))
+
+    assignments: Dict[str, Tuple[str, Optional[str], int]] = {}
+    pop_style_counter: Dict[str, int] = collections.defaultdict(int)
+    for idx, (group, posix) in enumerate(selected):
+        chain_id = chains[idx % len(chains)]
+        style: Optional[str] = None
+        if chain_id == "pop_stage_bus/v1.1":
+            style_idx = pop_style_counter[group] % len(fx.VALID_POP_STAGE_STYLES)
+            style = fx.VALID_POP_STAGE_STYLES[style_idx]
+            pop_style_counter[group] += 1
+        clip_seed = deterministic_clip_seed(f"{chain_id}:{style}:{posix}", seed)
+        assignments[posix] = (chain_id, style, clip_seed)
+    return assignments
+
+
+def provenance_matches(out_dir: Path, expected: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Return stored provenance if output FLAC, labels, and `.provenance.json` match `expected`."""
+    out_flac = out_dir / "performance.flac"
+    out_csv = out_dir / "performance.csv"
+    out_ped = out_dir / PEDAL_CSV_NAME
+    prov_path = out_dir / ".provenance.json"
+    if not (out_flac.exists() and out_csv.exists() and prov_path.exists()):
+        return None
+    if expected.get("src_pedal_sha256") is not None and not out_ped.exists():
+        return None
+    if expected.get("src_pedal_sha256") is None and out_ped.exists():
+        return None
+    try:
+        stored = json.loads(prov_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    check_keys = (
+        "builder_version",
+        "fx_recipe_version",
+        "mode",
+        "chain_id",
+        "style",
+        "seed",
+        "src_rel",
+        "src_audio_sha256",
+        "src_csv_sha256",
+        "src_pedal_sha256",
+        "emu_bin_sha256",
+        "preset_sha256",
+        "orig_samples_16k",
+    )
+    for k in check_keys:
+        if stored.get(k) != expected.get(k):
+            return None
+    if stored.get("metrics_16k", {}).get("peak", 0.0) <= QUIET_PEAK_THRESHOLD:
+        return None
+    return stored
+
+
+def _atomic_copy_file(src: Path, dst: Path) -> None:
+    """Copy `src` to `dst` atomically without following a destination symlink."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", suffix=dst.suffix, dir=str(dst.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        shutil.copyfile(str(src), str(tmp_path))
+        os.replace(str(tmp_path), str(dst))
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_flac(path: Path, audio_ch_first: np.ndarray, sr: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", suffix=".flac", dir=str(path.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        sf.write(str(tmp_path), audio_ch_first.T, sr, subtype="PCM_24")
+        os.replace(str(tmp_path), str(path))
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=str(path.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(str(tmp_path), str(path))
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _publish_clip_atomically(
+    src_dir: Path,
+    dst_dir: Path,
+    out_16k: np.ndarray,
+    provenance: Dict[str, Any],
+) -> None:
+    """Publish complete clip bundle (audio + labels + provenance) atomically.
+
+    Removes any stale `.provenance.json` before replacing files and writes `.provenance.json`
+    last so an interrupted write can never register as a valid cache hit.
+    """
+    if dst_dir.is_symlink():
+        dst_dir.unlink()
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    prov_path = dst_dir / ".provenance.json"
+    if prov_path.is_symlink() or prov_path.exists():
+        prov_path.unlink()
+
+    _atomic_write_flac(dst_dir / "performance.flac", out_16k, fx.SR_OUT)
+    _atomic_copy_file(src_dir / "performance.csv", dst_dir / "performance.csv")
+
+    src_ped = src_dir / PEDAL_CSV_NAME
+    dst_ped = dst_dir / PEDAL_CSV_NAME
+    if src_ped.exists():
+        _atomic_copy_file(src_ped, dst_ped)
+    elif dst_ped.is_symlink() or dst_ped.exists():
+        dst_ped.unlink()
+
+    _atomic_write_json(prov_path, provenance)
+
+
+def _read_stereo_float64(audio_path: Path) -> Tuple[np.ndarray, int]:
+    data, sr = sf.read(str(audio_path), dtype="float64", always_2d=True)
+    if data.shape[1] == 1:
+        stereo = np.stack([data[:, 0], data[:, 0]], axis=0)
+    else:
+        stereo = data[:, :2].T.copy()
+    return stereo, int(sr)
+
+
+def _process_one_clip(task: Dict[str, Any]) -> Dict[str, Any]:
+    src_dir = Path(task["src_dir"])
+    dst_dir = Path(task["dst_dir"])
+    src_rel = str(task["src_rel"])
+    chain_id: Optional[str] = task["chain_id"]
+    style: Optional[str] = task["style"]
+    clip_seed: int = int(task["seed"])
+    emu_bin: Optional[Path] = Path(task["emu_bin"]) if task["emu_bin"] else None
+    emu_bin_sha: Optional[str] = task["emu_bin_sha"]
+    preset_path: Optional[Path] = Path(task["preset_path"]) if task["preset_path"] else None
+    preset_sha: Optional[str] = task["preset_sha"]
+
+    src_audio = find_clip_audio(src_dir)
+    if src_audio is None:
+        raise FileNotFoundError(f"No performance audio found in {src_dir}")
+    src_csv = src_dir / "performance.csv"
+    src_ped = src_dir / PEDAL_CSV_NAME
+    info = sf.info(str(src_audio))
+    orig_dur_sec = float(info.frames) / float(info.samplerate)
+    orig_samples_16k = int(round(orig_dur_sec * fx.SR_OUT))
+
+    # Dry clip path: symlink zero-copy unless peak <= QUIET_PEAK_THRESHOLD
+    if chain_id is None:
+        stereo, sr = _read_stereo_float64(src_audio)
+        peak = float(np.max(np.abs(stereo))) if stereo.size > 0 else 0.0
+        if peak > QUIET_PEAK_THRESHOLD:
+            if dst_dir.is_symlink() or dst_dir.is_file():
+                dst_dir.unlink()
+            elif dst_dir.exists():
+                shutil.rmtree(dst_dir)
+            dst_dir.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(src_dir.resolve(), dst_dir)
+            return {
+                "src_rel": src_rel,
+                "kind": "dry_symlink",
+                "peak": peak,
+                "windows_16k": eligible_windows_16k(orig_samples_16k),
+            }
+
+        expected_prov = {
+            "builder_version": BUILDER_VERSION,
+            "fx_recipe_version": fx.RECIPE_VERSION,
+            "mode": "dry_normalized",
+            "chain_id": None,
+            "style": None,
+            "seed": clip_seed,
+            "src_rel": src_rel,
+            "src_audio_sha256": sha256_file(src_audio),
+            "src_csv_sha256": sha256_file(src_csv),
+            "src_pedal_sha256": sha256_file(src_ped) if src_ped.exists() else None,
+            "emu_bin_sha256": None,
+            "preset_sha256": None,
+            "orig_samples_16k": orig_samples_16k,
+        }
+        existing = provenance_matches(dst_dir, expected_prov)
+        if existing is not None:
+            return {
+                "src_rel": src_rel,
+                "kind": "dry_normalized_cached",
+                "peak": float(existing["metrics_16k"]["peak"]),
+                "windows_16k": eligible_windows_16k(orig_samples_16k),
+            }
+        stereo_16k = fx.resample_to_sr(stereo, sr, fx.SR_OUT)
+        out_16k, out_gain, metrics_16k = fx.finalize_16k_audio(stereo_16k)
+        if float(metrics_16k["peak"]) <= QUIET_PEAK_THRESHOLD:
+            raise ValueError(
+                f"Clip '{src_rel}' remained below quiet threshold ({QUIET_PEAK_THRESHOLD}) "
+                f"after normalization (peak={metrics_16k['peak']:.6f}); refusing to publish silent clip."
+            )
+        expected_prov.update(out_gain_16k=out_gain, metrics_16k=metrics_16k)
+        _publish_clip_atomically(src_dir, dst_dir, out_16k, expected_prov)
+        return {
+            "src_rel": src_rel,
+            "kind": "dry_normalized",
+            "peak": float(metrics_16k["peak"]),
+            "windows_16k": eligible_windows_16k(out_16k.shape[1]),
+        }
+
+    # Wet clip path
+    mode = "rerender_48k_fx" if (emu_bin is not None and preset_path is not None) else "direct_fx"
+    expected_prov = {
+        "builder_version": BUILDER_VERSION,
+        "fx_recipe_version": fx.RECIPE_VERSION,
+        "mode": mode,
+        "chain_id": chain_id,
+        "style": style,
+        "seed": clip_seed,
+        "src_rel": src_rel,
+        "src_audio_sha256": None if mode == "rerender_48k_fx" else sha256_file(src_audio),
+        "src_csv_sha256": sha256_file(src_csv),
+        "src_pedal_sha256": sha256_file(src_ped) if src_ped.exists() else None,
+        "emu_bin_sha256": emu_bin_sha if mode == "rerender_48k_fx" else None,
+        "preset_sha256": preset_sha if mode == "rerender_48k_fx" else None,
+        "orig_samples_16k": orig_samples_16k,
+    }
+    existing = provenance_matches(dst_dir, expected_prov)
+    if existing is not None:
+        return {
+            "src_rel": src_rel,
+            "kind": "wet_cached",
+            "chain_id": chain_id,
+            "style": style,
+            "peak": float(existing["metrics_16k"]["peak"]),
+            "windows_16k": eligible_windows_16k(orig_samples_16k),
+        }
+
+    if mode == "rerender_48k_fx":
+        assert emu_bin is not None and preset_path is not None
+        with tempfile.TemporaryDirectory(prefix="fx_rerender_") as tmpdir:
+            tmp_midi = Path(tmpdir) / "input.mid"
+            tmp_wav = Path(tmpdir) / "dry_48k.wav"
+            csv_to_midi(
+                src_csv,
+                src_ped if src_ped.exists() else None,
+                tmp_midi,
+                lead_in_sec=LEAD_IN_SEC,
+            )
+            render_dur = LEAD_IN_SEC + orig_dur_sec + POST_ROLL_SEC
+            cmd = [
+                str(emu_bin),
+                "render",
+                str(tmp_wav),
+                str(tmp_midi),
+                "--preset", str(preset_path),
+                "--duration", f"{render_dur:.4f}",
+            ]
+            try:
+                subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            except subprocess.CalledProcessError as exc:
+                err_text = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
+                raise RuntimeError(
+                    f"piano-emulator render failed for '{src_rel}' (exit {exc.returncode}): {err_text}"
+                ) from exc
+            dry_48k, sr_read = _read_stereo_float64(tmp_wav)
+            if sr_read != fx.SR_WORK:
+                dry_48k = fx.resample_to_sr(dry_48k, sr_read, fx.SR_WORK).astype(np.float64)
+    else:
+        stereo, sr_read = _read_stereo_float64(src_audio)
+        content_48k = fx.resample_to_sr(stereo, sr_read, fx.SR_WORK).astype(np.float64)
+        n_lead = int(round(LEAD_IN_SEC * fx.SR_WORK))
+        n_post = int(round(POST_ROLL_SEC * fx.SR_WORK))
+        dry_48k = np.pad(content_48k, ((0, 0), (n_lead, n_post)))
+
+    s0 = int(round(LEAD_IN_SEC * fx.SR_WORK))
+    s1 = min(dry_48k.shape[1], s0 + int(round(orig_dur_sec * fx.SR_WORK)))
+    try:
+        wet_48k, chain_params = fx.apply_chain(
+            dry_48k,
+            chain_id,
+            seed=clip_seed,
+            style=style,
+            content_slice=(s0, s1),
+        )
+    except Exception as exc:
+        raise RuntimeError(f"FX chain '{chain_id}' failed for '{src_rel}': {exc}") from exc
+
+    wet_16k = fx.resample_and_trim_to_16k(
+        wet_48k,
+        LEAD_IN_SEC,
+        orig_dur_sec,
+        orig_samples_16k=orig_samples_16k,
+    )
+    out_16k, out_gain, metrics_16k = fx.finalize_16k_audio(wet_16k)
+    if float(metrics_16k["peak"]) <= QUIET_PEAK_THRESHOLD:
+        raise ValueError(
+            f"Wet clip '{src_rel}' ({chain_id}) remained below quiet threshold "
+            f"({QUIET_PEAK_THRESHOLD}) after normalization (peak={metrics_16k['peak']:.6f})."
+        )
+
+    expected_prov.update(
+        chain_params=chain_params,
+        out_gain_16k=out_gain,
+        metrics_16k=metrics_16k,
+    )
+    _publish_clip_atomically(src_dir, dst_dir, out_16k, expected_prov)
+    return {
+        "src_rel": src_rel,
+        "kind": "wet_rendered",
+        "chain_id": chain_id,
+        "style": style,
+        "peak": float(metrics_16k["peak"]),
+        "windows_16k": eligible_windows_16k(out_16k.shape[1]),
+    }
+
+
+def build_fx_pool(
+    source_dir: Path,
+    output_dir: Path,
+    *,
+    wet_fraction: float = 0.20,
+    chains: Sequence[str] = fx.VALID_CHAINS,
+    seed: int = 42,
+    workers: int = 4,
+    piano_emulator_bin: Optional[Path] = None,
+    presets_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Build a paired dry + offline-FX pool under `output_dir` and write `fx_pool_manifest.json`."""
+    if int(workers) < 1:
+        raise ValueError(f"workers must be >= 1, got {workers}")
+    source_root = source_dir.resolve()
+    output_root = output_dir.resolve()
+    if (
+        output_root == source_root
+        or source_root in output_root.parents
+        or output_root in source_root.parents
+    ):
+        raise ValueError(
+            f"output_dir ({output_root}) and source_dir ({source_root}) must not overlap"
+        )
+    if (piano_emulator_bin is None) != (presets_dir is None):
+        raise ValueError("Specify both --piano-emulator-bin and --presets-dir, or neither.")
+
+    clip_rels = discover_clips(source_root)
+    if not clip_rels:
+        raise ValueError(f"No clips (performance.flac/wav + performance.csv) found under {source_root}")
+
+    wet_map = assign_wet_chains(clip_rels, wet_fraction=wet_fraction, chains=chains, seed=seed)
+
+    emu_bin_resolved: Optional[Path] = None
+    emu_bin_sha: Optional[str] = None
+    preset_shas: Dict[str, Tuple[Path, str]] = {}
+    if presets_dir is not None and piano_emulator_bin is not None:
+        emu_bin_resolved = piano_emulator_bin.resolve()
+        emu_bin_sha = sha256_file(emu_bin_resolved)
+        for p in sorted(presets_dir.glob("*.toml")):
+            preset_shas[p.stem] = (p.resolve(), sha256_file(p))
+
+    output_root.mkdir(parents=True, exist_ok=True)
+    # Validate ALL destination paths before mutating any file or directory
+    tasks: List[Dict[str, Any]] = []
+    for rel in clip_rels:
+        dst_dir = _assert_safe_output_path(output_root, rel, source_root)
+        posix = rel.as_posix()
+        chain_id, style, clip_seed = wet_map.get(posix, (None, None, deterministic_clip_seed(posix, seed)))
+        preset_path_str: Optional[str] = None
+        preset_sha: Optional[str] = None
+        if chain_id is not None and presets_dir is not None:
+            preset_name = rel.parts[0] if len(rel.parts) > 1 else ""
+            if preset_name not in preset_shas:
+                raise FileNotFoundError(
+                    f"No matching preset '{preset_name}.toml' in {presets_dir} for clip '{posix}'"
+                )
+            pp, psha = preset_shas[preset_name]
+            preset_path_str = str(pp)
+            preset_sha = psha
+        tasks.append(
+            {
+                "src_dir": str(source_root / rel),
+                "dst_dir": str(dst_dir),
+                "src_rel": posix,
+                "chain_id": chain_id,
+                "style": style,
+                "seed": clip_seed,
+                "emu_bin": str(emu_bin_resolved) if emu_bin_resolved else None,
+                "emu_bin_sha": emu_bin_sha,
+                "preset_path": preset_path_str,
+                "preset_sha": preset_sha,
+            }
+        )
+
+    manifest_path = output_root / "fx_pool_manifest.json"
+    if manifest_path.is_symlink() or manifest_path.exists():
+        manifest_path.unlink()
+
+    results: List[Dict[str, Any]] = []
+    max_workers = int(workers)
+    if max_workers == 1:
+        for t in tasks:
+            results.append(_process_one_clip(t))
+    else:
+        with ProcessPoolExecutor(max_workers=max_workers) as executor:
+            futs = [executor.submit(_process_one_clip, t) for t in tasks]
+            try:
+                for fut in as_completed(futs):
+                    results.append(fut.result())
+            except Exception:
+                for pending in futs:
+                    pending.cancel()
+                raise
+
+    kind_counts = collections.Counter(r["kind"] for r in results)
+    chain_counts = collections.Counter(r.get("chain_id") for r in results if r.get("chain_id"))
+    style_counts = collections.Counter(r.get("style") for r in results if r.get("style"))
+    total_windows = sum(int(r["windows_16k"]) for r in results)
+    wet_windows = sum(int(r["windows_16k"]) for r in results if r.get("chain_id"))
+    quiet_clips = sum(1 for r in results if float(r["peak"]) <= QUIET_PEAK_THRESHOLD)
+
+    manifest = {
+        "builder_version": BUILDER_VERSION,
+        "fx_recipe_version": fx.RECIPE_VERSION,
+        "source_dir": str(source_root),
+        "output_dir": str(output_root),
+        "seed": int(seed),
+        "wet_fraction_requested": float(wet_fraction),
+        "total_clips": len(results),
+        "wet_clips": sum(chain_counts.values()),
+        "total_windows_16k": total_windows,
+        "wet_windows_16k": wet_windows,
+        "wet_window_fraction": (wet_windows / total_windows) if total_windows > 0 else 0.0,
+        "quiet_clips_le_0_05": quiet_clips,
+        "kind_counts": dict(sorted(kind_counts.items())),
+        "chain_counts": dict(sorted(chain_counts.items())),
+        "pop_stage_style_counts": dict(sorted(style_counts.items())),
+    }
+    _atomic_write_json(manifest_path, manifest)
+    return manifest
+
+
+def _parse_chains_arg(raw: str) -> Tuple[str, ...]:
+    if raw == "all5":
+        return fx.VALID_CHAINS
+    if raw == "thin_amp":
+        return ("upright_thin_room/v1.1", "amp_cab_tremolo/v1.1")
+    parts = tuple(p.strip() for p in raw.split(",") if p.strip())
+    if not parts:
+        raise argparse.ArgumentTypeError(
+            f"--chains must be non-empty; choose 'all5', 'thin_amp', or comma-separated from {fx.VALID_CHAINS}"
+        )
+    for p in parts:
+        if p not in fx.VALID_CHAINS:
+            raise argparse.ArgumentTypeError(
+                f"Unknown chain {p!r}; choose 'all5', 'thin_amp', or comma-separated from {fx.VALID_CHAINS}"
+            )
+    return parts
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    parser = argparse.ArgumentParser(
+        description="Build a deterministic paired dry + offline-FX synthetic piano training pool."
+    )
+    parser.add_argument("--source-dir", type=Path, required=True, help="Input dry clip pool directory.")
+    parser.add_argument("--output-dir", type=Path, required=True, help="Output paired pool directory.")
+    parser.add_argument(
+        "--wet-fraction",
+        type=float,
+        default=0.20,
+        help="Fraction of clips per preset group processed through FX chains (default: 0.20).",
+    )
+    parser.add_argument(
+        "--chains",
+        type=_parse_chains_arg,
+        default=fx.VALID_CHAINS,
+        help="Chain set: 'all5' (default), 'thin_amp', or comma-separated v1.1 chain IDs.",
+    )
+    parser.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed (default: 42).")
+    parser.add_argument("--workers", type=int, default=4, help="Parallel worker processes (default: 4).")
+    parser.add_argument(
+        "--piano-emulator-bin",
+        type=Path,
+        default=None,
+        help="Optional piano-emulator release binary to re-render wet clips at 48 kHz before FX.",
+    )
+    parser.add_argument(
+        "--presets-dir",
+        type=Path,
+        default=None,
+        help="Optional piano-emulator presets/*.toml directory (required with --piano-emulator-bin).",
+    )
+    args = parser.parse_args(argv)
+    if not (0.0 <= args.wet_fraction <= 1.0):
+        parser.error("--wet-fraction must be between 0.0 and 1.0.")
+    if args.workers < 1:
+        parser.error("--workers must be >= 1.")
+
+    manifest = build_fx_pool(
+        args.source_dir,
+        args.output_dir,
+        wet_fraction=args.wet_fraction,
+        chains=args.chains,
+        seed=args.seed,
+        workers=args.workers,
+        piano_emulator_bin=args.piano_emulator_bin,
+        presets_dir=args.presets_dir,
+    )
+    print(json.dumps(manifest, indent=2))
+
+
+if __name__ == "__main__":
+    main()
