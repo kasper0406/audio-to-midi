@@ -133,10 +133,11 @@ def test_dual_axis_muon_routing_and_weight_decay_mask(stem, dim, heads, layers):
         assert dn == linear_dn, f"{path} expected {linear_dn}, got {dn}"
         assert wd is True
 
-    # Hidden 2D conv weights -> Muon (excluding narrow blocks[0].skip_proj with C_in <= 2)
+    # All hidden 2D conv weights -> Muon (including blocks[0].skip_proj)
     for path in (
         ".dft_stem.backbone.blocks[0].conv1.weight",
         ".dft_stem.backbone.blocks[0].conv2.weight",
+        ".dft_stem.backbone.blocks[0].skip_proj.weight",
         ".dft_stem.backbone.blocks[1].conv1.weight",
         ".dft_stem.backbone.blocks[1].conv2.weight",
         ".dft_stem.backbone.blocks[1].skip_proj.weight",
@@ -148,11 +149,6 @@ def test_dual_axis_muon_routing_and_weight_decay_mask(stem, dim, heads, layers):
         _, dn, wd = audit[path]
         assert dn == conv2d_dn, f"{path} expected {conv2d_dn}, got {dn}"
         assert wd is True
-
-    # Narrow 1x1 skip_proj (C_in <= 2) -> AdamW for numerical safety, still weight-decayed
-    _, skip0_dn, skip0_wd = audit[".dft_stem.backbone.blocks[0].skip_proj.weight"]
-    assert skip0_dn is None
-    assert skip0_wd is True
 
     # 3D Conv1d pedal_conv.weight -> Muon
     _, pedal_conv_dn, pedal_conv_wd = audit[".decoder.pedal_conv.weight"]
@@ -240,9 +236,9 @@ def test_1d_transformer_muon_routing_and_weight_decay_mask(stem):
     assert audit[".decoder.cond_conv.weight"][1] == conv1d_dn
     assert audit[".decoder.cond_conv.weight"][2] is True
 
-    # Hidden 2D conv weights -> Muon; narrow blocks[0].skip_proj -> AdamW
+    # All hidden 2D conv weights -> Muon (including blocks[0].skip_proj)
     assert audit[".dft_stem.backbone.blocks[0].conv1.weight"][1] == conv2d_dn
-    assert audit[".dft_stem.backbone.blocks[0].skip_proj.weight"][1] is None
+    assert audit[".dft_stem.backbone.blocks[0].skip_proj.weight"][1] == conv2d_dn
     assert audit[".dft_stem.backbone.blocks[1].skip_proj.weight"][1] == conv2d_dn
 
     # Stacked norms, stacked biases, conv biases, cond_gamma -> AdamW & no weight decay
@@ -373,7 +369,8 @@ def test_muon_bf16_unvmapped_and_ensemble_fp32_momentum_and_loss_drop(cfg_fn):
     assert losses[-1] < losses[0], f"Expected loss to drop over 3 Muon steps, got {losses}"
 
 
-def test_adamw_weight_decay_mask_skips_biases_norms_and_embeddings():
+@pytest.mark.parametrize("optimizer_name", ["muon", "adamw"])
+def test_weight_decay_exempts_biases_norms_and_embeddings(optimizer_name):
     cfg = _tiny_dual_axis_config()
     model, _ = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(33))
     params = eqx.filter(model, eqx.is_inexact_array)
@@ -385,23 +382,112 @@ def test_adamw_weight_decay_mask_skips_biases_norms_and_embeddings():
         weight_decay=0.5,
         warmup_steps=0,
         num_steps=10,
-        optimizer="adamw",
+        optimizer=optimizer_name,
     )
     opt_state = tx.init(params)
     zero_grads = jax.tree_util.tree_map(jnp.zeros_like, params)
     updates, _ = tx.update(zero_grads, opt_state, params)
 
+    assert all(bool(jnp.all(jnp.isfinite(u))) for u in jax.tree_util.tree_leaves(updates))
+
     # Biases, norms, embeddings, scalars must receive exact 0 update under zero grads
     assert float(jnp.max(jnp.abs(updates.transformer.freq_pos_emb))) == 0.0
     assert float(jnp.max(jnp.abs(updates.transformer.layers.freq_attn_norm.weight))) == 0.0
+    assert float(jnp.max(jnp.abs(updates.transformer.layers.freq_attn_norm.bias))) == 0.0
+    assert float(jnp.max(jnp.abs(updates.transformer.layers.freq_ffn.in_proj.bias))) == 0.0
     assert float(jnp.max(jnp.abs(updates.dft_stem.backbone.freq_to_key.freq_bias))) == 0.0
     assert float(jnp.max(jnp.abs(updates.decoder.onset_head.bias))) == 0.0
     assert float(jnp.max(jnp.abs(updates.decoder.cond_gamma))) == 0.0
 
-    # Weight matrices and conv kernels MUST decay
+    # Hidden weight matrices and conv kernels (including blocks[0].skip_proj) MUST decay
     assert float(jnp.mean(jnp.abs(updates.transformer.layers.freq_attn.query_proj.weight))) > 0.0
     assert float(jnp.mean(jnp.abs(updates.dft_stem.backbone.blocks[0].conv1.weight))) > 0.0
-    assert float(jnp.mean(jnp.abs(updates.decoder.onset_head.weight))) > 0.0
+    assert float(jnp.mean(jnp.abs(updates.dft_stem.backbone.blocks[0].skip_proj.weight))) > 0.0
+    if optimizer_name == "adamw":
+        assert float(jnp.mean(jnp.abs(updates.decoder.onset_head.weight))) > 0.0
+    else:
+        assert float(jnp.max(jnp.abs(updates.decoder.onset_head.weight))) == 0.0
+
+
+def test_muon_mixed_validity_skip_step_preserves_skipped_member():
+    """In a 2-member ensemble with grads_valid=[True, False], member 1 params & Muon state stay intact."""
+    cfg = _tiny_dual_axis_config()
+
+    @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
+    def make_ens(k):
+        return eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, k)
+
+    model_ens, _ = make_ens(jax.random.split(jax.random.PRNGKey(51), 2))
+    params_ens = eqx.filter(change_fp_precision(model_ens, dtype=train_module.MODEL_DTYPE), eqx.is_inexact_array)
+
+    tx, _ = train_module.setup_optimizers(
+        base_learning_rate=1e-2,
+        weight_decay=5e-3,
+        warmup_steps=0,
+        num_steps=10,
+        optimizer="muon",
+    )
+
+    @eqx.filter_vmap
+    def init_opt(p):
+        return tx.init(p)
+
+    opt_state_ens = init_opt(params_ens)
+
+    # Member 0 gets valid finite grads; member 1 gets NaN grads
+    grads_ens = jax.tree_util.tree_map(
+        lambda x: jnp.stack(
+            [
+                jnp.full(x.shape[1:], 0.05, dtype=x.dtype),
+                jnp.full(x.shape[1:], jnp.nan, dtype=x.dtype),
+            ],
+            axis=0,
+        ),
+        params_ens,
+    )
+
+    @eqx.filter_vmap
+    def guarded_step(params, opt_state, grads):
+        grads_valid = jnp.all(
+            jnp.array([jnp.all(jnp.isfinite(g)) for g in jax.tree_util.tree_leaves(grads)])
+        )
+
+        def apply_step(_):
+            updates, next_opt = tx.update(grads, opt_state, params)
+            return eqx.apply_updates(params, updates), next_opt
+
+        def skip_step(_):
+            return params, opt_state
+
+        return jax.lax.cond(grads_valid, apply_step, skip_step, operand=None)
+
+    next_params_ens, next_opt_state_ens = guarded_step(params_ens, opt_state_ens, grads_ens)
+
+    # Member 0 updated cleanly
+    m0_diff = float(
+        jnp.max(
+            jnp.abs(
+                next_params_ens.transformer.layers.freq_attn.query_proj.weight[0]
+                - params_ens.transformer.layers.freq_attn.query_proj.weight[0]
+            )
+        )
+    )
+    assert m0_diff > 0.0
+    assert int(next_opt_state_ens[1].inner_states["muon"].inner_state[0].count[0]) == 1
+
+    # Member 1 skipped: params and Muon opt_state preserved exactly & strictly finite
+    for p_before, p_after in zip(
+        jax.tree_util.tree_leaves(params_ens), jax.tree_util.tree_leaves(next_params_ens)
+    ):
+        assert bool(jnp.all(jnp.isfinite(p_after[1])))
+        assert bool(jnp.array_equal(p_before[1], p_after[1]))
+
+    assert int(next_opt_state_ens[1].inner_states["muon"].inner_state[0].count[1]) == 0
+    for s_before, s_after in zip(
+        jax.tree_util.tree_leaves(opt_state_ens), jax.tree_util.tree_leaves(next_opt_state_ens)
+    ):
+        assert bool(jnp.all(jnp.isfinite(s_after[1])))
+        assert bool(jnp.array_equal(s_before[1], s_after[1]))
 
 
 def test_optimizer_cli_flag_defaults_and_validation():

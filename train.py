@@ -1869,7 +1869,7 @@ def build_muon_dimension_numbers(params):
     Handles eqx.filter_vmap-stacked 3D transformer weights, 3D per-channel
     FreqToKeyProjection.freq_weight, 2D hidden Linear weights, and 3D/4D hidden
     Conv1d/Conv2d kernels while routing stacked LayerNorms, biases, embeddings,
-    output heads, 1D/scalar params, and narrow (<4) projections to AdamW.
+    output heads, and 1D/scalar params to AdamW.
     """
     def _dim_num(path, leaf):
         parts = _path_parts(path)
@@ -1882,9 +1882,6 @@ def build_muon_dimension_numbers(params):
         parent_name = parts[-2] if len(parts) >= 2 else ""
 
         if leaf.ndim == 2:
-            fan_out, fan_in = leaf.shape
-            if min(fan_in, fan_out) < 4:
-                return None
             return optax.contrib.MuonDimensionNumbers(reduction_axis=1, output_axis=0)
 
         if leaf.ndim == 3:
@@ -1892,25 +1889,14 @@ def build_muon_dimension_numbers(params):
                 ("transformer" in parts and "layers" in parts and leaf_name == "weight")
                 or leaf_name == "freq_weight"
             ):
-                fan_out, fan_in = leaf.shape[-2], leaf.shape[-1]
-                if min(fan_in, fan_out) < 4:
-                    return None
                 return optax.contrib.MuonDimensionNumbers(reduction_axis=-1, output_axis=-2)
             if "conv" in parent_name and leaf_name == "weight":
-                fan_out = leaf.shape[0]
-                fan_in = leaf.shape[1] * leaf.shape[2]
-                if min(fan_in, fan_out) < 4:
-                    return None
                 return optax.contrib.MuonDimensionNumbers(reduction_axis=(1, 2), output_axis=0)
             return None
 
         if leaf.ndim == 4 and leaf_name == "weight" and (
             "conv" in parent_name or "skip_proj" in parent_name
         ):
-            fan_out = leaf.shape[0]
-            fan_in = leaf.shape[1] * leaf.shape[2] * leaf.shape[3]
-            if min(fan_in, fan_out) < 4:
-                return None
             return optax.contrib.MuonDimensionNumbers(reduction_axis=(1, 2, 3), output_axis=0)
 
         return None
@@ -1969,7 +1955,9 @@ def setup_optimizers(
                 nesterov=True,
                 adam_b1=0.9,
                 adam_b2=0.999,
-                adam_weight_decay=weight_decay,
+                # Optax muon does not apply weight_decay_mask to its Adam partition, which is
+                # overwhelmingly biases/norms/embeddings; keep adam_weight_decay=0.0 to exempt them.
+                adam_weight_decay=0.0,
                 muon_weight_dimension_numbers=build_muon_dimension_numbers,
                 consistent_rms=0.2,
             ),
