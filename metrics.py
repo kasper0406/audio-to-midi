@@ -121,9 +121,20 @@ class TrainingMetricsLogger:
         self.summary_writer.add_scalar("diag/separation_gap", diag.separation_gap, step)
         self.summary_writer.add_scalar("diag/loss_ratio", diag.loss_ratio, step)
 
-    def log_train_step(self, step: int, train_loss: float, learning_rate: float):
+    def log_train_step(
+        self,
+        step: int,
+        train_loss: float,
+        learning_rate: float,
+        muon_learning_rate: float | None = None,
+        adam_learning_rate: float | None = None,
+    ):
         self.summary_writer.add_scalar("train/loss", train_loss, step)
         self.summary_writer.add_scalar("train/learning_rate", learning_rate, step)
+        if muon_learning_rate is not None:
+            self.summary_writer.add_scalar("train/learning_rate_muon", muon_learning_rate, step)
+        if adam_learning_rate is not None:
+            self.summary_writer.add_scalar("train/learning_rate_adam", adam_learning_rate, step)
 
     def log_head_losses(self, step: int, head_losses: Mapping[str, float]):
         for head_name in ("onset", "offset", "frame", "velocity", "pedal"):

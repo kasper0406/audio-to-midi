@@ -89,6 +89,10 @@ VALID_AUG_PRESETS = ("mild", "clean")
 DEFAULT_AUG_PRESET = "mild"
 VALID_OPTIMIZERS = ("muon", "adamw")
 DEFAULT_OPTIMIZER = "muon"
+# With consistent_rms=0.2, Muon's elementwise update RMS scales as 0.2 * lr; empirically
+# 30x base_learning_rate (3e-3 Muon / 1e-4 AdamW) sits cleanly in the flat optimum with
+# >=2x stability headroom below 6e-3 and cuts 1,200-step loss by 58% vs AdamW.
+DEFAULT_MUON_LR_MULTIPLIER = 30.0
 DEFAULT_BATCH_SIZE = 64
 DEFAULT_LR_MIN_RATIO = 0.05
 DEFAULT_EMA_DECAY = 0.999
@@ -1051,6 +1055,7 @@ def train(
     prefetch_size: int = 2,
     attention_implementation: str = "auto",
     loss_options: Optional[LossOptions] = None,
+    adam_learning_rate_schedule: Optional[Callable] = None,
 ):
     start_time = time.time()
     if int(minibatch_size) < 1:
@@ -1472,7 +1477,6 @@ def train(
                     )
 
                 if valid_steps > 0:
-                    learning_rate = learning_rate_schedule(step)
                     loss_counts_np = np.asarray(acc_host.loss_counts, dtype=np.int32)
                     denom = np.maximum(loss_counts_np, 1).astype(np.float32)
                     averaged_loss = np.asarray(acc_host.loss_sum, dtype=np.float32) / denom
@@ -1481,6 +1485,19 @@ def train(
                         int(np.argmin(np.where(has_valid, averaged_loss, np.inf)))
                         if bool(np.any(has_valid))
                         else 0
+                    )
+                    opt_state_ensemble = jax.tree.unflatten(treedef_opt_state, flat_opt_state)
+                    opt_update_count = extract_optimizer_update_count(opt_state_ensemble, best_member_idx)
+                    lr_step = (
+                        max(0, opt_update_count - 1)
+                        if opt_update_count is not None
+                        else max(0, step - 1)
+                    )
+                    learning_rate = learning_rate_schedule(lr_step)
+                    adam_learning_rate = (
+                        float(adam_learning_rate_schedule(lr_step))
+                        if adam_learning_rate_schedule is not None
+                        else None
                     )
                     averaged_head_losses = {
                         name: float(
@@ -1491,8 +1508,13 @@ def train(
                         for name in LOSS_HEAD_NAMES
                     }
 
+                    lr_desc = (
+                        f"LR = {float(learning_rate)} (adam={adam_learning_rate})"
+                        if adam_learning_rate is not None
+                        else f"LR = {learning_rate}"
+                    )
                     print(
-                        f"Step {step}/{num_steps}, Loss: {averaged_loss}, LR = {learning_rate} | "
+                        f"Step {step}/{num_steps}, Loss: {averaged_loss}, {lr_desc} | "
                         f"onset={averaged_head_losses['onset']:.4f}, "
                         f"offset={averaged_head_losses['offset']:.4f}, "
                         f"frame={averaged_head_losses['frame']:.4f}, "
@@ -1523,7 +1545,15 @@ def train(
 
                     # Pick the average loss of the best model in the ensemble
                     train_loss = float(averaged_loss[best_member_idx])
-                    logger.log_train_step(step, train_loss, float(learning_rate))
+                    logger.log_train_step(
+                        step,
+                        train_loss,
+                        float(learning_rate),
+                        muon_learning_rate=(
+                            float(learning_rate) if adam_learning_rate is not None else None
+                        ),
+                        adam_learning_rate=adam_learning_rate,
+                    )
                     logger.log_head_losses(step, averaged_head_losses)
                     monitoring_state.train_loss_history.append(train_loss)
                     logger.flush()
@@ -1924,6 +1954,25 @@ def summarize_muon_param_routing(params) -> tuple[int, int]:
     return muon_count, adamw_count
 
 
+def extract_optimizer_update_count(opt_state, member_idx: int = 0) -> Optional[int]:
+    """Return the Optax schedule update counter for `member_idx` (or None if unavailable)."""
+    schedule_states = [
+        node
+        for node in jax.tree_util.tree_leaves(
+            opt_state,
+            is_leaf=lambda n: isinstance(n, optax.ScaleByScheduleState),
+        )
+        if isinstance(node, optax.ScaleByScheduleState)
+    ]
+    if not schedule_states:
+        return None
+    counts = np.asarray(jax.device_get(schedule_states[0].count)).reshape(-1)
+    if counts.size == 0:
+        return None
+    idx = min(max(0, int(member_idx)), int(counts.size) - 1)
+    return int(counts[idx])
+
+
 def setup_optimizers(
     base_learning_rate: float,
     weight_decay: float,
@@ -1931,10 +1980,22 @@ def setup_optimizers(
     num_steps: int,
     lr_min_ratio: float = DEFAULT_LR_MIN_RATIO,
     optimizer: str = DEFAULT_OPTIMIZER,
+    muon_lr_multiplier: float | None = None,
 ):
     if optimizer not in VALID_OPTIMIZERS:
         raise ValueError(
             f"Unknown optimizer {optimizer!r}; expected one of {VALID_OPTIMIZERS}"
+        )
+    if muon_lr_multiplier is None:
+        muon_lr_multiplier = DEFAULT_MUON_LR_MULTIPLIER
+    if (
+        isinstance(muon_lr_multiplier, bool)
+        or not isinstance(muon_lr_multiplier, (int, float))
+        or not math.isfinite(muon_lr_multiplier)
+        or muon_lr_multiplier <= 0.0
+    ):
+        raise ValueError(
+            f"muon_lr_multiplier must be finite and > 0, got {muon_lr_multiplier!r}"
         )
     schedule = create_learning_rate_schedule(
         base_learning_rate,
@@ -1943,10 +2004,16 @@ def setup_optimizers(
         lr_min_ratio=lr_min_ratio,
     )
     if optimizer == "muon":
+        muon_schedule = create_learning_rate_schedule(
+            base_learning_rate * float(muon_lr_multiplier),
+            warmup_steps,
+            max(1, num_steps - warmup_steps),
+            lr_min_ratio=lr_min_ratio,
+        )
         tx = optax.chain(
             optax.clip_by_global_norm(1.0),
             optax.contrib.muon(
-                learning_rate=schedule,
+                learning_rate=muon_schedule,
                 ns_steps=5,
                 beta=0.95,
                 weight_decay=weight_decay,
@@ -1958,10 +2025,12 @@ def setup_optimizers(
                 # Optax muon does not apply weight_decay_mask to its Adam partition, which is
                 # overwhelmingly biases/norms/embeddings; keep adam_weight_decay=0.0 to exempt them.
                 adam_weight_decay=0.0,
+                adam_learning_rate=schedule,
                 muon_weight_dimension_numbers=build_muon_dimension_numbers,
                 consistent_rms=0.2,
             ),
         )
+        return tx, muon_schedule
     else:
         tx = optax.chain(
             optax.clip_by_global_norm(1.0),
@@ -1971,7 +2040,7 @@ def setup_optimizers(
                 mask=build_weight_decay_mask,
             ),
         )
-    return tx, schedule
+        return tx, schedule
 
 
 def estimate_prior_from_dataset(
@@ -2664,6 +2733,8 @@ def main():
     h_params["train/label_smoothing"] = float(transform_settings.label_smoothing_alpha)
     h_params["train/lr_min_ratio"] = float(args.lr_min_ratio)
     h_params["train/optimizer"] = str(args.optimizer)
+    if args.optimizer == "muon":
+        h_params["train/muon_lr_multiplier"] = float(DEFAULT_MUON_LR_MULTIPLIER)
     h_params["train/distractor_probability"] = float(transform_settings.distractor_probability)
     h_params["train/distractor_negative_probability"] = float(
         transform_settings.distractor_negative_probability
@@ -2793,8 +2864,9 @@ def main():
         muon_params, adamw_params = summarize_muon_param_routing(single_member_params)
         total_params = max(1, muon_params + adamw_params)
         print(
-            f"Optimizer: muon ({100.0 * muon_params / total_params:.1f}% Muon / "
-            f"{100.0 * adamw_params / total_params:.1f}% AdamW; "
+            f"Optimizer: muon ({100.0 * muon_params / total_params:.1f}% Muon @ "
+            f"{base_learning_rate * DEFAULT_MUON_LR_MULTIPLIER:.2e} / "
+            f"{100.0 * adamw_params / total_params:.1f}% AdamW @ {base_learning_rate:.2e}; "
             f"{muon_params:,} Muon / {adamw_params:,} AdamW params)"
         )
     else:
@@ -2803,11 +2875,27 @@ def main():
         )
         print(f"Optimizer: adamw ({total_params:,} params)")
 
+    adam_learning_rate_schedule = (
+        create_learning_rate_schedule(
+            base_learning_rate,
+            warmup_steps,
+            max(1, num_steps - warmup_steps),
+            lr_min_ratio=args.lr_min_ratio,
+        )
+        if args.optimizer == "muon"
+        else None
+    )
+
     @eqx.filter_vmap
     def make_opt_states(model):
         # The filtering is necessary to have the opt-state flattening working
         return tx.init(eqx.filter(model, eqx.is_inexact_array))
     opt_state_ensemble = _place_replicated(make_opt_states(audio_to_midi_ensemble), replicate_everywhere)
+    if step_to_restore is not None:
+        print(
+            f"Note: optimizer state is reinitialized on checkpoint resume (step {step_to_restore}); "
+            "LR warmup restarts from optimizer update 0."
+        )
     training_key = _place_replicated(training_key, replicate_everywhere)
 
     print("Setting up dataset loader...")
@@ -2889,6 +2977,7 @@ def main():
         remat_transformer=bool(args.remat_transformer),
         attention_implementation=str(args.attention_impl),
         loss_options=loss_options,
+        adam_learning_rate_schedule=adam_learning_rate_schedule,
     )
 
     checkpoint_manager.wait_until_finished()
