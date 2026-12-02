@@ -1196,3 +1196,166 @@ def test_subprocess_evaluate_py_exits_promptly_when_prefetch_blocked_on_fifo(tmp
             break
         time.sleep(0.05)
     assert not lingering, f"Orphaned decoder process(es) survived CLI exit: {lingering}"
+
+
+def test_subprocess_caller_script_importing_evaluate_never_imports_jax_in_workers(tmp_path):
+    """External script doing top-level `from evaluate import evaluate_dataset` must not import JAX in workers."""
+    import os
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parent.parent
+    sr = 16000
+    ds_dir = tmp_path / "ds_prog"
+    ds_dir.mkdir()
+    for idx in range(2):
+        t = np.linspace(0.0, 1.0, sr, endpoint=False, dtype=np.float32)
+        wave = 0.2 * np.sin(2.0 * np.pi * (440.0 + 30.0 * idx) * t)
+        sf.write(str(ds_dir / f"s_{idx}.wav"), np.stack([wave, wave], axis=1), sr)
+        (ds_dir / f"s_{idx}.csv").write_text(
+            "time,duration,key,velocity\n0.20,0.40,60,0.80\n",
+            encoding="utf-8",
+        )
+
+    audit_dir = tmp_path / "worker_audit_prog"
+    audit_dir.mkdir()
+    hook_dir = tmp_path / "hook_prog"
+    hook_dir.mkdir()
+    (hook_dir / "sitecustomize.py").write_text(
+        "import atexit, json, multiprocessing, os, pathlib, sys\n"
+        "def _record():\n"
+        "    if multiprocessing.current_process().name == 'MainProcess':\n"
+        "        return\n"
+        "    out_dir = os.environ.get('A2M_WORKER_AUDIT_DIR')\n"
+        "    if not out_dir:\n"
+        "        return\n"
+        "    p = pathlib.Path(out_dir) / f'worker_{os.getpid()}.json'\n"
+        "    p.write_text(json.dumps({\n"
+        "        'pid': os.getpid(),\n"
+        "        'jax': 'jax' in sys.modules,\n"
+        "        'equinox': 'equinox' in sys.modules,\n"
+        "    }), encoding='utf-8')\n"
+        "atexit.register(_record)\n",
+        encoding="utf-8",
+    )
+
+    caller_script = tmp_path / "caller_eval.py"
+    caller_script.write_text(
+        "import pathlib, sys\n"
+        "import numpy as np\n"
+        "from evaluate import evaluate_dataset\n"
+        "from labels import PACKED_HEAD_DIM\n"
+        "def fake_pred(model, state, windows, window_duration, overlap=0.5):\n"
+        "    probs = np.zeros((250, PACKED_HEAD_DIM), dtype=np.float32)\n"
+        "    return probs[None, ...], probs, 0.02\n"
+        "if __name__ == '__main__':\n"
+        "    summary, per_sample = evaluate_dataset(\n"
+        "        None, None, pathlib.Path(sys.argv[1]), eval_workers=2, predict_fn=fake_pred\n"
+        "    )\n"
+        "    assert len(per_sample) == 2\n",
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["JAX_PLATFORMS"] = "cpu"
+    env["A2M_WORKER_AUDIT_DIR"] = str(audit_dir)
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{hook_dir}{os.pathsep}{repo_root}" + (
+        f"{os.pathsep}{existing_pp}" if existing_pp else ""
+    )
+
+    proc = subprocess.run(
+        [sys.executable, str(caller_script), str(ds_dir)],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, f"caller script failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+    audit_files = sorted(audit_dir.glob("worker_*.json"))
+    assert len(audit_files) >= 1, "Expected at least one spawned worker audit file"
+    for audit_file in audit_files:
+        info = json.loads(audit_file.read_text(encoding="utf-8"))
+        assert info["jax"] is False, f"Spawned worker {info['pid']} imported jax!"
+        assert info["equinox"] is False, f"Spawned worker {info['pid']} imported equinox!"
+
+
+def test_subprocess_mid_pipe_transfer_kill_exits_promptly_without_atexit_hang(tmp_path):
+    """Killing an I/O worker mid-pipe-transfer on an error must not hang _ExecutorManagerThread at atexit."""
+    import os
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parent.parent
+    sr = 16000
+    ds_dir = tmp_path / "ds_midpipe"
+    ds_dir.mkdir()
+    # Clip 0 is tiny (fast complete transfer); Clip 1 is 2.0s (~256 KB stereo float32) to trigger
+    # deterministic mid-frame pause inside Connection._send in the worker.
+    for name, dur_sec in (("00_small", 0.05), ("01_big", 2.0)):
+        t = np.linspace(0.0, dur_sec, int(sr * dur_sec), endpoint=False, dtype=np.float32)
+        wave = 0.2 * np.sin(2.0 * np.pi * 440.0 * t)
+        sf.write(str(ds_dir / f"{name}.wav"), np.stack([wave, wave], axis=1), sr)
+
+    flag_file = tmp_path / "mid_transfer_started"
+    hook_dir = tmp_path / "hook_midpipe"
+    hook_dir.mkdir()
+    (hook_dir / "sitecustomize.py").write_text(
+        "import multiprocessing, os, time\n"
+        "flag = os.environ.get('A2M_MIDPIPE_FLAG')\n"
+        "if flag:\n"
+        "    from multiprocessing.connection import Connection\n"
+        "    _orig_send = Connection._send\n"
+        "    def _slow_send(self, buf, write=os.write):\n"
+        "        if multiprocessing.current_process().name != 'MainProcess' and len(buf) > 50_000:\n"
+        "            write(self._handle, buf[:1024])\n"
+        "            with open(flag, 'w', encoding='utf-8') as f:\n"
+        "                f.write(str(os.getpid()))\n"
+        "            time.sleep(30.0)\n"
+        "            return\n"
+        "        return _orig_send(self, buf, write=write)\n"
+        "    Connection._send = _slow_send\n",
+        encoding="utf-8",
+    )
+
+    runner_script = tmp_path / "run_midpipe.py"
+    runner_script.write_text(
+        "import os, pathlib, sys, time\n"
+        "from eval_metrics import NoteList\n"
+        "from evaluate import _evaluate_items\n"
+        "if __name__ == '__main__':\n"
+        "    ds_dir = pathlib.Path(sys.argv[1])\n"
+        "    flag = pathlib.Path(sys.argv[2])\n"
+        "    def failing_ref_loader():\n"
+        "        deadline = time.monotonic() + 5.0\n"
+        "        while not flag.exists() and time.monotonic() < deadline:\n"
+        "            time.sleep(0.01)\n"
+        "        assert flag.exists(), 'worker never reached mid-transfer pause'\n"
+        "        time.sleep(0.1)\n"
+        "        raise RuntimeError('ref_loader boom mid-transfer')\n"
+        "    items = [\n"
+        "        ('00_small', ds_dir / '00_small.wav', failing_ref_loader),\n"
+        "        ('01_big', ds_dir / '01_big.wav', lambda: NoteList.empty()),\n"
+        "    ]\n"
+        "    _evaluate_items(None, None, items, eval_workers=2)\n",
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["JAX_PLATFORMS"] = "cpu"
+    env["A2M_MIDPIPE_FLAG"] = str(flag_file)
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{hook_dir}{os.pathsep}{repo_root}" + (
+        f"{os.pathsep}{existing_pp}" if existing_pp else ""
+    )
+
+    proc = subprocess.run(
+        [sys.executable, str(runner_script), str(ds_dir), str(flag_file)],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode != 0
+    assert "ref_loader boom mid-transfer" in proc.stderr, f"Unexpected stderr:\n{proc.stderr}"

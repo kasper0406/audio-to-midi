@@ -48,7 +48,9 @@ from labels import (
     validate_decode_config,
 )
 
-if __name__ != "__mp_main__":
+_IS_MAIN_PROCESS = multiprocessing.current_process().name == "MainProcess"
+
+if _IS_MAIN_PROCESS:
     import equinox as eqx
     import jax
     import jax.numpy as jnp
@@ -70,8 +72,9 @@ if __name__ != "__mp_main__":
     DEFAULT_SAMPLE_RATE: int = AudioToMidiDatasetLoader.SAMPLE_RATE
     DEFAULT_WINDOW_DURATION: float = MODEL_AUDIO_LENGTH
 else:
-    # Spawned multiprocessing workers re-execute __main__ as __mp_main__; skip JAX/CUDA
-    # imports so CPU scoring workers never initialize JAX or allocate GPU memory.
+    # Spawned multiprocessing workers (whether launched from `python evaluate.py` or from
+    # an external script importing `evaluate`) skip JAX/CUDA imports so CPU prefetch and
+    # scoring workers never initialize JAX or allocate GPU memory.
     DEFAULT_SAMPLE_RATE = 16000
     DEFAULT_WINDOW_DURATION = 5.0
 
@@ -103,7 +106,7 @@ def _predict_window_batch(model, state, windows, rope_freqs):
     return jax.vmap(model.predict, in_axes=(None, 0, None))(state, windows, rope_freqs)
 
 
-if __name__ != "__mp_main__":
+if _IS_MAIN_PROCESS:
     _predict_window_batch = eqx.filter_jit(_predict_window_batch)
 
 
@@ -445,6 +448,8 @@ def _terminate_pool_processes(
 ) -> None:
     """Forcibly terminate and reap worker processes (and optionally their process groups)."""
     processes = list((getattr(pool, "_processes", None) or {}).values())
+    result_queue = getattr(pool, "_result_queue", None)
+    call_queue = getattr(pool, "_call_queue", None)
     pool.shutdown(wait=False, cancel_futures=True)
     for proc in processes:
         pid = proc.pid
@@ -467,6 +472,28 @@ def _terminate_pool_processes(
         if proc.is_alive():
             proc.kill()
             proc.join(timeout=1.0)
+    # Close parent-held pipe ends after all workers are reaped so _ExecutorManagerThread
+    # (blocked in result_queue._reader.recv() on a partial write) or call_queue's feeder
+    # thread receives immediate EOF / BrokenPipeError instead of hanging at atexit.
+    if result_queue is not None:
+        writer = getattr(result_queue, "_writer", None)
+        if writer is not None:
+            try:
+                writer.close()
+            except OSError:
+                pass
+    if call_queue is not None:
+        reader = getattr(call_queue, "_reader", None)
+        if reader is not None:
+            try:
+                reader.close()
+            except OSError:
+                pass
+        if hasattr(call_queue, "cancel_join_thread"):
+            try:
+                call_queue.cancel_join_thread()
+            except Exception:
+                pass
 
 
 def _evaluate_items(
