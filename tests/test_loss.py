@@ -310,6 +310,7 @@ def test_setup_optimizers_uses_standard_adam_eps_for_small_mean_loss_grads():
         weight_decay=0.0,
         warmup_steps=0,
         num_steps=100,
+        optimizer="adamw",
     )
     opt_state = tx.init(params)
 

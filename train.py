@@ -87,6 +87,8 @@ BACKWARD_DTYPE = jnp.bfloat16
 
 VALID_AUG_PRESETS = ("mild", "clean")
 DEFAULT_AUG_PRESET = "mild"
+VALID_OPTIMIZERS = ("muon", "adamw")
+DEFAULT_OPTIMIZER = "muon"
 DEFAULT_BATCH_SIZE = 64
 DEFAULT_LR_MIN_RATIO = 0.05
 DEFAULT_EMA_DECAY = 0.999
@@ -1827,24 +1829,149 @@ def evolve_model_ensemble(model_ensemble, ensemble_scores, key: jax.random.PRNGK
     return recombined_ensemble
 
 
+def _path_parts(path) -> tuple[str, ...]:
+    parts = []
+    for entry in path:
+        if hasattr(entry, "name"):
+            parts.append(str(entry.name).lower())
+        elif hasattr(entry, "key"):
+            parts.append(str(entry.key).lower())
+        elif hasattr(entry, "idx"):
+            parts.append(str(entry.idx))
+        else:
+            parts.append(str(entry).lower())
+    return tuple(parts)
+
+
+def _is_no_decay_leaf(parts: tuple[str, ...], leaf) -> bool:
+    """Return True for biases, norms, embeddings, scalars/1D, or non-array leaves."""
+    if not hasattr(leaf, "ndim") or leaf.ndim < 2:
+        return True
+    leaf_name = parts[-1] if parts else ""
+    if "bias" in leaf_name:
+        return True
+    if any("norm" in p or "emb" in p for p in parts):
+        return True
+    return False
+
+
+def build_weight_decay_mask(params):
+    """Boolean PyTree: True for weight matrices/convs, False for biases/norms/embeddings/1D."""
+    return jax.tree_util.tree_map_with_path(
+        lambda path, leaf: not _is_no_decay_leaf(_path_parts(path), leaf),
+        params,
+    )
+
+
+def build_muon_dimension_numbers(params):
+    """Explicit MuonDimensionNumbers PyTree for Equinox models (None routes to AdamW).
+
+    Handles eqx.filter_vmap-stacked 3D transformer weights, 3D per-channel
+    FreqToKeyProjection.freq_weight, 2D hidden Linear weights, and 3D/4D hidden
+    Conv1d/Conv2d kernels while routing stacked LayerNorms, biases, embeddings,
+    output heads, and 1D/scalar params to AdamW.
+    """
+    def _dim_num(path, leaf):
+        parts = _path_parts(path)
+        if _is_no_decay_leaf(parts, leaf):
+            return None
+        if any(p.endswith("_head") or p == "head" for p in parts):
+            return None
+
+        leaf_name = parts[-1] if parts else ""
+        parent_name = parts[-2] if len(parts) >= 2 else ""
+
+        if leaf.ndim == 2:
+            return optax.contrib.MuonDimensionNumbers(reduction_axis=1, output_axis=0)
+
+        if leaf.ndim == 3:
+            if (
+                ("transformer" in parts and "layers" in parts and leaf_name == "weight")
+                or leaf_name == "freq_weight"
+            ):
+                return optax.contrib.MuonDimensionNumbers(reduction_axis=-1, output_axis=-2)
+            if "conv" in parent_name and leaf_name == "weight":
+                return optax.contrib.MuonDimensionNumbers(reduction_axis=(1, 2), output_axis=0)
+            return None
+
+        if leaf.ndim == 4 and leaf_name == "weight" and (
+            "conv" in parent_name or "skip_proj" in parent_name
+        ):
+            return optax.contrib.MuonDimensionNumbers(reduction_axis=(1, 2, 3), output_axis=0)
+
+        return None
+
+    return jax.tree_util.tree_map_with_path(_dim_num, params)
+
+
+def summarize_muon_param_routing(params) -> tuple[int, int]:
+    """Return (muon_param_count, adamw_param_count) for a single-member parameter PyTree."""
+    dim_nums = build_muon_dimension_numbers(params)
+    muon_count = 0
+    adamw_count = 0
+
+    def _accumulate(leaf, dn):
+        nonlocal muon_count, adamw_count
+        if not hasattr(leaf, "size"):
+            return None
+        if dn is not None:
+            muon_count += int(leaf.size)
+        else:
+            adamw_count += int(leaf.size)
+        return None
+
+    jax.tree_util.tree_map(_accumulate, params, dim_nums)
+    return muon_count, adamw_count
+
+
 def setup_optimizers(
     base_learning_rate: float,
     weight_decay: float,
     warmup_steps: int,
     num_steps: int,
     lr_min_ratio: float = DEFAULT_LR_MIN_RATIO,
+    optimizer: str = DEFAULT_OPTIMIZER,
 ):
+    if optimizer not in VALID_OPTIMIZERS:
+        raise ValueError(
+            f"Unknown optimizer {optimizer!r}; expected one of {VALID_OPTIMIZERS}"
+        )
     schedule = create_learning_rate_schedule(
         base_learning_rate,
         warmup_steps,
         max(1, num_steps - warmup_steps),
         lr_min_ratio=lr_min_ratio,
     )
-    optimizer = optax.chain(
-        optax.clip_by_global_norm(1.0),
-        optax.adamw(schedule, weight_decay=weight_decay),
-    )
-    return optimizer, schedule
+    if optimizer == "muon":
+        tx = optax.chain(
+            optax.clip_by_global_norm(1.0),
+            optax.contrib.muon(
+                learning_rate=schedule,
+                ns_steps=5,
+                beta=0.95,
+                weight_decay=weight_decay,
+                weight_decay_mask=build_weight_decay_mask,
+                mu_dtype=jnp.float32,
+                nesterov=True,
+                adam_b1=0.9,
+                adam_b2=0.999,
+                # Optax muon does not apply weight_decay_mask to its Adam partition, which is
+                # overwhelmingly biases/norms/embeddings; keep adam_weight_decay=0.0 to exempt them.
+                adam_weight_decay=0.0,
+                muon_weight_dimension_numbers=build_muon_dimension_numbers,
+                consistent_rms=0.2,
+            ),
+        )
+    else:
+        tx = optax.chain(
+            optax.clip_by_global_norm(1.0),
+            optax.adamw(
+                schedule,
+                weight_decay=weight_decay,
+                mask=build_weight_decay_mask,
+            ),
+        )
+    return tx, schedule
 
 
 def estimate_prior_from_dataset(
@@ -2282,6 +2409,12 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         help=f"Minimum cosine decay learning-rate ratio in [0.0, 1.0] (default: {DEFAULT_LR_MIN_RATIO}).",
     )
     parser.add_argument(
+        "--optimizer",
+        choices=VALID_OPTIMIZERS,
+        default=DEFAULT_OPTIMIZER,
+        help=f"Optimizer for training: 'muon' or 'adamw' (default: {DEFAULT_OPTIMIZER}).",
+    )
+    parser.add_argument(
         "--distractor-dir",
         type=Path,
         default=None,
@@ -2530,6 +2663,7 @@ def main():
     h_params["train/aug_preset"] = args.aug_preset
     h_params["train/label_smoothing"] = float(transform_settings.label_smoothing_alpha)
     h_params["train/lr_min_ratio"] = float(args.lr_min_ratio)
+    h_params["train/optimizer"] = str(args.optimizer)
     h_params["train/distractor_probability"] = float(transform_settings.distractor_probability)
     h_params["train/distractor_negative_probability"] = float(
         transform_settings.distractor_negative_probability
@@ -2650,7 +2784,24 @@ def main():
         warmup_steps,
         num_steps,
         lr_min_ratio=args.lr_min_ratio,
+        optimizer=args.optimizer,
     )
+    single_member_params = jax.tree_util.tree_map(
+        lambda x: x[0], eqx.filter(audio_to_midi_ensemble, eqx.is_inexact_array)
+    )
+    if args.optimizer == "muon":
+        muon_params, adamw_params = summarize_muon_param_routing(single_member_params)
+        total_params = max(1, muon_params + adamw_params)
+        print(
+            f"Optimizer: muon ({100.0 * muon_params / total_params:.1f}% Muon / "
+            f"{100.0 * adamw_params / total_params:.1f}% AdamW; "
+            f"{muon_params:,} Muon / {adamw_params:,} AdamW params)"
+        )
+    else:
+        total_params = sum(
+            int(x.size) for x in jax.tree_util.tree_leaves(single_member_params)
+        )
+        print(f"Optimizer: adamw ({total_params:,} params)")
 
     @eqx.filter_vmap
     def make_opt_states(model):
@@ -2705,6 +2856,7 @@ def main():
         f"Starting training with loss weights: {loss_weights}, "
         f"loss_options={loss_options}, aug_preset={args.aug_preset}, "
         f"label_smoothing={transform_settings.label_smoothing_alpha}, lr_min_ratio={args.lr_min_ratio}, "
+        f"optimizer={args.optimizer}, "
         f"ema_decay={args.ema_decay}, "
         f"apply_sustain={args.maestro_apply_sustain}, minibatch_size={minibatch_size}, "
         f"remat_transformer={bool(args.remat_transformer)}, "
