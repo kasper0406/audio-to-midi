@@ -867,6 +867,36 @@ def test_legacy_v1_dual_axis_checkpoint_restore_and_key_validation(tmp_path):
     assert packed.shape == (10, PACKED_HEAD_DIM)
     assert bool(jnp.all(jnp.isfinite(packed)))
 
+    # 1b. Fresh v2 config omitting dual_axis_version persists version=2 in metadata & restores cleanly
+    v2_partial_cfg = _small_dual_axis_config("dft-multires")
+    v2_partial_cfg.pop("dual_axis_version", None)
+    v2_ckpt_dir = tmp_path / "fresh_v2_omitted_version_ckpt"
+
+    @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
+    def make_v2_ens(k):
+        return eqx.nn.make_with_state(OutputSequenceGenerator)(v2_partial_cfg, k)
+
+    v2_ens, v2_st = make_v2_ens(jnp.stack([jax.random.PRNGKey(803)]))
+    v2_meta = get_model_metadata(v2_partial_cfg)
+    assert v2_meta["model"]["dual_axis_version"] == 2
+    v2_mgr = ocp.CheckpointManager(
+        v2_ckpt_dir,
+        item_names=("params", "state"),
+        metadata=v2_meta,
+    )
+    v2_mgr.save(
+        step=1,
+        args=ocp.args.Composite(
+            params=ocp.args.StandardSave(eqx.filter(v2_ens, eqx.is_inexact_array)),
+            state=ocp.args.StandardSave(v2_st),
+        ),
+    )
+    v2_mgr.wait_until_finished()
+    restored_v2, _ = infer_module.load_newest_checkpoint(v2_ckpt_dir, model_replication=False)
+    assert restored_v2.transformer.dual_axis_version == 2
+    assert restored_v2.transformer.depth_attn_queries is not None
+    assert restored_v2.transformer.layers.freq_rel_bias is not None
+
     # 2. Positional key slot preserved and mismatched key count rejected
     layer = DualAxisLayer(16, 2, 8, 32, 0.0, jax.random.PRNGKey(802), num_keys=4)
     with pytest.raises(ValueError, match="expected key axis of size 4"):

@@ -146,8 +146,11 @@ def resolve_config_attention_size(conf: Mapping[str, any]) -> int:
     return int(conf.get("attention_size", model_config["attention_size"]))
 
 def get_model_metadata(conf: Optional[Dict[str, any]] = None):
+    resolved_model = dict(model_config if conf is None else conf)
+    if resolved_model.get("backbone") == "dual-axis" and "dual_axis_version" not in resolved_model:
+        resolved_model["dual_axis_version"] = int(model_config["dual_axis_version"])
     metadata = {
-        'model': model_config if conf is None else conf,
+        'model': resolved_model,
         'data_prep': get_data_prep_config(),
     }
     return metadata
