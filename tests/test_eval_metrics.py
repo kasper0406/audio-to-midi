@@ -883,6 +883,9 @@ def test_runner_accepts_kwarg_snapshot_and_clean_failure_shutdown(tmp_path):
     def pos_only_runner(model, state, windows, window_duration, overlap=0.5, batch_size=16, /):
         raise AssertionError("not called")
 
+    def pos_only_with_varkw(batch_size, /, **kwargs):
+        raise AssertionError("not called")
+
     def kw_runner(model, state, windows, window_duration, overlap=0.5, *, batch_size=16):
         raise AssertionError("not called")
 
@@ -890,6 +893,7 @@ def test_runner_accepts_kwarg_snapshot_and_clean_failure_shutdown(tmp_path):
         raise AssertionError("not called")
 
     assert not evaluate_module._runner_accepts_kwarg(pos_only_runner, "batch_size")
+    assert not evaluate_module._runner_accepts_kwarg(pos_only_with_varkw, "batch_size")
     assert evaluate_module._runner_accepts_kwarg(kw_runner, "batch_size")
     assert evaluate_module._runner_accepts_kwarg(varkw_runner, "batch_size")
 
@@ -1074,3 +1078,85 @@ def test_subprocess_evaluate_py_spawned_workers_never_import_jax(tmp_path):
         info = json.loads(audit_file.read_text(encoding="utf-8"))
         assert info["jax"] is False, f"Spawned worker {info['pid']} imported jax!"
         assert info["equinox"] is False, f"Spawned worker {info['pid']} imported equinox!"
+
+
+def test_subprocess_evaluate_py_exits_promptly_when_prefetch_blocked_on_fifo(tmp_path):
+    """Blocked I/O prefetch thread (e.g. unreadable FIFO) must not hang interpreter exit on failure."""
+    import os
+    import subprocess
+    import orbax.checkpoint as ocp
+    from model import get_model_metadata
+
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("os.mkfifo unavailable on this platform")
+
+    repo_root = Path(__file__).resolve().parent.parent
+
+    # Save a tiny real checkpoint so `python evaluate.py` runs end-to-end as a CLI subprocess.
+    cfg = dict(model_config)
+    cfg.update(
+        transformer_hidden_dim=4,
+        dft_hop_length=320,
+        dft_n_fft=64,
+        dft_n_bins=16,
+        dft_backbone_channels=[4, 8],
+        num_transformer_layers=1,
+        num_transformer_heads=2,
+        attention_size=8,
+        transformer_dropout_rate=0.0,
+        sdd_rate=0.0,
+    )
+
+    @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
+    def make_ens(k):
+        return eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, k)
+
+    ens, st = make_ens(jnp.stack([jax.random.PRNGKey(1)]))
+    ckpt_dir = tmp_path / "ckpt"
+    mgr = ocp.CheckpointManager(
+        ckpt_dir,
+        item_names=("params", "state"),
+        metadata=get_model_metadata(cfg),
+    )
+    mgr.save(
+        step=1,
+        args=ocp.args.Composite(
+            params=ocp.args.StandardSave(eqx.filter(ens, eqx.is_inexact_array)),
+            state=ocp.args.StandardSave(st),
+        ),
+    )
+    mgr.wait_until_finished()
+
+    # Sample 0: corrupt AAC that fails immediately; Sample 1: unread FIFO that blocks indefinitely.
+    ds_dir = tmp_path / "ds_fifo"
+    ds_dir.mkdir()
+    (ds_dir / "00_bad.aac").write_bytes(b"not a valid aac stream")
+    (ds_dir / "00_bad.csv").write_text("time,duration,key,velocity\n0.1,0.2,60,0.8\n", encoding="utf-8")
+    os.mkfifo(ds_dir / "01_hang.wav")
+    (ds_dir / "01_hang.csv").write_text("time,duration,key,velocity\n0.1,0.2,60,0.8\n", encoding="utf-8")
+
+    env = os.environ.copy()
+    env["JAX_PLATFORMS"] = "cpu"
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(repo_root) + (f"{os.pathsep}{existing_pp}" if existing_pp else "")
+
+    # Must fail and exit non-zero promptly rather than hanging in atexit joining a blocked thread.
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / "evaluate.py"),
+            str(ds_dir),
+            "--checkpoint",
+            str(ckpt_dir),
+            "--batch-size",
+            "2",
+            "--eval-workers",
+            "2",
+        ],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode != 0, "Expected non-zero exit on corrupt AAC input"

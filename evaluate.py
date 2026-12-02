@@ -13,13 +13,14 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 import glob
 import inspect
 import json
 import math
 import multiprocessing
 from pathlib import Path
+import threading
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -118,7 +119,8 @@ def predict_and_stitch(
     Runs the model over fixed-size ``batch_size`` chunks of windows (zero-padding any partial
     chunk — including short recordings with fewer than ``batch_size`` windows — and slicing
     back to the valid window count) so XLA compiles a single batch shape across the entire
-    evaluation run while maintaining float32 ULP parity across batch sizes.
+    evaluation run while maintaining float32 numerical parity (tested to ``rtol=1e-5, atol=1e-5``)
+    across batch sizes.
     """
     if windows.shape[0] == 0:
         raise ValueError("Expected at least one audio window")
@@ -280,12 +282,11 @@ def _runner_accepts_kwarg(fn: Callable, kwarg: str) -> bool:
         params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
         return False
-    param = params.get(kwarg)
-    if param is not None and param.kind in (
-        inspect.Parameter.POSITIONAL_OR_KEYWORD,
-        inspect.Parameter.KEYWORD_ONLY,
-    ):
-        return True
+    if kwarg in params:
+        return params[kwarg].kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
     return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
@@ -560,31 +561,60 @@ def _evaluate_items(
     max_in_flight_scores = max(2, score_workers * 2)
     mp_ctx = multiprocessing.get_context("spawn")
 
-    io_queue: deque = deque()
-    pending_scores: deque = deque()
-    next_to_submit = 0
+    # Use plain daemon threads (not ThreadPoolExecutor) for audio prefetch so a blocked
+    # background loader never triggers concurrent.futures.thread's atexit join hang on error.
+    slots: List[Optional[Tuple[bool, object]]] = [None] * len(items)
+    ready_events = [threading.Event() for _ in range(len(items))]
+    stop_event = threading.Event()
+    budget = threading.Semaphore(prefetch_limit)
+    index_lock = threading.Lock()
+    next_idx = 0
 
-    io_pool = ThreadPoolExecutor(max_workers=io_workers)
+    def _prefetch_worker() -> None:
+        nonlocal next_idx
+        while not stop_event.is_set():
+            if not budget.acquire(timeout=0.05):
+                continue
+            if stop_event.is_set():
+                budget.release()
+                return
+            with index_lock:
+                if next_idx >= len(items):
+                    budget.release()
+                    return
+                idx = next_idx
+                next_idx += 1
+            _, a_path, r_loader = items[idx]
+            try:
+                loaded = _load_sample_inputs(a_path, sample_rate, r_loader)
+                slots[idx] = (True, loaded)
+            except BaseException as exc:
+                slots[idx] = (False, exc)
+            finally:
+                ready_events[idx].set()
+
+    io_threads = [
+        threading.Thread(target=_prefetch_worker, name=f"eval-prefetch-{i}", daemon=True)
+        for i in range(io_workers)
+    ]
+    pending_scores: deque = deque()
     score_pool = ProcessPoolExecutor(max_workers=score_workers, mp_context=mp_ctx)
     failed = False
     try:
-        while next_to_submit < len(items) and len(io_queue) < prefetch_limit:
-            s_name, a_path, r_loader = items[next_to_submit]
-            io_queue.append(
-                (s_name, io_pool.submit(_load_sample_inputs, a_path, sample_rate, r_loader))
-            )
-            next_to_submit += 1
+        for thread in io_threads:
+            thread.start()
 
-        while io_queue:
-            sample_name, io_fut = io_queue.popleft()
-            if next_to_submit < len(items):
-                s_name, a_path, r_loader = items[next_to_submit]
-                io_queue.append(
-                    (s_name, io_pool.submit(_load_sample_inputs, a_path, sample_rate, r_loader))
-                )
-                next_to_submit += 1
+        for idx, (sample_name, _, _) in enumerate(items):
+            ready_events[idx].wait()
+            entry = slots[idx]
+            slots[idx] = None
+            budget.release()
+            assert entry is not None
+            ok, payload = entry
+            if not ok:
+                raise payload  # type: ignore[misc]
+            audio, ref_notes = payload  # type: ignore[misc]
 
-            audio, ref_notes = io_fut.result()
             stitched_probs_np, dpf, _valid_samples = predict_stitched_audio_array(
                 model,
                 state,
@@ -623,15 +653,14 @@ def _evaluate_items(
             per_sample[done_name] = done_fut.result()
     except BaseException:
         failed = True
-        for _, fut in io_queue:
-            fut.cancel()
+        stop_event.set()
         for _, fut in pending_scores:
             fut.cancel()
         raise
     finally:
+        stop_event.set()
         if failed:
             processes = list((getattr(score_pool, "_processes", None) or {}).values())
-            io_pool.shutdown(wait=False, cancel_futures=True)
             score_pool.shutdown(wait=False, cancel_futures=True)
             for proc in processes:
                 if proc.is_alive():
@@ -641,7 +670,8 @@ def _evaluate_items(
                 if proc.is_alive():
                     proc.kill()
         else:
-            io_pool.shutdown(wait=True)
+            for thread in io_threads:
+                thread.join()
             score_pool.shutdown(wait=True)
 
     summary = aggregate_metrics(list(per_sample.values()))
