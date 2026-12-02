@@ -7,7 +7,8 @@ use crate::common::{
 };
 use crate::distractor::{
     derive_distractor_rng, mix_positive_distractor_sample, probe_audio_channels_ffprobe,
-    read_plain_wav, replace_with_negative_distractor_sample, ClipAudio, DistractorBank,
+    read_plain_wav, replace_with_negative_distractor_sample, resample_1d_rate, ClipAudio,
+    DistractorBank,
 };
 
 use std::cell::RefCell;
@@ -1967,6 +1968,54 @@ fn fft_convolve_stereo_blend_in_place(
     });
 }
 
+/// Fast causal mono linear convolution blending `dry * x + wet * (x * rir)` in-place.
+fn fft_convolve_mono_blend_in_place(
+    signal: &mut [f32],
+    rir: &[f32],
+    dry: f32,
+    wet: f32,
+) {
+    let sig_len = signal.len();
+    let eff_ker = effective_rir_len(rir);
+    if sig_len == 0 || eff_ker == 0 {
+        return;
+    }
+    let fft_len = (sig_len + eff_ker - 1).next_power_of_two();
+    REVERB_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.prepare(fft_len);
+        let ReverbScratch {
+            ref mut a_re,
+            ref mut a_im,
+            ref mut b_re,
+            ref mut b_im,
+        } = *scratch;
+        let a_re = &mut a_re[..fft_len];
+        let a_im = &mut a_im[..fft_len];
+        let b_re = &mut b_re[..fft_len];
+        let b_im = &mut b_im[..fft_len];
+
+        a_re[..sig_len].copy_from_slice(signal);
+        b_re[..eff_ker].copy_from_slice(&rir[..eff_ker]);
+
+        with_fft_plan_f32(fft_len, |plan| {
+            fft_forward_f32(a_re, a_im, plan);
+            fft_forward_f32(b_re, b_im, plan);
+            for i in 0..fft_len {
+                let re = a_re[i] * b_re[i] - a_im[i] * b_im[i];
+                let im = a_re[i] * b_im[i] + a_im[i] * b_re[i];
+                a_re[i] = re;
+                a_im[i] = im;
+            }
+            fft_inverse_f32(a_re, a_im, plan);
+        });
+
+        for i in 0..sig_len {
+            signal[i] = dry * signal[i] + wet * a_re[i];
+        }
+    });
+}
+
 /// Fast causal linear convolution `signal * kernel`, truncated to `signal.len()`.
 #[allow(dead_code)]
 fn fft_convolve_same_len(signal: &[f32], kernel: &[f32]) -> Vec<f32> {
@@ -2100,9 +2149,10 @@ fn read_wav_rir_mono(path: &Path, target_sample_rate: u32) -> Option<Vec<f32>> {
         return None;
     }
 
-    let num_frames = data.len() / frame_bytes;
+    let max_raw_frames = (file_sr as usize).saturating_mul(20).max(16);
+    let num_frames = (data.len() / frame_bytes).min(max_raw_frames);
     let mut mono = Vec::with_capacity(num_frames);
-    for frame in data.chunks_exact(frame_bytes) {
+    for frame in data.chunks_exact(frame_bytes).take(num_frames) {
         let mut sum = 0.0f32;
         for ch in 0..(num_channels as usize) {
             let s_bytes = &frame[ch * bytes_per_sample..(ch + 1) * bytes_per_sample];
@@ -2129,29 +2179,37 @@ fn read_wav_rir_mono(path: &Path, target_sample_rate: u32) -> Option<Vec<f32>> {
         return None;
     }
 
-    // Trim leading silence before the direct impulse peak so real RIRs do not shift note onsets
-    let peak_idx = mono
+    // Bound source slice around the direct peak BEFORE resampling (keeping a 5 ms pre-peak margin
+    // for anti-alias filter/sinc support and capping tail to ~2.1 s so allocation stays bounded).
+    let raw_peak_idx = mono
         .iter()
         .enumerate()
         .max_by(|(_, a), (_, b)| a.abs().partial_cmp(&b.abs()).unwrap_or(std::cmp::Ordering::Equal))
         .map(|(i, _)| i)
         .unwrap_or(0);
-    let mut trimmed = mono[peak_idx..].to_vec();
+    let pre_margin = ((file_sr as f64) * 0.005).round() as usize;
+    let src_start = raw_peak_idx.saturating_sub(pre_margin.clamp(16, 256));
+    let src_max_len = ((file_sr as f64) * 2.15).ceil() as usize;
+    let src_end = (raw_peak_idx.saturating_add(src_max_len)).min(mono.len());
+    let mut work = mono[src_start..src_end].to_vec();
 
-    // Resample if file sample rate differs from target
-    if file_sr != target_sample_rate && !trimmed.is_empty() {
-        let ratio = (file_sr as f64) / (target_sample_rate as f64);
-        let new_len = (((trimmed.len() as f64) / ratio).round() as usize).max(1);
-        let mut resampled = vec![0.0f32; new_len];
-        for i in 0..new_len {
-            let src = (i as f64) * ratio;
-            let i0 = (src.floor() as usize).min(trimmed.len() - 1);
-            let i1 = (i0 + 1).min(trimmed.len() - 1);
-            let frac = (src - i0 as f64) as f32;
-            resampled[i] = trimmed[i0] * (1.0 - frac) + trimmed[i1] * frac;
-        }
-        trimmed = resampled;
+    // Band-limited anti-aliased resampling BEFORE target-rate direct-path peak alignment
+    if file_sr != target_sample_rate && !work.is_empty() {
+        let max_target_frames = (target_sample_rate as usize)
+            .saturating_mul(2)
+            .saturating_add(((target_sample_rate as f64) * 0.25).ceil() as usize)
+            .max(64);
+        work = resample_1d_rate(&work, file_sr, target_sample_rate, max_target_frames).ok()?;
     }
+
+    // Align to exact target-rate direct-path peak at sample 0 so real RIRs never shift note onsets.
+    let target_peak_idx = work
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.abs().partial_cmp(&b.abs()).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let mut trimmed = work[target_peak_idx..].to_vec();
 
     let max_rir_samples = (target_sample_rate as usize).saturating_mul(2).max(16);
     if trimmed.len() > max_rir_samples {
@@ -2168,23 +2226,95 @@ fn read_wav_rir_mono(path: &Path, target_sample_rate: u32) -> Option<Vec<f32>> {
     Some(trimmed)
 }
 
+fn collect_wav_files_recursive(
+    dir: &Path,
+    allowed_root: &Path,
+    out: &mut Vec<std::path::PathBuf>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            // Reject symlinks that could cross split boundaries (e.g. train -> val/test) or escape root.
+            continue;
+        }
+        if ft.is_dir() {
+            if let Ok(canon_dir) = std::fs::canonicalize(&path) {
+                if canon_dir.starts_with(allowed_root) {
+                    subdirs.push(path);
+                }
+            }
+        } else if ft.is_file()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| ext.eq_ignore_ascii_case("wav"))
+                .unwrap_or(false)
+        {
+            if let Ok(canon_file) = std::fs::canonicalize(&path) {
+                if canon_file.starts_with(allowed_root) {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    subdirs.sort();
+    for subdir in subdirs {
+        collect_wav_files_recursive(&subdir, allowed_root, out);
+    }
+}
+
 fn discover_rir_files(rir_dir: &Option<String>) -> Vec<std::path::PathBuf> {
     let Some(dir_str) = rir_dir else {
         return vec![];
     };
-    let Ok(entries) = std::fs::read_dir(dir_str) else {
+    let root = Path::new(dir_str);
+    let Ok(canonical_root) = std::fs::canonicalize(root) else {
         return vec![];
     };
-    let mut files: Vec<std::path::PathBuf> = entries
-        .filter_map(|e| e.ok().map(|entry| entry.path()))
-        .filter(|p| {
-            p.is_file()
-                && p.extension()
-                    .and_then(|ext| ext.to_str())
-                    .map(|ext| ext.eq_ignore_ascii_case("wav"))
-                    .unwrap_or(false)
-        })
-        .collect();
+    let train_subdir = root.join("train");
+    let mut files = Vec::new();
+    if let Ok(meta) = std::fs::symlink_metadata(&train_subdir) {
+        // Strict train-only split discovery: reject symlinked train/ dirs (prevents val/test aliasing).
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return vec![];
+        }
+        let Ok(canonical_train) = std::fs::canonicalize(&train_subdir) else {
+            return vec![];
+        };
+        if !canonical_train.starts_with(&canonical_root) {
+            return vec![];
+        }
+        collect_wav_files_recursive(&train_subdir, &canonical_train, &mut files);
+    } else if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_file() {
+                continue;
+            }
+            if path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| ext.eq_ignore_ascii_case("wav"))
+                .unwrap_or(false)
+            {
+                if let Ok(canon_file) = std::fs::canonicalize(&path) {
+                    if canon_file.starts_with(&canonical_root) {
+                        files.push(path);
+                    }
+                }
+            }
+        }
+    }
     files.sort();
     files
 }
@@ -2327,6 +2457,38 @@ impl BiquadCoeffs {
         Self { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 }
     }
 
+    fn highpass(sample_rate: f64, freq_hz: f64, q: f64) -> Self {
+        let w0 = 2.0 * PI * freq_hz / sample_rate;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / (2.0 * q);
+
+        let b0 = (1.0 + cos_w0) * 0.5;
+        let b1 = -(1.0 + cos_w0);
+        let b2 = (1.0 + cos_w0) * 0.5;
+        let a0 = 1.0 + alpha;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha;
+
+        Self { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 }
+    }
+
+    fn lowpass(sample_rate: f64, freq_hz: f64, q: f64) -> Self {
+        let w0 = 2.0 * PI * freq_hz / sample_rate;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / (2.0 * q);
+
+        let b0 = (1.0 - cos_w0) * 0.5;
+        let b1 = 1.0 - cos_w0;
+        let b2 = (1.0 - cos_w0) * 0.5;
+        let a0 = 1.0 + alpha;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha;
+
+        Self { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 }
+    }
+
     #[allow(dead_code)]
     fn apply_in_place(&self, samples: &mut [f32]) {
         // Direct Form II Transposed in f64 for numerical stability
@@ -2364,6 +2526,38 @@ impl BiquadCoeffs {
             z22 = f2.b2 * y1 - f2.a2 * y2;
 
             *s = y2 as f32;
+        }
+    }
+
+    fn apply_cascade_4_in_place(filters: &[BiquadCoeffs; 4], samples: &mut [f32]) {
+        // Fused 4-stage Direct Form II Transposed in f64 (single memory pass, states in registers)
+        let f0 = filters[0];
+        let f1 = filters[1];
+        let f2 = filters[2];
+        let f3 = filters[3];
+        let (mut z01, mut z02) = (0.0f64, 0.0f64);
+        let (mut z11, mut z12) = (0.0f64, 0.0f64);
+        let (mut z21, mut z22) = (0.0f64, 0.0f64);
+        let (mut z31, mut z32) = (0.0f64, 0.0f64);
+        for s in samples.iter_mut() {
+            let x0 = *s as f64;
+            let y0 = f0.b0 * x0 + z01;
+            z01 = f0.b1 * x0 - f0.a1 * y0 + z02;
+            z02 = f0.b2 * x0 - f0.a2 * y0;
+
+            let y1 = f1.b0 * y0 + z11;
+            z11 = f1.b1 * y0 - f1.a1 * y1 + z12;
+            z12 = f1.b2 * y0 - f1.a2 * y1;
+
+            let y2 = f2.b0 * y1 + z21;
+            z21 = f2.b1 * y1 - f2.a1 * y2 + z22;
+            z22 = f2.b2 * y1 - f2.a2 * y2;
+
+            let y3 = f3.b0 * y2 + z31;
+            z31 = f3.b1 * y2 - f3.a1 * y3 + z32;
+            z32 = f3.b2 * y2 - f3.a2 * y3;
+
+            *s = y3 as f32;
         }
     }
 }
@@ -2418,6 +2612,242 @@ fn eq_sample(
     BiquadCoeffs::apply_cascade_3_in_place(&filters, right);
     let max_peak = orig_peak.max(1.0);
     match_rms_and_guard_peak(left, right, orig_rms, max_peak);
+}
+
+/// Generate a synthetic small-to-medium room RIR for iPhone/music-stand capture:
+/// direct impulse (1.0) at sample 0, 4-6 discrete early reflections at 2..32 ms,
+/// and a damped short diffuse tail with RT60 in [0.15, 0.70] s, L2-normalized.
+fn generate_synthetic_phone_rir(sample_rate: u32, rt60_secs: f64, rng: &mut impl Rng) -> Vec<f32> {
+    let sr = (sample_rate.max(1)) as f64;
+    let rir_len = ((rt60_secs * sr).ceil() as usize)
+        .clamp(16, (sample_rate as usize).saturating_mul(2).max(16));
+    let tau = (rt60_secs / (3.0 * 10.0f64.ln())).max(1e-3);
+
+    let mut rir = vec![0.0f64; rir_len];
+    // Direct path at sample 0 preserves exact onset timing.
+    rir[0] = 1.0;
+
+    // 4-6 discrete early reflections (music stand / desk / nearby walls) at 2..32 ms.
+    let num_early = rng.gen_range(4..=6);
+    let min_early = ((0.002 * sr).round() as usize).max(1).min(rir_len.saturating_sub(1));
+    let max_early = ((0.032 * sr).round() as usize).max(min_early).min(rir_len.saturating_sub(1));
+    for _ in 0..num_early {
+        let pos = if min_early == max_early {
+            min_early
+        } else {
+            rng.gen_range(min_early..=max_early)
+        };
+        let t = (pos as f64) / sr;
+        let sign = if rng.gen::<bool>() { 1.0 } else { -1.0 };
+        let amp = rng.gen_range(0.18..0.52) * (-t / tau).exp();
+        rir[pos] += sign * amp;
+    }
+
+    // Damped short diffuse room tail starting after first early reflections (~12 ms).
+    let tail_start = ((0.012 * sr).round() as usize).max(1).min(rir_len);
+    let noise_dist = Normal::new(0.0f64, 1.0f64).unwrap();
+    let damping_alpha = rng.gen_range(0.20..0.60);
+    let mut lp_state = 0.0f64;
+    let decay_step = (-1.0 / (sr * tau)).exp();
+    let mut env = 0.28 * (-(tail_start as f64) / (sr * tau)).exp();
+    for i in tail_start..rir_len {
+        let raw = noise_dist.sample(rng);
+        lp_state = damping_alpha * raw + (1.0 - damping_alpha) * lp_state;
+        rir[i] += env * lp_state;
+        env *= decay_step;
+    }
+
+    let norm = rir.iter().map(|&v| v * v).sum::<f64>().sqrt();
+    if norm > 1e-12 {
+        rir.iter().map(|&v| (v / norm) as f32).collect()
+    } else {
+        let mut delta = vec![0.0f32; rir_len];
+        delta[0] = 1.0;
+        delta
+    }
+}
+
+/// Realistic iPhone MEMS microphone & music-stand/table room capture augmentation.
+///
+/// Processes a single mono fold-down channel (2x faster than stereo), then copies back to (L, R):
+///   1. Mono fold-down: `0.5 * (L + R)`
+///   2. Room / music-stand early reflections (75% real peak-aligned `.wav` RIR if available,
+///      else synthetic early-reflection room RIR), wet mix in [0.18, 0.55]
+///   3. 4-stage iPhone MEMS biquad EQ (HPF 70-145 Hz, mid-body peaking 240-680 Hz,
+///      MEMS presence peaking 2.4-5.2 kHz, gentle LPF 5.6-7.4 kHz)
+///   4. Zero-lookahead music-stand RMS AGC (attack 4-15 ms, release 70-180 ms,
+///      threshold -22..-13 dBFS after temporary -20 dBFS norm, ratio 2.0-5.0)
+///      + 50% chance of subtle `tanh` MEMS preamp soft saturation (drive 1.2-2.5)
+///   5. Subtle 1-pole colored MEMS self-noise floor (SNR 28-44 dB)
+///   6. RMS-matched and peak-guarded output copied back to `(L, R)`.
+///
+/// Returns `true` if applied so the caller can skip generic reverb + EQ on the same sample.
+fn phone_mic_sample<R: Rng>(
+    sample: &mut (Vec<f32>, Vec<f32>),
+    phone_mic_probability: f64,
+    sample_rate: u32,
+    real_rir_files: &[std::path::PathBuf],
+    rng: &mut R,
+) -> bool {
+    if phone_mic_probability <= 0.0
+        || !phone_mic_probability.is_finite()
+        || sample_rate < 400
+        || sample.0.is_empty()
+        || sample.1.is_empty()
+    {
+        return false;
+    }
+    if rng.gen::<f64>() >= phone_mic_probability {
+        return false;
+    }
+
+    let n = sample.0.len().min(sample.1.len());
+    let orig_rms = stereo_rms(&sample.0, &sample.1);
+    let orig_peak = stereo_peak(&sample.0, &sample.1);
+
+    // 1. Mono fold-down (single-channel processing)
+    let mut mono = Vec::with_capacity(n);
+    for i in 0..n {
+        mono.push(0.5 * (sample.0[i] + sample.1[i]));
+    }
+
+    // 2. Room / music-stand early reflections
+    let rir = if !real_rir_files.is_empty() && rng.gen::<f64>() < 0.75 {
+        let pick = rng.gen_range(0..real_rir_files.len());
+        if let Some(mut real_rir) = read_wav_rir_mono(&real_rir_files[pick], sample_rate) {
+            // Ensure positive direct-path polarity at sample 0 so dry+wet always reinforces onsets.
+            if !real_rir.is_empty() && real_rir[0] < 0.0 {
+                for v in &mut real_rir {
+                    *v = -*v;
+                }
+            }
+            real_rir
+        } else {
+            let rt60 = rng.gen_range(0.15f64..=0.70f64);
+            generate_synthetic_phone_rir(sample_rate, rt60, rng)
+        }
+    } else {
+        let rt60 = rng.gen_range(0.15f64..=0.70f64);
+        generate_synthetic_phone_rir(sample_rate, rt60, rng)
+    };
+    let wet = rng.gen_range(0.18f32..=0.55f32);
+    let dry = 1.0f32 - wet;
+    fft_convolve_mono_blend_in_place(&mut mono, &rir, dry, wet);
+
+    // 3. iPhone MEMS 4-stage biquad EQ
+    let sr = sample_rate as f64;
+    let nyq_cap = 0.47 * sr;
+    let q_butter = std::f64::consts::FRAC_1_SQRT_2;
+
+    let hpf_lo = 70.0f64.min(nyq_cap * 0.25);
+    let hpf_hi = 145.0f64.min(nyq_cap * 0.35).max(hpf_lo * 1.01);
+    let hpf_f = log_uniform(hpf_lo, hpf_hi, rng);
+
+    let mid_lo = 240.0f64.min(nyq_cap * 0.45);
+    let mid_hi = 680.0f64.min(nyq_cap * 0.65).max(mid_lo * 1.01);
+    let mid_f = log_uniform(mid_lo, mid_hi, rng);
+    let mid_gain = rng.gen_range(-5.0f64..=5.5f64);
+    let mid_q = rng.gen_range(0.8f64..=2.4f64);
+
+    let pres_lo = 2400.0f64.min(nyq_cap * 0.75);
+    let pres_hi = 5200.0f64.min(nyq_cap * 0.90).max(pres_lo * 1.01);
+    let pres_f = log_uniform(pres_lo, pres_hi, rng);
+    let pres_gain = rng.gen_range(1.0f64..=5.0f64);
+    let pres_q = rng.gen_range(0.7f64..=1.8f64);
+
+    let lpf_lo = 5600.0f64.min(nyq_cap * 0.92);
+    let lpf_hi = 7400.0f64.min(nyq_cap).max(lpf_lo * 1.01);
+    let lpf_f = log_uniform(lpf_lo, lpf_hi, rng);
+
+    let filters = [
+        BiquadCoeffs::highpass(sr, hpf_f, q_butter),
+        BiquadCoeffs::peaking_eq(sr, mid_f, mid_gain, mid_q),
+        BiquadCoeffs::peaking_eq(sr, pres_f, pres_gain, pres_q),
+        BiquadCoeffs::lowpass(sr, lpf_f, q_butter),
+    ];
+    BiquadCoeffs::apply_cascade_4_in_place(&filters, &mut mono);
+
+    // 4. Music-stand AGC / soft limiter + optional MEMS preamp soft saturation
+    let attack_ms = rng.gen_range(4.0f64..=15.0f64);
+    let release_ms = rng.gen_range(70.0f64..=180.0f64);
+    let threshold_db = rng.gen_range(-22.0f64..=-13.0f64);
+    let ratio = rng.gen_range(2.0f64..=5.0f64);
+    let apply_sat = rng.gen::<f64>() < 0.50;
+    let sat_drive = if apply_sat {
+        rng.gen_range(1.2f64..=2.5f64)
+    } else {
+        1.0
+    };
+
+    let mono_rms = (mono
+        .iter()
+        .map(|&v| {
+            let vf = v as f64;
+            vf * vf
+        })
+        .sum::<f64>()
+        / (n as f64))
+        .sqrt();
+    if mono_rms > 1e-6 && mono_rms.is_finite() {
+        // Temporary -20 dBFS normalization (10^(-20/20) = 0.1) so AGC threshold is level-consistent.
+        let norm_scale = 0.1 / mono_rms;
+        let alpha_att = (-1.0 / (attack_ms * 1e-3 * sr)).exp();
+        let alpha_rel = (-1.0 / (release_ms * 1e-3 * sr)).exp();
+        let inv_ratio_comp = 1.0 - 1.0 / ratio;
+        let mut env_sq = 0.0f64;
+
+        for s in &mut mono {
+            let x = (*s as f64) * norm_scale;
+            let x2 = x * x;
+            let alpha = if x2 > env_sq { alpha_att } else { alpha_rel };
+            env_sq = alpha * env_sq + (1.0 - alpha) * x2;
+            let env_rms = env_sq.max(1e-12).sqrt();
+            let env_db = 20.0 * env_rms.log10();
+            let gain = if env_db > threshold_db {
+                let gain_db = -(env_db - threshold_db) * inv_ratio_comp;
+                10.0f64.powf(gain_db / 20.0)
+            } else {
+                1.0
+            };
+            let mut y = x * gain;
+            if apply_sat {
+                y = (sat_drive * y).tanh() / sat_drive;
+            }
+            *s = y as f32;
+        }
+    }
+
+    // 5. Subtle 1-pole colored MEMS self-noise floor (SNR 28..44 dB)
+    let snr_db = rng.gen_range(28.0f64..=44.0f64);
+    let color_alpha = rng.gen_range(0.15f64..=0.55f64);
+    let post_rms = (mono
+        .iter()
+        .map(|&v| {
+            let vf = v as f64;
+            vf * vf
+        })
+        .sum::<f64>()
+        / (n as f64))
+        .sqrt();
+    if post_rms > 1e-6 && post_rms.is_finite() {
+        let target_noise_rms = post_rms * 10.0f64.powf(-snr_db / 20.0);
+        // Stationary variance of y[n] = a*w[n] + (1-a)*y[n-1] is a / (2 - a).
+        let norm_factor = ((2.0 - color_alpha) / color_alpha).sqrt() * target_noise_rms;
+        let noise_dist = Normal::new(0.0f64, 1.0f64).unwrap();
+        let mut lp_state = 0.0f64;
+        for s in &mut mono {
+            let w = noise_dist.sample(rng);
+            lp_state = color_alpha * w + (1.0 - color_alpha) * lp_state;
+            *s += (lp_state * norm_factor) as f32;
+        }
+    }
+
+    // 6. Copy mono back to (L, R) and restore level with peak guard
+    sample.0[..n].copy_from_slice(&mono);
+    sample.1[..n].copy_from_slice(&mono);
+    let max_peak = orig_peak.max(1.0);
+    match_rms_and_guard_peak(&mut sample.0, &mut sample.1, orig_rms, max_peak);
+    true
 }
 
 fn label_smoothing_sample(events: &mut [Vec<f32>], alpha: f32) {
@@ -2502,6 +2932,9 @@ struct DatasetTransfromSettings {
 
     #[pyo3(get, set)]
     distractor_split: String,
+
+    #[pyo3(get, set)]
+    phone_mic_probability: f64,
 }
 
 fn validate_transform_ranges(
@@ -2539,6 +2972,16 @@ fn validate_transform_ranges(
         return Err(format!(
             "reverb_max_rt60 must be finite and > 0.0, got {}",
             reverb_max_rt60
+        ));
+    }
+    Ok(())
+}
+
+fn validate_phone_mic_probability(phone_mic_probability: f64) -> Result<(), String> {
+    if !phone_mic_probability.is_finite() || !(0.0..=1.0).contains(&phone_mic_probability) {
+        return Err(format!(
+            "phone_mic_probability must be finite and in [0.0, 1.0], got {}",
+            phone_mic_probability
         ));
     }
     Ok(())
@@ -2630,6 +3073,7 @@ impl DatasetTransfromSettings {
         distractor_probability: f64,
         distractor_negative_probability: f64,
         distractor_split: String,
+        phone_mic_probability: f64,
     ) -> Result<Self, String> {
         validate_transform_ranges(
             gain_max_db,
@@ -2638,6 +3082,7 @@ impl DatasetTransfromSettings {
             reverb_max_wet,
             reverb_max_rt60,
         )?;
+        validate_phone_mic_probability(phone_mic_probability)?;
         validate_distractor_settings(
             &distractor_dir,
             distractor_probability,
@@ -2666,6 +3111,7 @@ impl DatasetTransfromSettings {
             distractor_probability,
             distractor_negative_probability,
             distractor_split,
+            phone_mic_probability,
         })
     }
 
@@ -2678,6 +3124,8 @@ impl DatasetTransfromSettings {
             self.reverb_max_rt60,
         )
         .map_err(PyValueError::new_err)?;
+        validate_phone_mic_probability(self.phone_mic_probability)
+            .map_err(PyValueError::new_err)?;
         validate_distractor_settings(
             &self.distractor_dir,
             self.distractor_probability,
@@ -2713,6 +3161,7 @@ impl DatasetTransfromSettings {
         distractor_probability = 0.0,
         distractor_negative_probability = 0.0,
         distractor_split = String::from("train"),
+        phone_mic_probability = 0.0,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -2737,6 +3186,7 @@ impl DatasetTransfromSettings {
         distractor_probability: f64,
         distractor_negative_probability: f64,
         distractor_split: String,
+        phone_mic_probability: f64,
     ) -> PyResult<Self> {
         Self::try_new(
             pan_probability,
@@ -2760,6 +3210,7 @@ impl DatasetTransfromSettings {
             distractor_probability,
             distractor_negative_probability,
             distractor_split,
+            phone_mic_probability,
         )
         .map_err(PyValueError::new_err)
     }
@@ -2787,7 +3238,8 @@ impl DatasetTransfromSettings {
                 distractor_dir={:?},
                 distractor_probability={},
                 distractor_negative_probability={},
-                distractor_split={:?}
+                distractor_split={:?},
+                phone_mic_probability={}
             )"#,
             self.pan_probability,
             self.channel_switch_probability,
@@ -2809,7 +3261,8 @@ impl DatasetTransfromSettings {
             self.distractor_dir,
             self.distractor_probability,
             self.distractor_negative_probability,
-            self.distractor_split
+            self.distractor_split,
+            self.phone_mic_probability
         )
     }
 }
@@ -2830,7 +3283,7 @@ fn try_transform_for_training_with_rng(
 
     // Phase 1: pre-mixup per-sample augmentations in parallel with deterministically pre-drawn seeds.
     let pre_seeds: Vec<u64> = (0..size).map(|_| rng.gen::<u64>()).collect();
-    let real_rir_files = if settings.reverb_probability > 0.0 {
+    let real_rir_files = if settings.reverb_probability > 0.0 || settings.phone_mic_probability > 0.0 {
         discover_rir_files(&settings.rir_dir)
     } else {
         Vec::new()
@@ -2847,17 +3300,26 @@ fn try_transform_for_training_with_rng(
             pan_sample(sample, settings.pan_probability, stereo_eligible, &mut sample_rng);
             channel_switch_sample(sample, settings.channel_switch_probability, stereo_eligible, &mut sample_rng);
             tuning_jitter_sample(idx, sample, events, settings.tuning_jitter_probability, 30.0, &mut sample_rng);
-            reverb_sample(
+            let applied_phone_mic = phone_mic_sample(
                 sample,
-                settings.reverb_probability,
+                settings.phone_mic_probability,
                 sample_rate,
                 &real_rir_files,
-                settings.reverb_min_wet,
-                settings.reverb_max_wet,
-                settings.reverb_max_rt60,
                 &mut sample_rng,
             );
-            eq_sample(sample, settings.eq_probability, settings.eq_max_db, sample_rate, &mut sample_rng);
+            if !applied_phone_mic {
+                reverb_sample(
+                    sample,
+                    settings.reverb_probability,
+                    sample_rate,
+                    &real_rir_files,
+                    settings.reverb_min_wet,
+                    settings.reverb_max_wet,
+                    settings.reverb_max_rt60,
+                    &mut sample_rng,
+                );
+                eq_sample(sample, settings.eq_probability, settings.eq_max_db, sample_rate, &mut sample_rng);
+            }
             random_erasing_sample(idx, sample, events, settings.random_erasing_probability, &mut sample_rng);
         });
 
@@ -3884,6 +4346,7 @@ mod tests {
             0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None, seed,
             3.0, 3.0, 0.10, 0.35, 0.60,
             None, 0.0, 0.0, String::from("train"),
+            0.0,
         )
         .unwrap()
     }
@@ -4256,6 +4719,7 @@ mod tests {
             0.0,
             0.0,
             String::from("train"),
+            0.3, // phone_mic
         )
         .unwrap();
         let is_mono: Vec<bool> = (0..16).map(|i| i % 3 == 0).collect();
@@ -5099,5 +5563,344 @@ mod tests {
         // Cache directory must remain completely empty when skip_cache=true.
         assert_eq!(std::fs::read_dir(&cache_dir).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    fn write_test_f32_mono_wav(path: &Path, sample_rate: u32, samples: &[f32]) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let data_len = (samples.len() * 4) as u32;
+        let mut wav = Vec::with_capacity(44 + data_len as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&32u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for &s in samples {
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        std::fs::write(path, &wav).unwrap();
+    }
+
+    #[test]
+    fn fused_biquad_cascade_4_matches_sequential_hpf_peak_peak_lpf() {
+        let q = std::f64::consts::FRAC_1_SQRT_2;
+        let filters = [
+            BiquadCoeffs::highpass(16000.0, 110.0, q),
+            BiquadCoeffs::peaking_eq(16000.0, 420.0, 3.5, 1.4),
+            BiquadCoeffs::peaking_eq(16000.0, 3400.0, 3.0, 1.1),
+            BiquadCoeffs::lowpass(16000.0, 6400.0, q),
+        ];
+        let mut rng = StdRng::seed_from_u64(0x4B10);
+        let orig: Vec<f32> = (0..4096).map(|_| rng.gen_range(-1.0..1.0)).collect();
+        let mut seq = orig.clone();
+        for f in &filters {
+            f.apply_in_place(&mut seq);
+        }
+        let mut fused = orig;
+        BiquadCoeffs::apply_cascade_4_in_place(&filters, &mut fused);
+        let max_diff = seq
+            .iter()
+            .zip(fused.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-5, "fused 4-stage biquad diff too large: {max_diff}");
+    }
+
+    #[test]
+    fn discover_rir_files_prefers_recursive_train_subdir_and_preserves_flat_compat() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "a2m_rir_discovery_test_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+
+        // 1. Flat directory compatibility (no train/ subdir)
+        let flat_dir = root.join("flat");
+        write_test_f32_mono_wav(&flat_dir.join("room_b.wav"), 16000, &[1.0, 0.2]);
+        write_test_f32_mono_wav(&flat_dir.join("room_a.WAV"), 16000, &[1.0, 0.1]);
+        std::fs::write(flat_dir.join("readme.txt"), b"ignore").unwrap();
+        let flat_found = discover_rir_files(&Some(flat_dir.to_string_lossy().into_owned()));
+        assert_eq!(flat_found.len(), 2);
+        assert!(flat_found[0].ends_with("room_a.WAV"));
+        assert!(flat_found[1].ends_with("room_b.wav"));
+
+        // 2. Split directory (train/ exists): scans train/ recursively and strictly excludes val/test/root
+        let split_dir = root.join("split");
+        write_test_f32_mono_wav(&split_dir.join("train/small/r1.wav"), 16000, &[1.0, 0.2]);
+        write_test_f32_mono_wav(&split_dir.join("train/r0.wav"), 16000, &[1.0, 0.1]);
+        write_test_f32_mono_wav(&split_dir.join("val/val_leak.wav"), 16000, &[1.0, 0.3]);
+        write_test_f32_mono_wav(&split_dir.join("test/test_leak.wav"), 16000, &[1.0, 0.4]);
+        write_test_f32_mono_wav(&split_dir.join("stray_root.wav"), 16000, &[1.0, 0.5]);
+
+        let split_found = discover_rir_files(&Some(split_dir.to_string_lossy().into_owned()));
+        assert_eq!(split_found.len(), 2);
+        for p in &split_found {
+            let s = p.to_string_lossy();
+            assert!(s.contains("/train/"), "non-train RIR leaked: {s}");
+            assert!(!s.contains("val_leak") && !s.contains("test_leak") && !s.contains("stray_root"));
+        }
+
+        // 3. Cross-split symlinks (WAV symlink train/alias.wav -> ../val/val_leak.wav and
+        //    symlinked train/ dir -> val/) must be strictly rejected.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                split_dir.join("val/val_leak.wav"),
+                split_dir.join("train/alias_val.wav"),
+            )
+            .unwrap();
+            let after_wav_symlink =
+                discover_rir_files(&Some(split_dir.to_string_lossy().into_owned()));
+            assert_eq!(
+                after_wav_symlink.len(),
+                2,
+                "cross-split WAV symlink inside train/ must be rejected"
+            );
+
+            let symlink_train_root = root.join("symlink_train_root");
+            write_test_f32_mono_wav(&symlink_train_root.join("val/heldout.wav"), 16000, &[1.0, 0.2]);
+            std::os::unix::fs::symlink(
+                symlink_train_root.join("val"),
+                symlink_train_root.join("train"),
+            )
+            .unwrap();
+            let bad_train =
+                discover_rir_files(&Some(symlink_train_root.to_string_lossy().into_owned()));
+            assert!(
+                bad_train.is_empty(),
+                "symlinked train/ directory pointing to val/ must be rejected"
+            );
+        }
+
+        // 4. 48 kHz -> 16 kHz RIR loading anti-aliases 12 kHz ultrasonic tail & aligns direct peak to sample 0
+        let sr_48 = 48_000u32;
+        let len_48 = 24_000usize; // 0.5 s
+        let mut rir_48 = vec![0.0f32; len_48];
+        let peak_48 = 480usize;
+        rir_48[peak_48] = 1.0;
+        for i in (peak_48 + 48)..len_48 {
+            let t = ((i - peak_48) as f64) / (sr_48 as f64);
+            // 12 kHz ultrasonic sine (aliases to 4 kHz if naive stride-3 decimation is used!)
+            rir_48[i] = (0.35 * (2.0 * PI * 12_000.0 * t).sin()) as f32;
+        }
+        let rir_48_path = root.join("rir_48k.wav");
+        write_test_f32_mono_wav(&rir_48_path, sr_48, &rir_48);
+        let rir_16 = read_wav_rir_mono(&rir_48_path, 16_000).expect("48k RIR should load");
+        assert!(!rir_16.is_empty());
+        // Direct peak strictly at sample 0
+        let max_idx_16 = rir_16
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.abs().partial_cmp(&b.abs()).unwrap())
+            .map(|(i, _)| i)
+            .unwrap();
+        assert_eq!(max_idx_16, 0, "48->16 kHz RIR direct peak must align to sample 0");
+        // Check tail RMS (after 20 ms): naive decimation leaves ~0.25 RMS (relative to tail),
+        // whereas 4th-order Butterworth anti-aliasing at 7.2 kHz strongly attenuates 12 kHz!
+        let tail_start = 320usize.min(rir_16.len());
+        let tail_rms = (rir_16[tail_start..]
+            .iter()
+            .map(|&v| (v as f64) * (v as f64))
+            .sum::<f64>()
+            / ((rir_16.len() - tail_start).max(1) as f64))
+            .sqrt();
+        assert!(
+            tail_rms < 0.004,
+            "12 kHz ultrasonic component aliased into 16 kHz RIR tail: tail_rms={tail_rms:.5}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn phone_mic_preserves_impulse_onset_timing_mono_and_skips_generic_reverb_eq() {
+        let sr = 16000u32;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let rir_root = std::env::temp_dir().join(format!(
+            "a2m_phone_mic_rir_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        // Include a real RIR with leading silence AND negative direct peak to verify alignment & polarity fix.
+        let mut rir = vec![0.0f32; 800];
+        rir[120] = -1.0; // leading silence + inverted direct impulse
+        rir[200] = 0.25;
+        rir[340] = -0.15;
+        write_test_f32_mono_wav(&rir_root.join("train/room1.wav"), sr, &rir);
+        let rir_files = discover_rir_files(&Some(rir_root.to_string_lossy().into_owned()));
+        assert_eq!(rir_files.len(), 1);
+
+        let impulse_idx = 2000usize;
+        for seed in 0u64..12 {
+            let mut rng = StdRng::seed_from_u64(1000 + seed);
+            let mut left = vec![0.0f32; 8000];
+            let mut right = vec![0.0f32; 8000];
+            left[impulse_idx] = 0.9;
+            right[impulse_idx] = 0.7;
+            let mut sample = (left, right);
+
+            let use_real = if seed % 2 == 0 { &rir_files[..] } else { &[][..] };
+            let applied = phone_mic_sample(&mut sample, 1.0, sr, use_real, &mut rng);
+            assert!(applied);
+            assert_eq!(sample.0, sample.1, "phone_mic output must be exact mono (L == R)");
+            for &v in &sample.0 {
+                assert!(v.is_finite(), "non-finite sample produced");
+            }
+
+            let peak_idx = sample
+                .0
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.abs().partial_cmp(&b.abs()).unwrap())
+                .map(|(i, _)| i)
+                .unwrap();
+            let shift = (peak_idx as isize - impulse_idx as isize).abs();
+            assert!(
+                shift <= 2,
+                "seed={seed}: impulse onset shifted by {shift} samples (peak_idx={peak_idx}, expected={impulse_idx})"
+            );
+        }
+
+        // Verify phone_mic skips generic reverb_sample + eq_sample when it fires
+        let mut s_only_phone = zero_settings(Some(777));
+        s_only_phone.phone_mic_probability = 1.0;
+        s_only_phone.rir_dir = Some(rir_root.to_string_lossy().into_owned());
+
+        let mut s_with_reverb_eq = s_only_phone.clone();
+        s_with_reverb_eq.reverb_probability = 1.0;
+        s_with_reverb_eq.eq_probability = 1.0;
+
+        let mut b1 = make_sine_batch(4, 8000, 50, sr, 440.0);
+        let mut b2 = make_sine_batch(4, 8000, 50, sr, 440.0);
+        let orig_events = b1.events.clone();
+        transform_for_training(&mut b1, sr, &s_only_phone);
+        transform_for_training(&mut b2, sr, &s_with_reverb_eq);
+        assert_eq!(b1.samples, b2.samples, "generic reverb+EQ must be skipped when phone_mic fires");
+        assert_eq!(b1.events, orig_events, "phone_mic must not alter target labels");
+
+        // Determinism across Rayon thread counts
+        let pool_1 = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let pool_4 = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let mut bt1 = make_sine_batch(8, 8000, 50, sr, 440.0);
+        let mut bt4 = make_sine_batch(8, 8000, 50, sr, 440.0);
+        pool_1.install(|| transform_for_training(&mut bt1, sr, &s_only_phone));
+        pool_4.install(|| transform_for_training(&mut bt4, sr, &s_only_phone));
+        assert_eq!(bt1.samples, bt4.samples);
+        assert_finite_and_bounded(&bt4, 10.0);
+
+        let _ = std::fs::remove_dir_all(&rir_root);
+    }
+
+    #[test]
+    fn phone_mic_attenuates_low_bass_and_compresses_dynamic_range() {
+        let sr = 16000u32;
+        let n = 32000usize; // 2.0 s
+
+        // 1. Low-bass (< 100 Hz) attenuation check using Goertzel / DFT magnitude ratio at 40 Hz vs 1000 Hz
+        let tone_mag = |sig: &[f32], freq_hz: f64| -> f64 {
+            let mut re = 0.0f64;
+            let mut im = 0.0f64;
+            // Measure steady-state second half to avoid initial filter transient
+            let start = sig.len() / 2;
+            for (k, &s) in sig[start..].iter().enumerate() {
+                let ang = 2.0 * PI * freq_hz * (k as f64) / (sr as f64);
+                re += (s as f64) * ang.cos();
+                im -= (s as f64) * ang.sin();
+            }
+            (re * re + im * im).sqrt() / ((sig.len() - start) as f64)
+        };
+
+        let mut bass_ratios_db = Vec::new();
+        for seed in 0u64..8 {
+            let mut left = Vec::with_capacity(n);
+            for i in 0..n {
+                let t = (i as f64) / (sr as f64);
+                // Equal-amplitude 40 Hz sub-bass + 1000 Hz mid-band tone
+                let s = 0.25 * (2.0 * PI * 40.0 * t).sin() + 0.25 * (2.0 * PI * 1000.0 * t).sin();
+                left.push(s as f32);
+            }
+            let right = left.clone();
+            let mut sample = (left, right);
+            let mut rng = StdRng::seed_from_u64(5000 + seed);
+            assert!(phone_mic_sample(&mut sample, 1.0, sr, &[], &mut rng));
+            let m40 = tone_mag(&sample.0, 40.0);
+            let m1000 = tone_mag(&sample.0, 1000.0);
+            let ratio_db = 20.0 * ((m40 + 1e-12) / (m1000 + 1e-12)).log10();
+            bass_ratios_db.push(ratio_db);
+        }
+        let mean_bass_db: f64 = bass_ratios_db.iter().sum::<f64>() / (bass_ratios_db.len() as f64);
+        assert!(
+            mean_bass_db < -8.0,
+            "expected strong <100 Hz HPF attenuation (mean 40Hz/1000Hz < -8 dB), got {:.2} dB ({:?})",
+            mean_bass_db,
+            bass_ratios_db
+        );
+
+        // 2. AGC dynamic-range compression: 85% quiet pp passage (0.03) + 15% loud ff burst (0.50).
+        // After temporary -20 dBFS overall normalization, the ff burst sits around -12 dBFS,
+        // exercising AGC thresholds across the full [-22, -13] dBFS range.
+        let split = (n * 85) / 100;
+        let mut left = vec![0.0f32; n];
+        for i in 0..n {
+            let t = (i as f64) / (sr as f64);
+            let amp = if i < split { 0.03 } else { 0.50 };
+            left[i] = (amp * (2.0 * PI * 880.0 * t).sin()) as f32;
+        }
+        let rms_slice = |s: &[f32]| -> f64 {
+            (s.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / (s.len() as f64)).sqrt()
+        };
+        let in_quiet = rms_slice(&left[2000..split - 2000]);
+        let in_loud = rms_slice(&left[split + 800..n - 400]);
+        let in_dr_db = 20.0 * (in_loud / in_quiet).log10();
+
+        let mut compressed_deltas = Vec::new();
+        for seed in 0u64..8 {
+            let mut sample = (left.clone(), left.clone());
+            let mut rng = StdRng::seed_from_u64(9000 + seed);
+            assert!(phone_mic_sample(&mut sample, 1.0, sr, &[], &mut rng));
+            let out_quiet = rms_slice(&sample.0[2000..split - 2000]);
+            let out_loud = rms_slice(&sample.0[split + 800..n - 400]);
+            let out_dr_db = 20.0 * (out_loud / out_quiet).log10();
+            let delta = in_dr_db - out_dr_db;
+            assert!(
+                delta > 0.5,
+                "seed={seed}: expected positive AGC dynamic-range compression, got {delta:.2} dB"
+            );
+            compressed_deltas.push(delta);
+        }
+        let mean_reduction_db: f64 =
+            compressed_deltas.iter().sum::<f64>() / (compressed_deltas.len() as f64);
+        assert!(
+            mean_reduction_db > 3.0,
+            "expected AGC to compress loud/quiet burst by > 3.0 dB on average, got {:.2} dB ({:?})",
+            mean_reduction_db,
+            compressed_deltas
+        );
+
+        // 3. Validation rejects out-of-range / non-finite phone_mic_probability
+        for bad_p in [-0.01f64, 1.01, f64::NAN, f64::INFINITY] {
+            let res = DatasetTransfromSettings::try_new(
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None, None,
+                3.0, 3.0, 0.10, 0.35, 0.60, None, 0.0, 0.0, String::from("train"),
+                bad_p,
+            );
+            assert!(res.is_err(), "expected error for phone_mic_probability={bad_p}");
+        }
     }
 }

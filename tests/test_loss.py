@@ -767,76 +767,63 @@ def test_attack_velocity_masking():
         unpack_packed_targets(jnp.zeros((8, 300), dtype=jnp.float32))
 
 
-def test_train_cli_phase1_presets_label_smoothing_and_lr_min_ratio():
-    # Defaults
+def test_train_cli_phase1_presets_label_smoothing_and_lr_min_ratio(tmp_path):
+    # Defaults: pruned CLI flags removed, --rir-dir defaults to None, proven defaults baked in
     defaults = train_module.parse_args([])
-    assert defaults.aug_preset == "mild"
-    assert defaults.label_smoothing is None
-    assert defaults.lr_min_ratio == pytest.approx(0.05)
+    assert defaults.rir_dir is None
+    assert not hasattr(defaults, "aug_preset")
+    assert not hasattr(defaults, "label_smoothing")
+    assert not hasattr(defaults, "lr_min_ratio")
+    assert not hasattr(defaults, "allow_stereo_augment_on_mono")
+    assert not hasattr(defaults, "prior_sample_count")
+    assert train_module.DEFAULT_LR_MIN_RATIO == pytest.approx(0.05)
+    assert train_module.DEFAULT_PRIOR_SAMPLE_COUNT == 32
+    assert train_module.DEFAULT_PHONE_MIC_PROBABILITY == pytest.approx(0.20)
 
-    # Clean preset: all probabilities 0.0 and label_smoothing_alpha == 0.0
-    clean_ts = train_module.build_transform_settings("clean")
-    assert clean_ts.pan_probability == 0.0
-    assert clean_ts.channel_switch_probability == 0.0
-    assert clean_ts.random_erasing_probability == 0.0
-    assert clean_ts.mixup_probability == 0.0
-    assert clean_ts.gain_probability == 0.0
-    assert clean_ts.noise_probability == 0.0
-    assert clean_ts.label_smoothing_alpha == 0.0
-    assert clean_ts.tuning_jitter_probability == 0.0
-    assert clean_ts.reverb_probability == 0.0
-    assert clean_ts.eq_probability == 0.0
+    # Default training augmentations: zero mixup/erasing/channel_switch/label_smoothing,
+    # mild audio ranges + phone_mic_probability=0.20
+    default_ts = train_module.build_transform_settings()
+    assert default_ts.mixup_probability == 0.0
+    assert default_ts.random_erasing_probability == 0.0
+    assert default_ts.label_smoothing_alpha == 0.0
+    assert default_ts.channel_switch_probability == 0.0
+    assert default_ts.pan_probability == pytest.approx(0.15)
+    assert default_ts.gain_probability == pytest.approx(0.4)
+    assert default_ts.noise_probability == pytest.approx(0.25)
+    assert default_ts.tuning_jitter_probability == pytest.approx(0.2)
+    assert default_ts.reverb_probability == pytest.approx(0.2)
+    assert default_ts.eq_probability == pytest.approx(0.25)
+    assert default_ts.phone_mic_probability == pytest.approx(0.20)
+    assert default_ts.rir_dir is None
+    assert default_ts.gain_max_db == pytest.approx(3.0)
+    assert default_ts.eq_max_db == pytest.approx(3.0)
+    assert default_ts.reverb_min_wet == pytest.approx(0.10)
+    assert default_ts.reverb_max_wet == pytest.approx(0.35)
+    assert default_ts.reverb_max_rt60 == pytest.approx(0.60)
 
-    # Mild preset (default): zero mixup/erasing/channel_switch/label_smoothing, mild audio ranges
-    mild_ts = train_module.build_transform_settings("mild")
-    assert mild_ts.mixup_probability == 0.0
-    assert mild_ts.random_erasing_probability == 0.0
-    assert mild_ts.label_smoothing_alpha == 0.0
-    assert mild_ts.channel_switch_probability == 0.0
-    assert mild_ts.pan_probability == pytest.approx(0.15)
-    assert mild_ts.gain_probability == pytest.approx(0.4)
-    assert mild_ts.noise_probability == pytest.approx(0.25)
-    assert mild_ts.tuning_jitter_probability == pytest.approx(0.2)
-    assert mild_ts.reverb_probability == pytest.approx(0.2)
-    assert mild_ts.eq_probability == pytest.approx(0.25)
-    assert mild_ts.gain_max_db == pytest.approx(3.0)
-    assert mild_ts.eq_max_db == pytest.approx(3.0)
-    assert mild_ts.reverb_min_wet == pytest.approx(0.10)
-    assert mild_ts.reverb_max_wet == pytest.approx(0.35)
-    assert mild_ts.reverb_max_rt60 == pytest.approx(0.60)
+    # --rir-dir parses cleanly when directory contains at least one .wav and wires into TransformSettings
+    rir_dir = tmp_path / "rirs"
+    rir_dir.mkdir()
+    (rir_dir / "room.wav").write_bytes(b"RIFF")
+    parsed = train_module.parse_args(["--rir-dir", str(rir_dir)])
+    assert parsed.rir_dir == rir_dir
+    ts_with_rir = train_module.build_transform_settings(rir_dir=parsed.rir_dir)
+    assert ts_with_rir.rir_dir == str(rir_dir)
 
-    # Legacy preset: previous probabilities + wide ranges
-    # Explicit --label-smoothing override (including upper boundary 0.25)
-    overridden = train_module.build_transform_settings("mild", label_smoothing=0.01)
-    assert overridden.label_smoothing_alpha == pytest.approx(0.01)
-    at_max = train_module.build_transform_settings("mild", label_smoothing=0.25)
-    assert at_max.label_smoothing_alpha == pytest.approx(0.25)
-    for bad_ls in (-0.01, 0.25001, 0.49999, 0.5, float("nan"), float("inf")):
-        with pytest.raises(ValueError):
-            train_module.build_transform_settings("mild", label_smoothing=bad_ls)
+    # Empty --rir-dir is rejected so users never silently fall back to synthetic-only RIRs
+    empty_rir_dir = tmp_path / "empty_rirs"
+    empty_rir_dir.mkdir()
 
-    # CLI flags parse cleanly
-    parsed = train_module.parse_args([
-        "--aug-preset", "clean",
-        "--label-smoothing", "0.02",
-        "--lr-min-ratio", "0.10",
-    ])
-    assert parsed.aug_preset == "clean"
-    assert parsed.label_smoothing == pytest.approx(0.02)
-    assert parsed.lr_min_ratio == pytest.approx(0.10)
-
-    # Invalid CLI arguments rejected
+    # Pruned CLI flags, missing --rir-dir, and empty --rir-dir are rejected
     for bad_argv in (
-        ["--aug-preset", "extreme"],
-        ["--label-smoothing", "-0.01"],
-        ["--label-smoothing", "0.25001"],
-        ["--label-smoothing", "0.49999"],
-        ["--label-smoothing", "0.5"],
-        ["--label-smoothing", "nan"],
-        ["--lr-min-ratio", "-0.01"],
-        ["--lr-min-ratio", "1.01"],
-        ["--lr-min-ratio", "nan"],
-        ["--lr-min-ratio", "inf"],
+        ["--aug-preset", "mild"],
+        ["--aug-preset", "clean"],
+        ["--label-smoothing", "0.02"],
+        ["--allow-stereo-augment-on-mono"],
+        ["--prior-sample-count", "16"],
+        ["--lr-min-ratio", "0.10"],
+        ["--rir-dir", str(tmp_path / "does_not_exist")],
+        ["--rir-dir", str(empty_rir_dir)],
     ):
         with pytest.raises(SystemExit):
             train_module.parse_args(bad_argv)

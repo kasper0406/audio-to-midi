@@ -85,8 +85,6 @@ MODEL_DTYPE = jnp.float32
 FORWARD_DTYPE = jnp.bfloat16
 BACKWARD_DTYPE = jnp.bfloat16
 
-VALID_AUG_PRESETS = ("mild", "clean")
-DEFAULT_AUG_PRESET = "mild"
 VALID_OPTIMIZERS = ("muon", "adamw")
 DEFAULT_OPTIMIZER = "muon"
 # With consistent_rms=0.2, Muon's elementwise update RMS scales as 0.2 * lr; empirically
@@ -95,6 +93,8 @@ DEFAULT_OPTIMIZER = "muon"
 DEFAULT_MUON_LR_MULTIPLIER = 30.0
 DEFAULT_BATCH_SIZE = 64
 DEFAULT_LR_MIN_RATIO = 0.05
+DEFAULT_PRIOR_SAMPLE_COUNT = 32
+DEFAULT_PHONE_MIC_PROBABILITY = 0.20
 DEFAULT_EMA_DECAY = 0.999
 
 
@@ -614,53 +614,33 @@ def restore_training_checkpoint(
 
 
 def build_transform_settings(
-    aug_preset: str = DEFAULT_AUG_PRESET,
     *,
-    label_smoothing: Optional[float] = None,
+    rir_dir: Optional[Path | str] = None,
+    phone_mic_probability: float = DEFAULT_PHONE_MIC_PROBABILITY,
     distractor_dir: Optional[Path | str] = None,
     distractor_probability: float = 0.0,
     distractor_negative_probability: float = 0.0,
 ) -> TransformSettings:
-    """Build ``TransformSettings`` for the requested augmentation preset with optional overrides."""
-    if aug_preset not in VALID_AUG_PRESETS:
-        raise ValueError(f"aug_preset must be one of {VALID_AUG_PRESETS}, got {aug_preset!r}")
-
-    if aug_preset == "clean":
-        settings = TransformSettings(
-            pan_probability=0.0,
-            channel_switch_probability=0.0,
-            random_erasing_probability=0.0,
-            mixup_probability=0.0,
-            gain_probability=0.0,
-            noise_probability=0.0,
-            label_smoothing_alpha=0.0,
-            tuning_jitter_probability=0.0,
-            reverb_probability=0.0,
-            eq_probability=0.0,
-        )
-    else:
-        settings = TransformSettings(
-            pan_probability=0.15,
-            channel_switch_probability=0.0,
-            random_erasing_probability=0.0,
-            mixup_probability=0.0,
-            gain_probability=0.4,
-            noise_probability=0.25,
-            label_smoothing_alpha=0.0,
-            tuning_jitter_probability=0.2,
-            reverb_probability=0.2,
-            eq_probability=0.25,
-            gain_max_db=3.0,
-            eq_max_db=3.0,
-            reverb_min_wet=0.10,
-            reverb_max_wet=0.35,
-            reverb_max_rt60=0.60,
-        )
-    if label_smoothing is not None:
-        alpha = float(label_smoothing)
-        if not math.isfinite(alpha) or not (0.0 <= alpha <= 0.25):
-            raise ValueError(f"label_smoothing must be finite and in [0.0, 0.25], got {label_smoothing}")
-        settings = replace(settings, label_smoothing_alpha=alpha)
+    """Build default training ``TransformSettings`` with optional RIR and distractor overrides."""
+    settings = TransformSettings(
+        pan_probability=0.15,
+        channel_switch_probability=0.0,
+        random_erasing_probability=0.0,
+        mixup_probability=0.0,
+        gain_probability=0.4,
+        noise_probability=0.25,
+        label_smoothing_alpha=0.0,
+        tuning_jitter_probability=0.2,
+        reverb_probability=0.2,
+        eq_probability=0.25,
+        phone_mic_probability=float(phone_mic_probability),
+        rir_dir=None if rir_dir is None else str(rir_dir),
+        gain_max_db=3.0,
+        eq_max_db=3.0,
+        reverb_min_wet=0.10,
+        reverb_max_wet=0.35,
+        reverb_max_rt60=0.60,
+    )
 
     if (
         distractor_dir is not None
@@ -2248,11 +2228,6 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         help="Pre-parse all MAESTRO MIDI files and build interval indexes at startup before spawning data workers.",
     )
     parser.add_argument(
-        "--allow-stereo-augment-on-mono",
-        action="store_true",
-        help="Allow pan and channel-switch augmentations on mono-duplicated MAESTRO audio (default: disabled).",
-    )
-    parser.add_argument(
         "--validation-dir",
         action="append",
         default=[],
@@ -2342,12 +2317,6 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         type=str,
         default=default_jax_cache,
         help="Directory for JAX persistent compilation cache (or set JAX_COMPILATION_CACHE_DIR; empty string disables).",
-    )
-    parser.add_argument(
-        "--prior-sample-count",
-        type=int,
-        default=32,
-        help="Number of training samples used to estimate output class prior at startup (0 uses fallback 0.04).",
     )
     parser.add_argument(
         "--stem",
@@ -2460,22 +2429,13 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         ),
     )
     parser.add_argument(
-        "--aug-preset",
-        choices=VALID_AUG_PRESETS,
-        default=DEFAULT_AUG_PRESET,
-        help=f"Audio/label augmentation preset: 'mild' or 'clean' (default: {DEFAULT_AUG_PRESET}).",
-    )
-    parser.add_argument(
-        "--label-smoothing",
-        type=float,
+        "--rir-dir",
+        type=Path,
         default=None,
-        help="Optional override for label smoothing alpha in [0.0, 0.25] (default: use --aug-preset value).",
-    )
-    parser.add_argument(
-        "--lr-min-ratio",
-        type=float,
-        default=DEFAULT_LR_MIN_RATIO,
-        help=f"Minimum cosine decay learning-rate ratio in [0.0, 1.0] (default: {DEFAULT_LR_MIN_RATIO}).",
+        help=(
+            "Optional path to a directory of room impulse response (.wav) files for live "
+            "reverb and iPhone-mic augmentation (uses <rir-dir>/train if present)."
+        ),
     )
     parser.add_argument(
         "--optimizer",
@@ -2530,11 +2490,56 @@ def parse_args(
         parser.error("--num-workers must be >= 0")
     if not (0.0 <= args.maestro_ratio <= 1.0):
         parser.error("--maestro-ratio must be in [0.0, 1.0]")
-    if args.label_smoothing is not None:
-        if not math.isfinite(args.label_smoothing) or not (0.0 <= args.label_smoothing <= 0.25):
-            parser.error("--label-smoothing must be finite and in [0.0, 0.25]")
-    if not math.isfinite(args.lr_min_ratio) or not (0.0 <= args.lr_min_ratio <= 1.0):
-        parser.error("--lr-min-ratio must be finite and in [0.0, 1.0]")
+    if args.rir_dir is not None:
+        rir_root = Path(args.rir_dir).resolve()
+        if not rir_root.is_dir():
+            parser.error(f"--rir-dir directory not found: {args.rir_dir}")
+        train_sub = rir_root / "train"
+        if train_sub.exists() or train_sub.is_symlink():
+            if train_sub.is_symlink() or not train_sub.is_dir():
+                parser.error(f"--rir-dir train/ entry must be a real directory inside {rir_root}")
+            resolved_train = train_sub.resolve()
+            if not resolved_train.is_relative_to(rir_root):
+                parser.error(f"--rir-dir train/ resolves outside {rir_root}")
+            # Match Rust discover_rir_files eligibility exactly: non-symlink dirs & non-symlink .wav files
+            has_wav = False
+            stack = [resolved_train]
+            while stack and not has_wav:
+                cur = stack.pop()
+                try:
+                    entries = list(cur.iterdir())
+                except OSError:
+                    continue
+                for entry in entries:
+                    if entry.is_symlink():
+                        continue
+                    try:
+                        is_dir = entry.is_dir()
+                        is_file = entry.is_file()
+                    except OSError:
+                        continue
+                    if is_dir:
+                        if entry.resolve().is_relative_to(resolved_train):
+                            stack.append(entry)
+                    elif (
+                        is_file
+                        and entry.suffix.lower() == ".wav"
+                        and entry.resolve().is_relative_to(resolved_train)
+                    ):
+                        has_wav = True
+                        break
+            if not has_wav:
+                parser.error(f"--rir-dir contains no eligible non-symlink .wav files under {resolved_train}")
+        else:
+            has_wav = any(
+                not p.is_symlink()
+                and p.is_file()
+                and p.suffix.lower() == ".wav"
+                and p.resolve().is_relative_to(rir_root)
+                for p in rir_root.iterdir()
+            )
+            if not has_wav:
+                parser.error(f"--rir-dir contains no eligible non-symlink .wav files in {rir_root}")
     if not math.isfinite(args.distractor_probability) or not (0.0 <= args.distractor_probability <= 1.0):
         parser.error("--distractor-probability must be finite and in [0.0, 1.0]")
     if not math.isfinite(args.distractor_negative_probability) or not (
@@ -2581,9 +2586,7 @@ def parse_args(
                 held_key_onset_weight=args.held_key_onset_weight,
                 soft_onset_boost=args.soft_onset_boost,
                 pedal_edge_weight=args.pedal_edge_weight,
-                label_smoothing_alpha=(
-                    0.0 if args.label_smoothing is None else args.label_smoothing
-                ),
+                label_smoothing_alpha=0.0,
             )
         )
     except ValueError as exc:
@@ -2685,8 +2688,7 @@ def main():
         ])
 
     transform_settings = build_transform_settings(
-        args.aug_preset,
-        label_smoothing=args.label_smoothing,
+        rir_dir=args.rir_dir,
         distractor_dir=args.distractor_dir,
         distractor_probability=args.distractor_probability,
         distractor_negative_probability=args.distractor_negative_probability,
@@ -2729,9 +2731,10 @@ def main():
     h_params["train/attention_impl"] = str(args.attention_impl)
     h_params["train/total_steps"] = num_steps
     h_params["train/warmup_steps"] = warmup_steps
-    h_params["train/aug_preset"] = args.aug_preset
     h_params["train/label_smoothing"] = float(transform_settings.label_smoothing_alpha)
-    h_params["train/lr_min_ratio"] = float(args.lr_min_ratio)
+    h_params["train/lr_min_ratio"] = float(DEFAULT_LR_MIN_RATIO)
+    h_params["train/phone_mic_probability"] = float(transform_settings.phone_mic_probability)
+    h_params["train/rir_dir"] = str(transform_settings.rir_dir or "")
     h_params["train/optimizer"] = str(args.optimizer)
     if args.optimizer == "muon":
         h_params["train/muon_lr_multiplier"] = float(DEFAULT_MUON_LR_MULTIPLIER)
@@ -2830,7 +2833,7 @@ def main():
         estimated_prior = estimate_prior_from_dataset(
             dataset_dir,
             num_frames_scalar,
-            max_samples=args.prior_sample_count,
+            max_samples=DEFAULT_PRIOR_SAMPLE_COUNT,
             fallback=model_config.get("output_frame_prior", DEFAULT_FRAME_PRIOR),
             apply_sustain=args.maestro_apply_sustain,
         )
@@ -2854,7 +2857,7 @@ def main():
         weight_decay,
         warmup_steps,
         num_steps,
-        lr_min_ratio=args.lr_min_ratio,
+        lr_min_ratio=DEFAULT_LR_MIN_RATIO,
         optimizer=args.optimizer,
     )
     single_member_params = jax.tree_util.tree_map(
@@ -2880,7 +2883,7 @@ def main():
             base_learning_rate,
             warmup_steps,
             max(1, num_steps - warmup_steps),
-            lr_min_ratio=args.lr_min_ratio,
+            lr_min_ratio=DEFAULT_LR_MIN_RATIO,
         )
         if args.optimizer == "muon"
         else None
@@ -2918,7 +2921,7 @@ def main():
             output_divisions=num_model_output_frames,
             transform_settings=transform_settings,
             augment_maestro=args.maestro_augment,
-            allow_stereo_augment_on_mono=args.allow_stereo_augment_on_mono,
+            allow_stereo_augment_on_mono=False,
             apply_sustain=args.maestro_apply_sustain,
             rms_cache_path=args.maestro_rms_cache,
             precompute_rms=args.precompute_maestro_rms,
@@ -2942,8 +2945,9 @@ def main():
 
     print(
         f"Starting training with loss weights: {loss_weights}, "
-        f"loss_options={loss_options}, aug_preset={args.aug_preset}, "
-        f"label_smoothing={transform_settings.label_smoothing_alpha}, lr_min_ratio={args.lr_min_ratio}, "
+        f"loss_options={loss_options}, "
+        f"label_smoothing={transform_settings.label_smoothing_alpha}, lr_min_ratio={DEFAULT_LR_MIN_RATIO}, "
+        f"phone_mic_probability={transform_settings.phone_mic_probability}, rir_dir={transform_settings.rir_dir}, "
         f"optimizer={args.optimizer}, "
         f"ema_decay={args.ema_decay}, "
         f"apply_sustain={args.maestro_apply_sustain}, minibatch_size={minibatch_size}, "

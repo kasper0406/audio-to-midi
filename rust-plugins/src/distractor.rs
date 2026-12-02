@@ -112,7 +112,7 @@ fn validate_sample_rate(sr: u32, label: &str) -> Result<(), String> {
 /// The kernel half-width scales with `ceil(src_sr / dst_sr)` (at least 16 taps per side) so
 /// downsampling (e.g. 48 kHz -> 16 kHz) achieves strong stopband attenuation (>55 dB) while
 /// bounding output allocations against pathological headers.
-fn resample_1d_rate(
+pub(crate) fn resample_1d_rate(
     input: &[f32],
     src_sr: u32,
     dst_sr: u32,
