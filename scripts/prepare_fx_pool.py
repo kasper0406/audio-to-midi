@@ -86,8 +86,22 @@ def discover_clips(source_dir: Path) -> List[Path]:
     return clips
 
 
-def _assert_safe_output_path(output_root: Path, rel: Path, source_root: Path) -> Path:
-    """Ensure every parent component under `output_root` is a real dir strictly inside `output_root`."""
+def _assert_safe_output_path(
+    output_root: Path,
+    rel: Path,
+    source_root: Path,
+    src_clip_real: Path,
+) -> Path:
+    """Ensure output ancestors are non-symlinks inside `output_root` and source/output never overlap."""
+    if (
+        src_clip_real == output_root
+        or output_root in src_clip_real.parents
+        or src_clip_real in output_root.parents
+    ):
+        raise ValueError(
+            f"Refusing to build: source clip '{rel}' resolves to {src_clip_real}, "
+            f"which overlaps output_dir {output_root}"
+        )
     cur = output_root
     for part in rel.parts[:-1]:
         cur = cur / part
@@ -105,10 +119,15 @@ def _assert_safe_output_path(output_root: Path, rel: Path, source_root: Path) ->
         ) from exc
     if not dst_dir.is_symlink() and dst_dir.exists():
         resolved_dst = dst_dir.resolve()
-        if resolved_dst == source_root or source_root in resolved_dst.parents or resolved_dst in source_root.parents:
-            raise ValueError(
-                f"Refusing to mutate destination {dst_dir} overlapping source_dir {source_root}"
-            )
+        for protected in (source_root, src_clip_real):
+            if (
+                resolved_dst == protected
+                or protected in resolved_dst.parents
+                or resolved_dst in protected.parents
+            ):
+                raise ValueError(
+                    f"Refusing to mutate destination {dst_dir} overlapping source path {protected}"
+                )
     return dst_dir
 
 
@@ -388,29 +407,107 @@ def _publish_clip_atomically(
     out_16k: np.ndarray,
     provenance: Dict[str, Any],
 ) -> None:
-    """Publish complete clip bundle (audio + labels + provenance) atomically.
+    """Stage the entire clip bundle (audio + labels + provenance) and swap it in as a unit.
 
-    Removes any stale `.provenance.json` before replacing files and writes `.provenance.json`
-    last so an interrupted write can never register as a valid cache hit.
+    If any write or label copy fails during staging, the staging directory is cleaned up and
+    any existing `dst_dir` remains completely untouched (never mixing new audio with old labels).
     """
-    if dst_dir.is_symlink():
-        dst_dir.unlink()
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    prov_path = dst_dir / ".provenance.json"
-    if prov_path.is_symlink() or prov_path.exists():
-        prov_path.unlink()
+    dst_dir.parent.mkdir(parents=True, exist_ok=True)
+    stage_dir = Path(tempfile.mkdtemp(prefix=".stage_", dir=str(dst_dir.parent)))
+    old_backup: Optional[Path] = None
+    try:
+        _atomic_write_flac(stage_dir / "performance.flac", out_16k, fx.SR_OUT)
+        _atomic_copy_file(src_dir / "performance.csv", stage_dir / "performance.csv")
+        src_ped = src_dir / PEDAL_CSV_NAME
+        if src_ped.exists():
+            _atomic_copy_file(src_ped, stage_dir / PEDAL_CSV_NAME)
+        _atomic_write_json(stage_dir / ".provenance.json", provenance)
 
-    _atomic_write_flac(dst_dir / "performance.flac", out_16k, fx.SR_OUT)
-    _atomic_copy_file(src_dir / "performance.csv", dst_dir / "performance.csv")
+        if dst_dir.is_symlink() or dst_dir.is_file():
+            dst_dir.unlink()
+            os.replace(str(stage_dir), str(dst_dir))
+        elif dst_dir.exists():
+            # Swap via sibling backup dir so an error never drops dst_dir
+            backup_candidate = Path(
+                tempfile.mktemp(prefix=".old_", dir=str(dst_dir.parent))
+            )
+            os.replace(str(dst_dir), str(backup_candidate))
+            old_backup = backup_candidate
+            try:
+                os.replace(str(stage_dir), str(dst_dir))
+            except Exception:
+                os.replace(str(old_backup), str(dst_dir))
+                old_backup = None
+                raise
+        else:
+            os.replace(str(stage_dir), str(dst_dir))
+    except Exception:
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
+    finally:
+        if old_backup is not None and old_backup.exists():
+            shutil.rmtree(old_backup, ignore_errors=True)
 
-    src_ped = src_dir / PEDAL_CSV_NAME
-    dst_ped = dst_dir / PEDAL_CSV_NAME
-    if src_ped.exists():
-        _atomic_copy_file(src_ped, dst_ped)
-    elif dst_ped.is_symlink() or dst_ped.exists():
-        dst_ped.unlink()
 
-    _atomic_write_json(prov_path, provenance)
+def _prune_stale_output_clips(
+    output_root: Path,
+    expected_rels: set[str],
+    source_root: Path,
+) -> int:
+    """Remove previously published clip directories under `output_root` no longer in `expected_rels`."""
+    removed = 0
+    stale_dirs: List[Path] = []
+    for root, dirs, files in os.walk(output_root, followlinks=False):
+        root_path = Path(root)
+        # Inspect symlinked clip directories directly without traversing into them
+        kept_dirs: List[str] = []
+        for d in sorted(dirs):
+            if d.startswith("."):
+                continue
+            cand = root_path / d
+            if cand.is_symlink():
+                rel_posix = cand.relative_to(output_root).as_posix()
+                if rel_posix not in expected_rels:
+                    stale_dirs.append(cand)
+            else:
+                kept_dirs.append(d)
+        dirs[:] = kept_dirs
+
+        file_set = set(files)
+        if root_path != output_root and (
+            "performance.csv" in file_set
+            or ".provenance.json" in file_set
+            or any(name in file_set for name in AUDIO_FILENAMES)
+        ):
+            rel_posix = root_path.relative_to(output_root).as_posix()
+            if rel_posix not in expected_rels:
+                stale_dirs.append(root_path)
+                dirs[:] = []
+
+    for stale in stale_dirs:
+        if stale.is_symlink():
+            stale.unlink()
+            removed += 1
+        elif stale.exists():
+            resolved = stale.resolve()
+            try:
+                resolved.relative_to(output_root)
+            except ValueError:
+                continue
+            if resolved == source_root or source_root in resolved.parents or resolved in source_root.parents:
+                continue
+            shutil.rmtree(stale)
+            removed += 1
+        # Prune now-empty ancestor directories up to output_root
+        parent = stale.parent
+        while parent != output_root:
+            try:
+                parent.rmdir()
+            except OSError:
+                break
+            parent = parent.parent
+    return removed
 
 
 def _read_stereo_float64(audio_path: Path) -> Tuple[np.ndarray, int]:
@@ -650,10 +747,11 @@ def build_fx_pool(
             preset_shas[p.stem] = (p.resolve(), sha256_file(p))
 
     output_root.mkdir(parents=True, exist_ok=True)
-    # Validate ALL destination paths before mutating any file or directory
+    # Validate ALL source & destination paths before mutating any file or directory
     tasks: List[Dict[str, Any]] = []
     for rel in clip_rels:
-        dst_dir = _assert_safe_output_path(output_root, rel, source_root)
+        src_clip_real = (source_root / rel).resolve()
+        dst_dir = _assert_safe_output_path(output_root, rel, source_root, src_clip_real)
         posix = rel.as_posix()
         chain_id, style, clip_seed = wet_map.get(posix, (None, None, deterministic_clip_seed(posix, seed)))
         preset_path_str: Optional[str] = None
@@ -702,6 +800,9 @@ def build_fx_pool(
                     pending.cancel()
                 raise
 
+    expected_rel_set = {rel.as_posix() for rel in clip_rels}
+    stale_removed = _prune_stale_output_clips(output_root, expected_rel_set, source_root)
+
     kind_counts = collections.Counter(r["kind"] for r in results)
     chain_counts = collections.Counter(r.get("chain_id") for r in results if r.get("chain_id"))
     style_counts = collections.Counter(r.get("style") for r in results if r.get("style"))
@@ -718,6 +819,7 @@ def build_fx_pool(
         "wet_fraction_requested": float(wet_fraction),
         "total_clips": len(results),
         "wet_clips": sum(chain_counts.values()),
+        "stale_clips_removed": stale_removed,
         "total_windows_16k": total_windows,
         "wet_windows_16k": wet_windows,
         "wet_window_fraction": (wet_windows / total_windows) if total_windows > 0 else 0.0,

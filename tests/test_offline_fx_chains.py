@@ -386,6 +386,74 @@ def test_build_fx_pool_rejects_pure_silent_clip(tmp_path):
     assert not (dst / "fx_pool_manifest.json").exists()
 
 
+def test_build_fx_pool_rejects_source_clip_symlinked_into_output(tmp_path):
+    src = tmp_path / "src_pool"
+    dst = tmp_path / "dst_pool"
+    src.mkdir()
+    audio = _make_piano_burst(1.0, sr=fx.SR_OUT, scale=0.30).astype(np.float32)
+    _write_clip(dst / "default" / "clip_00", audio, with_pedal=True)
+    (src / "default").mkdir(parents=True)
+    os.symlink(dst / "default" / "clip_00", src / "default" / "clip_00")
+
+    with pytest.raises(ValueError, match="overlaps output_dir"):
+        pool.build_fx_pool(src, dst, wet_fraction=0.0, seed=1, workers=1)
+
+    assert not (dst / "default" / "clip_00").is_symlink()
+    assert (dst / "default" / "clip_00" / "performance.flac").exists()
+    assert (dst / "default" / "clip_00" / "performance.csv").exists()
+
+
+def test_build_fx_pool_interrupted_publish_preserves_prior_clip_unit(tmp_path, monkeypatch):
+    src = tmp_path / "src_pool"
+    dst = tmp_path / "dst_pool"
+    audio1 = _make_piano_burst(1.0, sr=fx.SR_OUT, scale=0.30, f0=261.63).astype(np.float32)
+    _write_clip(src / "default" / "clip_00", audio1, with_pedal=True)
+
+    pool.build_fx_pool(src, dst, wet_fraction=1.0, chains=("upright_thin_room/v1.1",), seed=5, workers=1)
+    out_dir = dst / "default" / "clip_00"
+    prior_flac = (out_dir / "performance.flac").read_bytes()
+    prior_csv = (out_dir / "performance.csv").read_text(encoding="utf-8")
+
+    # Mutate source clip and force label copy to fail during staging
+    audio2 = _make_piano_burst(1.0, sr=fx.SR_OUT, scale=0.30, f0=523.25).astype(np.float32)
+    _write_clip(src / "default" / "clip_00", audio2, with_pedal=True)
+    (src / "default" / "clip_00" / "performance.csv").write_text(
+        "time,duration,key,velocity\n0.1,0.4,72,0.8\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(pool, "_atomic_copy_file", lambda *a, **kw: (_ for _ in ()).throw(OSError("boom")))
+
+    with pytest.raises(OSError, match="boom"):
+        pool.build_fx_pool(src, dst, wet_fraction=1.0, chains=("upright_thin_room/v1.1",), seed=5, workers=1)
+
+    # Prior clip audio & labels must remain completely matched and intact; no leftover .stage_* dirs
+    assert (out_dir / "performance.flac").read_bytes() == prior_flac
+    assert (out_dir / "performance.csv").read_text(encoding="utf-8") == prior_csv
+    assert not list((dst / "default").glob(".stage_*"))
+    assert not (dst / "fx_pool_manifest.json").exists()
+
+
+def test_build_fx_pool_prunes_stale_removed_clips_on_rebuild(tmp_path):
+    src = tmp_path / "src_pool"
+    dst = tmp_path / "dst_pool"
+    audio = _make_piano_burst(1.0, sr=fx.SR_OUT, scale=0.30).astype(np.float32)
+    _write_clip(src / "default" / "clip_00", audio, with_pedal=True)
+    _write_clip(src / "default" / "clip_01", audio, with_pedal=True)
+
+    m1 = pool.build_fx_pool(src, dst, wet_fraction=1.0, chains=("upright_thin_room/v1.1",), seed=1, workers=1)
+    assert m1["total_clips"] == 2
+    assert len(AudioToMidiDatasetLoader.load_sample_names(dst)) == 2
+
+    # Remove clip_01 from source and rebuild into same output
+    import shutil
+    shutil.rmtree(src / "default" / "clip_01")
+
+    m2 = pool.build_fx_pool(src, dst, wet_fraction=1.0, chains=("upright_thin_room/v1.1",), seed=1, workers=1)
+    assert m2["total_clips"] == 1
+    assert m2["stale_clips_removed"] == 1
+    assert not (dst / "default" / "clip_01").exists()
+    assert AudioToMidiDatasetLoader.load_sample_names(dst) == ["default/clip_00/performance"]
+
+
 def test_cli_argument_validation():
     with pytest.raises(SystemExit):
         fx.main(["--input", "a.wav", "--output", "b.flac", "--chain", fx.VALID_CHAINS[0], "--lead-in", "-0.5"])
