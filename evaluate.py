@@ -808,12 +808,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Path to the model checkpoint directory.",
     )
     parser.add_argument(
-        "--use-ema",
-        action="store_true",
-        default=False,
-        help="Load FP32 EMA weights ('ema_params') from the checkpoint instead of raw params.",
-    )
-    parser.add_argument(
         "--overlap",
         type=float,
         default=0.5,
@@ -999,10 +993,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     decode_config = build_decode_config(args)
 
     jax.threefry_partitionable(True)
-    if args.use_ema:
-        model, state = load_newest_checkpoint(args.checkpoint, use_ema=True)
-    else:
-        model, state = load_newest_checkpoint(args.checkpoint)
+    model, state = load_newest_checkpoint(args.checkpoint)
 
     use_maestro = args.dataset_format == "maestro" or (
         args.dataset_format == "auto" and is_maestro_dir(args.dataset_dir)
@@ -1065,7 +1056,6 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             "apply_sustain": bool(args.apply_sustain),
             "reference_offset_mode": "sustain_extended" if args.apply_sustain else "raw_note_off",
             "decoder": args.decoder,
-            "use_ema": bool(args.use_ema),
             "decode_config": {
                 "onset_threshold": decode_config.onset_threshold,
                 "offset_threshold": decode_config.offset_threshold,

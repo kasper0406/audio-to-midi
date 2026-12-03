@@ -262,19 +262,23 @@ def test_ema_training_skipped_step_protection_and_checkpoint_roundtrip(tmp_path)
     # Check step 1 and step 3 raw vs EMA via infer.load_newest_checkpoint
     raw_loaded, _ = infer_module.load_newest_checkpoint(ckpt_dir, model_replication=False, use_ema=False)
     ema_loaded, _ = infer_module.load_newest_checkpoint(ckpt_dir, model_replication=False, use_ema=True)
+    auto_loaded, _ = infer_module.load_newest_checkpoint(ckpt_dir, model_replication=False)
 
     raw_leaves = jax.tree_util.tree_leaves(eqx.filter(raw_loaded, eqx.is_inexact_array))
     ema_leaves = jax.tree_util.tree_leaves(eqx.filter(ema_loaded, eqx.is_inexact_array))
+    auto_leaves = jax.tree_util.tree_leaves(eqx.filter(auto_loaded, eqx.is_inexact_array))
     init_leaves = jax.tree_util.tree_leaves(init_params)
     trained_leaves = jax.tree_util.tree_leaves(eqx.filter(trained_model, eqx.is_inexact_array))
     restored_ema_leaves = jax.tree_util.tree_leaves(restored_ema)
 
-    # Raw loaded matches final trained weights; EMA loaded matches saved ema_params
+    # Raw loaded matches final trained weights; default (auto) and explicit EMA match saved ema_params
     for r_l, t_l in zip(raw_leaves, trained_leaves):
         np.testing.assert_array_equal(np.asarray(r_l), np.asarray(t_l[0]))
-    for e_l, re_l in zip(ema_leaves, restored_ema_leaves):
+    for e_l, a_l, re_l in zip(ema_leaves, auto_leaves, restored_ema_leaves):
         assert e_l.dtype == jnp.float32
+        assert a_l.dtype == jnp.float32
         np.testing.assert_array_equal(np.asarray(e_l), np.asarray(re_l[0]))
+        np.testing.assert_array_equal(np.asarray(a_l), np.asarray(re_l[0]))
 
     # Raw and EMA weights must differ from each other and from initial weights
     max_raw_vs_ema = max(float(jnp.max(jnp.abs(r - e))) for r, e in zip(raw_leaves, ema_leaves))
@@ -321,12 +325,17 @@ def test_legacy_checkpoint_backward_compat_and_use_ema_loud_error(tmp_path):
     )
     legacy_mgr.wait_until_finished()
 
+    # Default (use_ema=None) seamlessly falls back to raw params on legacy checkpoints
+    loaded_auto, _ = infer_module.load_newest_checkpoint(ckpt_dir, model_replication=False)
     loaded_raw, _ = infer_module.load_newest_checkpoint(ckpt_dir, model_replication=False, use_ema=False)
+    assert isinstance(loaded_auto.decoder, ConditionedDecoder)
     assert isinstance(loaded_raw.decoder, ConditionedDecoder)
-    for orig, rest in zip(
+    for orig, auto_l, rest in zip(
         jax.tree_util.tree_leaves(eqx.filter(ens, eqx.is_inexact_array)),
+        jax.tree_util.tree_leaves(eqx.filter(loaded_auto, eqx.is_inexact_array)),
         jax.tree_util.tree_leaves(eqx.filter(loaded_raw, eqx.is_inexact_array)),
     ):
+        np.testing.assert_array_equal(np.asarray(orig[0]), np.asarray(auto_l))
         np.testing.assert_array_equal(np.asarray(orig[0]), np.asarray(rest))
 
     # 3. infer.load_newest_checkpoint(use_ema=True) fails loudly with ValueError
@@ -361,16 +370,24 @@ def test_legacy_checkpoint_backward_compat_and_use_ema_loud_error(tmp_path):
         np.testing.assert_array_equal(np.asarray(orig.astype(jnp.float32)), np.asarray(ema_l))
 
 
-def test_use_ema_cli_flags_in_infer_evaluate_and_export(tmp_path):
-    """--use-ema CLI flag is parsed cleanly by infer.py, evaluate.py, and export.py."""
-    assert infer_module.build_arg_parser().parse_args(["in.wav"]).use_ema is False
-    assert infer_module.build_arg_parser().parse_args(["in.wav", "--use-ema"]).use_ema is True
+def test_use_ema_cli_flags_removed_from_infer_evaluate_and_export(tmp_path):
+    """--use-ema CLI flag is removed across CLIs (EMA weights are now auto-loaded by default)."""
+    from scripts import eval_phone_noise
 
-    assert evaluate_module.parse_args([str(tmp_path)]).use_ema is False
-    assert evaluate_module.parse_args([str(tmp_path), "--use-ema"]).use_ema is True
-
-    assert export_module.build_arg_parser().parse_args([]).use_ema is False
-    assert export_module.build_arg_parser().parse_args(["--use-ema"]).use_ema is True
+    for parser, base_args in (
+        (infer_module.build_arg_parser(), ["in.wav"]),
+        (evaluate_module.parse_args, [str(tmp_path)]),
+        (export_module.build_arg_parser(), []),
+        (
+            eval_phone_noise.build_arg_parser(),
+            ["--maestro-dir", str(tmp_path), "--distractor-dir", str(tmp_path)],
+        ),
+    ):
+        parse_fn = parser.parse_args if hasattr(parser, "parse_args") else parser
+        parsed = parse_fn(base_args)
+        assert not hasattr(parsed, "use_ema")
+        with pytest.raises(SystemExit):
+            parse_fn([*base_args, "--use-ema"])
 
 
 # =============================================================================
@@ -936,7 +953,7 @@ def test_p1_3_export_dft_stem_fp16_and_non_default_head_size(tmp_path, monkeypat
     monkeypatch.setattr(export_module, "export_model_to_coreml", fake_export_coreml)
 
     out_pkg = tmp_path / "out.mlpackage"
-    export_module.main(["--checkpoint", str(ckpt_dir), "--use-ema", "--no-plot", "--output", str(out_pkg)])
+    export_module.main(["--checkpoint", str(ckpt_dir), "--no-plot", "--output", str(out_pkg)])
     assert captured["kwargs"]["attention_size"] == 16
     assert captured["kwargs"]["dtype"] == jnp.float16
     assert captured["kwargs"]["save_path"] == out_pkg

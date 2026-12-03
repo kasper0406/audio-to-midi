@@ -161,12 +161,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Path to the model checkpoint directory.",
     )
     parser.add_argument(
-        "--use-ema",
-        action="store_true",
-        default=False,
-        help="Load FP32 EMA weights ('ema_params') from the checkpoint instead of raw params.",
-    )
-    parser.add_argument(
         "--output",
         type=Path,
         default=Path("Audio2Midi.mlpackage"),
@@ -189,7 +183,6 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     model, state = load_newest_checkpoint(
         args.checkpoint,
         model_replication=False,  # Disable model sharding as it is not supported by coremlutils
-        use_ema=args.use_ema,
     )
     model = change_fp_precision(model, export_dtype)
     state = change_fp_precision(state, export_dtype)
