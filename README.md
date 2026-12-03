@@ -112,7 +112,9 @@ Or use the interactive CLI with matplotlib probability visualization:
 python audio_to_midi.py input.wav output.mid
 ```
 
-![Audio-to-Midi output distribution example](screenshots/output_distribution.png)
+![Audio-to-Midi v0.2.0 factored transcription visualization](screenshots/output_distribution.png)
+
+*`v0.2.0` (2.95M Dual-Axis EMA) inference on a 9.4 s MAESTRO v3.0.0 validation excerpt (Beethoven, Piano Sonata No. 27 in E Minor, Op. 90, I): log-mel input spectrogram, predicted frame and onset probabilities, Rust-decoded MIDI piano roll colored by predicted velocity, and sustain pedal (CC64) probability.*
 
 ---
 
