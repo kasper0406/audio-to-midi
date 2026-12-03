@@ -513,7 +513,7 @@ def load_newest_checkpoint(
     ensemble_select: int | None = 0,
     model_replication=True,
     config: dict | None = None,
-    use_ema: bool = False,
+    use_ema: bool | None = None,
 ):
     num_devices = len(jax.devices())
     checkpoint_path = Path(checkpoint_path).resolve()
@@ -527,17 +527,22 @@ def load_newest_checkpoint(
     if step_to_restore is None:
         raise FileNotFoundError("There is no checkpoint to load! Inference will be useless")
 
-    if use_ema and not checkpoint_has_item(checkpoint_path, step_to_restore, "ema_params"):
+    has_ema = checkpoint_has_item(checkpoint_path, step_to_restore, "ema_params")
+    if use_ema is None:
+        resolved_use_ema = has_ema
+    elif use_ema and not has_ema:
         raise ValueError(
             f"Checkpoint at {checkpoint_path} (step {step_to_restore}) does not contain "
-            "EMA weights ('ema_params'); re-run without --use-ema to load raw params."
+            "EMA weights ('ema_params'); pass use_ema=False to load raw params."
         )
+    else:
+        resolved_use_ema = bool(use_ema)
 
     if ensemble_size is None:
         ensemble_size = infer_checkpoint_ensemble_size(
             checkpoint_path,
             step_to_restore,
-            item_name="ema_params" if use_ema else "params",
+            item_name="ema_params" if resolved_use_ema else "params",
         )
     else:
         if isinstance(ensemble_size, bool) or not isinstance(ensemble_size, (int, np.integer)) or int(ensemble_size) < 1:
@@ -569,7 +574,7 @@ def load_newest_checkpoint(
     ensemble_keys = jax.random.split(key, ensemble_size)
     audio_to_midi, state = make_ensemble(ensemble_keys)
 
-    item_name = "ema_params" if use_ema else "params"
+    item_name = "ema_params" if resolved_use_ema else "params"
     print(f"Restoring saved model at step {step_to_restore} using {item_name}")
     model_params, static_model = eqx.partition(audio_to_midi, eqx.is_inexact_array)
 
@@ -578,7 +583,7 @@ def load_newest_checkpoint(
     else:
         restore_mesh = Mesh(mesh_utils.create_device_mesh((1,), devices=[jax.devices()[0]]), axis_names=("_",))
     restore_sharding = NamedSharding(restore_mesh, PartitionSpec())
-    params = change_fp_precision(model_params, dtype=jnp.float32) if use_ema else model_params
+    params = change_fp_precision(model_params, dtype=jnp.float32) if resolved_use_ema else model_params
     target = make_sharded_restore_target(params, restore_sharding)
     item_path = Path(checkpoint_path) / str(step_to_restore) / item_name
     model_params = restore_model_parameters(item_path, target)
@@ -724,12 +729,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("input_file", help="Path to the input audio file.")
     parser.add_argument("--midi", help="Path to the output MIDI file.", default=None)
     parser.add_argument("--checkpoint", help="Path to the model checkpoints directory.", type=Path, default=default_checkpoint)
-    parser.add_argument(
-        "--use-ema",
-        action="store_true",
-        default=False,
-        help="Load FP32 EMA weights ('ema_params') from the checkpoint instead of raw params.",
-    )
     parser.add_argument("--validation", action="store_true", help="Instruct the CLI to expect a directory and calculate the validation loss", default=None)
     return parser
 
@@ -741,10 +740,7 @@ def main(argv: Optional[Sequence[str]] = None):
     # Access the input file path from the parsed arguments
     input_file = args.input_file
 
-    if args.use_ema:
-        model, state = load_newest_checkpoint(args.checkpoint, use_ema=True)
-    else:
-        model, state = load_newest_checkpoint(args.checkpoint)
+    model, state = load_newest_checkpoint(args.checkpoint)
 
     if args.validation:
         # Calculate and report the validation loss for the directory
