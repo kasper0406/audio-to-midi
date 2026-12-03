@@ -35,6 +35,7 @@ class TransformSettings:
     distractor_probability: float = 0.0
     distractor_negative_probability: float = 0.0
     distractor_split: str = "train"
+    phone_mic_probability: float = 0.0
 
     def __post_init__(self):
         for name, val in (
@@ -43,11 +44,16 @@ class TransformSettings:
             ("reverb_min_wet", self.reverb_min_wet),
             ("reverb_max_wet", self.reverb_max_wet),
             ("reverb_max_rt60", self.reverb_max_rt60),
+            ("phone_mic_probability", self.phone_mic_probability),
             ("distractor_probability", self.distractor_probability),
             ("distractor_negative_probability", self.distractor_negative_probability),
         ):
             if isinstance(val, bool) or not math.isfinite(float(val)):
                 raise ValueError(f"{name} must be a finite float, got {val!r}")
+        if not (0.0 <= self.phone_mic_probability <= 1.0):
+            raise ValueError(
+                f"phone_mic_probability must be in [0.0, 1.0], got {self.phone_mic_probability}"
+            )
         if self.gain_max_db < 0.0:
             raise ValueError(f"gain_max_db must be >= 0.0, got {self.gain_max_db}")
         if self.eq_max_db < 0.0:
@@ -107,6 +113,10 @@ class TransformSettings:
             reverb_max_wet=self.reverb_max_wet,
             reverb_max_rt60=self.reverb_max_rt60,
         )
+        # Forward phone_mic_probability when enabled so older compiled modelutil extensions
+        # continue to work seamlessly when phone_mic_probability == 0.0.
+        if self.phone_mic_probability > 0.0:
+            kwargs["phone_mic_probability"] = self.phone_mic_probability
         # Forward distractor kwargs only when distractor mixing is enabled so older compiled
         # modelutil extensions continue to work seamlessly even if distractor_dir is set with p=0.
         if (

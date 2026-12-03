@@ -704,8 +704,8 @@ def test_p4_cost_weighted_worker_allocation_and_rayon_budget(monkeypatch):
 
 def test_p4_mono_before_resample_trigger_and_exact_parity(tmp_path):
     """Mono-before-resample triggers only when safe and matches resample-then-mono to float32 precision."""
-    mild = build_transform_settings("mild")
-    clean = build_transform_settings("clean")
+    mild = build_transform_settings()
+    clean = TransformSettings()
     assert mild.pan_probability > 0.0
     assert clean.pan_probability == 0.0 and clean.channel_switch_probability == 0.0
 

@@ -1533,6 +1533,11 @@ def _apply_transformations_numpy(
             "distractor_negative_probability) requires the compiled Rust modelutil extension "
             "and is not supported on the NumPy augmentation fallback path."
         )
+    if settings.phone_mic_probability > 0.0:
+        raise RuntimeError(
+            "iPhone microphone augmentation (phone_mic_probability) requires the compiled Rust "
+            "modelutil extension and is not supported on the NumPy augmentation fallback path."
+        )
     if rng is None:
         rng = np.random.default_rng(settings.seed) if settings.seed is not None else np.random.default_rng()
     aug_audio = np.array(audio, dtype=np.float32, copy=True)

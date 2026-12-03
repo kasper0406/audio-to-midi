@@ -411,7 +411,6 @@ def test_validation_errors_in_python_rust_train_and_numpy_fallback(tmp_path, mon
         ]
     )
     ts = train_mod.build_transform_settings(
-        args.aug_preset,
         distractor_dir=args.distractor_dir,
         distractor_probability=args.distractor_probability,
         distractor_negative_probability=args.distractor_negative_probability,
