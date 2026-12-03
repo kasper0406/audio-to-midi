@@ -92,6 +92,10 @@ DEFAULT_OPTIMIZER = "muon"
 # >=2x stability headroom below 6e-3 and cuts 1,200-step loss by 58% vs AdamW.
 DEFAULT_MUON_LR_MULTIPLIER = 30.0
 DEFAULT_BATCH_SIZE = 64
+# L2-cache-resident microbatch default for Dual-Axis (T=250 x K=88 tokens/sample):
+# keeps FP32 frequency-attention score buffers (~62 MB) inside the RTX 5090's 96 MB L2
+# and uses ~3 GiB VRAM with remat=False while maximizing throughput.
+DEFAULT_DUAL_AXIS_MINIBATCH_SIZE = 2
 DEFAULT_LR_MIN_RATIO = 0.05
 DEFAULT_PRIOR_SAMPLE_COUNT = 32
 DEFAULT_PHONE_MIC_PROBABILITY = 0.20
@@ -1174,8 +1178,7 @@ def train(
                 raw_grads,
             )
         else:
-            # Scan over mini-batches
-            @partial(jax.checkpoint, policy=jax.checkpoint_policies.dots_with_no_batch_dims_saveable)
+            # Scan over mini-batches (active_loss_fn already differentiates each microbatch)
             def minibatch_scan_body(carry, mb_batch):
                 accumulated_grads, mb_state = carry
                 audio_minibatch, expected_outputs_minibatch, minibatch_key = mb_batch
@@ -2250,9 +2253,11 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         "--minibatch-size",
         type=int,
         default=DEFAULT_BATCH_SIZE,
+        action=_TrackExplicitInt,
         help=(
-            f"Microbatch size per gradient accumulation step (default: {DEFAULT_BATCH_SIZE}, "
-            f"matching full batch size to bypass the lax.scan loop). Must divide {DEFAULT_BATCH_SIZE}."
+            f"Microbatch size per gradient accumulation step (default: {DEFAULT_BATCH_SIZE} for "
+            f"1D transformer, {DEFAULT_DUAL_AXIS_MINIBATCH_SIZE} for --backbone dual-axis). "
+            f"Must divide {DEFAULT_BATCH_SIZE}."
         ),
     )
     parser.add_argument(
@@ -2471,6 +2476,11 @@ def parse_args(
     parser = build_arg_parser(current_directory)
     args = parser.parse_args(argv)
 
+    explicit_args = getattr(args, "_explicit_args", set())
+
+    if "minibatch_size" not in explicit_args and args.backbone == "dual-axis":
+        args.minibatch_size = DEFAULT_DUAL_AXIS_MINIBATCH_SIZE
+
     if args.num_steps < 1:
         parser.error("--num-steps must be >= 1")
     if args.minibatch_size < 1 or args.minibatch_size > DEFAULT_BATCH_SIZE or DEFAULT_BATCH_SIZE % args.minibatch_size != 0:
@@ -2592,8 +2602,6 @@ def parse_args(
     except ValueError as exc:
         parser.error(str(exc))
 
-    explicit_args = getattr(args, "_explicit_args", set())
-
     if args.dual_axis_dim <= 0:
         parser.error("--dual-axis-dim must be > 0")
     if args.dual_axis_heads <= 0:
@@ -2621,6 +2629,33 @@ def parse_args(
         args.warmup_steps = min(args.warmup_steps, max(0, args.num_steps - 1))
 
     return args
+
+
+def resolve_training_minibatch_size(
+    args: argparse.Namespace,
+    active_config: Mapping[str, object],
+    num_devices: int,
+) -> int:
+    """Resolve effective microbatch size, auto-selecting L2-resident default for dual-axis."""
+    explicit_args = getattr(args, "_explicit_args", set())
+    if "minibatch_size" not in explicit_args and active_config.get("backbone") == "dual-axis":
+        minibatch_size = DEFAULT_DUAL_AXIS_MINIBATCH_SIZE
+        if num_devices > 1 and minibatch_size % num_devices != 0:
+            for candidate in (4, 8, 16, 32, DEFAULT_BATCH_SIZE):
+                if (
+                    candidate >= num_devices
+                    and candidate % num_devices == 0
+                    and DEFAULT_BATCH_SIZE % candidate == 0
+                ):
+                    minibatch_size = candidate
+                    break
+    else:
+        minibatch_size = int(args.minibatch_size)
+    if num_devices > 1 and minibatch_size % num_devices != 0:
+        raise ValueError(
+            f"--minibatch-size ({minibatch_size}) must be divisible by num_devices ({num_devices})"
+        )
+    return minibatch_size
 
 
 def main():
@@ -2666,11 +2701,7 @@ def main():
     num_devices = len(jax.devices())
 
     batch_size = DEFAULT_BATCH_SIZE
-    minibatch_size = int(args.minibatch_size)
-    if num_devices > 1 and minibatch_size % num_devices != 0:
-        raise ValueError(
-            f"--minibatch-size ({minibatch_size}) must be divisible by num_devices ({num_devices})"
-        )
+    minibatch_size = resolve_training_minibatch_size(args, active_config, num_devices)
     num_steps = args.num_steps
     warmup_steps = args.warmup_steps
     base_learning_rate = 1 * 1e-4

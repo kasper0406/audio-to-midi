@@ -1596,3 +1596,185 @@ def test_compute_training_step_traces_once_across_print_every_resets(monkeypatch
         jnp.all(jnp.isfinite(leaf))
         for leaf in jax.tree_util.tree_leaves(eqx.filter(trained_m, eqx.is_inexact_array))
     )
+
+
+def test_dual_axis_fused_qkv_and_attnres_independent_parity():
+    """Verify fused QKV and precomputed FP32 AttnRes match an independent naive reference (fwd & per-leaf grads)."""
+    from model import (
+        BatchedSelfAttention,
+        DualAxisTransformerStack,
+        _attn_res_mix,
+    )
+
+    dim, heads, head_dim, num_keys, seq_t = 32, 4, 8, 12, 6
+    attn = BatchedSelfAttention(dim, dim, heads, head_dim, dropout_rate=0.0, key=jax.random.PRNGKey(11))
+    attn_bf16 = change_fp_precision(attn, dtype=jnp.bfloat16)
+    x = jax.random.normal(jax.random.PRNGKey(12), (seq_t, num_keys, dim), dtype=jnp.bfloat16)
+    rel_tbl = jax.random.normal(jax.random.PRNGKey(13), (heads, 2 * num_keys - 1), dtype=jnp.float32) * 0.25
+    key_idx = jnp.arange(num_keys, dtype=jnp.int32)
+    rel_idx = (key_idx[:, None] - key_idx[None, :]) + (num_keys - 1)
+
+    def ref_attn_out(a, tbl, xx):
+        q = (xx @ jnp.transpose(a.query_proj.weight)).reshape(seq_t, num_keys, heads, head_dim)
+        k = (xx @ jnp.transpose(a.key_proj.weight)).reshape(seq_t, num_keys, heads, head_dim)
+        v = (xx @ jnp.transpose(a.value_proj.weight)).reshape(seq_t, num_keys, heads, head_dim)
+        fb = tbl[:, rel_idx][None, :, :, :].astype(q.dtype)
+        out = jax.nn.dot_product_attention(q, k, v, bias=fb, is_causal=False, implementation="xla")
+        return out.reshape(seq_t, num_keys, dim) @ jnp.transpose(a.output_proj.weight)
+
+    def opt_attn_out(a, tbl, xx):
+        fb = tbl[:, rel_idx][None, :, :, :]
+        return a(xx, rope_freqs=None, attn_bias=fb, enable_dropout=False, attention_implementation="xla")
+
+    y_ref = ref_attn_out(attn_bf16, rel_tbl, x)
+    y_opt = opt_attn_out(attn_bf16, rel_tbl, x)
+    np.testing.assert_allclose(
+        np.asarray(y_opt.astype(jnp.float32)),
+        np.asarray(y_ref.astype(jnp.float32)),
+        atol=1e-3,
+        rtol=1e-3,
+    )
+
+    _, (ga_ref, gb_ref, gx_ref) = eqx.filter_value_and_grad(
+        lambda t: jnp.mean(ref_attn_out(*t).astype(jnp.float32) ** 2)
+    )((attn_bf16, rel_tbl, x))
+    _, (ga_opt, gb_opt, gx_opt) = eqx.filter_value_and_grad(
+        lambda t: jnp.mean(opt_attn_out(*t).astype(jnp.float32) ** 2)
+    )((attn_bf16, rel_tbl, x))
+    # Check Q/K/V/O weight gradients, relative-bias gradient, and input gradient independently
+    for leaf_name in ("query_proj", "key_proj", "value_proj", "output_proj"):
+        np.testing.assert_allclose(
+            np.asarray(getattr(ga_opt, leaf_name).weight.astype(jnp.float32)),
+            np.asarray(getattr(ga_ref, leaf_name).weight.astype(jnp.float32)),
+            atol=1e-4,
+            rtol=1e-3,
+        )
+    np.testing.assert_allclose(np.asarray(gb_opt), np.asarray(gb_ref), atol=1e-5, rtol=1e-4)
+    np.testing.assert_allclose(
+        np.asarray(gx_opt.astype(jnp.float32)),
+        np.asarray(gx_ref.astype(jnp.float32)),
+        atol=1e-4,
+        rtol=1e-3,
+    )
+
+    # Independent naive FP32 AttnRes stack reference (distinct nonzero queries, num_layers=1 and 3)
+    def naive_attn_res_mix(values, query):
+        stacked_f32 = jnp.stack(values, axis=0).astype(jnp.float32)
+        rms = jnp.sqrt(jnp.mean(jnp.square(stacked_f32), axis=-1, keepdims=True) + 1e-6)
+        w = jax.nn.softmax(jnp.einsum("dtkc,c->dtk", stacked_f32 / rms, query.astype(jnp.float32)), axis=0)
+        return jnp.einsum("dtk,dtkc->tkc", w, stacked_f32).astype(values[0].dtype)
+
+    def naive_stack_forward(stack, inputs, rope_freqs):
+        v0 = inputs + stack.freq_pos_emb[None, :, :].astype(inputs.dtype)
+        dyn_layers, static_layer = eqx.partition(stack.layers, eqx.is_inexact_array)
+        depth_values = [v0]
+        for i in range(stack.num_layers):
+            h_in = depth_values[0] if i == 0 else naive_attn_res_mix(depth_values, stack.depth_attn_queries[i - 1])
+            dyn_i = jax.tree_util.tree_map(lambda a: a[i], dyn_layers)
+            layer = eqx.combine(dyn_i, static_layer)
+            delta = layer(h_in, rope_freqs=rope_freqs, enable_dropout=False, attention_implementation="xla", return_delta=True)
+            depth_values.append(delta)
+        return naive_attn_res_mix(depth_values, stack.depth_attn_queries[stack.num_layers - 1])
+
+    rope = precompute_frequencies(head_dim, 32)
+    for num_layers in (1, 3):
+        stack = DualAxisTransformerStack(
+            hidden_dim=dim,
+            num_layers=num_layers,
+            num_heads=heads,
+            head_dim=head_dim,
+            intermediate_dim=2 * dim,
+            dropout_rate=0.0,
+            num_keys=num_keys,
+            key=jax.random.PRNGKey(20 + num_layers),
+            dual_axis_version=2,
+        )
+        stack = eqx.tree_at(
+            lambda s: s.layers.freq_rel_bias,
+            stack,
+            jax.random.normal(jax.random.PRNGKey(30 + num_layers), stack.layers.freq_rel_bias.shape, dtype=jnp.float32) * 0.25,
+        )
+        stack = eqx.tree_at(
+            lambda s: s.depth_attn_queries,
+            stack,
+            tuple(
+                jax.random.normal(jax.random.PRNGKey(40 + num_layers * 10 + i), (dim,), dtype=jnp.float32) * (0.15 + 0.05 * i)
+                for i in range(num_layers)
+            ),
+        )
+
+        for dtype in (jnp.float32, jnp.bfloat16):
+            st_d = change_fp_precision(stack, dtype=dtype)
+            xd = x.astype(dtype)
+            y_prod = st_d(xd, rope, False, None, remat=False, attention_implementation="xla")
+            y_remat = st_d(xd, rope, False, None, remat=True, attention_implementation="xla")
+            y_naive = naive_stack_forward(st_d, xd, rope)
+            atol = 1e-2 if dtype == jnp.bfloat16 else 1e-5
+            rtol = 1e-2 if dtype == jnp.bfloat16 else 1e-5
+            np.testing.assert_allclose(np.asarray(y_prod.astype(jnp.float32)), np.asarray(y_naive.astype(jnp.float32)), atol=atol, rtol=rtol)
+            np.testing.assert_allclose(np.asarray(y_prod.astype(jnp.float32)), np.asarray(y_remat.astype(jnp.float32)), atol=1e-5, rtol=1e-5)
+
+            _, g_prod = eqx.filter_value_and_grad(
+                lambda s: jnp.mean(s(xd, rope, False, None, remat=False, attention_implementation="xla").astype(jnp.float32) ** 2)
+            )(st_d)
+            _, g_naive = eqx.filter_value_and_grad(
+                lambda s: jnp.mean(naive_stack_forward(s, xd, rope).astype(jnp.float32) ** 2)
+            )(st_d)
+            # Independently verify freq_rel_bias and each depth_attn_query gradient
+            fb_atol = 1e-3 if dtype == jnp.bfloat16 else 1e-5
+            np.testing.assert_allclose(
+                np.asarray(g_prod.layers.freq_rel_bias.astype(jnp.float32)),
+                np.asarray(g_naive.layers.freq_rel_bias.astype(jnp.float32)),
+                atol=fb_atol,
+                rtol=1e-3,
+            )
+            for q_prod, q_naive in zip(g_prod.depth_attn_queries, g_naive.depth_attn_queries):
+                np.testing.assert_allclose(
+                    np.asarray(q_prod.astype(jnp.float32)),
+                    np.asarray(q_naive.astype(jnp.float32)),
+                    atol=fb_atol,
+                    rtol=1e-3,
+                )
+
+    # Small-signal & zero-query FP32 accumulation precision regression checks in BF16
+    v_pos = jnp.array([[[1.0, 1.0]]], dtype=jnp.bfloat16)
+    v_neg = jnp.array([[[-1.0, -1.0]]], dtype=jnp.bfloat16)
+    q_small = jnp.array([0.001, 0.001], dtype=jnp.float32)
+    got_small = _attn_res_mix((v_pos, v_neg), q_small)
+    exp_small = naive_attn_res_mix((v_pos, v_neg), q_small)
+    np.testing.assert_allclose(
+        np.asarray(got_small.astype(jnp.float32)),
+        np.asarray(exp_small.astype(jnp.float32)),
+        atol=1e-5,
+        rtol=1e-5,
+    )
+    assert float(jnp.abs(got_small).max()) > 5e-4, "Small AttnRes residual must not round to zero"
+
+    v_a = jnp.array([[[1.0, 1.0]]], dtype=jnp.bfloat16)
+    v_b = jnp.array([[[1.0, 1.0078125]]], dtype=jnp.bfloat16)
+    q_zero = jnp.zeros((2,), dtype=jnp.float32)
+    g_zero_got = jax.grad(lambda q: jnp.sum(_attn_res_mix((v_a, v_b), q).astype(jnp.float32)))(q_zero)
+    g_zero_exp = jax.grad(lambda q: jnp.sum(naive_attn_res_mix((v_a, v_b), q).astype(jnp.float32)))(q_zero)
+    np.testing.assert_allclose(np.asarray(g_zero_got), np.asarray(g_zero_exp), atol=1e-7, rtol=1e-3)
+    assert bool(jnp.all(jnp.abs(g_zero_got) > 1e-6)), f"Zero-query AttnRes grad must be nonzero, got {g_zero_got}"
+
+
+def test_dual_axis_default_minibatch_size_and_override():
+    """Dual-axis defaults to L2-resident minibatch_size=2 while preserving transformer=64 and explicit overrides."""
+    from train import DEFAULT_DUAL_AXIS_MINIBATCH_SIZE, resolve_training_minibatch_size
+
+    da_args = parse_args(["--backbone", "dual-axis"])
+    assert da_args.minibatch_size == DEFAULT_DUAL_AXIS_MINIBATCH_SIZE == 2
+    assert da_args.remat_transformer is False
+
+    override_args = parse_args(["--backbone", "dual-axis", "--minibatch-size", "8"])
+    assert override_args.minibatch_size == 8
+
+    # Resuming a dual-axis checkpoint when --backbone was omitted still auto-selects dual-axis minibatch default
+    resume_args = parse_args([])
+    assert resume_args.minibatch_size == DEFAULT_BATCH_SIZE == 64
+    assert resolve_training_minibatch_size(resume_args, {"backbone": "dual-axis"}, num_devices=1) == 2
+    assert resolve_training_minibatch_size(resume_args, {"backbone": "dual-axis"}, num_devices=4) == 4
+    assert resolve_training_minibatch_size(resume_args, {"backbone": "dual-axis"}, num_devices=8) == 8
+    assert resolve_training_minibatch_size(resume_args, {"backbone": "transformer"}, num_devices=1) == 64
+    assert resolve_training_minibatch_size(override_args, {"backbone": "dual-axis"}, num_devices=1) == 8
