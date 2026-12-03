@@ -30,6 +30,7 @@ from labels import (
     MIDI_KEY_MIN,
     NUM_PIANO_KEYS,
     SUSTAIN_PEDAL_CC,
+    DecodeConfig,
     NoteEvent,
     PedalEvent,
     build_factored_targets,
@@ -256,7 +257,8 @@ def write_midi_file(events, duration_per_frame: float, output_file: str, pedal_e
 
     # The actual midi events need to be specified with delta times, so first build the midi events
     # out of order, then we will sort and emit delta times.
-    # Sort priority: note_off (0) < control_change (1) < note_on (2) so re-attacks close cleanly first.
+    # Sort priority: note_off (0) < cc_off (1) < cc_on (2) < note_on (3) so re-attacks and
+    # back-to-back re-pedals close cleanly before new events open at the same tick.
     out_of_order_midi_events = []
     for event in events:
         if isinstance(event, NoteEvent):
@@ -274,10 +276,11 @@ def write_midi_file(events, duration_per_frame: float, output_file: str, pedal_e
             midi_key = int(key) + MIDI_KEY_MIN
             midi_velocity = int(min(max(round(float(velocity)), 1), 127))
 
-        out_of_order_midi_events.append((midi_time_attack, 2, 'note_on', midi_key, midi_velocity))
+        out_of_order_midi_events.append((midi_time_attack, 3, 'note_on', midi_key, midi_velocity))
         out_of_order_midi_events.append((midi_time_release, 0, 'note_off', midi_key, 0))
 
     if pedal_events:
+        raw_pedals = []
         for pedal in pedal_events:
             if isinstance(pedal, PedalEvent):
                 t_on = seconds_to_midi_time(pedal.onset_sec)
@@ -288,7 +291,21 @@ def write_midi_file(events, duration_per_frame: float, output_file: str, pedal_e
                 t_on = seconds_to_midi_time(onset_frame * duration_per_frame)
                 t_off = max(t_on + 1, seconds_to_midi_time(offset_frame * duration_per_frame))
                 cc_val = 127
-            out_of_order_midi_events.append((t_on, 1, 'control_change', SUSTAIN_PEDAL_CC, cc_val))
+            raw_pedals.append((t_on, t_off, cc_val))
+
+        # Defensively merge strictly overlapping pedal intervals so a mid-hold CC64=0 cannot
+        # cut off an active sustain pedal, while preserving touching [a, b] / [b, c] re-pedals.
+        raw_pedals.sort(key=lambda item: (item[0], item[1]))
+        merged_pedals = []
+        for t_on, t_off, cc_val in raw_pedals:
+            if merged_pedals and t_on < merged_pedals[-1][1]:
+                prev_on, prev_off, prev_val = merged_pedals[-1]
+                merged_pedals[-1] = (prev_on, max(prev_off, t_off), max(prev_val, cc_val))
+            else:
+                merged_pedals.append((t_on, t_off, cc_val))
+
+        for t_on, t_off, cc_val in merged_pedals:
+            out_of_order_midi_events.append((t_on, 2, 'control_change', SUSTAIN_PEDAL_CC, cc_val))
             out_of_order_midi_events.append((t_off, 1, 'control_change', SUSTAIN_PEDAL_CC, 0))
 
     current_time = 0
@@ -319,6 +336,8 @@ def detailed_event_loss(
     duration_per_frame: float | None = 0.02,
     ref_notes: NoteList | None = None,
     include_velocity: bool = True,
+    apply_sustain: bool = True,
+    decode_config: DecodeConfig | None = None,
 ) -> DetailedEventLoss:
     """
     Given predicted and expected factored frame arrays, decode note events from
@@ -329,7 +348,12 @@ def detailed_event_loss(
     expected_np = np.asarray(expected, dtype=np.float32)
     dpf = float(duration_per_frame) if duration_per_frame is not None else 0.02
 
-    decoded = decode_packed_probs(output_probs_np, duration_per_frame=dpf)
+    active_cfg = (
+        decode_config
+        if decode_config is not None
+        else (DecodeConfig() if apply_sustain else DecodeConfig(pedal_extend_threshold=None))
+    )
+    decoded = decode_packed_probs(output_probs_np, duration_per_frame=dpf, config=active_cfg)
     predicted_packed = build_factored_targets(
         decoded.notes,
         num_frames=output_probs_np.shape[0],
@@ -360,7 +384,9 @@ def detailed_event_loss(
         resolved_ref_notes = ref_notes
         if resolved_ref_notes is None:
             ref_decoded = decode_packed_probs(
-                expected_np[:predicted_frame.shape[0]], duration_per_frame=dpf
+                expected_np[:predicted_frame.shape[0]],
+                duration_per_frame=dpf,
+                config=DecodeConfig(pedal_extend_threshold=None),
             )
             resolved_ref_notes = factored_notes_to_note_list(
                 ref_decoded.notes, include_velocity=include_velocity
@@ -721,6 +747,7 @@ def compute_testset_loss(
             generate_visualization=generate_visualizations,
             duration_per_frame=duration_per_frame,
             ref_notes=ref_notes,
+            apply_sustain=apply_sustain,
         )
         loss_map[sample_name] = {
             "loss": np.mean(test_losses_all),
@@ -737,6 +764,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     default_checkpoint = Path(__file__).resolve().parent / "audio_to_midi_checkpoints"
     parser.add_argument("input_file", help="Path to the input audio file.")
     parser.add_argument("--midi", help="Path to the output MIDI file.", default=None)
+    parser.add_argument(
+        "--emit-pedal-cc",
+        action="store_true",
+        help=(
+            "Also emit decoded sustain pedal (CC64) events in the output MIDI. "
+            "Disabled by default because decoded note durations already include sustain-pedal "
+            "ringing, avoiding double-sustain overhang during DAW/synth playback."
+        ),
+    )
     parser.add_argument("--checkpoint", help="Path to the model checkpoints directory.", type=Path, default=default_checkpoint)
     parser.add_argument("--validation", action="store_true", help="Instruct the CLI to expect a directory and calculate the validation loss", default=None)
     return parser
@@ -809,10 +845,16 @@ def main(argv: Optional[Sequence[str]] = None):
     print(f"Decoded {len(decoded.notes)} notes, {len(decoded.pedals)} pedal events")
 
     if args.midi:
-        write_midi_file(decoded.notes, duration_per_frame, args.midi, pedal_events=decoded.pedals)
+        write_midi_file(
+            decoded.notes,
+            duration_per_frame,
+            args.midi,
+            pedal_events=decoded.pedals if args.emit_pedal_cc else None,
+        )
 
-    plot_output_probs("Inferred probs", duration_per_frame, stitched_probs)
-    plt.show(block = True)
+    if stitched_probs.shape[0] > 0:
+        plot_output_probs("Inferred probs", duration_per_frame, stitched_probs)
+        plt.show(block=True)
 
     return
 

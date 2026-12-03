@@ -672,8 +672,11 @@ def evaluate_dataset(
     rows or companion ``.pedal.csv`` sidecars when present (a no-op on pedal-free 4-column
     CSVs), matching Rust training targets and MAESTRO evaluation.
     """
-    if decode_config is not None:
+    resolved_decode_config = (
         _validate_decode_config(decode_config)
+        if decode_config is not None
+        else (DecodeConfig() if apply_sustain else DecodeConfig(pedal_extend_threshold=None))
+    )
     _validate_decoder(decoder)
     _validate_batch_size(batch_size)
     _validate_eval_workers(eval_workers)
@@ -700,7 +703,7 @@ def evaluate_dataset(
         onset_tolerance=onset_tolerance,
         offset_ratio=offset_ratio,
         offset_min_tolerance=offset_min_tolerance,
-        decode_config=decode_config,
+        decode_config=resolved_decode_config,
         decoder=decoder,
         predict_fn=predict_fn,
     )
@@ -732,8 +735,11 @@ def evaluate_maestro_split(
     (CC64 >= 64) is held, matching standard published MAESTRO evaluation (Onsets & Frames /
     Kong et al.). Pass ``apply_sustain=False`` to evaluate against raw MIDI note-off offsets.
     """
-    if decode_config is not None:
+    resolved_decode_config = (
         _validate_decode_config(decode_config)
+        if decode_config is not None
+        else (DecodeConfig() if apply_sustain else DecodeConfig(pedal_extend_threshold=None))
+    )
     _validate_decoder(decoder)
     _validate_batch_size(batch_size)
     _validate_eval_workers(eval_workers)
@@ -762,7 +768,7 @@ def evaluate_maestro_split(
         onset_tolerance=onset_tolerance,
         offset_ratio=offset_ratio,
         offset_min_tolerance=offset_min_tolerance,
-        decode_config=decode_config,
+        decode_config=resolved_decode_config,
         decoder=decoder,
         predict_fn=predict_fn,
     )
@@ -906,8 +912,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Optional sustain-pedal frame threshold in (0, 1) to extend note offsets "
-            "ending inside a pedal hold to pedal release (default: disabled)."
+            f"ending inside a pedal hold to pedal release (default: {DecodeConfig.pedal_extend_threshold}; "
+            "pass --no-pedal-extend to disable)."
         ),
+    )
+    parser.add_argument(
+        "--no-pedal-extend",
+        action="store_true",
+        help="Disable sustain-pedal note offset extension (overrides default pedal_extend_threshold).",
     )
     parser.add_argument(
         "--decoder",
@@ -947,6 +959,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         value = getattr(args, attr)
         if value is not None and (not math.isfinite(value) or not (0.0 < value < 1.0)):
             parser.error(f"{flag} must be finite and in (0.0, 1.0), got {value}")
+    if args.no_pedal_extend and args.pedal_extend_threshold is not None:
+        parser.error("--no-pedal-extend cannot be combined with --pedal-extend-threshold")
     if args.min_gap_frames is not None and args.min_gap_frames < 0:
         parser.error(f"--min-gap-frames must be >= 0, got {args.min_gap_frames}")
     if args.batch_size <= 0:
@@ -958,6 +972,19 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 def build_decode_config(args: argparse.Namespace) -> DecodeConfig:
     defaults = DecodeConfig()
+    apply_sustain = bool(getattr(args, "apply_sustain", True))
+    no_pedal_extend = bool(getattr(args, "no_pedal_extend", False))
+    pedal_extend_arg = getattr(args, "pedal_extend_threshold", None)
+    if no_pedal_extend and pedal_extend_arg is not None:
+        raise ValueError("--no-pedal-extend cannot be combined with --pedal-extend-threshold")
+    if no_pedal_extend:
+        resolved_pedal_extend: Optional[float] = None
+    elif pedal_extend_arg is not None:
+        resolved_pedal_extend = float(pedal_extend_arg)
+    elif not apply_sustain:
+        resolved_pedal_extend = None
+    else:
+        resolved_pedal_extend = defaults.pedal_extend_threshold
     return _validate_decode_config(
         DecodeConfig(
             onset_threshold=(
@@ -979,11 +1006,7 @@ def build_decode_config(args: argparse.Namespace) -> DecodeConfig:
                 if getattr(args, "velocity_readout", None) is None
                 else str(args.velocity_readout)
             ),
-            pedal_extend_threshold=(
-                defaults.pedal_extend_threshold
-                if getattr(args, "pedal_extend_threshold", None) is None
-                else float(args.pedal_extend_threshold)
-            ),
+            pedal_extend_threshold=resolved_pedal_extend,
         )
     )
 

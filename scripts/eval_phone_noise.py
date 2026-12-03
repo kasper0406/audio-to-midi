@@ -429,7 +429,9 @@ def run_phone_noise_benchmark(
 ) -> Dict[str, object]:
     """Run all 3 parts of the automated phone-noise benchmark in O(single piece) RAM."""
     active_decode_config = validate_decode_config(
-        decode_config if decode_config is not None else DecodeConfig()
+        decode_config
+        if decode_config is not None
+        else (DecodeConfig() if apply_sustain else DecodeConfig(pedal_extend_threshold=None))
     )
     if decoder not in VALID_DECODERS:
         raise ValueError(f"decoder must be one of {VALID_DECODERS}, got {decoder!r}")
@@ -995,11 +997,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=f"Velocity readout mode (default: {DecodeConfig.velocity_readout}).",
     )
-    parser.add_argument(
+    pedal_ext_group = parser.add_mutually_exclusive_group()
+    pedal_ext_group.add_argument(
         "--pedal-extend-threshold",
         type=float,
         default=None,
-        help="Optional sustain-pedal frame threshold in (0, 1) to extend note offsets.",
+        help=(
+            "Optional sustain-pedal frame threshold in (0, 1) to extend note offsets "
+            f"(default: {DecodeConfig.pedal_extend_threshold}; pass --no-pedal-extend to disable)."
+        ),
+    )
+    pedal_ext_group.add_argument(
+        "--no-pedal-extend",
+        action="store_true",
+        help="Disable sustain-pedal note offset extension (overrides default pedal_extend_threshold).",
     )
     parser.add_argument(
         "--decoder",
