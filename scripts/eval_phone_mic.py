@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import inspect
 import json
 import math
 from pathlib import Path
@@ -687,17 +686,6 @@ def _metrics_deltas(
     }
 
 
-def _load_checkpoint_compat(checkpoint_path: Path, *, use_ema: bool = False):
-    sig = inspect.signature(load_newest_checkpoint)
-    if "use_ema" in sig.parameters:
-        return load_newest_checkpoint(checkpoint_path, use_ema=use_ema)
-    if use_ema:
-        raise RuntimeError(
-            "--use-ema was requested, but infer.load_newest_checkpoint does not yet support EMA checkpoints."
-        )
-    return load_newest_checkpoint(checkpoint_path)
-
-
 def run_phone_mic_benchmark(
     model,
     state,
@@ -948,12 +936,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Path to model checkpoint directory.",
     )
     parser.add_argument(
-        "--use-ema",
-        action="store_true",
-        default=False,
-        help="Restore EMA weights if supported by infer.load_newest_checkpoint.",
-    )
-    parser.add_argument(
         "--split",
         choices=("validation", "test"),
         default="validation",
@@ -1089,7 +1071,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         parser.error("--profiles must specify at least one profile")
 
     jax.threefry_partitionable(True)
-    model, state = _load_checkpoint_compat(args.checkpoint, use_ema=args.use_ema)
+    model, state = load_newest_checkpoint(args.checkpoint)
 
     report = run_phone_mic_benchmark(
         model,

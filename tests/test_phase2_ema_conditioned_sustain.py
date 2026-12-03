@@ -372,12 +372,13 @@ def test_legacy_checkpoint_backward_compat_and_use_ema_loud_error(tmp_path):
 
 def test_use_ema_cli_flags_removed_from_infer_evaluate_and_export(tmp_path):
     """--use-ema CLI flag is removed across CLIs (EMA weights are now auto-loaded by default)."""
-    from scripts import eval_phone_noise
+    from scripts import eval_phone_mic, eval_phone_noise
 
     for parser, base_args in (
         (infer_module.build_arg_parser(), ["in.wav"]),
         (evaluate_module.parse_args, [str(tmp_path)]),
         (export_module.build_arg_parser(), []),
+        (eval_phone_mic.build_arg_parser(), ["--maestro-dir", str(tmp_path)]),
         (
             eval_phone_noise.build_arg_parser(),
             ["--maestro-dir", str(tmp_path), "--distractor-dir", str(tmp_path)],
