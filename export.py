@@ -82,32 +82,46 @@ _GRAPH_FUSION_PASSES = ("common::fuse_layernorm", "common::fuse_matmul_to_linear
 
 
 def build_coreml_pass_pipeline(
-    *, optimize: bool = True, unroll_transformer: bool = True, fp16_compute: bool = True
+    *,
+    optimize: bool = True,
+    unroll_transformer: bool = True,
+    fp16_compute: bool | None = None,
 ):
     """The Core ML pass pipeline for ``export_model_to_coreml``.
 
     ``optimize=True``: stablehlo-coreml's layer-norm and dense-layer fusions and,
     with ``fp16_compute``, fp16 compute everywhere except the float32 STFT front
     end (``fp32_input_region_selector``). ``optimize=False``: the original export
-    -- no fp16 cast pass, so every float32 region of the JAX program stays
-    float32 -- and without those two fusions, so the graph matches older exports.
+    -- no fp16 cast pass (unless ``fp16_compute=True``), so every float32 region
+    of the JAX program stays float32 -- and without those two fusions, so the
+    graph matches older exports.
     """
     from stablehlo_coreml import build_pass_pipeline
 
+    if fp16_compute is None:
+        fp16_compute = optimize
+
     pass_pipeline = build_pass_pipeline()
     if optimize:
-        if fp16_compute:
-            pass_pipeline.set_options("common::add_fp16_cast", {"op_selector": fp32_input_region_selector()})
-        else:
-            pass_pipeline.remove_passes(["common::add_fp16_cast"])
         missing = [name for name in _GRAPH_FUSION_PASSES if name not in pass_pipeline.passes]
-        if missing:
+        if missing and not (fp16_compute and "common::fuse_layernorm" in missing):
             print(
                 f"WARNING: the installed stablehlo-coreml has no {', '.join(missing)}; "
                 "the exported graph will be larger and slower than intended."
             )
     else:
-        pass_pipeline.remove_passes(["common::add_fp16_cast", *_GRAPH_FUSION_PASSES])
+        pass_pipeline.remove_passes(list(_GRAPH_FUSION_PASSES))
+
+    if fp16_compute and "common::fuse_layernorm" not in pass_pipeline.passes:
+        print(
+            "WARNING: common::fuse_layernorm is not enabled; "
+            "disabling common::add_fp16_cast so unfused LayerNorm stays in float32."
+        )
+        fp16_compute = False
+    if fp16_compute:
+        pass_pipeline.set_options("common::add_fp16_cast", {"op_selector": fp32_input_region_selector()})
+    else:
+        pass_pipeline.remove_passes(["common::add_fp16_cast"])
     if not unroll_transformer:
         # CoreMLTools' loop_invariant_elimination fails on while_loop constant inputs from lax.scan
         pass_pipeline.remove_passes(["common::loop_invariant_elimination"])
@@ -127,12 +141,31 @@ def export_model_to_coreml(
     compute_units=None,
     unroll_transformer: bool = True,
     optimize: bool = True,
+    fp16_compute: bool | None = None,
+    remove_fp16_cast: bool | None = None,
 ):
     """Export to Core ML. ``optimize=False`` reproduces the original (pre-optimisation) export.
 
-    The optimised export computes in fp16 (STFT front end excepted) only for an
-    fp16 export ``dtype``; a float32 export stays float32.
+    By default, the optimised export computes in fp16 (STFT front end excepted) only
+    for an fp16 export ``dtype``; a float32 export stays float32. Pass ``fp16_compute``
+    (or the legacy alias ``remove_fp16_cast=not fp16_compute``) to control the fp16
+    cast pass independently of the graph rewrites. Requesting ``fp16_compute=True``
+    requires ``dtype=jnp.float16`` so the stem emits the fp32->fp16 STFT boundary.
     """
+    if fp16_compute is not None and remove_fp16_cast is not None:
+        raise ValueError("Pass at most one of fp16_compute and remove_fp16_cast")
+    if remove_fp16_cast is not None:
+        resolved_fp16_compute = not remove_fp16_cast
+    elif fp16_compute is not None:
+        resolved_fp16_compute = bool(fp16_compute)
+    else:
+        resolved_fp16_compute = bool(optimize and jnp.dtype(dtype) == jnp.float16)
+    if resolved_fp16_compute and jnp.dtype(dtype) != jnp.float16:
+        raise ValueError(
+            f"fp16_compute=True requires dtype=jnp.float16 so the STFT front-end boundary is "
+            f"preserved in float32, got dtype={jnp.dtype(dtype)}"
+        )
+
     import coremltools as ct
     from stablehlo_coreml import convert
 
@@ -151,7 +184,7 @@ def export_model_to_coreml(
     pass_pipeline = build_coreml_pass_pipeline(
         optimize=optimize,
         unroll_transformer=unroll_transformer,
-        fp16_compute=jnp.dtype(dtype) == jnp.float16,
+        fp16_compute=resolved_fp16_compute,
     )
 
     mil_program = convert(hlo_module, minimum_deployment_target=ct.target.iOS18)

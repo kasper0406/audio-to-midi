@@ -13,14 +13,22 @@ Two kinds of changes live here, and they are kept apart on purpose:
 
    * Attention is written as explicit ``einsum``s in ``(B, heads, T, head_dim)``
      layout instead of ``jax.nn.dot_product_attention``, whose XLA path emits
-     rank-5 grouped-query reshapes/transposes. The einsum form still fuses to
-     Core ML's ``scaled_dot_product_attention``.
+     rank-5 grouped-query reshapes/transposes. Optional additive ``attn_bias``
+     (e.g. Dual-Axis v2 ``freq_rel_bias``) is added to scaled scores before
+     softmax. The einsum form still fuses to Core ML's
+     ``scaled_dot_product_attention``.
    * Interleaved RoPE (pairs ``(2i, 2i+1)``) becomes rotate-half RoPE (pairs
      ``(i, i + head_dim/2)``) after permuting each head's query/key projection
      rows to evens-then-odds. Rotating the permuted vector is the permuted
      rotation of the original one, and ``q . k`` is invariant under applying
      the same permutation to both, so attention is unchanged. This removes the
      stride-2 slices and the rank-5 stack/concat of the interleaved form.
+   * Dual-Axis v2 relative-interval frequency bias (``freq_rel_bias``) is
+     pre-materialized into its static ``(heads, keys, keys)`` table at export
+     time (removing runtime ``gather`` ops), and AttnRes depth RMSNorm logits
+     use an algebraically equivalent scale-invariant form (dividing by
+     ``max(max_c |v_c|, 1/16)``) so ``v^2`` never overflows float16 even on
+     trained checkpoints with ``|v| > 256``.
 
 2. ``fp32_input_region_selector`` -- the precision policy, applied by Core ML's
    ``common::add_fp16_cast`` pass. Everything runs in fp16 except the island of
@@ -45,7 +53,15 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from model import BatchedSelfAttention, SelfAttention
+from model import (
+    BatchedSelfAttention,
+    DualAxisLayer,
+    DualAxisTransformerStack,
+    SelfAttention,
+    _attn_res_weighted_sum,
+    _layer_norm_3d,
+    _split_key,
+)
 from rope import RopeFreqs
 
 
@@ -128,6 +144,7 @@ class ExportSelfAttention(eqx.Module):
         inputs: jax.Array,
         rope_freqs: Optional[RopeFreqs] = None,
         *,
+        attn_bias: Optional[jax.Array] = None,
         key=None,
         enable_dropout: bool = False,
         attention_implementation: Optional[str] = None,
@@ -146,11 +163,18 @@ class ExportSelfAttention(eqx.Module):
             q = self._rope(q, rope_freqs)
             k = self._rope(k, rope_freqs)
 
-        # Same precision policy as the training modules.
-        compute_dtype = jnp.float32 if q.dtype == jnp.float16 else q.dtype
+        # Upcast 16-bit Q/K/V/bias to float32 for attention scores, softmax, and
+        # value accumulation, then cast back to inputs.dtype. (For bf16, JAX XLA
+        # rounds softmax weights to bf16 before weights @ v; keeping weights @ v
+        # in fp32 here gives strictly higher precision within ~2e-3 output parity.)
+        compute_dtype = jnp.float32 if q.dtype in (jnp.float16, jnp.bfloat16) else q.dtype
         q, k, v = (t.astype(compute_dtype) for t in (q, k, v))
         scale = jnp.asarray(1.0 / np.sqrt(self.head_dim), dtype=compute_dtype)
-        weights = jax.nn.softmax(jnp.einsum("bnth,bnsh->bnts", q, k) * scale, axis=-1)
+        scores = jnp.einsum("bnth,bnsh->bnts", q, k) * scale
+        if attn_bias is not None:
+            bias = attn_bias if (self.batched or attn_bias.ndim == 4) else attn_bias[None]
+            scores = scores + bias.astype(compute_dtype)
+        weights = jax.nn.softmax(scores, axis=-1)
         attn = jnp.einsum("bnts,bnsh->bnth", weights, v).astype(inputs.dtype)
 
         attn = jnp.transpose(attn, (0, 2, 1, 3)).reshape(batch, seq, self.num_heads * self.head_dim)
@@ -180,11 +204,220 @@ def _to_export_attention(module, rope_layout: str) -> ExportSelfAttention:
     )
 
 
-def prepare_model_for_coreml_export(model, *, rope_layout: str = "half"):
-    """Return ``model`` with every attention block replaced by :class:`ExportSelfAttention`.
+def attn_res_precompute_logits_fp16_safe(v: jax.Array, query_matrix: jax.Array) -> jax.Array:
+    """Scale-invariant RMSNorm-scaled AttnRes logits safe under Core ML fp16 lowering.
 
-    The input model is not modified. ``rope_layout="interleaved"`` keeps the
-    original weights and RoPE and only switches the attention to einsums.
+    Algebraically identical to ``model._attn_res_precompute_logits``:
+        dot(v, q) / sqrt(mean(v^2) + eps) == dot(v / s, q) / sqrt(mean((v / s)^2) + (sqrt(eps) / s)^2)
+    with ``s = max(max_c |v_c|, 1/16)``. Because ``|v / s| <= 1`` whenever ``max_c |v_c| >= 1/16``,
+    ``(v / s)^2`` never overflows float16 even when trained Dual-Axis v2 depth activations
+    exceed ``|v| = 256`` (where naive ``v^2 > 65504`` overflows fp16 to ``inf``), and
+    ``(1e-3 / s)^2`` stays a normal fp16 value when ``v == 0`` (avoiding subnormal
+    flush-to-zero in ``rsqrt``) while cleanly underflowing to 0 without intermediate
+    ``inf`` when ``s`` is large. Standard IEEE-754 fp16 dynamic-range limits still apply
+    to extreme (>1e4:1) intra-vector channel ratios and outputs near fp16 max (65504);
+    callers needing full fp32 AttnRes numerics can pass ``fp16_compute=False``.
+    """
+    v_f32 = v.astype(jnp.float32)
+    q_f32 = query_matrix.astype(jnp.float32)
+    floor = jnp.asarray(0.0625, dtype=jnp.float32)  # 2^-4: exact power of 2 in fp16 & fp32
+    scale = jnp.maximum(jnp.max(jnp.abs(v_f32), axis=-1, keepdims=True), floor)
+    v_scaled = v_f32 / scale
+    eps_term = jnp.square(jnp.asarray(1e-3, dtype=jnp.float32) / scale)
+    inv_rms_scaled = jax.lax.rsqrt(
+        jnp.mean(jnp.square(v_scaled), axis=-1, keepdims=True) + eps_term
+    )
+    dots_scaled = jnp.matmul(v_scaled, jnp.transpose(q_f32))
+    return dots_scaled * inv_rms_scaled
+
+
+class ExportDualAxisLayer(eqx.Module):
+    """Inference-only stand-in for ``DualAxisLayer`` with pre-materialized ``freq_rel_bias``.
+
+    Replaces the runtime ``freq_rel_bias[:, rel_idx]`` gather with a static
+    ``(num_heads, num_keys, num_keys)`` table computed once at export time so
+    StableHLO / Core ML see a plain additive bias constant with zero ``gather`` ops.
+    """
+
+    freq_attn_norm: eqx.nn.LayerNorm
+    freq_attn: eqx.Module
+    freq_bias_matrix: Optional[jax.Array]
+    freq_ffn_norm: eqx.nn.LayerNorm
+    freq_ffn: eqx.Module
+    time_attn_norm: eqx.nn.LayerNorm
+    time_attn: eqx.Module
+    time_ffn_norm: eqx.nn.LayerNorm
+    time_ffn: eqx.Module
+    num_keys: int = eqx.field(static=True)
+
+    def __call__(
+        self,
+        inputs: jax.Array,
+        rope_freqs: RopeFreqs,
+        enable_dropout: bool = False,
+        key=None,
+        *,
+        attention_implementation: Optional[str] = None,
+        unroll: bool = False,
+        return_delta: bool = False,
+    ) -> jax.Array:
+        if inputs.shape[1] != self.num_keys:
+            raise ValueError(
+                f"ExportDualAxisLayer expected key axis of size {self.num_keys}, got {inputs.shape[1]}"
+            )
+        if enable_dropout:
+            raise ValueError("ExportDualAxisLayer is inference-only")
+        k_fa, k_ff, k_ta, k_tf = _split_key(key, 4)
+
+        freq_bias = None if self.freq_bias_matrix is None else self.freq_bias_matrix[None, :, :, :]
+        d_fa = self.freq_attn(
+            _layer_norm_3d(self.freq_attn_norm, inputs),
+            rope_freqs=None,
+            attn_bias=freq_bias,
+            enable_dropout=False,
+            key=k_fa,
+            attention_implementation=attention_implementation,
+            unroll=unroll,
+        )
+        h = inputs + d_fa
+        d_ff = self.freq_ffn(
+            _layer_norm_3d(self.freq_ffn_norm, h),
+            enable_dropout=False,
+            key=k_ff,
+        )
+        h = h + d_ff
+
+        h_kt = jnp.transpose(h, (1, 0, 2))
+        d_ta = self.time_attn(
+            _layer_norm_3d(self.time_attn_norm, h_kt),
+            rope_freqs=rope_freqs,
+            enable_dropout=False,
+            key=k_ta,
+            attention_implementation=attention_implementation,
+            unroll=unroll,
+        )
+        h_kt = h_kt + d_ta
+        d_tf = self.time_ffn(
+            _layer_norm_3d(self.time_ffn_norm, h_kt),
+            enable_dropout=False,
+            key=k_tf,
+        )
+        if return_delta:
+            delta_freq = d_fa.astype(jnp.float32) + d_ff.astype(jnp.float32)
+            delta_time = jnp.transpose(
+                d_ta.astype(jnp.float32) + d_tf.astype(jnp.float32), (1, 0, 2)
+            )
+            return (delta_freq + delta_time).astype(inputs.dtype)
+        return jnp.transpose(h_kt + d_tf, (1, 0, 2))
+
+
+class ExportDualAxisTransformerStack(eqx.Module):
+    """Inference-only stand-in for v2 ``DualAxisTransformerStack`` (AttnRes).
+
+    Uses :func:`attn_res_precompute_logits_fp16_safe` so depth-wise RMSNorm logits
+    stay overflow-free when Core ML lowers the post-STFT graph to float16, and
+    pre-stacks ``depth_attn_queries`` into a single ``(num_layers, hidden_dim)`` matrix.
+    """
+
+    freq_pos_emb: jax.Array
+    layers: eqx.Module
+    query_matrix: jax.Array
+    num_layers: int = eqx.field(static=True)
+    num_keys: int = eqx.field(static=True)
+    hidden_dim: int = eqx.field(static=True)
+    dual_axis_version: int = eqx.field(static=True)
+
+    def __call__(
+        self,
+        inputs: jax.Array,
+        rope_freqs: RopeFreqs,
+        enable_dropout: bool = False,
+        key=None,
+        *,
+        unroll: bool = False,
+        remat: bool = False,
+        attention_implementation: Optional[str] = None,
+    ) -> jax.Array:
+        del remat
+        if enable_dropout:
+            raise ValueError("ExportDualAxisTransformerStack is inference-only")
+        v0 = inputs + self.freq_pos_emb[None, :, :].astype(inputs.dtype)
+        dynamic_layers, static_layer = eqx.partition(self.layers, eqx.is_inexact_array)
+
+        if key is None:
+            layer_keys = None
+        else:
+            layer_keys = jnp.stack(_split_key(key, num=self.num_layers))
+
+        depth_values: list[jax.Array] = [v0]
+        depth_logits: list[jax.Array] = [attn_res_precompute_logits_fp16_safe(v0, self.query_matrix)]
+        for i in range(self.num_layers):
+            if i == 0:
+                h_in = depth_values[0]
+            else:
+                logits_i = jnp.stack([dl[..., i - 1] for dl in depth_logits], axis=0)
+                h_in = _attn_res_weighted_sum(tuple(depth_values), logits_i)
+            dynamic_layer = jax.tree_util.tree_map(lambda a: a[i], dynamic_layers)
+            layer_key = None if layer_keys is None else layer_keys[i]
+            layer = eqx.combine(dynamic_layer, static_layer)
+            delta = layer(
+                h_in,
+                rope_freqs=rope_freqs,
+                enable_dropout=False,
+                key=layer_key,
+                attention_implementation=attention_implementation,
+                unroll=unroll,
+                return_delta=True,
+            )
+            depth_values.append(delta)
+            depth_logits.append(attn_res_precompute_logits_fp16_safe(delta, self.query_matrix))
+
+        final_logits = jnp.stack(
+            [dl[..., self.num_layers - 1] for dl in depth_logits], axis=0
+        )
+        return _attn_res_weighted_sum(tuple(depth_values), final_logits)
+
+
+def _to_export_dual_axis_layer(module: DualAxisLayer) -> ExportDualAxisLayer:
+    freq_bias_matrix = None
+    if module.freq_rel_bias is not None:
+        key_idx = np.arange(module.num_keys, dtype=np.int32)
+        rel_idx = (key_idx[:, None] - key_idx[None, :]) + (module.num_keys - 1)
+        freq_bias_matrix = module.freq_rel_bias[..., rel_idx]
+    return ExportDualAxisLayer(
+        freq_attn_norm=module.freq_attn_norm,
+        freq_attn=module.freq_attn,
+        freq_bias_matrix=freq_bias_matrix,
+        freq_ffn_norm=module.freq_ffn_norm,
+        freq_ffn=module.freq_ffn,
+        time_attn_norm=module.time_attn_norm,
+        time_attn=module.time_attn,
+        time_ffn_norm=module.time_ffn_norm,
+        time_ffn=module.time_ffn,
+        num_keys=int(module.num_keys),
+    )
+
+
+def _to_export_dual_axis_stack(module: DualAxisTransformerStack) -> ExportDualAxisTransformerStack:
+    return ExportDualAxisTransformerStack(
+        freq_pos_emb=module.freq_pos_emb,
+        layers=module.layers,
+        query_matrix=jnp.stack(module.depth_attn_queries, axis=0),
+        num_layers=int(module.num_layers),
+        num_keys=int(module.num_keys),
+        hidden_dim=int(module.hidden_dim),
+        dual_axis_version=int(module.dual_axis_version),
+    )
+
+
+def prepare_model_for_coreml_export(model, *, rope_layout: str = "half"):
+    """Return ``model`` rewritten for lean, fp16-safe Core ML export.
+
+    Replaces every attention block with :class:`ExportSelfAttention`, pre-materializes
+    Dual-Axis v2 ``freq_rel_bias`` tables via :class:`ExportDualAxisLayer`, and swaps
+    Dual-Axis v2 AttnRes stacks to :class:`ExportDualAxisTransformerStack` (scale-invariant
+    fp16-safe RMSNorm). The input model is not modified. ``rope_layout="interleaved"``
+    keeps the original Q/K weights and RoPE and only switches attention to einsums.
     """
     if rope_layout not in ("half", "interleaved"):
         raise ValueError(f"Unknown rope_layout {rope_layout!r}")
@@ -192,10 +425,29 @@ def prepare_model_for_coreml_export(model, *, rope_layout: str = "half"):
     def is_attention(node) -> bool:
         return isinstance(node, (SelfAttention, BatchedSelfAttention))
 
-    def replace(node):
+    def replace_attention(node):
         return _to_export_attention(node, rope_layout) if is_attention(node) else node
 
-    return jax.tree_util.tree_map(replace, model, is_leaf=is_attention)
+    def is_dual_axis_layer_with_bias(node) -> bool:
+        return isinstance(node, DualAxisLayer) and node.freq_rel_bias is not None
+
+    def replace_dual_axis_layer(node):
+        return _to_export_dual_axis_layer(node) if is_dual_axis_layer_with_bias(node) else node
+
+    def is_dual_axis_stack_v2(node) -> bool:
+        return isinstance(node, DualAxisTransformerStack) and node.depth_attn_queries is not None
+
+    def replace_dual_axis_stack(node):
+        return _to_export_dual_axis_stack(node) if is_dual_axis_stack_v2(node) else node
+
+    transformed = jax.tree_util.tree_map(replace_attention, model, is_leaf=is_attention)
+    transformed = jax.tree_util.tree_map(
+        replace_dual_axis_layer, transformed, is_leaf=is_dual_axis_layer_with_bias
+    )
+    transformed = jax.tree_util.tree_map(
+        replace_dual_axis_stack, transformed, is_leaf=is_dual_axis_stack_v2
+    )
+    return transformed
 
 
 # -----------------------------------------------------------------------------
