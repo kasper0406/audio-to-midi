@@ -999,10 +999,15 @@ class BatchedSelfAttention(eqx.Module, strict=True):
         self.num_heads = int(num_heads)
         self.head_dim = int(head_dim)
 
-    def _project(self, proj: eqx.nn.Linear, x: Array) -> Array:
+    def _project_qkv(self, x: Array) -> Tuple[Array, Array, Array]:
         batch_len, seq_len, _ = x.shape
-        projected = x @ jnp.transpose(proj.weight)
-        return projected.reshape(batch_len, seq_len, self.num_heads, self.head_dim)
+        w_qkv = jnp.concatenate(
+            [self.query_proj.weight, self.key_proj.weight, self.value_proj.weight],
+            axis=0,
+        )
+        q_flat, k_flat, v_flat = jnp.split(x @ jnp.transpose(w_qkv), 3, axis=-1)
+        shape = (batch_len, seq_len, self.num_heads, self.head_dim)
+        return q_flat.reshape(shape), k_flat.reshape(shape), v_flat.reshape(shape)
 
     @jax.named_scope("kapper.BatchedSelfAttention")
     def __call__(
@@ -1018,9 +1023,7 @@ class BatchedSelfAttention(eqx.Module, strict=True):
     ) -> Float[Array, "batch seq o_size"]:
         batch_len, seq_len, _ = inputs.shape
 
-        query_heads = self._project(self.query_proj, inputs)
-        key_heads = self._project(self.key_proj, inputs)
-        value_heads = self._project(self.value_proj, inputs)
+        query_heads, key_heads, value_heads = self._project_qkv(inputs)
 
         if rope_freqs is not None:
             query_heads = jax.vmap(calculate_rope, in_axes=(0, None))(query_heads, rope_freqs)
@@ -1033,7 +1036,7 @@ class BatchedSelfAttention(eqx.Module, strict=True):
             unroll=unroll,
         )
         # Additive attention bias (e.g. 88-key relative-interval frequency bias) uses XLA
-        # attention directly to avoid cuDNN bias-broadcast lowering gaps while keeping
+        # attention directly to avoid cuDNN batch-1 dBias atomic contention while keeping
         # unbiased long-sequence time attention on native cuDNN FlashAttention.
         if attn_bias is not None and resolved_impl == "cudnn":
             resolved_impl = "xla"
@@ -1118,6 +1121,28 @@ class DualAxisFeedForward(eqx.Module):
         return self.dropout(out, inference=inference, key=key)
 
 
+def _attn_res_precompute_logits(v: Array, query_matrix: Array) -> Array:
+    """Compute RMSNorm-scaled AttnRes logits in FP32 for one depth value across all queries.
+
+    Uses `dot(v / rms(v), q) == dot(v, q) * rsqrt(mean(v^2) + eps)` so each depth
+    representation `v_k` is normalized and read ONCE rather than once per downstream mixer,
+    while keeping all dot products and query gradients strictly in FP32.
+    """
+    v_f32 = v.astype(jnp.float32)
+    inv_rms = jax.lax.rsqrt(jnp.mean(jnp.square(v_f32), axis=-1, keepdims=True) + 1e-6)
+    dots = jnp.matmul(v_f32, query_matrix.astype(jnp.float32).T)
+    return dots * inv_rms
+
+
+def _attn_res_weighted_sum(values: Tuple[Array, ...], logits_stack: Array) -> Array:
+    """Apply FP32 softmax over depth logits and accumulate weighted depth values in FP32 without 5D stacks."""
+    weights = jax.nn.softmax(logits_stack, axis=0)
+    acc = weights[0, ..., None] * values[0].astype(jnp.float32)
+    for j in range(1, len(values)):
+        acc = acc + weights[j, ..., None] * values[j].astype(jnp.float32)
+    return acc.astype(values[0].dtype)
+
+
 def _attn_res_mix(values: Tuple[Array, ...], query: Array) -> Array:
     """Depth-wise Attention Residuals (AttnRes) mixing over prior depth representations.
 
@@ -1126,14 +1151,12 @@ def _attn_res_mix(values: Tuple[Array, ...], query: Array) -> Array:
         out[t, k]     = sum_i alpha_i(t, k) * v_i[t, k]
     Zero-initialized `query = 0` yields uniform convex weights `1 / len(values)`.
     """
-    stacked = jnp.stack(values, axis=0)  # (D, T, K, C)
-    stacked_f32 = stacked.astype(jnp.float32)
-    rms = jnp.sqrt(jnp.mean(jnp.square(stacked_f32), axis=-1, keepdims=True) + 1e-6)
-    normed = stacked_f32 / rms
-    logits = jnp.einsum("dtkc,c->dtk", normed, query.astype(jnp.float32))
-    weights = jax.nn.softmax(logits, axis=0)
-    mixed = jnp.einsum("dtk,dtkc->tkc", weights, stacked_f32)
-    return mixed.astype(values[0].dtype)
+    q_mat = query[None, :]
+    logits = jnp.stack(
+        [_attn_res_precompute_logits(v, q_mat)[..., 0] for v in values],
+        axis=0,
+    )
+    return _attn_res_weighted_sum(tuple(values), logits)
 
 
 class DualAxisLayer(eqx.Module):
@@ -1433,21 +1456,38 @@ class DualAxisTransformerStack(eqx.Module):
             if use_remat
             else _run_layer
         )
-        mix_fn = jax.checkpoint(_attn_res_mix) if use_remat else _attn_res_mix
+        logits_fn = (
+            jax.checkpoint(_attn_res_precompute_logits)
+            if use_remat
+            else _attn_res_precompute_logits
+        )
+        mix_fn = (
+            jax.checkpoint(_attn_res_weighted_sum)
+            if use_remat
+            else _attn_res_weighted_sum
+        )
 
+        # Precompute RMSNorm-scaled depth logits once per depth representation across all L queries,
+        # avoiding O(L^2) repeated RMSNorm passes and 5D FP32 activation stacks.
+        query_matrix = jnp.stack(self.depth_attn_queries, axis=0)  # (L, C)
         depth_values: list[Array] = [v0]
+        depth_logits: list[Array] = [logits_fn(v0, query_matrix)]
         for i in range(self.num_layers):
-            h_in = (
-                depth_values[0]
-                if i == 0
-                else mix_fn(tuple(depth_values), self.depth_attn_queries[i - 1])
-            )
+            if i == 0:
+                h_in = depth_values[0]
+            else:
+                logits_i = jnp.stack([dl[..., i - 1] for dl in depth_logits], axis=0)
+                h_in = mix_fn(tuple(depth_values), logits_i)
             dynamic_layer = jax.tree_util.tree_map(lambda a: a[i], dynamic_layers)
             layer_key = None if layer_keys is None else layer_keys[i]
             delta = layer_fn(dynamic_layer, h_in, layer_key)
             depth_values.append(delta)
+            depth_logits.append(logits_fn(delta, query_matrix))
 
-        return mix_fn(tuple(depth_values), self.depth_attn_queries[self.num_layers - 1])
+        final_logits = jnp.stack(
+            [dl[..., self.num_layers - 1] for dl in depth_logits], axis=0
+        )
+        return mix_fn(tuple(depth_values), final_logits)
 
 
 class OutputSequenceGenerator(eqx.Module):
