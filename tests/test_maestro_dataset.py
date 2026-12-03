@@ -589,7 +589,8 @@ def test_evaluate_maestro_test_split_smoke(tmp_path, monkeypatch, capsys):
         return probs[None, ...], probs, dpf
 
     # Default for MAESTRO evaluation: sustain extension is ON (Onsets & Frames / Kong et al. convention)
-    # E4 & second C4 extend to 2.5s -> onset F1 stays 1.0, onset+offset drops to 1/3
+    # With unified default pedal_extend_threshold=0.8, the predicted pedal extends E4 & second C4 to 2.5s
+    # to match the sustain-extended reference; explicitly disabling pedal_extend drops onset+offset to 1/3.
     summary_default, per_sample = evaluate_module.evaluate_maestro_split(
         model=None,
         state=None,
@@ -599,7 +600,18 @@ def test_evaluate_maestro_test_split_smoke(tmp_path, monkeypatch, capsys):
     )
     assert list(per_sample.keys()) == ["2018/test_piece"]
     assert summary_default.note_onset_f1 == pytest.approx(1.0)
-    assert summary_default.note_onset_offset_f1 == pytest.approx(1.0 / 3.0)
+    assert summary_default.note_onset_offset_f1 == pytest.approx(1.0)
+
+    summary_no_ped_ext, _ = evaluate_module.evaluate_maestro_split(
+        model=None,
+        state=None,
+        maestro_dir=maestro_dir,
+        split="test",
+        decode_config=labels_module.DecodeConfig(pedal_extend_threshold=None),
+        predict_fn=fake_predict_and_stitch,
+    )
+    assert summary_no_ped_ext.note_onset_f1 == pytest.approx(1.0)
+    assert summary_no_ped_ext.note_onset_offset_f1 == pytest.approx(1.0 / 3.0)
 
     # Without sustain extension (with velocity): exact 1.0 onset, onset+offset, onset+offset+velocity, & frame F1
     summary_raw, _ = evaluate_module.evaluate_maestro_split(
@@ -631,7 +643,20 @@ def test_evaluate_maestro_test_split_smoke(tmp_path, monkeypatch, capsys):
     assert report["reference_offset_mode"] == "sustain_extended"
     assert report["num_samples"] == 1
     assert report["summary"]["note_onset_f1"] == pytest.approx(1.0)
-    assert report["summary"]["note_onset_offset_f1"] == pytest.approx(1.0 / 3.0)
+    assert report["summary"]["note_onset_offset_f1"] == pytest.approx(1.0)
+
+    json_out_no_ped = tmp_path / "maestro_eval_no_ped_ext.json"
+    evaluate_module.main([
+        str(maestro_dir),
+        "--split", "test",
+        "--no-pedal-extend",
+        "--checkpoint", str(tmp_path),
+        "--json-out", str(json_out_no_ped),
+    ])
+    report_no_ped = json.loads(json_out_no_ped.read_text(encoding="utf-8"))
+    assert report_no_ped["decode_config"]["pedal_extend_threshold"] is None
+    assert report_no_ped["summary"]["note_onset_f1"] == pytest.approx(1.0)
+    assert report_no_ped["summary"]["note_onset_offset_f1"] == pytest.approx(1.0 / 3.0)
 
     # Exercise --no-apply-sustain --include-velocity CLI mode and verify stdout + JSON state raw note-off mode
     json_out_raw = tmp_path / "maestro_eval_raw.json"
@@ -651,6 +676,7 @@ def test_evaluate_maestro_test_split_smoke(tmp_path, monkeypatch, capsys):
     report_raw = json.loads(json_out_raw.read_text(encoding="utf-8"))
     assert report_raw["apply_sustain"] is False
     assert report_raw["reference_offset_mode"] == "raw_note_off"
+    assert report_raw["decode_config"]["pedal_extend_threshold"] is None
     assert report_raw["summary"]["note_onset_offset_f1"] == pytest.approx(1.0)
     assert report_raw["summary"]["note_onset_offset_velocity_f1"] == pytest.approx(1.0)
 

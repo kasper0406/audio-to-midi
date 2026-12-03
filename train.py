@@ -924,6 +924,7 @@ def compute_testset_loss_individual(
                 generate_visualization=generate_visualizations,
                 duration_per_frame=duration_per_frame,
                 ref_notes=ref_notes,
+                apply_sustain=apply_sustain,
             )
             test_losses.append(np.mean(np_test_losses))
             hit_rates.append(detailed_loss.hit_rate)

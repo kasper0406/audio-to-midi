@@ -42,6 +42,15 @@ pub const DEFAULT_ONSET_RADIUS_SECS: f64 = 0.05;
 pub const DEFAULT_OFFSET_RADIUS_SECS: f64 = 0.05;
 pub const DEFAULT_PEDAL_RADIUS_SECS: f64 = 0.05;
 
+/// Guard window (in frames) preventing notes started before a pedal hold from being
+/// erroneously dragged into a new pedal interval across a legato re-pedal boundary or
+/// small onset/offset jitter on a detached note released right as a pedal goes down
+/// (1.0 frame = 20 ms at 50 fps). Notes with `onset < ped.onset` whose offset lands within
+/// `[ped.onset, ped.onset + REPEDAL_GUARD_FRAMES]` are not extended into `ped`; notes that
+/// ring further inside `ped` (legitimate syncopated pedaling) or start at/after `ped.onset`
+/// are still extended.
+pub const REPEDAL_GUARD_FRAMES: f64 = 1.0;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct NoteEvent {
     pub onset_sec: f64,
@@ -216,13 +225,13 @@ impl Default for DecodeConfig {
         Self {
             onset_threshold: 0.3,
             offset_threshold: 0.3,
-            frame_threshold: 0.3,
+            frame_threshold: 0.35,
             pedal_onset_threshold: 0.3,
             pedal_offset_threshold: 0.3,
             pedal_frame_threshold: 0.3,
-            min_gap_frames: 0,
+            min_gap_frames: 2,
             velocity_readout: VelocityReadout::Peak,
-            pedal_extend_threshold: None,
+            pedal_extend_threshold: Some(0.8),
         }
     }
 }
@@ -830,24 +839,42 @@ fn decode_pedal_intervals(
 
     let mut pedals: Vec<DecodedPedal> = Vec::new();
     let mut active_pedal: Option<(usize, f64)> = None;
+    let mut suppress_frame_reopen = false;
+
     for t in 0..num_frames {
+        let frame_val = p_frame[t] as f64;
+        let frame_active = frame_val >= frame_threshold;
+        let frame_below = frame_val < frame_threshold;
         if p_onset_peaks[t]
             && !is_edge_peak_without_activity(t, num_frames, p_frame, frame_threshold)
         {
-            let sub_t = (t as f64) + parabolic_shift(p_onset, t);
+            let mut sub_t = ((t as f64) + parabolic_shift(p_onset, t)).max(0.0);
             if let Some((start_f, start_sub)) = active_pedal {
+                let end_sub = sub_t.max(start_sub + 1.0);
                 pedals.push(DecodedPedal {
                     onset_frame: start_f as u32,
                     offset_frame: t.max(start_f + 1) as u32,
-                    onset_time_frames: start_sub.max(0.0),
-                    offset_time_frames: sub_t.max(start_sub + 1.0),
+                    onset_time_frames: start_sub,
+                    offset_time_frames: end_sub,
                 });
+                sub_t = sub_t.max(end_sub);
+            } else if let Some(prev) = pedals.last() {
+                sub_t = sub_t.max(prev.offset_time_frames);
             }
             active_pedal = Some((t, sub_t));
-        } else if active_pedal.is_none() && (p_frame[t] as f64) >= frame_threshold {
-            active_pedal = Some((t, t as f64));
+            suppress_frame_reopen = false;
+        } else if active_pedal.is_none() {
+            if frame_below {
+                suppress_frame_reopen = false;
+            } else if frame_active && !suppress_frame_reopen {
+                let mut start_sub = t as f64;
+                if let Some(prev) = pedals.last() {
+                    start_sub = start_sub.max(prev.offset_time_frames);
+                }
+                active_pedal = Some((t, start_sub));
+            }
         } else if let Some((start_f, start_sub)) = active_pedal {
-            if t > start_f && (p_offset_peaks[t] || (p_frame[t] as f64) < frame_threshold) {
+            if t > start_f && (p_offset_peaks[t] || frame_below) {
                 let end_sub = if p_offset_peaks[t] {
                     (t as f64) + parabolic_shift(p_offset, t)
                 } else {
@@ -856,10 +883,11 @@ fn decode_pedal_intervals(
                 pedals.push(DecodedPedal {
                     onset_frame: start_f as u32,
                     offset_frame: t.max(start_f + 1) as u32,
-                    onset_time_frames: start_sub.max(0.0),
+                    onset_time_frames: start_sub,
                     offset_time_frames: end_sub.max(start_sub + 1.0),
                 });
                 active_pedal = None;
+                suppress_frame_reopen = p_offset_peaks[t] && !frame_below;
             }
         }
     }
@@ -868,7 +896,7 @@ fn decode_pedal_intervals(
         pedals.push(DecodedPedal {
             onset_frame: start_f as u32,
             offset_frame: num_frames.max(start_f + 1) as u32,
-            onset_time_frames: start_sub.max(0.0),
+            onset_time_frames: start_sub,
             offset_time_frames: (num_frames as f64).max(start_sub + 1.0),
         });
     }
@@ -886,12 +914,22 @@ fn extend_key_notes_with_pedals(
     }
     let n = key_notes.len();
     for idx in 0..n {
+        let onset_sub = key_notes[idx].onset_time_frames;
         let orig_end_sub = key_notes[idx].offset_time_frames;
         let mut new_end_sub = orig_end_sub;
         for ped in ext_pedals {
-            // Half-open [onset, offset): a note ending at a shared boundary between
-            // adjacent pedal holds [p0, b) and [b, p1) extends through [b, p1).
+            if orig_end_sub < ped.onset_time_frames {
+                break;
+            }
             if ped.onset_time_frames <= orig_end_sub && orig_end_sub < ped.offset_time_frames {
+                // Prevent re-pedal chaining: if the note started BEFORE this pedal hold began
+                // and ended right at the shared boundary or within REPEDAL_GUARD_FRAMES of
+                // ped.onset_time_frames, it was cleared by the re-pedal rather than caught by it.
+                if onset_sub < ped.onset_time_frames
+                    && orig_end_sub <= ped.onset_time_frames + REPEDAL_GUARD_FRAMES
+                {
+                    break;
+                }
                 new_end_sub = new_end_sub.max(ped.offset_time_frames);
                 break;
             }
@@ -1313,7 +1351,12 @@ mod tests {
         assert_eq!(arr.shape(), &[num_frames, PACKED_TARGET_DIM]);
         assert!(arr.slice(s![.., PEDAL_MASK_INDEX]).iter().all(|&m| m == 1.0));
 
-        let decoded = decode_packed_events(&arr.view(), &DecodeConfig::default()).unwrap();
+        // Disable pedal extension for exact raw-note/pedal target roundtrip verification.
+        let roundtrip_cfg = DecodeConfig {
+            pedal_extend_threshold: None,
+            ..DecodeConfig::default()
+        };
+        let decoded = decode_packed_events(&arr.view(), &roundtrip_cfg).unwrap();
         assert_eq!(decoded.notes.len(), notes.len());
         for (orig, dec) in notes.iter().zip(decoded.notes.iter()) {
             assert_eq!(dec.key, orig.key);
@@ -1537,7 +1580,7 @@ mod tests {
     }
 
     #[test]
-    fn f64_threshold_boundary_and_half_open_adjacent_pedal_extension() {
+    fn f64_threshold_boundary_and_repedal_boundary_guard() {
         // 1. f64 threshold 0.99999999 is valid in f64 (would round to 1.0 in f32!)
         let cfg_hi = DecodeConfig {
             onset_threshold: 0.99999999,
@@ -1545,8 +1588,9 @@ mod tests {
         };
         assert!(cfg_hi.validate().is_ok());
 
-        // 2. Adjacent pedal intervals [0, 4) and [4, 8): note ending at frame 4 extends to 8!
-        let mut packed = Array2::<f32>::zeros((12, PACKED_HEAD_DIM));
+        // 2. Adjacent pedal intervals [0, 4) and [4, 8): a note starting at 1 (< 4) and ending
+        //    at the shared re-pedal boundary 4 must NOT chain into [4, 8)!
+        let mut packed = Array2::<f32>::zeros((14, PACKED_HEAD_DIM));
         let k = 39usize;
         packed[(1, ONSET_OFFSET + k)] = 0.95;
         for t in 1..4 {
@@ -1561,6 +1605,7 @@ mod tests {
             packed[(t, PEDAL_OFFSET + 2)] = 0.85;
         }
         let cfg_ped = DecodeConfig {
+            min_gap_frames: 1,
             pedal_extend_threshold: Some(0.60),
             ..DecodeConfig::default()
         };
@@ -1571,7 +1616,131 @@ mod tests {
         assert!((dec.pedals[1].onset_time_frames - 4.0).abs() < 1e-6);
         assert!((dec.pedals[1].offset_time_frames - 8.0).abs() < 1e-6);
         assert_eq!(dec.notes.len(), 1);
-        assert!((dec.notes[0].offset_time_frames - 8.0).abs() < 1e-6);
+        assert!((dec.notes[0].offset_time_frames - 4.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn extend_key_notes_repedal_jitter_vs_syncopated_and_in_pedal_notes() {
+        let pedals = vec![
+            DecodedPedal {
+                onset_frame: 0,
+                offset_frame: 10,
+                onset_time_frames: 0.0,
+                offset_time_frames: 10.0,
+            },
+            DecodedPedal {
+                onset_frame: 10,
+                offset_frame: 30,
+                onset_time_frames: 10.0,
+                offset_time_frames: 30.0,
+            },
+        ];
+
+        let mk_note = |on: f64, off: f64, key: u8| DecodedNote {
+            onset_frame: on.round() as u32,
+            offset_frame: off.round() as u32,
+            onset_time_frames: on,
+            offset_time_frames: off,
+            key,
+            velocity: 80,
+            velocity_norm: 0.63,
+        };
+
+        // 1. Shared boundary: note [2.0, 10.0] -> must NOT chain into [10.0, 30.0)
+        let mut n_shared = vec![mk_note(2.0, 10.0, 39)];
+        extend_key_notes_with_pedals(&mut n_shared, &pedals, 40);
+        assert!((n_shared[0].offset_time_frames - 10.0).abs() < 1e-9);
+
+        // 2. Small jitter past ped_2.onset (0.5 frames = 10 ms at 50 fps): note [2.0, 10.5] -> must NOT chain
+        let mut n_jitter = vec![mk_note(2.0, 10.5, 40)];
+        extend_key_notes_with_pedals(&mut n_jitter, &pedals, 40);
+        assert!((n_jitter[0].offset_time_frames - 10.5).abs() < 1e-9);
+
+        // 3. Exact guard boundary (1.0 frame = 20 ms): note [2.0, 10.0 + REPEDAL_GUARD_FRAMES] -> must NOT chain
+        let mut n_guard = vec![mk_note(2.0, 10.0 + REPEDAL_GUARD_FRAMES, 41)];
+        extend_key_notes_with_pedals(&mut n_guard, &pedals, 40);
+        assert!((n_guard[0].offset_time_frames - (10.0 + REPEDAL_GUARD_FRAMES)).abs() < 1e-9);
+
+        // 4. Legitimate syncopated pedaling: note [8.0, 14.0] started before ped_2 (10.0)
+        //    and rings well inside ped_2 (4 frames > REPEDAL_GUARD_FRAMES) -> MUST extend to 30.0!
+        let mut n_sync = vec![mk_note(8.0, 14.0, 42)];
+        extend_key_notes_with_pedals(&mut n_sync, &pedals, 40);
+        assert!((n_sync[0].offset_time_frames - 30.0).abs() < 1e-9);
+
+        // 5. Short note struck AT ped_2.onset: note [10.0, 10.8] (onset >= ped.onset) -> MUST extend to 30.0!
+        let mut n_at_ped = vec![mk_note(10.0, 10.8, 43)];
+        extend_key_notes_with_pedals(&mut n_at_ped, &pedals, 40);
+        assert!((n_at_ped[0].offset_time_frames - 30.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn decode_pedal_intervals_suppresses_phantom_reopen_and_prevents_overlaps() {
+        // Part 1: Explicit p_offset_peaks[10] closes pedal while p_frame stays high on frames 10..13,
+        // drops below threshold at frame 14, then rises again at frame 16 (and another closes at 20
+        // followed by a fresh p_onset_peaks[22] while p_frame never drops).
+        let n = 30usize;
+        let mut p_on = vec![0.0f32; n];
+        let mut p_off = vec![0.0f32; n];
+        let mut p_frm = vec![0.0f32; n];
+
+        p_on[2] = 0.9;
+        for t in 2..14 {
+            p_frm[t] = 0.85;
+        }
+        p_off[10] = 0.9; // explicit release while p_frame[10..14] stays 0.85 -> no phantom reopen!
+        // Frame 14..15 are 0.0 (below threshold -> clears suppression)
+        for t in 16..27 {
+            p_frm[t] = 0.85;
+        }
+        p_off[20] = 0.9; // explicit release while p_frame stays high
+        p_on[22] = 0.9; // fresh onset peak re-opens immediately without needing frame drop!
+        p_off[26] = 0.9;
+
+        let peds = decode_pedal_intervals(&p_on, &p_off, &p_frm, 0.3, 0.3, 0.3);
+        assert_eq!(peds.len(), 3, "got pedals: {:?}", peds);
+        assert!((peds[0].onset_time_frames - 2.0).abs() < 1e-6);
+        assert!((peds[0].offset_time_frames - 10.0).abs() < 1e-6);
+        assert!((peds[1].onset_time_frames - 16.0).abs() < 1e-6);
+        assert!((peds[1].offset_time_frames - 20.0).abs() < 1e-6);
+        assert!((peds[2].onset_time_frames - 22.0).abs() < 1e-6);
+        assert!((peds[2].offset_time_frames - 26.0).abs() < 1e-6);
+
+        // Part 2: Monotonic non-overlapping guarantee when frame-only branch opens at t=10
+        // and p_onset_peaks[11] has a negative parabolic shift (raw sub_t < 11.0).
+        let mut p_on2 = vec![0.0f32; 25];
+        let mut p_off2 = vec![0.0f32; 25];
+        let mut p_frm2 = vec![0.0f32; 25];
+        p_on2[10] = 0.75;
+        p_on2[11] = 0.80; // local peak with strong negative shift (~10.65)
+        p_on2[12] = 0.30;
+        p_off2[20] = 0.95;
+        for t in 10..20 {
+            p_frm2[t] = 0.85;
+        }
+        let peds2 = decode_pedal_intervals(&p_on2, &p_off2, &p_frm2, 0.3, 0.3, 0.3);
+        assert_eq!(peds2.len(), 2, "got pedals: {:?}", peds2);
+        assert!((peds2[0].onset_time_frames - 10.0).abs() < 1e-6);
+        assert!((peds2[0].offset_time_frames - 11.0).abs() < 1e-6);
+        assert!((peds2[1].onset_time_frames - 11.0).abs() < 1e-6);
+        assert!((peds2[1].offset_time_frames - 20.0).abs() < 1e-6);
+        assert!(peds2[0].offset_frame <= peds2[1].onset_frame);
+
+        // Part 3: NaN pedal-frame values must neither clear reopen suppression nor close an active pedal.
+        let p_on_nan = vec![0.0f32, 0.9, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let p_off_nan = vec![0.0f32, 0.0, 0.9, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let p_frm_nan = vec![0.0f32, 0.9, 0.9, f32::NAN, 0.9, 0.9, 0.9, 0.0];
+        let peds_nan = decode_pedal_intervals(&p_on_nan, &p_off_nan, &p_frm_nan, 0.3, 0.3, 0.3);
+        assert_eq!(peds_nan.len(), 1, "NaN bypassed reopen guard: {:?}", peds_nan);
+        assert!((peds_nan[0].onset_time_frames - 1.0).abs() < 1e-6);
+        assert!((peds_nan[0].offset_time_frames - 2.0).abs() < 1e-6);
+
+        let p_on_nan2 = vec![0.0f32, 0.9, 0.0, 0.0, 0.0, 0.0];
+        let p_off_nan2 = vec![0.0f32; 6];
+        let p_frm_nan2 = vec![0.0f32, 0.9, 0.9, f32::NAN, 0.9, 0.0];
+        let peds_nan2 = decode_pedal_intervals(&p_on_nan2, &p_off_nan2, &p_frm_nan2, 0.3, 0.3, 0.3);
+        assert_eq!(peds_nan2.len(), 1, "NaN prematurely closed active pedal: {:?}", peds_nan2);
+        assert!((peds_nan2[0].onset_time_frames - 1.0).abs() < 1e-6);
+        assert!((peds_nan2[0].offset_time_frames - 5.0).abs() < 1e-6);
     }
 
     #[test]
@@ -1607,11 +1776,25 @@ mod tests {
             packed[(t, PEDAL_OFFSET + 2)] = 0.85;
         }
 
-        // Default config: note 1 closes at frame 10, peak vel=0.3, no pedal extension
-        let def = decode_packed_events(&packed.view(), &DecodeConfig::default()).unwrap();
-        assert_eq!(def.notes.len(), 2);
-        assert!((def.notes[0].offset_time_frames - 10.0).abs() < 1e-6);
-        assert!((def.notes[0].velocity_norm - 0.3).abs() < 1e-6);
+        // Verify unified balanced DecodeConfig::default() values
+        let d = DecodeConfig::default();
+        assert!((d.onset_threshold - 0.3).abs() < 1e-12);
+        assert!((d.offset_threshold - 0.3).abs() < 1e-12);
+        assert!((d.frame_threshold - 0.35).abs() < 1e-12);
+        assert_eq!(d.min_gap_frames, 2);
+        assert_eq!(d.velocity_readout, VelocityReadout::Peak);
+        assert_eq!(d.pedal_extend_threshold, Some(0.8));
+
+        // Explicit no-gap / no-pedal-extend config: note 1 closes at frame 10, peak vel=0.3
+        let cfg_raw = DecodeConfig {
+            min_gap_frames: 0,
+            pedal_extend_threshold: None,
+            ..DecodeConfig::default()
+        };
+        let raw_dec = decode_packed_events(&packed.view(), &cfg_raw).unwrap();
+        assert_eq!(raw_dec.notes.len(), 2);
+        assert!((raw_dec.notes[0].offset_time_frames - 10.0).abs() < 1e-6);
+        assert!((raw_dec.notes[0].velocity_norm - 0.3).abs() < 1e-6);
 
         // Upgraded config: min_gap=3 bridges 2-frame dip & closes at 20 (backdated!),
         // attack_window averages frames [5, 6, 7], pedal_extend=0.60 extends note 1 to 30 (capped by note 2)

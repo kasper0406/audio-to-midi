@@ -58,6 +58,11 @@ DEFAULT_ONSET_RADIUS_SECS: float = 0.05  # 50 ms (Kong et al. J=5 @ 10 ms)
 DEFAULT_OFFSET_RADIUS_SECS: float = 0.05
 DEFAULT_PEDAL_RADIUS_SECS: float = 0.05
 SUSTAIN_PEDAL_CC: int = 64
+# Guard window (in frames) preventing notes started before a pedal hold from being
+# erroneously dragged into a new pedal interval across a legato re-pedal boundary or
+# small onset/offset jitter on a detached note released right as a pedal goes down
+# (1.0 frame = 20 ms at 50 fps). Matches Rust `common::REPEDAL_GUARD_FRAMES`.
+REPEDAL_GUARD_FRAMES: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -102,13 +107,13 @@ VALID_VELOCITY_READOUTS: Tuple[str, ...] = ("peak", "attack_window")
 class DecodeConfig:
     onset_threshold: float = 0.3
     offset_threshold: float = 0.3
-    frame_threshold: float = 0.3
+    frame_threshold: float = 0.35
     pedal_onset_threshold: float = 0.3
     pedal_offset_threshold: float = 0.3
     pedal_frame_threshold: float = 0.3
-    min_gap_frames: int = 0
+    min_gap_frames: int = 2
     velocity_readout: str = "peak"
-    pedal_extend_threshold: Optional[float] = None
+    pedal_extend_threshold: Optional[float] = 0.8
 
 
 def validate_decode_config(cfg: DecodeConfig) -> DecodeConfig:
@@ -571,7 +576,7 @@ def _decode_pedal_intervals(
     offset_threshold: float,
     frame_threshold: float,
 ) -> List[Tuple[float, float]]:
-    """Decode sustain pedal intervals as `(onset_subframe, offset_subframe)` tuples."""
+    """Decode sustain pedal intervals as monotonically non-overlapping `(onset_subframe, offset_subframe)` tuples."""
     num_frames = int(p_frame.shape[0])
     if num_frames == 0:
         return []
@@ -581,32 +586,48 @@ def _decode_pedal_intervals(
 
     intervals: List[Tuple[float, float]] = []
     active_pedal: Optional[Tuple[int, float]] = None  # (start_frame, start_subframe)
+    suppress_frame_reopen = False
+
     for t in range(num_frames):
+        frame_val = float(p_frame[t])
+        frame_active = frame_val >= frame_threshold
+        frame_below = frame_val < frame_threshold
         if p_onset_peaks[t] and not _is_edge_peak_without_activity(
             t, num_frames, p_frame, frame_threshold
         ):
-            sub_t = t + _parabolic_shift(p_onset, t)
+            sub_t = max(0.0, t + _parabolic_shift(p_onset, t))
             if active_pedal is not None:
                 _, start_sub = active_pedal
                 end_sub = max(sub_t, start_sub + 1.0)
-                intervals.append((max(0.0, start_sub), end_sub))
+                intervals.append((start_sub, end_sub))
+                sub_t = max(sub_t, end_sub)
+            elif intervals:
+                sub_t = max(sub_t, intervals[-1][1])
             active_pedal = (t, sub_t)
-        elif active_pedal is None and float(p_frame[t]) >= frame_threshold:
-            active_pedal = (t, float(t))
-        elif active_pedal is not None and t > active_pedal[0]:
-            if p_offset_peaks[t] or float(p_frame[t]) < frame_threshold:
+            suppress_frame_reopen = False
+        elif active_pedal is None:
+            if frame_below:
+                suppress_frame_reopen = False
+            elif frame_active and not suppress_frame_reopen:
+                start_sub = float(t)
+                if intervals:
+                    start_sub = max(start_sub, intervals[-1][1])
+                active_pedal = (t, start_sub)
+        elif t > active_pedal[0]:
+            if p_offset_peaks[t] or frame_below:
                 _, start_sub = active_pedal
                 end_sub = (
                     t + _parabolic_shift(p_offset, t) if p_offset_peaks[t] else float(t)
                 )
                 end_sub = max(end_sub, start_sub + 1.0)
-                intervals.append((max(0.0, start_sub), end_sub))
+                intervals.append((start_sub, end_sub))
                 active_pedal = None
+                suppress_frame_reopen = bool(p_offset_peaks[t] and not frame_below)
 
     if active_pedal is not None:
         _, start_sub = active_pedal
         end_sub = max(float(num_frames), start_sub + 1.0)
-        intervals.append((max(0.0, start_sub), end_sub))
+        intervals.append((start_sub, end_sub))
 
     return intervals
 
@@ -619,6 +640,8 @@ def _extend_key_notes_with_pedals(
     """Extend note offsets ending inside a sustain pedal interval to pedal release.
 
     Capped at the next same-key onset and at track end (`num_frames`).
+    Notes started before a pedal hold whose offset lands at the shared re-pedal boundary or
+    within `REPEDAL_GUARD_FRAMES` of `ped_start_sub` are not chained into the new pedal hold.
     Input `key_notes` must belong to a single key in ascending onset order.
     """
     if not key_notes or not ext_pedals:
@@ -629,9 +652,12 @@ def _extend_key_notes_with_pedals(
     for idx, (onset_sub, offset_sub, key, vel_norm) in enumerate(key_notes):
         new_offset_sub = offset_sub
         for ped_start_sub, ped_end_sub in ext_pedals:
-            # Half-open [ped_start_sub, ped_end_sub): a note ending on a shared boundary
-            # between adjacent pedal holds [p0, b) and [b, p1) extends through [b, p1).
+            if offset_sub < ped_start_sub:
+                break
             if ped_start_sub <= offset_sub < ped_end_sub:
+                # Prevent re-pedal chaining across shared boundaries or small onset/offset jitter
+                if onset_sub < ped_start_sub and offset_sub <= ped_start_sub + REPEDAL_GUARD_FRAMES:
+                    break
                 new_offset_sub = max(new_offset_sub, ped_end_sub)
                 break
         track_end_sub = max(offset_sub, float(num_frames))

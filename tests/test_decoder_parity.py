@@ -161,9 +161,13 @@ def test_python_decoder_min_gap_attack_window_and_pedal_extend_semantics():
     dpf = 0.02
     probs = _build_rich_stress_probs(120)
 
-    # 1. Default config (min_gap=0, peak, no pedal_extend)
-    dec_def = decode_packed_probs(probs, duration_per_frame=dpf, config=DecodeConfig())
-    k1_notes = [n for n in dec_def.notes if n.key == 39]
+    # 1. Explicit raw config (min_gap=0, peak, no pedal_extend)
+    dec_raw = decode_packed_probs(
+        probs,
+        duration_per_frame=dpf,
+        config=DecodeConfig(min_gap_frames=0, pedal_extend_threshold=None),
+    )
+    k1_notes = [n for n in dec_raw.notes if n.key == 39]
     assert len(k1_notes) == 2
     # Closes at frame 18 (first low frame of 2-frame dip)
     assert k1_notes[0].offset_sec == pytest.approx(18 * dpf, abs=1e-6)
@@ -174,7 +178,7 @@ def test_python_decoder_min_gap_attack_window_and_pedal_extend_semantics():
     dec_gap = decode_packed_probs(
         probs,
         duration_per_frame=dpf,
-        config=DecodeConfig(min_gap_frames=3),
+        config=DecodeConfig(min_gap_frames=3, pedal_extend_threshold=None),
     )
     k1_gap = [n for n in dec_gap.notes if n.key == 39]
     assert len(k1_gap) == 2
@@ -190,7 +194,7 @@ def test_python_decoder_min_gap_attack_window_and_pedal_extend_semantics():
     dec_vel = decode_packed_probs(
         probs,
         duration_per_frame=dpf,
-        config=DecodeConfig(velocity_readout="attack_window"),
+        config=DecodeConfig(min_gap_frames=0, velocity_readout="attack_window", pedal_extend_threshold=None),
     )
     k1_vel = [n for n in dec_vel.notes if n.key == 39]
     expected_v = (0.25 * 0.40 + 0.90 * 0.82 + 0.90 * 0.82) / (0.25 + 0.90 + 0.90)
@@ -427,7 +431,7 @@ def test_evaluate_cli_new_decoder_flags_rust_backend_and_tail_trimming(tmp_path,
         assert rep["decode_config"] == {
             "onset_threshold": pytest.approx(0.3),
             "offset_threshold": pytest.approx(0.3),
-            "frame_threshold": pytest.approx(0.3),
+            "frame_threshold": pytest.approx(0.35),
             "min_gap_frames": 3,
             "velocity_readout": "attack_window",
             "pedal_extend_threshold": pytest.approx(0.60),
@@ -498,27 +502,345 @@ def test_f64_threshold_boundary_parity_python_and_rust():
     assert len(rust_notes) == 1
 
 
-def test_half_open_adjacent_pedal_intervals_extend_across_shared_boundary():
-    """Regression (P2 #5): note ending at boundary 4 between [0, 4) and [4, 8) extends to 8."""
+def test_repedal_boundary_jitter_vs_syncopated_and_in_pedal_parity():
+    """Verify re-pedal chaining guard with full Python <-> Rust parity:
+    1. Shared boundary [0, 4) / [4, 14): note starting at 1 (< 4) and ending at 4 does NOT chain into [4, 14).
+    2. Small jitter past ped_2.onset (0.5 frames = 10 ms at 50 fps): note ending at 4.5 does NOT chain.
+    3. Legitimate syncopated pedaling: note starting at 2 (< 4) and ringing to 6 (> 4 + REPEDAL_GUARD_FRAMES)
+       DOES extend through ped_2 release (14).
+    4. Short note struck AT ped_2.onset (4..5, onset >= ped_2.onset) DOES extend to 14.
+    """
     dpf = 0.02
-    probs = np.zeros((12, PACKED_HEAD_DIM), dtype=np.float32)
-    k = 39
-    probs[1, ONSET_OFFSET + k] = 0.95
-    probs[1:4, FRAME_OFFSET + k] = 0.90
-    probs[1:4, VELOCITY_OFFSET + k] = 0.70
+    probs = np.zeros((20, PACKED_HEAD_DIM), dtype=np.float32)
 
-    # Adjacent pedals [0, 4) and [4, 8) via re-pedal onset at frame 4
+    # Adjacent pedals [0, 4) and [4, 14) via re-pedal onset peak at frame 4
     probs[0, PEDAL_OFFSET] = 0.95
     probs[4, PEDAL_OFFSET] = 0.95
-    probs[8, PEDAL_OFFSET + 1] = 0.95
-    probs[0:8, PEDAL_OFFSET + 2] = 0.85
+    probs[14, PEDAL_OFFSET + 1] = 0.95
+    probs[0:14, PEDAL_OFFSET + 2] = 0.85
 
-    cfg = DecodeConfig(pedal_extend_threshold=0.60)
+    # 1. Key 39: shared boundary [1, 4) -> must stay at 4.0 (NOT chain to 14.0)
+    k_shared = 39
+    probs[1, ONSET_OFFSET + k_shared] = 0.95
+    probs[1:4, FRAME_OFFSET + k_shared] = 0.90
+    probs[1:4, VELOCITY_OFFSET + k_shared] = 0.70
+
+    # 2. Key 41: 10 ms (0.5 frame) jitter past ped_2.onset -> offset peak at 4 with +0.5 shift -> 4.5 -> must NOT chain!
+    k_jitter = 41
+    probs[1, ONSET_OFFSET + k_jitter] = 0.95
+    probs[1:6, FRAME_OFFSET + k_jitter] = 0.90
+    probs[1:6, VELOCITY_OFFSET + k_jitter] = 0.70
+    probs[3, OFFSET_OFFSET + k_jitter] = 0.10
+    probs[4, OFFSET_OFFSET + k_jitter] = 0.90
+    probs[5, OFFSET_OFFSET + k_jitter] = 0.89  # positive parabolic shift -> +0.49f (~4.49)
+
+    # 3. Key 43: legitimate syncopated pedaling (onset=2 < 4, offset=7 > 4 + 1.0) -> MUST extend to 14.0!
+    k_sync = 43
+    probs[2, ONSET_OFFSET + k_sync] = 0.95
+    probs[2:7, FRAME_OFFSET + k_sync] = 0.90
+    probs[2:7, VELOCITY_OFFSET + k_sync] = 0.70
+
+    # 4. Key 45: short note struck AT ped_2.onset (onset=4, offset=5) -> MUST extend to 14.0!
+    k_at_ped = 45
+    probs[4, ONSET_OFFSET + k_at_ped] = 0.95
+    probs[4:5, FRAME_OFFSET + k_at_ped] = 0.90
+    probs[4:5, VELOCITY_OFFSET + k_at_ped] = 0.70
+
+    cfg = DecodeConfig(min_gap_frames=1, pedal_extend_threshold=0.60)
     _assert_py_rust_parity(probs, dpf, cfg)
     dec = decode_packed_probs(probs, duration_per_frame=dpf, config=cfg)
     assert len(dec.pedals) == 2
-    assert len(dec.notes) == 1
-    assert dec.notes[0].offset_sec == pytest.approx(8 * dpf, abs=1e-5)
+    assert dec.pedals[0].offset_sec == pytest.approx(4 * dpf, abs=1e-5)
+    assert dec.pedals[1].onset_sec == pytest.approx(4 * dpf, abs=1e-5)
+    assert dec.pedals[1].offset_sec == pytest.approx(14 * dpf, abs=1e-5)
+
+    by_key = {n.key: n for n in dec.notes}
+    assert by_key[k_shared].offset_sec == pytest.approx(4.0 * dpf, abs=1e-5)
+    assert 4.3 * dpf < by_key[k_jitter].offset_sec < 4.6 * dpf
+    assert by_key[k_sync].offset_sec == pytest.approx(14.0 * dpf, abs=1e-5)
+    assert by_key[k_at_ped].offset_sec == pytest.approx(14.0 * dpf, abs=1e-5)
+
+    # 5. Isolated single pedal hold [10, 20): detached note released 0.2f into pedal is NOT dragged,
+    #    while legitimate syncopated note ringing 2.0f into the isolated pedal IS extended to 20.
+    probs_iso = np.zeros((25, PACKED_HEAD_DIM), dtype=np.float32)
+    probs_iso[10, PEDAL_OFFSET] = 0.95
+    probs_iso[20, PEDAL_OFFSET + 1] = 0.95
+    probs_iso[10:20, PEDAL_OFFSET + 2] = 0.90
+
+    # Detached upbeat note [4, 10.2): offset peak at 10 with slight positive shift (~10.2) -> stays ~10.2
+    k_det = 39
+    probs_iso[4, ONSET_OFFSET + k_det] = 0.95
+    probs_iso[4:12, FRAME_OFFSET + k_det] = 0.90
+    probs_iso[4:12, VELOCITY_OFFSET + k_det] = 0.70
+    probs_iso[9, OFFSET_OFFSET + k_det] = 0.40
+    probs_iso[10, OFFSET_OFFSET + k_det] = 0.90
+    probs_iso[11, OFFSET_OFFSET + k_det] = 0.60
+
+    # Syncopated note [4, 12.0): rings 2.0 frames into isolated pedal [10, 20) -> extended to 20.0!
+    k_iso_sync = 43
+    probs_iso[4, ONSET_OFFSET + k_iso_sync] = 0.95
+    probs_iso[4:12, FRAME_OFFSET + k_iso_sync] = 0.90
+    probs_iso[4:12, VELOCITY_OFFSET + k_iso_sync] = 0.70
+
+    _assert_py_rust_parity(probs_iso, dpf, cfg)
+    dec_iso = decode_packed_probs(probs_iso, duration_per_frame=dpf, config=cfg)
+    iso_by_key = {n.key: n for n in dec_iso.notes}
+    assert 10.0 * dpf < iso_by_key[k_det].offset_sec < 10.5 * dpf
+    assert iso_by_key[k_iso_sync].offset_sec == pytest.approx(20.0 * dpf, abs=1e-5)
+
+
+def test_pedal_decoder_no_phantom_reopen_and_non_overlapping_parity():
+    """Verify Fix 2 in Python and Rust:
+    1. After explicit p_offset_peaks closes an active pedal while p_frame stays high,
+       do NOT reopen via the inactive frame-only branch until p_frame drops below
+       threshold OR a fresh p_onset_peaks triggers.
+    2. Emitted pedal intervals are guaranteed monotonically non-overlapping even when
+       the frame-only branch opens 1 frame before a negatively shifted p_onset_peaks.
+    3. NaN pedal-frame values neither clear reopen suppression nor close an active pedal.
+    """
+    dpf = 0.02
+
+    # Case 1: phantom reopening suppression + recovery via frame drop and fresh onset
+    probs = np.zeros((32, PACKED_HEAD_DIM), dtype=np.float32)
+    probs[2, PEDAL_OFFSET] = 0.90
+    probs[2:14, PEDAL_OFFSET + 2] = 0.85
+    probs[10, PEDAL_OFFSET + 1] = 0.90  # closes while p_frame[10..14] stays 0.85
+    # Frames 14..15 drop to 0.0 -> clears suppression
+    probs[16:28, PEDAL_OFFSET + 2] = 0.85
+    probs[20, PEDAL_OFFSET + 1] = 0.90  # closes while p_frame stays 0.85
+    probs[22, PEDAL_OFFSET] = 0.90  # fresh onset peak re-opens immediately
+    probs[27, PEDAL_OFFSET + 1] = 0.90
+
+    cfg = DecodeConfig()
+    _assert_py_rust_parity(probs, dpf, cfg)
+    dec = decode_packed_probs(probs, duration_per_frame=dpf, config=cfg)
+    assert len(dec.pedals) == 3
+    assert dec.pedals[0].onset_sec == pytest.approx(2 * dpf, abs=1e-5)
+    assert dec.pedals[0].offset_sec == pytest.approx(10 * dpf, abs=1e-5)
+    assert dec.pedals[1].onset_sec == pytest.approx(16 * dpf, abs=1e-5)
+    assert dec.pedals[1].offset_sec == pytest.approx(20 * dpf, abs=1e-5)
+    assert dec.pedals[2].onset_sec == pytest.approx(22 * dpf, abs=1e-5)
+    assert dec.pedals[2].offset_sec == pytest.approx(27 * dpf, abs=1e-5)
+
+    # Case 2: frame-only open at t=10 followed by negatively shifted p_onset_peaks at t=11
+    probs2 = np.zeros((25, PACKED_HEAD_DIM), dtype=np.float32)
+    probs2[10, PEDAL_OFFSET] = 0.75
+    probs2[11, PEDAL_OFFSET] = 0.80  # local peak with negative parabolic shift (~10.65)
+    probs2[12, PEDAL_OFFSET] = 0.30
+    probs2[20, PEDAL_OFFSET + 1] = 0.95
+    probs2[10:20, PEDAL_OFFSET + 2] = 0.85
+
+    _assert_py_rust_parity(probs2, dpf, cfg)
+    dec2 = decode_packed_probs(probs2, duration_per_frame=dpf, config=cfg)
+    assert len(dec2.pedals) == 2
+    assert dec2.pedals[0].onset_sec == pytest.approx(10.0 * dpf, abs=1e-5)
+    assert dec2.pedals[0].offset_sec == pytest.approx(11.0 * dpf, abs=1e-5)
+    assert dec2.pedals[1].onset_sec == pytest.approx(11.0 * dpf, abs=1e-5)
+    assert dec2.pedals[1].offset_sec == pytest.approx(20.0 * dpf, abs=1e-5)
+
+    # Case 3: NaN pedal-frame neither clears reopen suppression nor prematurely closes an active pedal
+    probs_nan = np.zeros((8, PACKED_HEAD_DIM), dtype=np.float32)
+    probs_nan[1, PEDAL_OFFSET] = 0.90
+    probs_nan[2, PEDAL_OFFSET + 1] = 0.90
+    probs_nan[:, PEDAL_OFFSET + 2] = np.array([0.0, 0.9, 0.9, np.nan, 0.9, 0.9, 0.9, 0.0], dtype=np.float32)
+    _assert_py_rust_parity(probs_nan, dpf, cfg)
+    dec_nan = decode_packed_probs(probs_nan, duration_per_frame=dpf, config=cfg)
+    assert len(dec_nan.pedals) == 1
+    assert dec_nan.pedals[0].onset_sec == pytest.approx(1.0 * dpf, abs=1e-5)
+    assert dec_nan.pedals[0].offset_sec == pytest.approx(2.0 * dpf, abs=1e-5)
+
+    probs_nan2 = np.zeros((6, PACKED_HEAD_DIM), dtype=np.float32)
+    probs_nan2[1, PEDAL_OFFSET] = 0.90
+    probs_nan2[:, PEDAL_OFFSET + 2] = np.array([0.0, 0.9, 0.9, np.nan, 0.9, 0.0], dtype=np.float32)
+    _assert_py_rust_parity(probs_nan2, dpf, cfg)
+    dec_nan2 = decode_packed_probs(probs_nan2, duration_per_frame=dpf, config=cfg)
+    assert len(dec_nan2.pedals) == 1
+    assert dec_nan2.pedals[0].onset_sec == pytest.approx(1.0 * dpf, abs=1e-5)
+    assert dec_nan2.pedals[0].offset_sec == pytest.approx(5.0 * dpf, abs=1e-5)
+
+
+def test_unified_default_decode_config_python_rust_omitted_args_parity():
+    """Verify omitted-argument defaults match identically across Python DecodeConfig() and Rust PyO3,
+    and inspect.signature() exposes usable default values.
+    """
+    import inspect
+
+    modelutil = _require_modelutil()
+    dpf = 0.02
+    probs = _build_rich_stress_probs(120)
+
+    py_dec = decode_packed_probs(probs, duration_per_frame=dpf)
+    rust_notes, rust_pedals = modelutil.decode_factored_events_rust(probs, duration_per_frame=dpf)
+    assert len(rust_notes) == len(py_dec.notes)
+    for pn, (r_on, r_off, r_key, r_vel) in zip(py_dec.notes, rust_notes):
+        assert int(r_key) == pn.key
+        assert abs(float(r_on) - pn.onset_sec) < 1e-5
+        assert abs(float(r_off) - pn.offset_sec) < 1e-5
+        assert abs(float(r_vel) - pn.velocity) < 1e-5
+    assert len(rust_pedals) == len(py_dec.pedals)
+    for pp, (r_on, r_off) in zip(py_dec.pedals, rust_pedals):
+        assert abs(float(r_on) - pp.onset_sec) < 1e-5
+        assert abs(float(r_off) - pp.offset_sec) < 1e-5
+
+    # Reflected inspect.signature() defaults must be directly forwardable (not Ellipsis!)
+    sig = inspect.signature(modelutil.decode_factored_events_rust)
+    assert sig.parameters["pedal_extend_threshold"].default == pytest.approx(0.8)
+    bound = sig.bind(probs)
+    bound.apply_defaults()
+    sig_notes, sig_pedals = modelutil.decode_factored_events_rust(*bound.args, **bound.kwargs)
+    assert sig_notes == rust_notes
+    assert sig_pedals == rust_pedals
+
+    # Explicit pedal_extend_threshold=None still disables pedal extension in both Python & Rust
+    cfg_no_ext = DecodeConfig(pedal_extend_threshold=None)
+    _assert_py_rust_parity(probs, dpf, cfg_no_ext)
+
+
+def test_midi_export_no_double_sustain_by_default_and_pedal_deoverlap(tmp_path, monkeypatch):
+    """Verify Fix 4 + real stitcher tail trimming + empty audio handling + phone CLI --no-pedal-extend:
+    - write_midi_file(..., pedal_events=...) defensively merges strictly overlapping pedals at exact ticks.
+    - infer.py::main and audio_to_midi.py::main omit redundant CC64 events by default (no double sustain),
+      emit them when --emit-pedal-cc is passed, trim padded tail frames via the real stitcher, and handle
+      empty (2, 0) audio cleanly without crashing on plotting.
+    - scripts/eval_phone_mic.py and scripts/eval_phone_noise.py support --no-pedal-extend.
+    """
+    from types import SimpleNamespace
+    import mido
+    import audio_to_midi as a2m_module
+    from scripts import eval_phone_mic, eval_phone_noise
+
+    # 1. Defensive overlap merge in write_midi_file (verify exact absolute ticks & ordering)
+    dpf = 0.02
+    notes = [NoteEvent(onset_sec=0.20, offset_sec=0.80, key=39, velocity=0.75)]
+    overlapping_pedals = [
+        PedalEvent(onset_sec=0.10, offset_sec=0.60, value=1.0),
+        PedalEvent(onset_sec=0.40, offset_sec=1.00, value=1.0),  # overlaps first -> merged into [0.10, 1.00]
+        PedalEvent(onset_sec=1.00, offset_sec=1.50, value=1.0),  # touching re-pedal -> distinct [1.00, 1.50]
+    ]
+    midi_ov = tmp_path / "merged_pedals.mid"
+    infer_module.write_midi_file(notes, dpf, str(midi_ov), pedal_events=overlapping_pedals)
+    abs_tick = 0
+    cc64_events = []
+    for msg in mido.MidiFile(str(midi_ov)).tracks[0]:
+        abs_tick += msg.time
+        if msg.type == "control_change" and msg.control == 64:
+            cc64_events.append((abs_tick, msg.value))
+    # At 120 BPM & 480 ticks/beat (960 ticks/sec): 0.10s=96, 1.00s=960 (release before press!), 1.50s=1440.
+    # No premature release at 0.60s (tick 576)!
+    assert cc64_events == [(96, 127), (960, 0), (960, 127), (1440, 0)]
+
+    # 2. CLI callers (infer.py and audio_to_midi.py) exercising REAL predict_and_stitch & stitcher:
+    wav_path = tmp_path / "sample.wav"
+    sr = 16000
+    valid_samples = int(sr * 2.0)  # 2.0s -> 100 valid frames (out of 250-frame padded window)
+    sf.write(str(wav_path), np.zeros((valid_samples, 2), dtype=np.float32), sr)
+
+    probs = np.zeros((1, 250, PACKED_HEAD_DIM), dtype=np.float32)
+    probs[0, 10, ONSET_OFFSET + 39] = 0.95
+    probs[0, 10:40, FRAME_OFFSET + 39] = 0.95
+    probs[0, 10:40, VELOCITY_OFFSET + 39] = 0.75
+    probs[0, 8, PEDAL_OFFSET] = 0.95
+    probs[0, 50, PEDAL_OFFSET + 1] = 0.95
+    probs[0, 8:50, PEDAL_OFFSET + 2] = 0.90
+    # Phantom note in zero-padded tail (frames 180..200) -> must be trimmed by real stitcher!
+    probs[0, 180, ONSET_OFFSET + 50] = 0.95
+    probs[0, 180:200, FRAME_OFFSET + 50] = 0.95
+    probs[0, 180:200, VELOCITY_OFFSET + 50] = 0.80
+
+    monkeypatch.setattr(infer_module, "load_newest_checkpoint", lambda *a, **kw: (None, None))
+    monkeypatch.setattr(infer_module, "get_model_sample_rate", lambda m: sr)
+    monkeypatch.setattr(infer_module, "_predict_window_batch", lambda m, s, w, r: (None, SimpleNamespace(to_packed=lambda: probs)))
+    monkeypatch.setattr(infer_module.modelutil, "load_full_audio", lambda path, s: np.zeros((2, valid_samples), dtype=np.float32))
+    monkeypatch.setattr(infer_module, "plot_output_probs", lambda *a, **kw: None)
+    monkeypatch.setattr(infer_module.plt, "show", lambda *a, **kw: None)
+
+    infer_mid_default = tmp_path / "infer_default.mid"
+    infer_module.main([str(wav_path), "--midi", str(infer_mid_default)])
+    cc_def = [m for m in mido.MidiFile(str(infer_mid_default)).tracks[0] if m.type == "control_change" and m.control == 64]
+    notes_def = [m for m in mido.MidiFile(str(infer_mid_default)).tracks[0] if m.type == "note_on" and m.velocity > 0]
+    assert cc_def == []
+    assert len(notes_def) == 1
+
+    infer_mid_cc = tmp_path / "infer_with_cc.mid"
+    infer_module.main([str(wav_path), "--midi", str(infer_mid_cc), "--emit-pedal-cc"])
+    cc_opt = [m for m in mido.MidiFile(str(infer_mid_cc)).tracks[0] if m.type == "control_change" and m.control == 64]
+    assert len(cc_opt) == 2
+
+    monkeypatch.setattr(a2m_module, "load_newest_checkpoint", lambda *a, **kw: (None, None))
+    monkeypatch.setattr(a2m_module, "get_model_sample_rate", lambda m: sr)
+    monkeypatch.setattr(a2m_module.modelutil, "load_full_audio", lambda path, s: np.zeros((2, valid_samples), dtype=np.float32))
+    monkeypatch.setattr(a2m_module, "plot_output_probs", lambda *a, **kw: None)
+    monkeypatch.setattr(a2m_module.plt, "show", lambda *a, **kw: None)
+
+    a2m_mid_default = tmp_path / "a2m_default.mid"
+    a2m_module.main([str(wav_path), str(a2m_mid_default)])
+    a2m_cc_def = [m for m in mido.MidiFile(str(a2m_mid_default)).tracks[0] if m.type == "control_change" and m.control == 64]
+    a2m_notes_def = [m for m in mido.MidiFile(str(a2m_mid_default)).tracks[0] if m.type == "note_on" and m.velocity > 0]
+    assert a2m_cc_def == []
+    assert len(a2m_notes_def) == 1  # tail phantom note trimmed by real stitcher!
+
+    a2m_mid_cc = tmp_path / "a2m_with_cc.mid"
+    a2m_module.main([str(wav_path), str(a2m_mid_cc), "--emit-pedal-cc"])
+    a2m_cc_opt = [m for m in mido.MidiFile(str(a2m_mid_cc)).tracks[0] if m.type == "control_change" and m.control == 64]
+    assert len(a2m_cc_opt) == 2
+
+    # 3. Empty (2, 0) audio must not crash on plotting, must not invoke plt.show, and must write valid empty MIDI!
+    from audio_to_midi_dataset import plot_output_probs as real_plot_output_probs
+
+    show_calls = []
+    monkeypatch.setattr(infer_module.modelutil, "load_full_audio", lambda path, s: np.zeros((2, 0), dtype=np.float32))
+    monkeypatch.setattr(a2m_module.modelutil, "load_full_audio", lambda path, s: np.zeros((2, 0), dtype=np.float32))
+    monkeypatch.setattr(infer_module, "plot_output_probs", real_plot_output_probs)
+    monkeypatch.setattr(a2m_module, "plot_output_probs", real_plot_output_probs)
+    monkeypatch.setattr(infer_module.plt, "show", lambda *a, **kw: show_calls.append("infer"))
+    monkeypatch.setattr(a2m_module.plt, "show", lambda *a, **kw: show_calls.append("a2m"))
+
+    empty_infer_mid = tmp_path / "empty_infer.mid"
+    infer_module.main([str(wav_path), "--midi", str(empty_infer_mid)])
+    assert empty_infer_mid.exists()
+    assert [m for m in mido.MidiFile(str(empty_infer_mid)).tracks[0] if m.type == "note_on"] == []
+
+    empty_a2m_mid = tmp_path / "empty_a2m.mid"
+    a2m_module.main([str(wav_path), str(empty_a2m_mid)])
+    assert empty_a2m_mid.exists()
+    assert [m for m in mido.MidiFile(str(empty_a2m_mid)).tracks[0] if m.type == "note_on"] == []
+    assert show_calls == []
+
+    # 4. Phone evaluation CLIs expose --no-pedal-extend and reject conflicting flags
+    for mod, req_args in (
+        (eval_phone_mic, ["--maestro-dir", str(tmp_path), "--rir-dir", str(tmp_path)]),
+        (eval_phone_noise, ["--maestro-dir", str(tmp_path), "--distractor-dir", str(tmp_path)]),
+    ):
+        p = mod.build_arg_parser()
+        ns_def = p.parse_args(req_args)
+        assert evaluate_module.build_decode_config(ns_def).pedal_extend_threshold == pytest.approx(0.8)
+        ns_off = p.parse_args(req_args + ["--no-pedal-extend"])
+        assert evaluate_module.build_decode_config(ns_off).pedal_extend_threshold is None
+        with pytest.raises(SystemExit):
+            p.parse_args(req_args + ["--no-pedal-extend", "--pedal-extend-threshold", "0.6"])
+
+    # 5. Raw-note validation (apply_sustain=False) in detailed_event_loss disables pedal extension
+    from eval_metrics import factored_notes_to_note_list
+
+    raw_notes = [NoteEvent(onset_sec=0.20, offset_sec=0.40, key=39, velocity=0.75)]
+    raw_targets = build_factored_targets(
+        raw_notes,
+        num_frames=60,
+        duration_per_frame=dpf,
+        pedals=[PedalEvent(onset_sec=0.10, offset_sec=0.80)],
+        has_pedal=True,
+    )
+    raw_refs = factored_notes_to_note_list(raw_notes, include_velocity=True)
+    raw_detail = infer_module.detailed_event_loss(
+        raw_targets,
+        raw_targets,
+        duration_per_frame=dpf,
+        ref_notes=raw_refs,
+        apply_sustain=False,
+    )
+    assert raw_detail.mir_eval_metrics is not None
+    assert raw_detail.mir_eval_metrics.note_onset_offset_f1 == pytest.approx(1.0)
+    assert raw_detail.hit_rate == pytest.approx(1.0)
 
 
 def test_evaluate_sample_routes_352_column_factored_tensors_through_decoder(tmp_path):

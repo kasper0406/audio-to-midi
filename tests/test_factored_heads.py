@@ -129,7 +129,12 @@ def test_label_construction_decode_roundtrip_notes_velocities_repeated_and_pedal
     assert float(np.max(targets[:, ONSET_SLICE])) == pytest.approx(1.0, abs=1e-6)
     assert float(np.min(targets[:, ONSET_SLICE])) >= 0.0
 
-    decoded = decode_packed_probs(targets, duration_per_frame=dpf, config=DecodeConfig())
+    # Disable pedal extension for exact raw-note/pedal target roundtrip verification.
+    decoded = decode_packed_probs(
+        targets,
+        duration_per_frame=dpf,
+        config=DecodeConfig(pedal_extend_threshold=None),
+    )
     assert len(decoded.notes) == len(notes)
     for orig, dec in zip(notes, decoded.notes):
         assert dec.key == orig.key
@@ -202,7 +207,11 @@ def test_midi_write_and_parse_roundtrip_with_velocity_and_sustain_pedal(tmp_path
     targets = build_factored_targets(
         parsed_notes, num_frames=100, duration_per_frame=dpf, pedals=parsed_pedals, has_pedal=True
     )
-    decoded = decode_packed_probs(targets, duration_per_frame=dpf)
+    decoded = decode_packed_probs(
+        targets,
+        duration_per_frame=dpf,
+        config=DecodeConfig(pedal_extend_threshold=None),
+    )
     assert len(decoded.notes) == len(orig_notes)
     expected_sorted = sorted(orig_notes, key=lambda n: (n.onset_sec, n.key))
     for orig, dec in zip(expected_sorted, decoded.notes):

@@ -377,7 +377,7 @@ pub struct TranscriptionResultV3 {
     pub _pedals_capacity: usize,
 }
 
-/// Return a `CDecodeConfig` initialized with backward-compatible default decoder settings.
+/// Return a `CDecodeConfig` initialized with the unified default decoder settings.
 #[no_mangle]
 pub extern "C" fn default_decode_config_v3() -> CDecodeConfig {
     let d = DecodeConfig::default();
@@ -389,8 +389,11 @@ pub extern "C" fn default_decode_config_v3() -> CDecodeConfig {
         pedal_offset_threshold: d.pedal_offset_threshold as f32,
         pedal_frame_threshold: d.pedal_frame_threshold as f32,
         min_gap_frames: d.min_gap_frames as u32,
-        velocity_readout_mode: VELOCITY_READOUT_PEAK,
-        pedal_extend_threshold: 0.0,
+        velocity_readout_mode: match d.velocity_readout {
+            VelocityReadout::Peak => VELOCITY_READOUT_PEAK,
+            VelocityReadout::AttackWindow => VELOCITY_READOUT_ATTACK_WINDOW,
+        },
+        pedal_extend_threshold: d.pedal_extend_threshold.unwrap_or(0.0) as f32,
         valid_frames: 0,
     }
 }
@@ -403,14 +406,7 @@ fn validate_c_f32_threshold(val: f32) -> Option<f64> {
     }
 }
 
-fn parse_c_decode_config(config: *const CDecodeConfig) -> Option<(DecodeConfig, Option<usize>)> {
-    if config.is_null() {
-        return Some((DecodeConfig::default(), None));
-    }
-    if (config as usize) % std::mem::align_of::<CDecodeConfig>() != 0 {
-        return None;
-    }
-    let cfg = unsafe { *config };
+fn parse_c_decode_config_value(cfg: CDecodeConfig) -> Option<(DecodeConfig, Option<usize>)> {
     let velocity_readout = match cfg.velocity_readout_mode {
         VELOCITY_READOUT_PEAK => VelocityReadout::Peak,
         VELOCITY_READOUT_ATTACK_WINDOW => VelocityReadout::AttackWindow,
@@ -447,6 +443,18 @@ fn parse_c_decode_config(config: *const CDecodeConfig) -> Option<(DecodeConfig, 
         return None;
     }
     Some((decode_cfg, valid_frames))
+}
+
+fn parse_c_decode_config(config: *const CDecodeConfig) -> Option<(DecodeConfig, Option<usize>)> {
+    if config.is_null() {
+        // Route NULL through default_decode_config_v3() so NULL and &default_decode_config_v3()
+        // always evaluate identical effective f32-quantized thresholds.
+        return parse_c_decode_config_value(default_decode_config_v3());
+    }
+    if (config as usize) % std::mem::align_of::<CDecodeConfig>() != 0 {
+        return None;
+    }
+    parse_c_decode_config_value(unsafe { *config })
 }
 
 /// C API v3 entrypoint: decode factored 5-head CoreML outputs with configurable thresholds,
@@ -705,7 +713,8 @@ mod tests {
             assert_eq!(n_slice[0].velocity, 102); // round(0.80 * 127)
             assert_eq!(n_slice[1].attack_time, 15);
             assert_eq!(n_slice[1].note, 39);
-            assert_eq!(n_slice[1].duration, 10);
+            // Extended from frame 25 to pedal release at frame 26 by default pedal_extend_threshold=0.80
+            assert_eq!(n_slice[1].duration, 11);
             assert_eq!(n_slice[1].velocity, 38); // round(0.30 * 127)
 
             assert_eq!(res.pedals_length, 1);
@@ -837,7 +846,17 @@ mod tests {
             vel_buf[t * NUM_PIANO_KEYS + k_tail] = f16::from_f32(0.7);
         }
 
-        // 1. NULL config -> defaults (min_gap_frames=0, peak velocity, no pedal extend, no trim)
+        // Verify default_decode_config_v3() mirrors unified balanced DecodeConfig::default()
+        let def_cfg = default_decode_config_v3();
+        assert!((def_cfg.onset_threshold - 0.30).abs() < 1e-6);
+        assert!((def_cfg.offset_threshold - 0.30).abs() < 1e-6);
+        assert!((def_cfg.frame_threshold - 0.35).abs() < 1e-6);
+        assert_eq!(def_cfg.min_gap_frames, 2);
+        assert_eq!(def_cfg.velocity_readout_mode, VELOCITY_READOUT_PEAK);
+        assert!((def_cfg.pedal_extend_threshold - 0.80).abs() < 1e-6);
+        assert_eq!(def_cfg.valid_frames, 0);
+
+        // 1. NULL config -> unified defaults (min_gap_frames=2, peak velocity, pedal_extend=0.80, no trim)
         let res_default = extract_factored_midi_events_v3(
             make_wrapper(&onset_buf, key_dims),
             make_wrapper(&offset_buf, key_dims),
@@ -853,14 +872,39 @@ mod tests {
             let res = &*res_default;
             assert_eq!(res.notes_length, 2); // key 39 + tail key 50
             let notes = std::slice::from_raw_parts(res.notes_ptr, res.notes_length);
-            // Key 39 closed early at frame 14 (0.28s) because min_gap_frames=0
+            // Key 39 closes on 2-frame dip at frame 14, then default pedal_extend=0.80 extends to pedal release (0.80s)
             assert_eq!(notes[0].key, 39);
             assert!(notes[0].onset_sec > 0.20 && notes[0].onset_sec < 0.21); // fractional shift!
-            assert!((notes[0].offset_sec - 0.28).abs() < 1e-4);
+            assert!((notes[0].offset_sec - 0.80).abs() < 1e-3);
             assert_eq!(notes[0].velocity, 51); // peak vel[10]=0.4 -> round(0.4*127)=51
             assert_eq!(notes[1].key, 50); // untrimmed tail note present
         }
         free_transcription_result_v3(res_default);
+
+        // 1b. Explicit raw config (min_gap_frames=0, pedal_extend_threshold=0.0 disables pedal extension)
+        let mut raw_cfg = default_decode_config_v3();
+        raw_cfg.min_gap_frames = 0;
+        raw_cfg.pedal_extend_threshold = 0.0;
+        let res_raw = extract_factored_midi_events_v3(
+            make_wrapper(&onset_buf, key_dims),
+            make_wrapper(&offset_buf, key_dims),
+            make_wrapper(&frame_buf, key_dims),
+            make_wrapper(&vel_buf, key_dims),
+            make_wrapper(&pedal_buf, pedal_dims),
+            0.0,
+            dpf,
+            &raw_cfg as *const CDecodeConfig,
+        );
+        assert!(!res_raw.is_null());
+        unsafe {
+            let res = &*res_raw;
+            assert_eq!(res.notes_length, 2);
+            let notes = std::slice::from_raw_parts(res.notes_ptr, res.notes_length);
+            assert_eq!(notes[0].key, 39);
+            assert!((notes[0].offset_sec - 0.28).abs() < 1e-4);
+            assert_eq!(notes[0].velocity, 51);
+        }
+        free_transcription_result_v3(res_raw);
 
         // 2. Custom v3 config: min_gap_frames=3, attack_window, pedal_extend=0.60, valid_frames=45
         let mut cfg = default_decode_config_v3();
@@ -990,5 +1034,82 @@ mod tests {
     fn api_version_reports_v3() {
         assert_eq!(modelutil_api_version(), 3);
         assert_eq!(modelutil_api_version(), MODELUTIL_API_VERSION);
+    }
+
+    #[test]
+    fn extract_factored_v3_null_and_default_config_match_on_f32_boundary_blend() {
+        // 2 windows of 10 frames with 5-frame overlap (0.10s @ 0.02s/frame):
+        // At overlap frame 2 (blend = 2/5), blending representable f16 values
+        // 0.35009765625 and 0.349853515625 produces exact f32 0.3499999940395355 (= 0.35_f32).
+        // Both NULL and &default_decode_config_v3() must produce identical results.
+        let dpf = 0.02f64;
+        let overlap = 0.10f64;
+        let num_windows = 2usize;
+        let fpw = 10usize;
+        let k = 39usize;
+
+        let key_dims = [num_windows as u64, fpw as u64, NUM_PIANO_KEYS as u64];
+        let pedal_dims = [num_windows as u64, fpw as u64, NUM_PEDAL_CHANNELS as u64];
+        let mut onset_buf = vec![f16::from_f32(0.0); num_windows * fpw * NUM_PIANO_KEYS];
+        let offset_buf = vec![f16::from_f32(0.0); num_windows * fpw * NUM_PIANO_KEYS];
+        let mut frame_buf = vec![f16::from_f32(0.0); num_windows * fpw * NUM_PIANO_KEYS];
+        let mut vel_buf = vec![f16::from_f32(0.0); num_windows * fpw * NUM_PIANO_KEYS];
+        let pedal_buf = vec![f16::from_f32(0.0); num_windows * fpw * NUM_PEDAL_CHANNELS];
+
+        // Onset at global frame 2 (window 0, frame 2)
+        onset_buf[2 * NUM_PIANO_KEYS + k] = f16::from_f32(0.95);
+        for f in 2..fpw {
+            frame_buf[f * NUM_PIANO_KEYS + k] = f16::from_f32(0.90);
+            vel_buf[f * NUM_PIANO_KEYS + k] = f16::from_f32(0.75);
+        }
+        // Overlap region is global frames 5..10 (win 0 frames 5..10, win 1 frames 0..5).
+        // Put the f16 boundary blend at global frames 7 and 8 (win 0 frames 7..8, win 1 frames 2..3)
+        // so min_gap_frames=2 triggers if and only if threshold > 0.35_f32!
+        let f16_hi = f16::from_f32(0.35009765625);
+        let f16_lo = f16::from_f32(0.349853515625);
+        frame_buf[7 * NUM_PIANO_KEYS + k] = f16_hi;
+        frame_buf[8 * NUM_PIANO_KEYS + k] = f16_hi;
+        for f in 0..7 {
+            frame_buf[(fpw + f) * NUM_PIANO_KEYS + k] = f16::from_f32(0.90);
+            vel_buf[(fpw + f) * NUM_PIANO_KEYS + k] = f16::from_f32(0.75);
+        }
+        frame_buf[(fpw + 2) * NUM_PIANO_KEYS + k] = f16_lo;
+        frame_buf[(fpw + 3) * NUM_PIANO_KEYS + k] = f16_lo;
+
+        let def_cfg = default_decode_config_v3();
+        let res_null = extract_factored_midi_events_v3(
+            make_wrapper(&onset_buf, key_dims),
+            make_wrapper(&offset_buf, key_dims),
+            make_wrapper(&frame_buf, key_dims),
+            make_wrapper(&vel_buf, key_dims),
+            make_wrapper(&pedal_buf, pedal_dims),
+            overlap,
+            dpf,
+            std::ptr::null(),
+        );
+        let res_def = extract_factored_midi_events_v3(
+            make_wrapper(&onset_buf, key_dims),
+            make_wrapper(&offset_buf, key_dims),
+            make_wrapper(&frame_buf, key_dims),
+            make_wrapper(&vel_buf, key_dims),
+            make_wrapper(&pedal_buf, pedal_dims),
+            overlap,
+            dpf,
+            &def_cfg as *const CDecodeConfig,
+        );
+        assert!(!res_null.is_null() && !res_def.is_null());
+        unsafe {
+            let rn = &*res_null;
+            let rd = &*res_def;
+            let n_slice = std::slice::from_raw_parts(rn.notes_ptr, rn.notes_length);
+            let d_slice = std::slice::from_raw_parts(rd.notes_ptr, rd.notes_length);
+            assert_eq!(n_slice, d_slice);
+            assert_eq!(n_slice.len(), 1);
+            let p_null = std::slice::from_raw_parts(rn.pedals_ptr, rn.pedals_length);
+            let p_def = std::slice::from_raw_parts(rd.pedals_ptr, rd.pedals_length);
+            assert_eq!(p_null, p_def);
+        }
+        free_transcription_result_v3(res_null);
+        free_transcription_result_v3(res_def);
     }
 }
