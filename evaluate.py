@@ -922,6 +922,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Disable sustain-pedal note offset extension (overrides default pedal_extend_threshold).",
     )
     parser.add_argument(
+        "--offset-confirm-frame-threshold",
+        type=float,
+        default=None,
+        help=(
+            "Frame-activity threshold in (0, 1) for offset-peak confirmation hysteresis "
+            f"(default: {DecodeConfig.offset_confirm_frame_threshold}; pass --offset-confirm-frames 0 to disable)."
+        ),
+    )
+    parser.add_argument(
+        "--offset-confirm-frames",
+        type=int,
+        default=None,
+        help=(
+            "Lookahead frames after an offset peak to check for sustained frame activity "
+            f"(default: {DecodeConfig.offset_confirm_frames}; 0 disables offset hysteresis)."
+        ),
+    )
+    parser.add_argument(
         "--decoder",
         choices=VALID_DECODERS,
         default="python",
@@ -955,6 +973,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         ("--offset-threshold", "offset_threshold"),
         ("--frame-threshold", "frame_threshold"),
         ("--pedal-extend-threshold", "pedal_extend_threshold"),
+        ("--offset-confirm-frame-threshold", "offset_confirm_frame_threshold"),
     ):
         value = getattr(args, attr)
         if value is not None and (not math.isfinite(value) or not (0.0 < value < 1.0)):
@@ -963,6 +982,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         parser.error("--no-pedal-extend cannot be combined with --pedal-extend-threshold")
     if args.min_gap_frames is not None and args.min_gap_frames < 0:
         parser.error(f"--min-gap-frames must be >= 0, got {args.min_gap_frames}")
+    if args.offset_confirm_frames is not None and args.offset_confirm_frames < 0:
+        parser.error(f"--offset-confirm-frames must be >= 0, got {args.offset_confirm_frames}")
     if args.batch_size <= 0:
         parser.error(f"--batch-size must be >= 1, got {args.batch_size}")
     if args.eval_workers < 0:
@@ -1007,6 +1028,16 @@ def build_decode_config(args: argparse.Namespace) -> DecodeConfig:
                 else str(args.velocity_readout)
             ),
             pedal_extend_threshold=resolved_pedal_extend,
+            offset_confirm_frame_threshold=(
+                defaults.offset_confirm_frame_threshold
+                if getattr(args, "offset_confirm_frame_threshold", None) is None
+                else float(args.offset_confirm_frame_threshold)
+            ),
+            offset_confirm_frames=(
+                defaults.offset_confirm_frames
+                if getattr(args, "offset_confirm_frames", None) is None
+                else int(args.offset_confirm_frames)
+            ),
         )
     )
 
@@ -1086,6 +1117,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 "min_gap_frames": decode_config.min_gap_frames,
                 "velocity_readout": decode_config.velocity_readout,
                 "pedal_extend_threshold": decode_config.pedal_extend_threshold,
+                "offset_confirm_frame_threshold": decode_config.offset_confirm_frame_threshold,
+                "offset_confirm_frames": decode_config.offset_confirm_frames,
             },
             "num_samples": len(per_sample),
             "summary": summary.to_dict(),

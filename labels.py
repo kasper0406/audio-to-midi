@@ -25,6 +25,7 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 import csv
 import math
+import numbers
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, List, Optional, Sequence, Tuple
@@ -101,11 +102,13 @@ class PedalEvent:
 
 
 VALID_VELOCITY_READOUTS: Tuple[str, ...] = ("peak", "attack_window")
+# Shared upper bound for frame-count decoder parameters matching Rust/C ABI `u32::MAX`.
+MAX_DECODE_FRAME_WINDOW: int = (1 << 32) - 1
 
 
 @dataclass(frozen=True)
 class DecodeConfig:
-    onset_threshold: float = 0.3
+    onset_threshold: float = 0.4
     offset_threshold: float = 0.35
     frame_threshold: float = 0.2
     pedal_onset_threshold: float = 0.3
@@ -114,10 +117,27 @@ class DecodeConfig:
     min_gap_frames: int = 3
     velocity_readout: str = "peak"
     pedal_extend_threshold: Optional[float] = 0.6
+    offset_confirm_frame_threshold: Optional[float] = 0.4
+    offset_confirm_frames: int = 3
+
+
+def validate_duration_per_frame(duration_per_frame: float) -> float:
+    """Validate and normalize ``duration_per_frame`` as a finite positive ``float`` (rejects bool/str/ndarray)."""
+    if (
+        isinstance(duration_per_frame, (bool, np.bool_))
+        or not isinstance(duration_per_frame, numbers.Real)
+    ):
+        raise ValueError(
+            f"duration_per_frame must be a real scalar number, got {duration_per_frame!r}"
+        )
+    dpf = float(duration_per_frame)
+    if not math.isfinite(dpf) or dpf <= 0.0:
+        raise ValueError(f"duration_per_frame must be finite and positive, got {duration_per_frame!r}")
+    return dpf
 
 
 def validate_decode_config(cfg: DecodeConfig) -> DecodeConfig:
-    """Validate all thresholds and decoder options on ``DecodeConfig``."""
+    """Validate all thresholds and decoder options on ``DecodeConfig`` and return a normalized ``f64``/``int`` copy."""
     thresholds = (
         "onset_threshold",
         "offset_threshold",
@@ -128,21 +148,58 @@ def validate_decode_config(cfg: DecodeConfig) -> DecodeConfig:
     )
     if cfg.pedal_extend_threshold is not None:
         thresholds += ("pedal_extend_threshold",)
+    if cfg.offset_confirm_frame_threshold is not None:
+        thresholds += ("offset_confirm_frame_threshold",)
+    norm_floats: dict[str, float] = {}
     for name in thresholds:
         value = getattr(cfg, name)
-        if isinstance(value, (bool, np.bool_)) or not 0.0 < float(value) < 1.0:
+        if (
+            isinstance(value, (bool, np.bool_))
+            or not isinstance(value, numbers.Real)
+            or not math.isfinite(float(value))
+            or not 0.0 < float(value) < 1.0
+        ):
             raise ValueError(f"DecodeConfig.{name} must be finite and in (0.0, 1.0), got {value!r}")
+        norm_floats[name] = float(value)
 
-    gap = cfg.min_gap_frames
-    if isinstance(gap, (bool, np.bool_)) or not isinstance(gap, (int, np.integer)) or gap < 0:
-        raise ValueError(f"DecodeConfig.min_gap_frames must be a non-negative int, got {gap!r}")
+    norm_ints: dict[str, int] = {}
+    for name in ("min_gap_frames", "offset_confirm_frames"):
+        val = getattr(cfg, name)
+        if (
+            isinstance(val, (bool, np.bool_))
+            or not isinstance(val, numbers.Integral)
+            or int(val) < 0
+            or int(val) > MAX_DECODE_FRAME_WINDOW
+        ):
+            raise ValueError(
+                f"DecodeConfig.{name} must be an int in [0, {MAX_DECODE_FRAME_WINDOW}], got {val!r}"
+            )
+        norm_ints[name] = int(val)
 
     if not isinstance(cfg.velocity_readout, str) or cfg.velocity_readout not in VALID_VELOCITY_READOUTS:
         raise ValueError(
             f"DecodeConfig.velocity_readout must be one of {VALID_VELOCITY_READOUTS}, got {cfg.velocity_readout!r}"
         )
 
-    return cfg
+    return DecodeConfig(
+        onset_threshold=norm_floats["onset_threshold"],
+        offset_threshold=norm_floats["offset_threshold"],
+        frame_threshold=norm_floats["frame_threshold"],
+        pedal_onset_threshold=norm_floats["pedal_onset_threshold"],
+        pedal_offset_threshold=norm_floats["pedal_offset_threshold"],
+        pedal_frame_threshold=norm_floats["pedal_frame_threshold"],
+        min_gap_frames=norm_ints["min_gap_frames"],
+        velocity_readout=cfg.velocity_readout,
+        pedal_extend_threshold=(
+            None if cfg.pedal_extend_threshold is None else norm_floats["pedal_extend_threshold"]
+        ),
+        offset_confirm_frame_threshold=(
+            None
+            if cfg.offset_confirm_frame_threshold is None
+            else norm_floats["offset_confirm_frame_threshold"]
+        ),
+        offset_confirm_frames=norm_ints["offset_confirm_frames"],
+    )
 
 
 @dataclass(frozen=True)
@@ -508,8 +565,10 @@ def _parabolic_shift(series: np.ndarray, idx: int) -> float:
     prev_v = float(series[idx - 1])
     curr_v = float(series[idx])
     next_v = float(series[idx + 1])
+    if not (math.isfinite(prev_v) and math.isfinite(curr_v) and math.isfinite(next_v)):
+        return 0.0
     denom = 2.0 * (2.0 * curr_v - prev_v - next_v)
-    if abs(denom) < 1e-6:
+    if not math.isfinite(denom) or abs(denom) < 1e-6:
         return 0.0
     shift = (next_v - prev_v) / denom
     return min(max(shift, -0.5), 0.5)
@@ -523,6 +582,54 @@ def _is_edge_peak_without_activity(t: int, num_frames: int, activity: np.ndarray
     would otherwise decode as a phantom 1-frame note/pedal.
     """
     return (t == 0 or t == num_frames - 1) and float(activity[t]) < threshold
+
+
+def _precompute_offset_confirm_lookahead(
+    frame_col: np.ndarray,
+    onset_peaks: np.ndarray,
+    frame_threshold: float,
+    confirm_threshold: float,
+) -> Tuple[List[int], List[int]]:
+    """Precompute O(1)-query lookahead arrays for offset-peak confirmation hysteresis in O(T).
+
+    Returns ``(next_accepted_onset, next_confirm_fail)`` mirroring Rust
+    ``common::precompute_offset_confirm_lookahead`` bit-for-bit.
+    """
+    num_frames = int(frame_col.shape[0])
+    next_onset = [num_frames] * num_frames
+    next_fail = [num_frames] * num_frames
+    cur_onset = num_frames
+    cur_fail = num_frames
+    for k in range(num_frames - 1, -1, -1):
+        if onset_peaks[k] and not _is_edge_peak_without_activity(
+            k, num_frames, frame_col, frame_threshold
+        ):
+            cur_onset = k
+        vf = float(frame_col[k])
+        if not (math.isfinite(vf) and vf >= confirm_threshold):
+            cur_fail = k
+        next_onset[k] = cur_onset
+        next_fail[k] = cur_fail
+    return next_onset, next_fail
+
+
+def _offset_peak_suppressed_by_lookahead(
+    t: int,
+    num_frames: int,
+    confirm_frames: int,
+    lookahead: Optional[Tuple[List[int], List[int]]],
+) -> bool:
+    """Return True if an offset peak at ``t`` is contradicted by sustained frame activity across
+    ``(t + 1) .. end`` where ``end = min(num_frames, t + 1 + confirm_frames, next_onset[t + 1])``.
+    """
+    if lookahead is None or confirm_frames <= 0:
+        return False
+    start = t + 1
+    if start >= num_frames:
+        return False
+    next_onset, next_fail = lookahead
+    end = min(num_frames, start + confirm_frames, next_onset[start])
+    return start < end and next_fail[start] >= end
 
 
 def _find_local_peaks(series: np.ndarray, threshold: float) -> np.ndarray:
@@ -686,9 +793,8 @@ def decode_factored_heads(
     Replaces the legacy 6-frame moving-average re-activation state machine with direct
     onset-peak / offset-peak / frame-activity decoding (Kong et al. 2021 lineage).
     """
-    validate_decode_config(config)
-    if not math.isfinite(duration_per_frame) or duration_per_frame <= 0.0:
-        raise ValueError(f"duration_per_frame must be finite and positive, got {duration_per_frame}")
+    config = validate_decode_config(config)
+    duration_per_frame = validate_duration_per_frame(duration_per_frame)
 
     onset_arr = np.asarray(onset, dtype=np.float32)
     offset_arr = np.asarray(offset, dtype=np.float32)
@@ -737,6 +843,17 @@ def decode_factored_heads(
 
         onset_peaks = _find_local_peaks(onset_col, config.onset_threshold)
         offset_peaks = _find_local_peaks(offset_col, config.offset_threshold)
+        confirm_frames_int = int(config.offset_confirm_frames)
+        offset_confirm_lookahead = (
+            _precompute_offset_confirm_lookahead(
+                frame_col,
+                onset_peaks,
+                float(config.frame_threshold),
+                float(config.offset_confirm_frame_threshold),
+            )
+            if (config.offset_confirm_frame_threshold is not None and confirm_frames_int > 0)
+            else None
+        )
 
         key_notes: List[Tuple[float, float, int, float]] = []
         active: Optional[Tuple[int, float]] = None  # (start_frame, onset_subframe)
@@ -760,7 +877,12 @@ def decode_factored_heads(
                 low_run = 0
                 low_start = None
             elif active is not None and t > active[0]:
-                if offset_peaks[t]:
+                if offset_peaks[t] and not _offset_peak_suppressed_by_lookahead(
+                    t,
+                    num_frames,
+                    confirm_frames_int,
+                    offset_confirm_lookahead,
+                ):
                     start_f, start_sub = active
                     end_f = max(t, start_f + 1)
                     end_sub = max(t + _parabolic_shift(offset_col, t), start_sub + 1.0)

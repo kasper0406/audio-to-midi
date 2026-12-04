@@ -635,7 +635,17 @@ def decode_packed_with_backend(
     decoder: str,
 ) -> Any:
     """Decode stitched packed probabilities via the Python or Rust factored decoder."""
-    from labels import DecodedTranscription, NoteEvent, PedalEvent, decode_packed_probs
+    from labels import (
+        DecodedTranscription,
+        NoteEvent,
+        PedalEvent,
+        decode_packed_probs,
+        validate_decode_config,
+        validate_duration_per_frame,
+    )
+
+    config = validate_decode_config(config)
+    duration_per_frame = validate_duration_per_frame(duration_per_frame)
 
     if decoder == "python":
         return decode_packed_probs(
@@ -669,6 +679,12 @@ def decode_packed_with_backend(
         pedal_extend_threshold=(
             None if config.pedal_extend_threshold is None else float(config.pedal_extend_threshold)
         ),
+        offset_confirm_frame_threshold=(
+            None
+            if config.offset_confirm_frame_threshold is None
+            else float(config.offset_confirm_frame_threshold)
+        ),
+        offset_confirm_frames=int(config.offset_confirm_frames),
     )
     return DecodedTranscription(
         notes=[
