@@ -23,7 +23,7 @@ use numpy::{ PyArray, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray2, PyRe
 use numpy::IntoPyArray;
 use pyo3::prelude::*;
 use pyo3::wrap_pyfunction;
-use pyo3::types::{PyList, PyModule};
+use pyo3::types::{PyBool, PyFloat, PyInt, PyList, PyModule};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 
 use tokio::fs::File;
@@ -4096,46 +4096,108 @@ fn extract_factored_events(py: Python, py_probs: &Bound<'_, PyAny>) -> PyResult<
     Ok((PyList::new(py, &notes)?.unbind(), PyList::new(py, &pedals)?.unbind()))
 }
 
+/// Extractor for non-negative `u32` frame counts matching `labels.validate_decode_config`:
+/// accepts `int` and `numbers.Integral` scalars (e.g. `np.int64`), and explicitly rejects
+/// `bool`, `np.bool_`, floats, strings, `np.ndarray`, negatives, and values `> u32::MAX`.
+#[derive(Clone, Copy, Debug)]
+struct PyNonBoolU32(u32);
+
+impl<'py> FromPyObject<'py> for PyNonBoolU32 {
+    fn extract_bound(ob: &Bound<'py, PyAny>) -> PyResult<Self> {
+        if ob.is_instance_of::<PyBool>() {
+            return Err(PyValueError::new_err(format!(
+                "Expected a non-negative int (not bool), got {ob}"
+            )));
+        }
+        if !ob.is_instance_of::<PyInt>() {
+            let integral = ob.py().import("numbers")?.getattr("Integral")?;
+            if !ob.is_instance(&integral)? {
+                return Err(PyValueError::new_err(format!(
+                    "Expected a non-negative int scalar, got {ob}"
+                )));
+            }
+        }
+        let val: i128 = ob.extract().map_err(|_| {
+            PyValueError::new_err(format!("Expected a non-negative int scalar, got {ob}"))
+        })?;
+        if val < 0 || val > u32::MAX as i128 {
+            return Err(PyValueError::new_err(format!(
+                "Frame count must be in 0..={}, got {val}",
+                u32::MAX
+            )));
+        }
+        Ok(PyNonBoolU32(val as u32))
+    }
+}
+
+/// Extractor for strict real scalar `f64` parameters matching `labels.validate_decode_config`:
+/// accepts `float`, `int`, and `numbers.Real` scalars (e.g. `np.float32`), and explicitly
+/// rejects `bool`, `np.bool_`, strings, and `np.ndarray`.
+#[derive(Clone, Copy, Debug)]
+struct PyStrictF64(f64);
+
+impl<'py> FromPyObject<'py> for PyStrictF64 {
+    fn extract_bound(ob: &Bound<'py, PyAny>) -> PyResult<Self> {
+        if ob.is_instance_of::<PyBool>() {
+            return Err(PyValueError::new_err(format!(
+                "Expected a real number (not bool), got {ob}"
+            )));
+        }
+        if !ob.is_instance_of::<PyFloat>() && !ob.is_instance_of::<PyInt>() {
+            let real = ob.py().import("numbers")?.getattr("Real")?;
+            if !ob.is_instance(&real)? {
+                return Err(PyValueError::new_err(format!(
+                    "Expected a real scalar number, got {ob}"
+                )));
+            }
+        }
+        let val: f64 = ob.extract().map_err(|_| {
+            PyValueError::new_err(format!("Expected a real scalar number, got {ob}"))
+        })?;
+        Ok(PyStrictF64(val))
+    }
+}
+
 #[pyfunction]
 #[pyo3(
     signature = (
         py_probs,
-        duration_per_frame = 0.02,
-        onset_threshold = 0.3,
-        offset_threshold = 0.35,
-        frame_threshold = 0.2,
-        pedal_onset_threshold = 0.3,
-        pedal_offset_threshold = 0.3,
-        pedal_frame_threshold = 0.3,
-        min_gap_frames = 3,
+        duration_per_frame = PyStrictF64(0.02),
+        onset_threshold = PyStrictF64(0.4),
+        offset_threshold = PyStrictF64(0.35),
+        frame_threshold = PyStrictF64(0.2),
+        pedal_onset_threshold = PyStrictF64(0.3),
+        pedal_offset_threshold = PyStrictF64(0.3),
+        pedal_frame_threshold = PyStrictF64(0.3),
+        min_gap_frames = PyNonBoolU32(3),
         velocity_readout = "peak",
-        pedal_extend_threshold = Some(0.6),
+        pedal_extend_threshold = Some(PyStrictF64(0.6)),
+        offset_confirm_frame_threshold = Some(PyStrictF64(0.4)),
+        offset_confirm_frames = PyNonBoolU32(3),
     ),
-    text_signature = "(py_probs, duration_per_frame=0.02, onset_threshold=0.3, offset_threshold=0.35, frame_threshold=0.2, pedal_onset_threshold=0.3, pedal_offset_threshold=0.3, pedal_frame_threshold=0.3, min_gap_frames=3, velocity_readout='peak', pedal_extend_threshold=0.6)"
+    text_signature = "(py_probs, duration_per_frame=0.02, onset_threshold=0.4, offset_threshold=0.35, frame_threshold=0.2, pedal_onset_threshold=0.3, pedal_offset_threshold=0.3, pedal_frame_threshold=0.3, min_gap_frames=3, velocity_readout='peak', pedal_extend_threshold=0.6, offset_confirm_frame_threshold=0.4, offset_confirm_frames=3)"
 )]
 #[allow(clippy::too_many_arguments)]
 fn decode_factored_events_rust(
     py: Python,
     py_probs: &Bound<'_, PyAny>,
-    duration_per_frame: f64,
-    onset_threshold: f64,
-    offset_threshold: f64,
-    frame_threshold: f64,
-    pedal_onset_threshold: f64,
-    pedal_offset_threshold: f64,
-    pedal_frame_threshold: f64,
-    min_gap_frames: i64,
+    duration_per_frame: PyStrictF64,
+    onset_threshold: PyStrictF64,
+    offset_threshold: PyStrictF64,
+    frame_threshold: PyStrictF64,
+    pedal_onset_threshold: PyStrictF64,
+    pedal_offset_threshold: PyStrictF64,
+    pedal_frame_threshold: PyStrictF64,
+    min_gap_frames: PyNonBoolU32,
     velocity_readout: &str,
-    pedal_extend_threshold: Option<f64>,
+    pedal_extend_threshold: Option<PyStrictF64>,
+    offset_confirm_frame_threshold: Option<PyStrictF64>,
+    offset_confirm_frames: PyNonBoolU32,
 ) -> PyResult<(Py<PyList>, Py<PyList>)> {
+    let duration_per_frame = duration_per_frame.0;
     if !duration_per_frame.is_finite() || duration_per_frame <= 0.0 {
         return Err(PyValueError::new_err(format!(
             "duration_per_frame must be finite and positive, got {duration_per_frame}"
-        )));
-    }
-    if min_gap_frames < 0 {
-        return Err(PyValueError::new_err(format!(
-            "min_gap_frames must be >= 0, got {min_gap_frames}"
         )));
     }
     let vel_mode = match velocity_readout {
@@ -4148,15 +4210,17 @@ fn decode_factored_events_rust(
         }
     };
     let config = DecodeConfig {
-        onset_threshold,
-        offset_threshold,
-        frame_threshold,
-        pedal_onset_threshold,
-        pedal_offset_threshold,
-        pedal_frame_threshold,
-        min_gap_frames: min_gap_frames as usize,
+        onset_threshold: onset_threshold.0,
+        offset_threshold: offset_threshold.0,
+        frame_threshold: frame_threshold.0,
+        pedal_onset_threshold: pedal_onset_threshold.0,
+        pedal_offset_threshold: pedal_offset_threshold.0,
+        pedal_frame_threshold: pedal_frame_threshold.0,
+        min_gap_frames: min_gap_frames.0 as usize,
         velocity_readout: vel_mode,
-        pedal_extend_threshold,
+        pedal_extend_threshold: pedal_extend_threshold.map(|v| v.0),
+        offset_confirm_frame_threshold: offset_confirm_frame_threshold.map(|v| v.0),
+        offset_confirm_frames: offset_confirm_frames.0 as usize,
     };
     config.validate().map_err(PyValueError::new_err)?;
 

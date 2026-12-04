@@ -864,6 +864,8 @@ def run_phone_mic_benchmark(
                 "min_gap_frames": active_decode_config.min_gap_frames,
                 "velocity_readout": active_decode_config.velocity_readout,
                 "pedal_extend_threshold": active_decode_config.pedal_extend_threshold,
+                "offset_confirm_frame_threshold": active_decode_config.offset_confirm_frame_threshold,
+                "offset_confirm_frames": active_decode_config.offset_confirm_frames,
             },
         },
         "clean_maestro": {
@@ -1047,6 +1049,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--no-pedal-extend",
         action="store_true",
         help="Disable sustain-pedal note offset extension (overrides default pedal_extend_threshold).",
+    )
+    parser.add_argument(
+        "--offset-confirm-frame-threshold",
+        type=float,
+        default=None,
+        help=(
+            "Frame-activity threshold in (0, 1) for offset-peak confirmation hysteresis "
+            f"(default: {DecodeConfig.offset_confirm_frame_threshold}; pass --offset-confirm-frames 0 to disable)."
+        ),
+    )
+    parser.add_argument(
+        "--offset-confirm-frames",
+        type=int,
+        default=None,
+        help=(
+            "Lookahead frames after an offset peak to confirm sustained frame activity "
+            f"(default: {DecodeConfig.offset_confirm_frames}; 0 disables offset hysteresis)."
+        ),
     )
     parser.add_argument(
         "--decoder",

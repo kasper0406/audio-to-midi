@@ -54,6 +54,8 @@ def _assert_py_rust_parity(probs: np.ndarray, dpf: float, cfg: DecodeConfig) -> 
         min_gap_frames=cfg.min_gap_frames,
         velocity_readout=cfg.velocity_readout,
         pedal_extend_threshold=cfg.pedal_extend_threshold,
+        offset_confirm_frame_threshold=cfg.offset_confirm_frame_threshold,
+        offset_confirm_frames=cfg.offset_confirm_frames,
     )
 
     assert len(rust_notes) == len(py_dec.notes), (
@@ -62,13 +64,14 @@ def _assert_py_rust_parity(probs: np.ndarray, dpf: float, cfg: DecodeConfig) -> 
     for idx, (pn, rn) in enumerate(zip(py_dec.notes, rust_notes)):
         r_on, r_off, r_key, r_vel = rn
         assert int(r_key) == pn.key, f"note[{idx}] key mismatch: {r_key} vs {pn.key}"
-        assert abs(float(r_on) - pn.onset_sec) < 1e-5, (
+        assert abs(float(r_on) - pn.onset_sec) < 1e-12, (
             f"note[{idx}] onset mismatch for cfg={cfg}: rust={r_on} vs py={pn.onset_sec}"
         )
-        assert abs(float(r_off) - pn.offset_sec) < 1e-5, (
+        assert abs(float(r_off) - pn.offset_sec) < 1e-12, (
             f"note[{idx}] offset mismatch for cfg={cfg}: rust={r_off} vs py={pn.offset_sec}"
         )
-        assert abs(float(r_vel) - pn.velocity) < 1e-5, (
+        # Rust velocity_norm is f32 while Python computes f64; compare after f32 representation
+        assert abs(float(np.float32(r_vel)) - float(np.float32(pn.velocity))) < 1e-6, (
             f"note[{idx}] velocity mismatch for cfg={cfg}: rust={r_vel} vs py={pn.velocity}"
         )
 
@@ -77,10 +80,10 @@ def _assert_py_rust_parity(probs: np.ndarray, dpf: float, cfg: DecodeConfig) -> 
     )
     for idx, (pp, rp) in enumerate(zip(py_dec.pedals, rust_pedals)):
         r_on, r_off = rp
-        assert abs(float(r_on) - pp.onset_sec) < 1e-5, (
+        assert abs(float(r_on) - pp.onset_sec) < 1e-12, (
             f"pedal[{idx}] onset mismatch: rust={r_on} vs py={pp.onset_sec}"
         )
-        assert abs(float(r_off) - pp.offset_sec) < 1e-5, (
+        assert abs(float(r_off) - pp.offset_sec) < 1e-12, (
             f"pedal[{idx}] offset mismatch: rust={r_off} vs py={pp.offset_sec}"
         )
 
@@ -296,6 +299,32 @@ def test_rust_decoder_input_validation():
     with pytest.raises(ValueError):
         modelutil.decode_factored_events_rust(probs, pedal_extend_threshold=1.0)
     with pytest.raises(ValueError):
+        modelutil.decode_factored_events_rust(probs, offset_confirm_frame_threshold=0.0)
+    with pytest.raises(ValueError):
+        modelutil.decode_factored_events_rust(probs, offset_confirm_frame_threshold=1.0)
+    with pytest.raises(ValueError):
+        modelutil.decode_factored_events_rust(probs, offset_confirm_frames=-1)
+    with pytest.raises(ValueError):
+        modelutil.decode_factored_events_rust(probs, offset_confirm_frames=True)
+    with pytest.raises(ValueError):
+        modelutil.decode_factored_events_rust(probs, min_gap_frames=True)
+    with pytest.raises(ValueError):
+        modelutil.decode_factored_events_rust(probs, offset_confirm_frames=1 << 32)
+    with pytest.raises(ValueError):
+        modelutil.decode_factored_events_rust(probs, offset_confirm_frames=1.8)
+    with pytest.raises(ValueError):
+        modelutil.decode_factored_events_rust(probs, offset_confirm_frames=np.array(3))
+    with pytest.raises(ValueError):
+        modelutil.decode_factored_events_rust(probs, offset_confirm_frame_threshold="0.4")
+    with pytest.raises(ValueError):
+        modelutil.decode_factored_events_rust(probs, offset_confirm_frame_threshold=np.array(0.4))
+    # NumPy scalar int/float values ARE valid scalars and accepted consistently
+    modelutil.decode_factored_events_rust(
+        probs,
+        offset_confirm_frame_threshold=np.float32(0.4),
+        offset_confirm_frames=np.int64(3),
+    )
+    with pytest.raises(ValueError):
         modelutil.decode_factored_events_rust(np.zeros((20, 90), dtype=np.float32))
 
 
@@ -429,12 +458,14 @@ def test_evaluate_cli_new_decoder_flags_rust_backend_and_tail_trimming(tmp_path,
         rep = reports[backend]
         assert rep["decoder"] == backend
         assert rep["decode_config"] == {
-            "onset_threshold": pytest.approx(0.3),
+            "onset_threshold": pytest.approx(0.4),
             "offset_threshold": pytest.approx(0.35),
             "frame_threshold": pytest.approx(0.2),
             "min_gap_frames": 3,
             "velocity_readout": "attack_window",
             "pedal_extend_threshold": pytest.approx(0.60),
+            "offset_confirm_frame_threshold": pytest.approx(0.4),
+            "offset_confirm_frames": 3,
         }
         # Tail hallucination trimmed + 2-frame dip bridged + pedal extended to 1.40s + velocity accurate
         assert rep["summary"]["note_onset_f1"] == pytest.approx(1.0)
@@ -684,16 +715,21 @@ def test_unified_default_decode_config_python_rust_omitted_args_parity():
 
     # Reflected inspect.signature() defaults must be directly forwardable (not Ellipsis!)
     sig = inspect.signature(modelutil.decode_factored_events_rust)
+    assert sig.parameters["onset_threshold"].default == pytest.approx(0.4)
     assert sig.parameters["pedal_extend_threshold"].default == pytest.approx(0.6)
+    assert sig.parameters["offset_confirm_frame_threshold"].default == pytest.approx(0.4)
+    assert sig.parameters["offset_confirm_frames"].default == 3
     bound = sig.bind(probs)
     bound.apply_defaults()
     sig_notes, sig_pedals = modelutil.decode_factored_events_rust(*bound.args, **bound.kwargs)
     assert sig_notes == rust_notes
     assert sig_pedals == rust_pedals
 
-    # Explicit pedal_extend_threshold=None still disables pedal extension in both Python & Rust
+    # Explicit pedal_extend_threshold=None & offset_confirm_frame_threshold=None parity
     cfg_no_ext = DecodeConfig(pedal_extend_threshold=None)
     _assert_py_rust_parity(probs, dpf, cfg_no_ext)
+    cfg_no_hyst = DecodeConfig(offset_confirm_frame_threshold=None, pedal_extend_threshold=None)
+    _assert_py_rust_parity(probs, dpf, cfg_no_hyst)
 
 
 def test_midi_export_no_double_sustain_by_default_and_pedal_deoverlap(tmp_path, monkeypatch):
@@ -956,4 +992,228 @@ def test_pyo3_handles_unaligned_and_non_element_strided_numpy_views():
         modelutil.stitch_probs_with_starts(odd_strided, [0, 2], None),
         modelutil.stitch_probs_with_starts(np.ascontiguousarray(odd_strided), [0, 2], None),
     )
+
+
+def test_offset_confirm_hysteresis_edge_cases_python_rust_parity():
+    """Verify offset-confirmation hysteresis semantics and exact Python <-> Rust parity:
+    1. Spurious mid-note offset peak suppressed when frame stays >= 0.40 over the next 3 frames.
+    2. Real short staccato note (2-3 frames) still releases cleanly on time even before a fast re-attack.
+    3. Re-attack on same key closes previous note immediately even while frame >= 0.40 and pedal >= 0.60.
+    4. NaN / +inf / -inf in the lookahead window never suppress a release (exact parity).
+    5. Buffer-end closure: final-frame offset peak accepted; T-2 offset peak with active final frame suppressed to EOF.
+    6. Works cleanly with pedal_extend_threshold=None and disables via None or offset_confirm_frames=0.
+    """
+    dpf = 0.02
+    k = 39
+    cfg_noped = DecodeConfig(pedal_extend_threshold=None)
+    cfg_nohyst = DecodeConfig(pedal_extend_threshold=None, offset_confirm_frame_threshold=None)
+    cfg_zero = DecodeConfig(pedal_extend_threshold=None, offset_confirm_frames=0)
+
+    # 1. Spurious mid-note offset peak at frame 10 while frame[11..14] stays 0.85 >= 0.40
+    p1 = np.zeros((30, PACKED_HEAD_DIM), dtype=np.float32)
+    p1[4, ONSET_OFFSET + k] = 0.90
+    p1[4:24, FRAME_OFFSET + k] = 0.85
+    p1[4:24, VELOCITY_OFFSET + k] = 0.70
+    p1[10, OFFSET_OFFSET + k] = 0.75  # spurious mid-note peak
+    p1[24, OFFSET_OFFSET + k] = 0.80  # true release
+
+    for cfg in (cfg_noped, cfg_nohyst, cfg_zero):
+        _assert_py_rust_parity(p1, dpf, cfg)
+    dec1 = decode_packed_probs(p1, duration_per_frame=dpf, config=cfg_noped)
+    assert len(dec1.notes) == 1
+    assert dec1.notes[0].offset_sec == pytest.approx(24 * dpf, abs=1e-6)
+    assert decode_packed_probs(p1, duration_per_frame=dpf, config=cfg_nohyst).notes[0].offset_sec == pytest.approx(
+        10 * dpf, abs=1e-6
+    )
+    assert decode_packed_probs(p1, duration_per_frame=dpf, config=cfg_zero).notes[0].offset_sec == pytest.approx(
+        10 * dpf, abs=1e-6
+    )
+
+    # 2. Short staccato note (2 frames: 5..7) followed by fast re-attack at frame 9
+    p2 = np.zeros((20, PACKED_HEAD_DIM), dtype=np.float32)
+    p2[5, ONSET_OFFSET + k] = 0.90
+    p2[5:7, FRAME_OFFSET + k] = 0.90
+    p2[5:7, VELOCITY_OFFSET + k] = 0.70
+    p2[7, OFFSET_OFFSET + k] = 0.85
+    p2[8, FRAME_OFFSET + k] = 0.05  # confirms staccato release
+    p2[9, ONSET_OFFSET + k] = 0.92
+    p2[9:13, FRAME_OFFSET + k] = 0.90
+    p2[9:13, VELOCITY_OFFSET + k] = 0.75
+    p2[13, OFFSET_OFFSET + k] = 0.85
+
+    _assert_py_rust_parity(p2, dpf, cfg_noped)
+    dec2 = decode_packed_probs(p2, duration_per_frame=dpf, config=cfg_noped)
+    assert len(dec2.notes) == 2
+    assert dec2.notes[0].onset_sec == pytest.approx(5 * dpf, abs=1e-6)
+    assert dec2.notes[0].offset_sec == pytest.approx(7 * dpf, abs=1e-6)
+    assert dec2.notes[1].onset_sec == pytest.approx(9 * dpf, abs=1e-6)
+    assert dec2.notes[1].offset_sec == pytest.approx(13 * dpf, abs=1e-6)
+
+    # 3. Same-key re-attack closes previous note immediately even while frame=0.95 & pedal=0.95
+    p3 = np.zeros((25, PACKED_HEAD_DIM), dtype=np.float32)
+    p3[2, ONSET_OFFSET + k] = 0.90
+    p3[8, ONSET_OFFSET + k] = 0.92
+    p3[2:16, FRAME_OFFSET + k] = 0.95
+    p3[2:16, VELOCITY_OFFSET + k] = 0.70
+    p3[1, PEDAL_OFFSET] = 0.95
+    p3[20, PEDAL_OFFSET + 1] = 0.95
+    p3[1:20, PEDAL_OFFSET + 2] = 0.95
+
+    _assert_py_rust_parity(p3, dpf, DecodeConfig())
+    dec3 = decode_packed_probs(p3, duration_per_frame=dpf, config=DecodeConfig())
+    assert len(dec3.notes) == 2
+    assert dec3.notes[0].offset_sec == pytest.approx(8 * dpf, abs=1e-6)
+    assert dec3.notes[1].onset_sec == pytest.approx(8 * dpf, abs=1e-6)
+    assert dec3.notes[1].offset_sec == pytest.approx(20 * dpf, abs=1e-6)
+
+    # 4. NaN / +inf / -inf in lookahead window never suppress close (and match Rust bit-for-bit)
+    for bad_val in (np.nan, np.inf, -np.inf):
+        p_bad = p1.copy()
+        p_bad[12, FRAME_OFFSET + k] = bad_val
+        _assert_py_rust_parity(p_bad, dpf, cfg_noped)
+        dec_bad = decode_packed_probs(p_bad, duration_per_frame=dpf, config=cfg_noped)
+        assert dec_bad.notes[0].offset_sec == pytest.approx(10 * dpf, abs=1e-6)
+
+    # 5. Buffer-end closure (T-1 accepted, T-2 suppressed to EOF when final frame is active)
+    p_eof1 = np.zeros((10, PACKED_HEAD_DIM), dtype=np.float32)
+    p_eof1[2, ONSET_OFFSET + k] = 0.90
+    p_eof1[2:10, FRAME_OFFSET + k] = 0.85
+    p_eof1[2:10, VELOCITY_OFFSET + k] = 0.70
+    p_eof1[9, OFFSET_OFFSET + k] = 0.80
+    _assert_py_rust_parity(p_eof1, dpf, cfg_noped)
+    assert decode_packed_probs(p_eof1, duration_per_frame=dpf, config=cfg_noped).notes[0].offset_sec == pytest.approx(
+        9 * dpf, abs=1e-6
+    )
+
+    p_eof2 = np.zeros((10, PACKED_HEAD_DIM), dtype=np.float32)
+    p_eof2[2, ONSET_OFFSET + k] = 0.90
+    p_eof2[2:10, FRAME_OFFSET + k] = 0.85
+    p_eof2[2:10, VELOCITY_OFFSET + k] = 0.70
+    p_eof2[8, OFFSET_OFFSET + k] = 0.80
+    _assert_py_rust_parity(p_eof2, dpf, cfg_noped)
+    assert decode_packed_probs(p_eof2, duration_per_frame=dpf, config=cfg_noped).notes[0].offset_sec == pytest.approx(
+        10 * dpf, abs=1e-6
+    )
+
+    # 6. 1-frame-separated re-attack: release peak + low frame at frame 7, new onset at frame 8
+    #    with high frame[8..12] must NOT suppress the release at frame 7!
+    p_adj = np.zeros((16, PACKED_HEAD_DIM), dtype=np.float32)
+    p_adj[4, ONSET_OFFSET + k] = 0.90
+    p_adj[4:7, FRAME_OFFSET + k] = 0.90
+    p_adj[4:7, VELOCITY_OFFSET + k] = 0.70
+    p_adj[7, OFFSET_OFFSET + k] = 0.85
+    p_adj[7, FRAME_OFFSET + k] = 0.10
+    p_adj[8, ONSET_OFFSET + k] = 0.92
+    p_adj[8:12, FRAME_OFFSET + k] = 0.90
+    p_adj[8:12, VELOCITY_OFFSET + k] = 0.80
+    p_adj[12, OFFSET_OFFSET + k] = 0.85
+    _assert_py_rust_parity(p_adj, dpf, cfg_noped)
+    dec_adj = decode_packed_probs(p_adj, duration_per_frame=dpf, config=cfg_noped)
+    assert len(dec_adj.notes) == 2
+    assert dec_adj.notes[0].offset_sec == pytest.approx(7 * dpf, abs=1e-12)
+    assert dec_adj.notes[1].onset_sec == pytest.approx(8 * dpf, abs=1e-12)
+    assert dec_adj.notes[1].offset_sec == pytest.approx(12 * dpf, abs=1e-12)
+
+    # 7. End-to-end hysteresis + re-pedal interaction ([1, 9) and [10, 22))
+    p_rep = np.zeros((26, PACKED_HEAD_DIM), dtype=np.float32)
+    p_rep[1, PEDAL_OFFSET] = 0.95
+    p_rep[9, PEDAL_OFFSET + 1] = 0.95
+    p_rep[1:9, PEDAL_OFFSET + 2] = 0.90
+    p_rep[10, PEDAL_OFFSET] = 0.95
+    p_rep[22, PEDAL_OFFSET + 1] = 0.95
+    p_rep[10:22, PEDAL_OFFSET + 2] = 0.90
+    # Key 39 released at 7 with low frame[8] -> closes at 7, extends to 9 (NOT 22)
+    p_rep[2, ONSET_OFFSET + 39] = 0.90
+    p_rep[2:7, FRAME_OFFSET + 39] = 0.90
+    p_rep[2:7, VELOCITY_OFFSET + 39] = 0.70
+    p_rep[7, OFFSET_OFFSET + 39] = 0.85
+    # Key 41 has spurious blip at 7 while finger stays down through re-pedal until 13 -> extends to 22
+    p_rep[2, ONSET_OFFSET + 41] = 0.90
+    p_rep[2:13, FRAME_OFFSET + 41] = 0.90
+    p_rep[2:13, VELOCITY_OFFSET + 41] = 0.70
+    p_rep[7, OFFSET_OFFSET + 41] = 0.85
+    _assert_py_rust_parity(p_rep, dpf, DecodeConfig())
+    dec_rep = decode_packed_probs(p_rep, duration_per_frame=dpf, config=DecodeConfig())
+    by_key = {n.key: n for n in dec_rep.notes}
+    assert by_key[39].offset_sec == pytest.approx(9 * dpf, abs=1e-12)
+    assert by_key[41].offset_sec == pytest.approx(22 * dpf, abs=1e-12)
+
+    # 8. Non-finite neighbor (-inf) next to accepted offset peak -> finite offset with exact parity
+    p_inf = np.zeros((16, PACKED_HEAD_DIM), dtype=np.float32)
+    p_inf[3, ONSET_OFFSET + k] = 0.90
+    p_inf[3:8, FRAME_OFFSET + k] = 0.90
+    p_inf[3:8, VELOCITY_OFFSET + k] = 0.70
+    p_inf[8, OFFSET_OFFSET + k] = 0.85
+    p_inf[9, OFFSET_OFFSET + k] = -np.inf
+    _assert_py_rust_parity(p_inf, dpf, cfg_noped)
+    dec_inf = decode_packed_probs(p_inf, duration_per_frame=dpf, config=cfg_noped)
+    assert dec_inf.notes[0].offset_sec == pytest.approx(8 * dpf, abs=1e-12)
+
+    # 9. Eval backend validation rejects bool, float, str, 0-d ndarray, and > u32::MAX BEFORE coercion
+    from eval_metrics import decode_packed_with_backend
+
+    for bad_cfg in (
+        DecodeConfig(offset_confirm_frames=True),  # type: ignore[arg-type]
+        DecodeConfig(offset_confirm_frames=1.8),  # type: ignore[arg-type]
+        DecodeConfig(offset_confirm_frames=np.array(3)),  # type: ignore[arg-type]
+        DecodeConfig(offset_confirm_frames=1 << 32),
+        DecodeConfig(offset_confirm_frame_threshold="0.4"),  # type: ignore[arg-type]
+        DecodeConfig(offset_confirm_frame_threshold=np.array(0.4)),  # type: ignore[arg-type]
+        DecodeConfig(min_gap_frames=True),  # type: ignore[arg-type]
+        DecodeConfig(min_gap_frames=np.array(3)),  # type: ignore[arg-type]
+        DecodeConfig(min_gap_frames=1 << 32),
+    ):
+        for backend in ("python", "rust"):
+            with pytest.raises(ValueError):
+                decode_packed_with_backend(p1, duration_per_frame=dpf, config=bad_cfg, decoder=backend)
+
+    # 9b. Scalar normalization parity: Fraction thresholds and np.float32 durations match across backends;
+    #     bool durations are rejected everywhere.
+    from fractions import Fraction
+
+    p_frac = np.zeros((12, PACKED_HEAD_DIM), dtype=np.float32)
+    p_frac[3, ONSET_OFFSET + k] = 0.5
+    p_frac[3:8, FRAME_OFFSET + k] = 0.9
+    p_frac[3:8, VELOCITY_OFFSET + k] = 0.7
+    cfg_frac = DecodeConfig(onset_threshold=Fraction(2**54 + 1, 2**55), pedal_extend_threshold=None)  # type: ignore[arg-type]
+    py_frac = decode_packed_with_backend(
+        p_frac, duration_per_frame=np.float32(0.02), config=cfg_frac, decoder="python"
+    )
+    rs_frac = decode_packed_with_backend(
+        p_frac, duration_per_frame=np.float32(0.02), config=cfg_frac, decoder="rust"
+    )
+    assert len(py_frac.notes) == len(rs_frac.notes) == 1
+    assert py_frac.notes[0].onset_sec == rs_frac.notes[0].onset_sec
+    assert py_frac.notes[0].offset_sec == rs_frac.notes[0].offset_sec
+    for backend in ("python", "rust"):
+        with pytest.raises(ValueError):
+            decode_packed_with_backend(p_frac, duration_per_frame=True, config=cfg_noped, decoder=backend)
+
+    # 10. O(T) worst-case performance & parity with offset_confirm_frames=u32::MAX
+    p_long = np.zeros((4000, PACKED_HEAD_DIM), dtype=np.float32)
+    p_long[2, ONSET_OFFSET + k] = 0.90
+    p_long[2:4000, FRAME_OFFSET + k] = 0.85
+    p_long[2:4000, VELOCITY_OFFSET + k] = 0.70
+    p_long[4:3998:2, OFFSET_OFFSET + k] = 0.80  # offset peak every other frame
+    cfg_max_win = DecodeConfig(pedal_extend_threshold=None, offset_confirm_frames=(1 << 32) - 1)
+    _assert_py_rust_parity(p_long, dpf, cfg_max_win)
+    assert decode_packed_probs(p_long, duration_per_frame=dpf, config=cfg_max_win).notes[0].offset_sec == pytest.approx(
+        4000 * dpf, abs=1e-12
+    )
+
+    # 11. All evaluation CLIs (evaluate, eval_phone_mic, eval_phone_noise) support confirmation overrides
+    from scripts import eval_phone_mic, eval_phone_noise
+
+    for mod, req_args in (
+        (evaluate_module, ["."]),
+        (eval_phone_mic, ["--maestro-dir", ".", "--rir-dir", "."]),
+        (eval_phone_noise, ["--maestro-dir", ".", "--distractor-dir", "."]),
+    ):
+        parser = mod.build_arg_parser()
+        ns_over = parser.parse_args(
+            req_args + ["--offset-confirm-frame-threshold", "0.5", "--offset-confirm-frames", "0"]
+        )
+        cfg_over = evaluate_module.build_decode_config(ns_over)
+        assert cfg_over.offset_confirm_frame_threshold == pytest.approx(0.5)
+        assert cfg_over.offset_confirm_frames == 0
 

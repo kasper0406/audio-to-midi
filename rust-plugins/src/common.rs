@@ -218,12 +218,20 @@ pub struct DecodeConfig {
     pub min_gap_frames: usize,
     pub velocity_readout: VelocityReadout,
     pub pedal_extend_threshold: Option<f64>,
+    /// Optional frame-activity threshold in `(0.0, 1.0)` for offset-peak confirmation hysteresis.
+    /// An `offset_peak` at frame `t` is suppressed when every frame in
+    /// `(t + 1)..min(num_frames, t + 1 + offset_confirm_frames)` remains finite and `>= thr`.
+    /// `None` (or `offset_confirm_frames == 0`) disables offset confirmation hysteresis.
+    pub offset_confirm_frame_threshold: Option<f64>,
+    /// Lookahead window (in frames) after an `offset_peak` used to suppress spurious mid-note
+    /// offset blips while the frame head remains strongly active. `0` disables hysteresis.
+    pub offset_confirm_frames: usize,
 }
 
 impl Default for DecodeConfig {
     fn default() -> Self {
         Self {
-            onset_threshold: 0.3,
+            onset_threshold: 0.4,
             offset_threshold: 0.35,
             frame_threshold: 0.2,
             pedal_onset_threshold: 0.3,
@@ -232,9 +240,15 @@ impl Default for DecodeConfig {
             min_gap_frames: 3,
             velocity_readout: VelocityReadout::Peak,
             pedal_extend_threshold: Some(0.6),
+            offset_confirm_frame_threshold: Some(0.4),
+            offset_confirm_frames: 3,
         }
     }
 }
+
+/// Maximum allowed value for frame-count decoder parameters (`min_gap_frames`,
+/// `offset_confirm_frames`), matching C ABI `u32` and Python validation.
+pub const MAX_DECODE_FRAME_WINDOW: usize = u32::MAX as usize;
 
 impl DecodeConfig {
     pub fn validate(&self) -> Result<(), String> {
@@ -259,6 +273,25 @@ impl DecodeConfig {
                     "DecodeConfig.pedal_extend_threshold must be finite and in (0.0, 1.0), got {ext}"
                 ));
             }
+        }
+        if let Some(confirm) = self.offset_confirm_frame_threshold {
+            if !confirm.is_finite() || !(confirm > 0.0 && confirm < 1.0) {
+                return Err(format!(
+                    "DecodeConfig.offset_confirm_frame_threshold must be finite and in (0.0, 1.0), got {confirm}"
+                ));
+            }
+        }
+        if self.min_gap_frames > MAX_DECODE_FRAME_WINDOW {
+            return Err(format!(
+                "DecodeConfig.min_gap_frames must be in 0..={MAX_DECODE_FRAME_WINDOW}, got {}",
+                self.min_gap_frames
+            ));
+        }
+        if self.offset_confirm_frames > MAX_DECODE_FRAME_WINDOW {
+            return Err(format!(
+                "DecodeConfig.offset_confirm_frames must be in 0..={MAX_DECODE_FRAME_WINDOW}, got {}",
+                self.offset_confirm_frames
+            ));
         }
         Ok(())
     }
@@ -759,8 +792,11 @@ fn parabolic_shift(series: &[f32], idx: usize) -> f64 {
     let prev_v = series[idx - 1] as f64;
     let curr_v = series[idx] as f64;
     let next_v = series[idx + 1] as f64;
+    if !prev_v.is_finite() || !curr_v.is_finite() || !next_v.is_finite() {
+        return 0.0;
+    }
     let denom = 2.0 * (2.0 * curr_v - prev_v - next_v);
-    if denom.abs() < 1e-6 {
+    if !denom.is_finite() || denom.abs() < 1e-6 {
         return 0.0;
     }
     ((next_v - prev_v) / denom).clamp(-0.5, 0.5)
@@ -773,6 +809,67 @@ fn parabolic_shift(series: &[f32], idx: usize) -> f64 {
 /// would otherwise decode as a phantom 1-frame note/pedal. Mirrors `labels.py`.
 fn is_edge_peak_without_activity(t: usize, num_frames: usize, activity: &[f32], threshold: f64) -> bool {
     (t == 0 || t + 1 == num_frames) && (activity[t] as f64) < threshold
+}
+
+/// Precompute per-frame lookahead indices for O(1) offset-peak confirmation hysteresis per peak
+/// (O(T) total per key even for `confirm_frames == u32::MAX`).
+///
+/// Returns `(next_accepted_onset, next_confirm_fail)` of length `num_frames`, where:
+/// - `next_accepted_onset[k]` is the smallest index `j >= k` with an accepted same-key onset
+///   (`num_frames` if none), capping lookahead so a subsequent re-attack never suppresses release.
+/// - `next_confirm_fail[k]` is the smallest index `j >= k` where `frame_col[j]` is non-finite or
+///   `< confirm_threshold` (`num_frames` if none).
+///
+/// Mirrors `labels.py::_precompute_offset_confirm_lookahead` bit-for-bit.
+fn precompute_offset_confirm_lookahead(
+    frame_col: &[f32],
+    onset_peaks: &[bool],
+    frame_threshold: f64,
+    confirm_threshold: f64,
+) -> (Vec<usize>, Vec<usize>) {
+    let n = frame_col.len();
+    let mut next_onset = vec![n; n];
+    let mut next_fail = vec![n; n];
+    let mut cur_onset = n;
+    let mut cur_fail = n;
+    for k in (0..n).rev() {
+        if onset_peaks[k] && !is_edge_peak_without_activity(k, n, frame_col, frame_threshold) {
+            cur_onset = k;
+        }
+        let vf = frame_col[k] as f64;
+        if !(vf.is_finite() && vf >= confirm_threshold) {
+            cur_fail = k;
+        }
+        next_onset[k] = cur_onset;
+        next_fail[k] = cur_fail;
+    }
+    (next_onset, next_fail)
+}
+
+/// Return true if an `offset_peak` at frame `t` is contradicted by sustained frame activity
+/// (`>= confirm_threshold`) across every frame in `(t + 1)..end`, where `end` is capped at
+/// `min(num_frames, t + 1 + confirm_frames)` AND at `next_accepted_onset[t + 1]`.
+#[inline]
+fn offset_peak_suppressed_by_lookahead(
+    t: usize,
+    num_frames: usize,
+    confirm_frames: usize,
+    lookahead: Option<&(Vec<usize>, Vec<usize>)>,
+) -> bool {
+    let Some((next_onset, next_fail)) = lookahead else {
+        return false;
+    };
+    if confirm_frames == 0 {
+        return false;
+    }
+    let start = t + 1;
+    if start >= num_frames {
+        return false;
+    }
+    let end = num_frames
+        .min(start.saturating_add(confirm_frames))
+        .min(next_onset[start]);
+    start < end && next_fail[start] >= end
 }
 
 fn find_local_peaks(series: &[f32], threshold: f64) -> Vec<bool> {
@@ -1016,6 +1113,17 @@ where
 
         let onset_peaks = find_local_peaks(&onset_col, config.onset_threshold);
         let offset_peaks = find_local_peaks(&offset_col, config.offset_threshold);
+        let offset_confirm_lookahead = match config.offset_confirm_frame_threshold {
+            Some(thr) if config.offset_confirm_frames > 0 => Some(
+                precompute_offset_confirm_lookahead(
+                    &frame_col,
+                    &onset_peaks,
+                    config.frame_threshold,
+                    thr,
+                ),
+            ),
+            _ => None,
+        };
 
         let mut key_notes: Vec<DecodedNote> = Vec::new();
         let mut active: Option<(usize, f64)> = None; // (start_frame, onset_sub)
@@ -1052,7 +1160,14 @@ where
                 low_start = None;
             } else if let Some((start_f, start_sub)) = active {
                 if t > start_f {
-                    if offset_peaks[t] {
+                    if offset_peaks[t]
+                        && !offset_peak_suppressed_by_lookahead(
+                            t,
+                            num_frames,
+                            config.offset_confirm_frames,
+                            offset_confirm_lookahead.as_ref(),
+                        )
+                    {
                         let end_f = t.max(start_f + 1);
                         let end_sub = ((t as f64) + parabolic_shift(&offset_col, t)).max(start_sub + 1.0);
                         let vel_norm = readout_velocity(
@@ -1778,12 +1893,14 @@ mod tests {
 
         // Verify unified DecodeConfig::default() values
         let d = DecodeConfig::default();
-        assert!((d.onset_threshold - 0.3).abs() < 1e-12);
+        assert!((d.onset_threshold - 0.4).abs() < 1e-12);
         assert!((d.offset_threshold - 0.35).abs() < 1e-12);
         assert!((d.frame_threshold - 0.2).abs() < 1e-12);
         assert_eq!(d.min_gap_frames, 3);
         assert_eq!(d.velocity_readout, VelocityReadout::Peak);
         assert_eq!(d.pedal_extend_threshold, Some(0.6));
+        assert_eq!(d.offset_confirm_frame_threshold, Some(0.4));
+        assert_eq!(d.offset_confirm_frames, 3);
 
         // Explicit no-gap / no-pedal-extend config: note 1 closes at frame 10, peak vel=0.3
         let cfg_raw = DecodeConfig {
@@ -1901,5 +2018,208 @@ mod tests {
         assert_eq!(targets[1][FRAME_OFFSET + c4], 1.0);
         assert_eq!(targets[0][VELOCITY_MASK_OFFSET + c4], 0.0);
         assert_eq!(targets[1][VELOCITY_MASK_OFFSET + c4], 1.0);
+    }
+
+    #[test]
+    fn offset_confirm_hysteresis_suppresses_spurious_blips_preserves_staccato_reattack_nan_and_eof() {
+        let cfg_def = DecodeConfig {
+            pedal_extend_threshold: None,
+            ..DecodeConfig::default()
+        };
+        let cfg_nohyst = DecodeConfig {
+            pedal_extend_threshold: None,
+            offset_confirm_frame_threshold: None,
+            ..DecodeConfig::default()
+        };
+
+        // 1. Spurious mid-note offset peak at t=10 while frame[11..14] stays 0.85 >= 0.40:
+        //    suppressed with hysteresis -> note continues to real offset peak at t=24 (frame[25]=0.0).
+        let mut p1 = Array2::<f32>::zeros((30, PACKED_HEAD_DIM));
+        let k = 39usize;
+        p1[(4, ONSET_OFFSET + k)] = 0.90;
+        for t in 4..24 {
+            p1[(t, FRAME_OFFSET + k)] = 0.85;
+            p1[(t, VELOCITY_OFFSET + k)] = 0.70;
+        }
+        p1[(10, OFFSET_OFFSET + k)] = 0.75; // spurious mid-note offset blip
+        p1[(24, OFFSET_OFFSET + k)] = 0.80; // true release (frame[25..]=0.0)
+
+        let dec_hyst = decode_packed_events(&p1.view(), &cfg_def).unwrap();
+        assert_eq!(dec_hyst.notes.len(), 1);
+        assert!((dec_hyst.notes[0].offset_time_frames - 24.0).abs() < 1e-6);
+
+        let dec_raw = decode_packed_events(&p1.view(), &cfg_nohyst).unwrap();
+        assert_eq!(dec_raw.notes.len(), 1);
+        assert!((dec_raw.notes[0].offset_time_frames - 10.0).abs() < 1e-6);
+
+        // offset_confirm_frames == 0 also disables hysteresis cleanly
+        let dec_zero = decode_packed_events(
+            &p1.view(),
+            &DecodeConfig {
+                offset_confirm_frames: 0,
+                ..cfg_def
+            },
+        )
+        .unwrap();
+        assert!((dec_zero.notes[0].offset_time_frames - 10.0).abs() < 1e-6);
+
+        // 2. Short staccato note (2 frames: onset=5, offset=7) followed by fast re-attack at t=9:
+        //    frame[8] == 0.05 < 0.40 -> hysteresis accepts offset peak at t=7 cleanly on time!
+        let mut p2 = Array2::<f32>::zeros((20, PACKED_HEAD_DIM));
+        p2[(5, ONSET_OFFSET + k)] = 0.90;
+        p2[(5, FRAME_OFFSET + k)] = 0.90;
+        p2[(6, FRAME_OFFSET + k)] = 0.90;
+        p2[(7, OFFSET_OFFSET + k)] = 0.85;
+        p2[(8, FRAME_OFFSET + k)] = 0.05; // 1 low frame confirms staccato release
+        p2[(9, ONSET_OFFSET + k)] = 0.92;
+        for t in 9..13 {
+            p2[(t, FRAME_OFFSET + k)] = 0.90;
+            p2[(t, VELOCITY_OFFSET + k)] = 0.75;
+        }
+        p2[(13, OFFSET_OFFSET + k)] = 0.85;
+        let dec_stac = decode_packed_events(&p2.view(), &cfg_def).unwrap();
+        assert_eq!(dec_stac.notes.len(), 2);
+        assert!((dec_stac.notes[0].onset_time_frames - 5.0).abs() < 1e-6);
+        assert!((dec_stac.notes[0].offset_time_frames - 7.0).abs() < 1e-6);
+        assert!((dec_stac.notes[1].onset_time_frames - 9.0).abs() < 1e-6);
+        assert!((dec_stac.notes[1].offset_time_frames - 13.0).abs() < 1e-6);
+
+        // 3. Re-attack on same key closes previous note immediately even while frame=0.95 & pedal=0.95!
+        let mut p3 = Array2::<f32>::zeros((25, PACKED_HEAD_DIM));
+        p3[(2, ONSET_OFFSET + k)] = 0.90;
+        p3[(8, ONSET_OFFSET + k)] = 0.92;
+        for t in 2..16 {
+            p3[(t, FRAME_OFFSET + k)] = 0.95;
+            p3[(t, VELOCITY_OFFSET + k)] = 0.70;
+        }
+        p3[(1, PEDAL_OFFSET)] = 0.95;
+        p3[(20, PEDAL_OFFSET + 1)] = 0.95;
+        for t in 1..20 {
+            p3[(t, PEDAL_OFFSET + 2)] = 0.95;
+        }
+        let dec_reatt = decode_packed_events(&p3.view(), &DecodeConfig::default()).unwrap();
+        assert_eq!(dec_reatt.notes.len(), 2);
+        assert!((dec_reatt.notes[0].offset_time_frames - 8.0).abs() < 1e-6);
+        assert!((dec_reatt.notes[1].onset_time_frames - 8.0).abs() < 1e-6);
+        assert!((dec_reatt.notes[1].offset_time_frames - 20.0).abs() < 1e-6);
+
+        // 4. NaN / +inf / -inf in lookahead window never suppress a release
+        for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut p_bad = p1.clone();
+            p_bad[(12, FRAME_OFFSET + k)] = bad_val;
+            let dec_bad = decode_packed_events(&p_bad.view(), &cfg_def).unwrap();
+            assert_eq!(dec_bad.notes.len(), 1);
+            assert!(
+                (dec_bad.notes[0].offset_time_frames - 10.0).abs() < 1e-6,
+                "non-finite lookahead {bad_val:?} should not suppress offset peak"
+            );
+        }
+
+        // 5. Buffer-end boundary:
+        //    - offset peak on final frame (T-1) has empty lookahead -> accepted at T-1
+        //    - offset peak at T-2 with active final frame (0.85 >= 0.40) -> suppressed, closes at EOF (T)
+        let mut p_eof1 = Array2::<f32>::zeros((10, PACKED_HEAD_DIM));
+        p_eof1[(2, ONSET_OFFSET + k)] = 0.90;
+        for t in 2..10 {
+            p_eof1[(t, FRAME_OFFSET + k)] = 0.85;
+            p_eof1[(t, VELOCITY_OFFSET + k)] = 0.70;
+        }
+        p_eof1[(9, OFFSET_OFFSET + k)] = 0.80;
+        let dec_eof1 = decode_packed_events(&p_eof1.view(), &cfg_def).unwrap();
+        assert_eq!(dec_eof1.notes.len(), 1);
+        assert!((dec_eof1.notes[0].offset_time_frames - 9.0).abs() < 1e-6);
+
+        let mut p_eof2 = Array2::<f32>::zeros((10, PACKED_HEAD_DIM));
+        p_eof2[(2, ONSET_OFFSET + k)] = 0.90;
+        for t in 2..10 {
+            p_eof2[(t, FRAME_OFFSET + k)] = 0.85;
+            p_eof2[(t, VELOCITY_OFFSET + k)] = 0.70;
+        }
+        p_eof2[(8, OFFSET_OFFSET + k)] = 0.80;
+        let dec_eof2 = decode_packed_events(&p_eof2.view(), &cfg_def).unwrap();
+        assert_eq!(dec_eof2.notes.len(), 1);
+        assert!((dec_eof2.notes[0].offset_time_frames - 10.0).abs() < 1e-6);
+
+        // 6. Config validation rejects out-of-range / non-finite offset_confirm_frame_threshold
+        for bad in [0.0, -0.1, 1.0, 1.2, f64::NAN, f64::INFINITY] {
+            let bad_cfg = DecodeConfig {
+                offset_confirm_frame_threshold: Some(bad),
+                ..DecodeConfig::default()
+            };
+            assert!(bad_cfg.validate().is_err(), "should reject {bad}");
+        }
+
+        // 7. Re-attack 1 frame after release peak (offset at 7, frame[7]=0.10, new onset at 8 with
+        //    frame[8..11]=0.90): lookahead stops at accepted onset 8 -> note 1 closes cleanly at 7!
+        let mut p_adj = Array2::<f32>::zeros((16, PACKED_HEAD_DIM));
+        p_adj[(4, ONSET_OFFSET + k)] = 0.90;
+        for t in 4..7 {
+            p_adj[(t, FRAME_OFFSET + k)] = 0.90;
+            p_adj[(t, VELOCITY_OFFSET + k)] = 0.70;
+        }
+        p_adj[(7, OFFSET_OFFSET + k)] = 0.85;
+        p_adj[(7, FRAME_OFFSET + k)] = 0.10;
+        p_adj[(8, ONSET_OFFSET + k)] = 0.92;
+        for t in 8..12 {
+            p_adj[(t, FRAME_OFFSET + k)] = 0.90;
+            p_adj[(t, VELOCITY_OFFSET + k)] = 0.80;
+        }
+        p_adj[(12, OFFSET_OFFSET + k)] = 0.85;
+        let dec_adj = decode_packed_events(&p_adj.view(), &cfg_def).unwrap();
+        assert_eq!(dec_adj.notes.len(), 2);
+        assert!((dec_adj.notes[0].offset_time_frames - 7.0).abs() < 1e-6);
+        assert!((dec_adj.notes[1].onset_time_frames - 8.0).abs() < 1e-6);
+        assert!((dec_adj.notes[1].offset_time_frames - 12.0).abs() < 1e-6);
+
+        // 8. End-to-end hysteresis + re-pedal interaction:
+        //    Pedal 1 [1, 9) and Pedal 2 [10, 22).
+        //    - Key 39: release peak at 7 with low frame[8] -> closes at 7, extends to 9 (NOT 22).
+        //    - Key 41: spurious blip at 7 while finger holds key (frame high 2..13 across re-pedal) ->
+        //      blip discarded, fallback close at 13 (> 10 + REPEDAL_GUARD_FRAMES), extends to 22.
+        let mut p_rep = Array2::<f32>::zeros((26, PACKED_HEAD_DIM));
+        p_rep[(1, PEDAL_OFFSET)] = 0.95;
+        p_rep[(9, PEDAL_OFFSET + 1)] = 0.95;
+        for t in 1..9 {
+            p_rep[(t, PEDAL_OFFSET + 2)] = 0.90;
+        }
+        p_rep[(10, PEDAL_OFFSET)] = 0.95;
+        p_rep[(22, PEDAL_OFFSET + 1)] = 0.95;
+        for t in 10..22 {
+            p_rep[(t, PEDAL_OFFSET + 2)] = 0.90;
+        }
+        let k_rel = 39usize;
+        p_rep[(2, ONSET_OFFSET + k_rel)] = 0.90;
+        for t in 2..7 {
+            p_rep[(t, FRAME_OFFSET + k_rel)] = 0.90;
+            p_rep[(t, VELOCITY_OFFSET + k_rel)] = 0.70;
+        }
+        p_rep[(7, OFFSET_OFFSET + k_rel)] = 0.85;
+        let k_held = 41usize;
+        p_rep[(2, ONSET_OFFSET + k_held)] = 0.90;
+        for t in 2..13 {
+            p_rep[(t, FRAME_OFFSET + k_held)] = 0.90;
+            p_rep[(t, VELOCITY_OFFSET + k_held)] = 0.70;
+        }
+        p_rep[(7, OFFSET_OFFSET + k_held)] = 0.85;
+        let dec_rep = decode_packed_events(&p_rep.view(), &DecodeConfig::default()).unwrap();
+        assert_eq!(dec_rep.notes.len(), 2);
+        let n_rel = dec_rep.notes.iter().find(|n| n.key == k_rel as u8).unwrap();
+        let n_held = dec_rep.notes.iter().find(|n| n.key == k_held as u8).unwrap();
+        assert!((n_rel.offset_time_frames - 9.0).abs() < 1e-6);
+        assert!((n_held.offset_time_frames - 22.0).abs() < 1e-6);
+
+        // 9. Non-finite neighbor (-inf) next to accepted offset peak -> parabolic_shift falls back to 0.0
+        let mut p_inf = Array2::<f32>::zeros((16, PACKED_HEAD_DIM));
+        p_inf[(3, ONSET_OFFSET + k)] = 0.90;
+        for t in 3..8 {
+            p_inf[(t, FRAME_OFFSET + k)] = 0.90;
+            p_inf[(t, VELOCITY_OFFSET + k)] = 0.70;
+        }
+        p_inf[(8, OFFSET_OFFSET + k)] = 0.85;
+        p_inf[(9, OFFSET_OFFSET + k)] = f32::NEG_INFINITY;
+        let dec_inf = decode_packed_events(&p_inf.view(), &cfg_def).unwrap();
+        assert_eq!(dec_inf.notes.len(), 1);
+        assert!(dec_inf.notes[0].offset_time_frames.is_finite());
+        assert!((dec_inf.notes[0].offset_time_frames - 8.0).abs() < 1e-6);
     }
 }

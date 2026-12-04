@@ -482,12 +482,14 @@ def test_evaluate_decode_threshold_cli_wiring_validation_and_json_report(tmp_pat
     assert default_args.frame_threshold is None
     default_cfg = evaluate_module.build_decode_config(default_args)
     assert default_cfg == DecodeConfig(
-        onset_threshold=0.3,
+        onset_threshold=0.4,
         offset_threshold=0.35,
         frame_threshold=0.2,
         min_gap_frames=3,
         velocity_readout="peak",
         pedal_extend_threshold=0.6,
+        offset_confirm_frame_threshold=0.4,
+        offset_confirm_frames=3,
     )
     no_ped_args = evaluate_module.parse_args([str(tmp_path), "--no-pedal-extend"])
     assert evaluate_module.build_decode_config(no_ped_args).pedal_extend_threshold is None
@@ -561,12 +563,14 @@ def test_evaluate_decode_threshold_cli_wiring_validation_and_json_report(tmp_pat
     report_default = json.loads(json_default.read_text(encoding="utf-8"))
     assert report_default["decoder"] == "python"
     assert report_default["decode_config"] == {
-        "onset_threshold": pytest.approx(0.3),
+        "onset_threshold": pytest.approx(0.4),
         "offset_threshold": pytest.approx(0.35),
         "frame_threshold": pytest.approx(0.2),
         "min_gap_frames": 3,
         "velocity_readout": "peak",
         "pedal_extend_threshold": pytest.approx(0.6),
+        "offset_confirm_frame_threshold": pytest.approx(0.4),
+        "offset_confirm_frames": 3,
     }
     assert report_default["summary"]["note_onset_f1"] == pytest.approx(1.0)
 
@@ -591,6 +595,8 @@ def test_evaluate_decode_threshold_cli_wiring_validation_and_json_report(tmp_pat
         "min_gap_frames": 3,
         "velocity_readout": "attack_window",
         "pedal_extend_threshold": pytest.approx(0.60),
+        "offset_confirm_frame_threshold": pytest.approx(0.4),
+        "offset_confirm_frames": 3,
     }
     assert report_strict["summary"]["note_onset_f1"] == pytest.approx(0.0)
 
@@ -605,6 +611,10 @@ def test_evaluate_decode_threshold_cli_wiring_validation_and_json_report(tmp_pat
         DecodeConfig(velocity_readout="invalid"),
         DecodeConfig(pedal_extend_threshold=0.0),
         DecodeConfig(pedal_extend_threshold=1.0),
+        DecodeConfig(offset_confirm_frame_threshold=0.0),
+        DecodeConfig(offset_confirm_frame_threshold=1.0),
+        DecodeConfig(offset_confirm_frame_threshold=float("nan")),
+        DecodeConfig(offset_confirm_frames=-1),
     ):
         with pytest.raises(ValueError):
             evaluate_module.evaluate_sample(
