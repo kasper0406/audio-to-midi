@@ -224,14 +224,14 @@ impl Default for DecodeConfig {
     fn default() -> Self {
         Self {
             onset_threshold: 0.3,
-            offset_threshold: 0.3,
-            frame_threshold: 0.35,
+            offset_threshold: 0.35,
+            frame_threshold: 0.2,
             pedal_onset_threshold: 0.3,
             pedal_offset_threshold: 0.3,
             pedal_frame_threshold: 0.3,
-            min_gap_frames: 2,
+            min_gap_frames: 3,
             velocity_readout: VelocityReadout::Peak,
-            pedal_extend_threshold: Some(0.8),
+            pedal_extend_threshold: Some(0.6),
         }
     }
 }
@@ -1776,14 +1776,14 @@ mod tests {
             packed[(t, PEDAL_OFFSET + 2)] = 0.85;
         }
 
-        // Verify unified balanced DecodeConfig::default() values
+        // Verify unified DecodeConfig::default() values
         let d = DecodeConfig::default();
         assert!((d.onset_threshold - 0.3).abs() < 1e-12);
-        assert!((d.offset_threshold - 0.3).abs() < 1e-12);
-        assert!((d.frame_threshold - 0.35).abs() < 1e-12);
-        assert_eq!(d.min_gap_frames, 2);
+        assert!((d.offset_threshold - 0.35).abs() < 1e-12);
+        assert!((d.frame_threshold - 0.2).abs() < 1e-12);
+        assert_eq!(d.min_gap_frames, 3);
         assert_eq!(d.velocity_readout, VelocityReadout::Peak);
-        assert_eq!(d.pedal_extend_threshold, Some(0.8));
+        assert_eq!(d.pedal_extend_threshold, Some(0.6));
 
         // Explicit no-gap / no-pedal-extend config: note 1 closes at frame 10, peak vel=0.3
         let cfg_raw = DecodeConfig {

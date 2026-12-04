@@ -430,8 +430,8 @@ def test_evaluate_cli_new_decoder_flags_rust_backend_and_tail_trimming(tmp_path,
         assert rep["decoder"] == backend
         assert rep["decode_config"] == {
             "onset_threshold": pytest.approx(0.3),
-            "offset_threshold": pytest.approx(0.3),
-            "frame_threshold": pytest.approx(0.35),
+            "offset_threshold": pytest.approx(0.35),
+            "frame_threshold": pytest.approx(0.2),
             "min_gap_frames": 3,
             "velocity_readout": "attack_window",
             "pedal_extend_threshold": pytest.approx(0.60),
@@ -684,7 +684,7 @@ def test_unified_default_decode_config_python_rust_omitted_args_parity():
 
     # Reflected inspect.signature() defaults must be directly forwardable (not Ellipsis!)
     sig = inspect.signature(modelutil.decode_factored_events_rust)
-    assert sig.parameters["pedal_extend_threshold"].default == pytest.approx(0.8)
+    assert sig.parameters["pedal_extend_threshold"].default == pytest.approx(0.6)
     bound = sig.bind(probs)
     bound.apply_defaults()
     sig_notes, sig_pedals = modelutil.decode_factored_events_rust(*bound.args, **bound.kwargs)
@@ -813,7 +813,7 @@ def test_midi_export_no_double_sustain_by_default_and_pedal_deoverlap(tmp_path, 
     ):
         p = mod.build_arg_parser()
         ns_def = p.parse_args(req_args)
-        assert evaluate_module.build_decode_config(ns_def).pedal_extend_threshold == pytest.approx(0.8)
+        assert evaluate_module.build_decode_config(ns_def).pedal_extend_threshold == pytest.approx(0.6)
         ns_off = p.parse_args(req_args + ["--no-pedal-extend"])
         assert evaluate_module.build_decode_config(ns_off).pedal_extend_threshold is None
         with pytest.raises(SystemExit):

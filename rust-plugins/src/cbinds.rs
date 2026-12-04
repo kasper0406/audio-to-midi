@@ -846,17 +846,17 @@ mod tests {
             vel_buf[t * NUM_PIANO_KEYS + k_tail] = f16::from_f32(0.7);
         }
 
-        // Verify default_decode_config_v3() mirrors unified balanced DecodeConfig::default()
+        // Verify default_decode_config_v3() mirrors unified DecodeConfig::default()
         let def_cfg = default_decode_config_v3();
         assert!((def_cfg.onset_threshold - 0.30).abs() < 1e-6);
-        assert!((def_cfg.offset_threshold - 0.30).abs() < 1e-6);
-        assert!((def_cfg.frame_threshold - 0.35).abs() < 1e-6);
-        assert_eq!(def_cfg.min_gap_frames, 2);
+        assert!((def_cfg.offset_threshold - 0.35).abs() < 1e-6);
+        assert!((def_cfg.frame_threshold - 0.20).abs() < 1e-6);
+        assert_eq!(def_cfg.min_gap_frames, 3);
         assert_eq!(def_cfg.velocity_readout_mode, VELOCITY_READOUT_PEAK);
-        assert!((def_cfg.pedal_extend_threshold - 0.80).abs() < 1e-6);
+        assert!((def_cfg.pedal_extend_threshold - 0.60).abs() < 1e-6);
         assert_eq!(def_cfg.valid_frames, 0);
 
-        // 1. NULL config -> unified defaults (min_gap_frames=2, peak velocity, pedal_extend=0.80, no trim)
+        // 1. NULL config -> unified defaults (min_gap_frames=3, peak velocity, pedal_extend=0.60, no trim)
         let res_default = extract_factored_midi_events_v3(
             make_wrapper(&onset_buf, key_dims),
             make_wrapper(&offset_buf, key_dims),
@@ -1063,16 +1063,18 @@ mod tests {
             vel_buf[f * NUM_PIANO_KEYS + k] = f16::from_f32(0.75);
         }
         // Overlap region is global frames 5..10 (win 0 frames 5..10, win 1 frames 0..5).
-        // Put the f16 boundary blend at global frames 7 and 8 (win 0 frames 7..8, win 1 frames 2..3)
-        // so min_gap_frames=2 triggers if and only if threshold > 0.35_f32!
-        let f16_hi = f16::from_f32(0.35009765625);
-        let f16_lo = f16::from_f32(0.349853515625);
+        // Put the f16 boundary blend at global frames 6, 7, 8 (win 0 frames 6..8, win 1 frames 1..3)
+        // so min_gap_frames=3 triggers if and only if threshold > 0.20_f32!
+        let f16_hi = f16::from_f32(0.2000732421875);
+        let f16_lo = f16::from_f32(0.199951171875);
+        frame_buf[6 * NUM_PIANO_KEYS + k] = f16_hi;
         frame_buf[7 * NUM_PIANO_KEYS + k] = f16_hi;
         frame_buf[8 * NUM_PIANO_KEYS + k] = f16_hi;
         for f in 0..7 {
             frame_buf[(fpw + f) * NUM_PIANO_KEYS + k] = f16::from_f32(0.90);
             vel_buf[(fpw + f) * NUM_PIANO_KEYS + k] = f16::from_f32(0.75);
         }
+        frame_buf[(fpw + 1) * NUM_PIANO_KEYS + k] = f16_lo;
         frame_buf[(fpw + 2) * NUM_PIANO_KEYS + k] = f16_lo;
         frame_buf[(fpw + 3) * NUM_PIANO_KEYS + k] = f16_lo;
 

@@ -1,187 +1,136 @@
 # Audio-to-Midi
 
-**Audio-to-Midi** is a compact (**2.95M-parameter**) polyphonic piano transcription model written in [JAX](https://github.com/jax-ml/jax) & [Equinox](https://github.com/patrick-kidger/equinox), paired with a unified Rust data-loading and MIDI-decoding engine (`rust-plugins`). It achieves **98.41% Note Onset F1 / 93.30% Onset+Offset F1 / 92.43% Onset+Offset+Velocity F1** on the **MAESTRO v3.0.0** test set while remaining small and static-shape enough to export directly to FP16 CoreML and run on Apple Neural Engine (ANE) in the [Piano Transcriber iOS app](https://github.com/kasper0406/PianoTranscriberApp).
+**Audio-to-Midi** is a **2.95M-parameter** polyphonic piano transcription model in [JAX](https://github.com/jax-ml/jax) & [Equinox](https://github.com/patrick-kidger/equinox), paired with a unified Rust data-loading and MIDI-decoding engine (`rust-plugins`). It achieves **98.45% Note Onset F1 / 93.31% Onset+Offset F1 / 92.40% Onset+Offset+Velocity F1** on **MAESTRO v3.0.0** `test`, holds **98.07% Onset / 90.96% Onset+Offset** through unseen real rooms and 64 kbps iPhone Voice Memos, emits **0.00 ghost notes/min** across 7.3 hours of non-piano noise, and exports directly to FP16 Core ML for Apple Neural Engine (ANE) in the [Piano Transcriber iOS app](https://github.com/kasper0406/PianoTranscriberApp).
 
-> **Scope:** The model is trained specifically on solo piano recordings (with real-world room/phone noise distractors) and is not intended for non-piano instruments.
+> **Scope:** Trained for solo piano (including room/phone noise distractors and real-room iPhone capture); not intended for other instruments.
 
 ---
 
-## Benchmark Results (`v0.2.0`, 2.95M params)
+## Benchmarks (`v0.3.0`, 2.95M params)
 
-All MAESTRO and OOD numbers use standard sustain-extended reference offsets (`CC64 >= 64`), `mir_eval` default tolerances (`50 ms` onset, `max(50 ms, 20%)` offset), stock factored-decoder thresholds (`0.30 / 0.35 / 0.20`, `min_gap_frames=3`, `pedal_extend_threshold=0.60`), and the Rust decoder.
+Evaluated with standard sustain-extended references (`CC64 >= 64`), `mir_eval` defaults, unified Rust decoder (`0.30/0.35/0.20`, `gap=3`, `pedal_extend=0.60`), and auto-loaded EMA weights.
 
-### MAESTRO v3.0.0 Test Split (`N = 177`)
+### MAESTRO v3.0.0 `test` (`N = 177`)
 
 | Model | Params | Note Onset F1 | Onset+Offset F1 | Onset+Offset+Vel F1 | Frame F1 |
 |---|---:|---:|---:|---:|---:|
 | Kong et al. High-Res (2021) | ~20M | 96.72% | 82.47% | 80.92% | 89.62% |
 | hFT-Transformer (Toyama et al., 2023) | ~5.5M | 97.44% | 90.53% | 89.48% | 93.24% |
 | Transkun semi-CRF (Yan & Duan, 2024) | ~20M | ~97.7% | ~92.0% | ~90.8% | ~94.0% |
-| **Audio-to-Midi `v0.2.0` (ours)** | **2.95M** | **98.41%** | **93.30%** | **92.43%** | **95.45%** |
+| **Audio-to-Midi `v0.3.0` (ours)** | **2.95M** | **98.45%** | **93.31%** | **92.40%** | **95.49%** |
 
-- **MAESTRO v3.0.0 Validation Split (`N = 137`):** `98.21%` Onset | `93.06%` Onset+Offset | `92.27%` Onset+Offset+Vel | `95.65%` Frame.
+- **MAESTRO v3.0.0 `validation` (`N = 137`):** `98.28%` Onset · `93.14%` Onset+Offset · `92.29%` Onset+Offset+Vel · `95.65%` Frame.
 
-### Out-of-Domain Generalization & Real-World Noise Robustness
+### Real-World Robustness (Unseen Pianos, Rooms, iPhone Mic & Noise)
 
-| Benchmark | Note Onset F1 | Onset+Offset F1 | Onset+Offset+Vel F1 | Frame F1 | Notes |
+| Benchmark | Onset F1 | OO F1 | OOV F1 | Frame F1 | Notes |
 |---|---:|---:|---:|---:|---|
-| **Zero-Shot 16-Piano Logic Pro OOD** (`N = 95`, 0% Logic audio in training) | **95.80%** | **82.29%** | **61.81%** | **93.86%** | Acoustic/pop presets reach `97.8–98.7%` ON / `89.2–93.5%` OO (`songwriter`, `ballad`, `studio-grand`, `easy`, `squeeze-pop`, `vintage-upright`) |
-| **Phone Noise @ 10 dB SNR** (`MAESTRO test`, `N = 20`, unseen distractors) | **97.20%** | **89.20%** | **87.69%** | **93.18%** | Only `-1.17 pp` ON / `-2.98 pp` OO vs. clean; `speech @ 10 dB`: `96.59%` ON / `87.49%` OO |
-| **Pure-Distractor Ghost Notes** (974 unseen non-piano clips, 7.3 h) | — | — | — | — | **`0.02` ghost notes/min** (10 false notes in 436.6 min; 1 false note in 6.5 h of pure human speech; `0.00` false pedals/min) |
+| **iPhone Mic — Unseen MIT Rooms** (`test`, `N=20`, 40 rooms) | **98.07%** | **90.96%** | **89.43%** | **93.95%** | Real 64 kbps AAC Voice Memo (`music_stand`: `98.04 / 90.97%`; `living_room`: `98.07 / 91.00%`) |
+| **Phone Noise @ 10 dB SNR** (`test`, `N=20`, unseen distractors) | **97.27%** | **89.10%** | **87.51%** | **93.10%** | `speech @ 10 dB`: `96.75%` ON / `87.34%` OO |
+| **Pure-Distractor Ghost Notes** (974 clips, 7.3 h, 0 piano) | — | — | — | — | **`0.00` ghost notes/min** (`0` false notes across 6.5 h speech + 40 m hum/clicks/metronome) |
+| **Zero-Shot Logic Pro OOD** (`N=95`, 0% Logic in training) | **96.21%** | **81.28%** | **61.74%** | **93.07%** | Across 14 acoustic/pop pianos: **`97.76%` ON / `87.32%` OO** (2 non-acoustic outliers pull mean) |
 
 ---
 
-## Architecture (`2,946,279` parameters)
+## Architecture (`2,951,247` params)
 
-The model operates on `5.0 s` windows of `16 kHz` audio at a `50 Hz` (`20 ms`, `hop_length=320`) output frame rate and preserves a 2D time × pitch structure all the way to the transcription heads:
+Operates on `5.0 s` windows at `16 kHz` (`50 Hz` / `20 ms` frame rate, `hop_length=320`) on a 2D `(T=250, F=88, C=128)` time × pitch grid:
 
-1. **Multi-Resolution In-Graph DFT Stem (`stems.py` → `MultiResDFTStem`)**:
-   - Frozen Hann-windowed strided `Conv1d` dual-resolution STFT (`n_fft=2048` projected to `229` mel bins for bass pitch resolution + `n_fft=512` projected to `128` mel bins for crisp transient onset/offset timing, `27.5–8000 Hz`, mono-summed with `log1p` magnitude compression).
-   - Expressing the STFT as a real strided `Conv1d` avoids FFT custom ops so the full audio-to-probabilities graph exports cleanly through StableHLO → CoreML MIL and runs natively on ANE.
-   - A 2D convolutional acoustic stem (`32 → 48 → 64` channels, `2×` frequency downsampling) projects the time-frequency features onto an `88`-key pitch grid.
-2. **Dual-Axis Frequency–Time Transformer (`model.py`)**:
-   - **6 Dual-Axis layers** (`dim=128`, `4` heads, `2×` FFN expansion, stochastic depth `0.1`, dropout `0.1`) operating on `(T, F=88, C=128)`.
-   - Each layer alternates **Frequency-axis attention** across all 88 piano keys (resolving overtones, octaves, and dense chords) with **Time-axis attention** using Rotary Position Embeddings (RoPE, tracking note attacks, sustain tails, and damper releases).
-3. **Conditioned Multi-Head Decoder (`DualAxisConditionedDecoder`)**:
-   - Predicts 5 factored heads per frame: **onset**, **offset**, **frame**, **velocity** (88 keys each), and **sustain pedal** (onset/offset/frame).
-   - `frame` and `offset` heads condition on `stop_gradient(onset)` and `stop_gradient(pedal)` for clean temporal boundaries and sustain-aware note releases.
-4. **Unified Rust + C ABI Post-Processor (`rust-plugins`)**:
-   - Deterministic factored note + sustain-pedal decoding implemented once in Rust and exposed both to Python (via PyO3 `modelutil`) and to Swift / iOS (via C ABI), guaranteeing bit-identical decoding between offline evaluation and the iOS app.
+```mermaid
+flowchart LR
+    A["Stereo Audio<br/>(2, 80000) @ 16 kHz"] --> B["MultiResDFTStem<br/>Frozen Conv1d STFT (2048 + 512)<br/>log1p Mel + 2D CNN (32→48→64)"]
+    B --> C["6× Dual-Axis v2 Layer<br/>Freq Attn (88 keys + RelBias)<br/>↔ Time Attn (250 frames + RoPE)<br/>+ Depth-Wise AttnRes"]
+    C --> D["Conditioned 5-Head Decoder<br/>Onset · Offset · Frame<br/>Velocity · Sustain Pedal"]
+    D --> E["Unified Rust Decoder<br/>PyO3 (Python) / C ABI (iOS)<br/>→ MIDI Notes"]
+```
+
+- **ANE-ready frontend (`stems.py`):** Dual-resolution STFT implemented as frozen strided `Conv1d` (no FFT custom ops), combining `n_fft=2048` (bass pitch precision) and `n_fft=512` (transient attack timing).
+- **Dual-Axis v2 (`model.py`):** 6 layers (`dim=128`, `4` heads) alternating frequency attention with learnable relative semitone-interval bias (`freq_rel_bias`) and RoPE time attention, connected across depth with Attention Residuals (`AttnRes`).
+- **Conditioned heads & Rust decoder (`rust-plugins/`):** `frame` and `offset` condition on `stop_gradient(onset, pedal)`; one Rust implementation powers both Python (`modelutil`) and iOS Swift (C ABI) with bit-exact parity.
 
 ---
 
-## Training Data & Recipe
+## Training Recipe
 
-`v0.2.0` was trained for `100,000` steps (`batch=64 × 5 s`, ~`18.8 h` on a single RTX 5090, 0 NaNs / 0 skipped steps) using a 50 / 50 blend of real concert recordings and synthetic acoustic + studio-FX piano data:
+Trained for `100,000` steps (`batch=64 × 5 s`, `14.4 h` on a single RTX 5090, 0 NaNs/skips):
 
-- **50% [MAESTRO v3.0.0](https://magenta.tensorflow.org/datasets/maestro)** (`train` split only): real acoustic grand-piano performances indexed at the window level with RMS and MIDI caching.
-- **50% [kasper0406/piano-emulator](https://github.com/kasper0406/piano-emulator) + Offline Studio FX (`scripts/offline_fx_chains.py`, `scripts/prepare_fx_pool.py`)**:
-  - Clean acoustic piano renders generated with our open-source Rust physical-modeling piano synthesizer [piano-emulator](https://github.com/kasper0406/piano-emulator) across 7 acoustic presets (`concert-grand`, `studio-grand`, `warm-upright`, `salon-bright`, `felt-intimate`, `vintage-honkytonk`, `bright-compressed-stage`).
-  - Paired with versioned offline FX chains (plate/room reverb, bus compression, amp saturation, chorus/modulation) with exact latency compensation and zero-overlap MIDI alignment to bridge the timbre gap to produced pop/stage/upright recordings without contaminating held-out benchmarks.
-- **Live Phone-Noise Distractor Mixing (`rust-plugins/src/distractor.rs`)**:
-  - Online mixing of non-piano distractors (speech, room hum, metronome, key clicks, pedal thumps) on `20%` of training windows plus `5%` pure-distractor negative windows (all-zero piano targets) to drive real-world ghost notes to near zero.
-- **Optimization & Losses (`train.py`, `losses.py`)**:
-  - **Layer-aware Muon + AdamW**: Muon (`lr=3e-3`, `30×` multiplier, `consistent_rms=0.2`) on 2D hidden linear matrices; AdamW (`lr=1e-4`, `weight_decay=0.005`) on Conv, 1D, norm, and output head parameters; `2,000`-step warmup with cosine decay to `5%`.
-  - **FP32 EMA** (`decay=0.999`, automatically loaded by default during inference, evaluation, and export).
-  - **Forensics-guided losses**: balanced head weights (`onset=3.0`, `offset=2.5`, `frame=1.0`, `velocity=2.0`, `pedal=2.0`), soft-onset boost (`1.0`), held-key re-strike weighting (`2.5`), pedal-edge weighting (`2.0`), and velocity correlation loss (`0.02`).
+- **Data (50 / 50 blend):** 50% [MAESTRO v3.0.0](https://magenta.tensorflow.org/datasets/maestro) (`train`) + 50% dry acoustic renders from [kasper0406/piano-emulator](https://github.com/kasper0406/piano-emulator) (7 presets) processed through versioned offline studio FX chains (`scripts/prepare_fx_pool.py`).
+- **Live phone & noise augmentation (`rust-plugins`):** 20% live `phone_mic` simulation (mono fold-down, peak-aligned real rooms from the MIT IR Survey `train/` split via `--rir-dir`, MEMS EQ, causal AGC/saturation, mic noise floor) + 20% live non-piano distractors + 5% pure-distractor negatives.
+- **Optimization:** Layer-aware **Muon** (`3e-3` on 2D hidden matrices) + **AdamW** (`1e-4` on Conv/1D/norm/heads), `2k`-step warmup + cosine decay to `5%`, FP32 EMA (`0.999`), and forensics-weighted losses.
 
 ---
 
 ## Pre-trained Model
 
-Download the latest release checkpoint (`Audio2Midi_JaxCheckpoint_v0.2.0.tgz`, ~22 MB) from the [GitHub Releases](https://github.com/kasper0406/audio-to-midi/releases) page and unpack it in the root of this repository (it creates `audio_to_midi_checkpoints/`):
+Download `Audio2Midi_JaxCheckpoint_v0.3.0.tgz` (~22 MB) from [GitHub Releases](https://github.com/kasper0406/audio-to-midi/releases) and unpack it in the repo root (creates `audio_to_midi_checkpoints/`):
 
 ```bash
-tar -xzf Audio2Midi_JaxCheckpoint_v0.2.0.tgz
+tar -xzf Audio2Midi_JaxCheckpoint_v0.3.0.tgz
 ```
 
-`infer.py`, `evaluate.py`, `export.py`, and `audio_to_midi.py` automatically restore FP32 EMA weights (`ema_params`) whenever present and fall back seamlessly to raw `params` on older checkpoints.
-
-For iOS deployment, see the CoreML export section below and [ModelManager.swift in PianoTranscriberApp](https://github.com/kasper0406/PianoTranscriberApp/blob/main/PianoTranscriber/ModelManager.swift).
+All CLIs (`infer.py`, `evaluate.py`, `export.py`, `audio_to_midi.py`) automatically load `ema_params` when present. For iOS integration, see [ModelManager.swift](https://github.com/kasper0406/PianoTranscriberApp/blob/main/PianoTranscriber/ModelManager.swift).
 
 ---
 
 ## Setup
 
-1. Create a Python environment, install [JAX](https://jax.readthedocs.io/en/latest/installation.html) (CPU or CUDA), and install the remaining dependencies:
-   ```bash
-   pip install -r requirements.txt
-   ```
-2. Build and install the Rust plugin (`modelutil`) from `rust-plugins/`:
-   - Install Rust: https://www.rust-lang.org/tools/install
-   - Install Maturin and compile in release mode:
-     ```bash
-     pip install maturin
-     cd rust-plugins && maturin develop --release
-     ```
-3. Ensure `ffmpeg` is available on `PATH` for reading arbitrary audio formats.
+```bash
+# 1. Install JAX (CPU or CUDA), then Python dependencies
+pip install -r requirements.txt
+
+# 2. Build the Rust plugin (requires Rust + maturin) and ensure ffmpeg is on PATH
+pip install maturin
+cd rust-plugins && maturin develop --release
+```
 
 ---
 
-## Inference
+## Usage
 
-Transcribe any piano audio file to MIDI using `infer.py`:
+### Inference
 
 ```bash
 python infer.py input.wav --midi output.mid --checkpoint ./audio_to_midi_checkpoints
-```
-
-Or use the interactive CLI with matplotlib probability visualization:
-
-```bash
+# or interactive CLI with matplotlib visualization:
 python audio_to_midi.py input.wav output.mid
 ```
 
-![Audio-to-Midi v0.2.0 factored transcription visualization](screenshots/output_distribution.png)
+*(MIDI export writes clean sustain-extended sounding durations without redundant `CC64` by default; pass `--emit-pedal-cc` to also include `CC64` events.)*
 
-*`v0.2.0` (2.95M Dual-Axis EMA) inference on a 9.4 s MAESTRO v3.0.0 validation excerpt (Beethoven, Piano Sonata No. 27 in E Minor, Op. 90, I): log-mel input spectrogram, predicted frame and onset probabilities, Rust-decoded MIDI piano roll colored by predicted velocity, and sustain pedal (CC64) probability.*
+![Audio-to-Midi v0.3.0 factored transcription visualization](screenshots/output_distribution.png)
 
----
+*`v0.3.0` (2.95M Dual-Axis v2 EMA) on a 9.4 s MAESTRO v3.0.0 validation excerpt (Beethoven, Op. 90, I): input spectrogram, predicted frame and onset heads, Rust-decoded piano roll colored by velocity, and sustain pedal probability.*
 
-## Evaluation
-
-### MAESTRO v3.0.0 (`mir_eval`)
-
-Unpack [MAESTRO v3.0.0](https://magenta.tensorflow.org/datasets/maestro) preserving its standard layout (`maestro-v3.0.0.csv` + year subdirectories with `.wav`/`.flac` and `.midi`):
+### Evaluation
 
 ```bash
+# MAESTRO v3.0.0 test split (mir_eval, sustain-extended by default)
 python evaluate.py /path/to/maestro-v3.0.0 \
-  --dataset-format maestro \
-  --split test \
-  --apply-sustain \
-  --checkpoint ./audio_to_midi_checkpoints \
-  --decoder rust \
-  --include-velocity \
-  --json-out results_maestro_test.json
+  --dataset-format maestro --split test --decoder rust --include-velocity
+
+# Held-out real-room iPhone-mic benchmark (MIT IR Survey val/test rooms)
+python scripts/prepare_rir_corpus.py --source mit --output-dir /path/to/rir_corpus
+python scripts/eval_phone_mic.py \
+  --maestro-dir /path/to/maestro-v3.0.0 --rir-dir /path/to/rir_corpus \
+  --split test --decoder rust --include-velocity
 ```
 
-By default, MAESTRO evaluation extends reference note offsets while the sustain pedal is held (`CC64 >= 64`, `--apply-sustain`), matching published literature. Pass `--no-apply-sustain` for raw MIDI note-off offsets.
-
-### Phone-Noise & Ghost-Note Benchmark
-
-```bash
-python scripts/eval_phone_noise.py \
-  --maestro-dir /path/to/maestro-v3.0.0 \
-  --distractor-dir /path/to/distractor_corpus \
-  --checkpoint ./audio_to_midi_checkpoints \
-  --split test \
-  --decoder rust \
-  --include-velocity
-```
-
----
-
-## Training
-
-Co-train on MAESTRO v3.0.0 + a `piano-emulator` FX pool (or [SwiftMidiBouncer](https://github.com/kasper0406/SwiftMidiBouncer) dataset) + phone-noise distractors:
+### Training
 
 ```bash
 python train.py \
   --maestro-dir /path/to/maestro-v3.0.0 \
   --dataset-dir /path/to/piano_emulator_fx_pool \
-  --maestro-ratio 0.5 \
   --distractor-dir /path/to/distractor_corpus \
-  --distractor-probability 0.20 \
-  --distractor-negative-probability 0.05 \
-  --stem dft-multires \
-  --backbone dual-axis \
-  --dual-axis-dim 128 \
-  --dual-axis-heads 4 \
-  --dual-axis-layers 6 \
-  --optimizer muon \
-  --ema-decay 0.999 \
-  --warmup-steps 2000 \
-  --num-steps 100000 \
-  --remat-transformer
+  --rir-dir /path/to/rir_corpus \
+  --stem dft-multires --backbone dual-axis \
+  --dual-axis-dim 128 --dual-axis-heads 4 --dual-axis-layers 6 \
+  --optimizer muon --num-steps 100000
 ```
 
-Use `--maestro-ratio 1.0` to train purely on MAESTRO. To build an offline FX-augmented paired pool from dry [piano-emulator](https://github.com/kasper0406/piano-emulator) renders, see `scripts/prepare_fx_pool.py` and `scripts/offline_fx_chains.py`.
+### Core ML Export (iOS / Apple Neural Engine)
 
----
-
-## Exporting to CoreML (iOS / Apple Neural Engine)
-
-`export.py` exports the JAX model **directly to FP16 CoreML (`mlProgram`, iOS 18+)** via `jax.export` → StableHLO → `stablehlo-coreml` → [coremltools](https://github.com/apple/coremltools) (no TensorFlow intermediate required):
+`export.py` exports directly from JAX → StableHLO → `stablehlo-coreml` → [coremltools](https://github.com/apple/coremltools) (`mlProgram`, FP16 compute with FP32 STFT stem, einsum attention, rotate-half RoPE, and FP16-safe `AttnRes` — ~`30 ms` GPU / ~`87 ms` ANE per 5 s window on M-series Mac):
 
 ```bash
 python export.py \
@@ -189,5 +138,3 @@ python export.py \
   --output Audio2Midi.mlpackage \
   --no-plot
 ```
-
-The exported `.mlpackage` accepts FP16 `samples` of shape `(2, 80000)` (`5.0 s` at `16 kHz`) and outputs `onset`, `offset`, `frame`, `velocity`, and `pedal` probability tensors ready for the Rust C ABI decoder in [PianoTranscriberApp](https://github.com/kasper0406/PianoTranscriberApp).
