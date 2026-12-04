@@ -106,14 +106,14 @@ VALID_VELOCITY_READOUTS: Tuple[str, ...] = ("peak", "attack_window")
 @dataclass(frozen=True)
 class DecodeConfig:
     onset_threshold: float = 0.3
-    offset_threshold: float = 0.3
-    frame_threshold: float = 0.35
+    offset_threshold: float = 0.35
+    frame_threshold: float = 0.2
     pedal_onset_threshold: float = 0.3
     pedal_offset_threshold: float = 0.3
     pedal_frame_threshold: float = 0.3
-    min_gap_frames: int = 2
+    min_gap_frames: int = 3
     velocity_readout: str = "peak"
-    pedal_extend_threshold: Optional[float] = 0.8
+    pedal_extend_threshold: Optional[float] = 0.6
 
 
 def validate_decode_config(cfg: DecodeConfig) -> DecodeConfig:

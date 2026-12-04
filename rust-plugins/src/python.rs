@@ -4102,16 +4102,16 @@ fn extract_factored_events(py: Python, py_probs: &Bound<'_, PyAny>) -> PyResult<
         py_probs,
         duration_per_frame = 0.02,
         onset_threshold = 0.3,
-        offset_threshold = 0.3,
-        frame_threshold = 0.35,
+        offset_threshold = 0.35,
+        frame_threshold = 0.2,
         pedal_onset_threshold = 0.3,
         pedal_offset_threshold = 0.3,
         pedal_frame_threshold = 0.3,
-        min_gap_frames = 2,
+        min_gap_frames = 3,
         velocity_readout = "peak",
-        pedal_extend_threshold = Some(0.8),
+        pedal_extend_threshold = Some(0.6),
     ),
-    text_signature = "(py_probs, duration_per_frame=0.02, onset_threshold=0.3, offset_threshold=0.3, frame_threshold=0.35, pedal_onset_threshold=0.3, pedal_offset_threshold=0.3, pedal_frame_threshold=0.3, min_gap_frames=2, velocity_readout='peak', pedal_extend_threshold=0.8)"
+    text_signature = "(py_probs, duration_per_frame=0.02, onset_threshold=0.3, offset_threshold=0.35, frame_threshold=0.2, pedal_onset_threshold=0.3, pedal_offset_threshold=0.3, pedal_frame_threshold=0.3, min_gap_frames=3, velocity_readout='peak', pedal_extend_threshold=0.6)"
 )]
 #[allow(clippy::too_many_arguments)]
 fn decode_factored_events_rust(
