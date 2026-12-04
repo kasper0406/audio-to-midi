@@ -555,15 +555,27 @@ def test_conditioned_heads_export_and_unroll_parity():
         assert "stablehlo.while" not in mlir_text
         assert "stablehlo.convolution" in mlir_text
 
-        # Exported callable matches model.predict directly
+        # Exported callable (use_fft_stft=False) matches model.predict directly
         exported_probs = jax_exported.call(x_in)
-        _, direct_probs = cast_model.predict(state, x_in, rope, unroll_transformer=True)
+        _, direct_conv_probs = cast_model.predict(
+            state, x_in, rope, unroll_transformer=True, use_fft_stft=False
+        )
+        _, direct_fft_probs = cast_model.predict(
+            state, x_in, rope, unroll_transformer=True, use_fft_stft=True
+        )
+        fft_tol = 1e-4 if dtype == jnp.float32 else 1e-3
         for name in COREML_OUTPUT_NAMES:
             np.testing.assert_allclose(
                 np.asarray(getattr(exported_probs, name), dtype=np.float32),
-                np.asarray(getattr(direct_probs, name), dtype=np.float32),
+                np.asarray(getattr(direct_conv_probs, name), dtype=np.float32),
                 atol=1e-4,
                 rtol=1e-4,
+            )
+            np.testing.assert_allclose(
+                np.asarray(getattr(exported_probs, name), dtype=np.float32),
+                np.asarray(getattr(direct_fft_probs, name), dtype=np.float32),
+                atol=fft_tol,
+                rtol=fft_tol,
             )
 
 

@@ -735,3 +735,52 @@ def test_pass_pipeline_and_remove_fp16_cast_compat(monkeypatch, capsys):
         with pytest.raises(_StopAfterPipeline):
             export_module.export_model_to_coreml(None, None, **kwargs)
         assert seen_fp16_compute[-1] == expected
+
+
+def test_stereo_dual_axis_v2_stablehlo_fp16_parity_stereo_and_mono_duplicated():
+    """Default stereo Dual-Axis v2 exports with single FP32 STFT region, shared Conv1d weights,
+    rank5=0/gather=0/while=0/0 NaNs, and tight FP16 parity on stereo AND [M, M] mono inputs."""
+    cfg = _dual_axis_config(dual_axis_version=2)
+    assert cfg["stem_mono"] is False
+    model, state = _make(cfg, 71)
+    model = _with_nonzero_v2_params(model, seed=171)
+
+    kwargs = dict(sample_rate=cfg["sample_rate"], duration=0.25, max_pos=64, dtype=jnp.float16)
+    optimized, _ = export_model_to_stablehlo(model, state, optimize=True, **kwargs)
+    mlir = optimized.mlir_module()
+
+    assert "stablehlo.while" not in mlir
+    assert "stablehlo.custom_call" not in mlir
+    assert "stablehlo.fft" not in mlir
+    assert "stablehlo.scatter" not in mlir
+    assert "stablehlo.gather" not in mlir
+    rank5 = sum(
+        1 for line in mlir.splitlines()
+        if "tensor<" in line and any(t.count("x") >= 5 for t in line.split("tensor<")[1:])
+    )
+    assert rank5 == 0
+
+    # Single FP16 -> FP32 entry cast at %arg0 (so BOTH long and short STFT stay inside fp32_input_region)
+    # and shared batched (2, 1, L) Conv1d kernels with zero duplicated weights.
+    conv_lines = [line for line in mlir.splitlines() if "stablehlo.convolution" in line]
+    assert "tensor<2x1x400xf32>, tensor<66x1x64xf32>" in conv_lines[0]
+    assert "tensor<2x1x396xf32>, tensor<34x1x32xf32>" in conv_lines[1]
+    assert "tensor<1x4x20x24xf16>" in conv_lines[2]
+    assert "stablehlo.slice %arg0" not in mlir  # short STFT slices fp32 %0, never fp16 %arg0
+
+    # Verify FP16 parity against FP32 JAX on BOTH true stereo and mono-duplicated [M, M] inputs.
+    rng = np.random.default_rng(72)
+    stereo_f32 = (rng.normal(size=(2, 400)) * 0.2).astype(np.float32)
+    mono_ch = (rng.normal(size=(400,)) * 0.2).astype(np.float32)
+    mono_dup_f32 = np.stack([mono_ch, mono_ch], axis=0)
+    rope = precompute_frequencies(get_model_attention_size(model), 64)
+
+    for label, x_f32 in (("stereo", stereo_f32), ("mono_dup", mono_dup_f32)):
+        ref = _predict(model, state, jnp.asarray(x_f32), rope)
+        got = optimized.call(jnp.asarray(x_f32, dtype=jnp.float16))
+        for head in HEADS:
+            a = np.asarray(getattr(ref, head), dtype=np.float32)
+            b = np.asarray(getattr(got, head), dtype=np.float32)
+            assert np.all(np.isfinite(b)), f"{label}:{head}"
+            assert float(np.max(np.abs(a - b))) < 1e-2, f"{label}:{head}"
+            assert float(np.mean(np.abs(a - b))) < 2e-3, f"{label}:{head}"

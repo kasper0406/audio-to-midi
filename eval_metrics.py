@@ -787,8 +787,11 @@ def load_full_audio_fallback(audio_path: Path, sample_rate: int) -> np.ndarray:
     # data has shape (num_samples, channels)
     if data.shape[1] == 1:
         stereo = np.stack([data[:, 0], data[:, 0]], axis=0)
-    elif data.shape[1] >= 2:
-        stereo = data[:, :2].T.copy()
+    elif data.shape[1] == 2:
+        stereo = data.T.copy()
+    elif data.shape[1] > 2:
+        mono = np.mean(data, axis=1, dtype=np.float32)
+        stereo = np.stack([mono, mono], axis=0)
     else:
         stereo = np.zeros((2, 0), dtype=np.float32)
 

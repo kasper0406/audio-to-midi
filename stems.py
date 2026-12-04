@@ -157,7 +157,7 @@ def resolve_dft_config(conf: Mapping[str, Any]) -> Dict[str, Any]:
     if log_scale <= 0.0:
         raise ValueError(f"dft_log_scale must be positive, got {log_scale}")
 
-    mono = bool(conf.get("stem_mono", True))
+    mono = bool(conf.get("stem_mono", False))
     backbone_channels = tuple(int(c) for c in conf.get("dft_backbone_channels", DEFAULT_BACKBONE_CHANNELS))
     if len(backbone_channels) == 0 or any(c <= 0 for c in backbone_channels):
         raise ValueError(f"dft_backbone_channels must be a non-empty sequence of positive ints, got {backbone_channels}")
@@ -833,12 +833,25 @@ class AcousticConv2dBackbone(eqx.Module):
 
 
 def _prepare_audio_channels(samples: Float[Array, "channels num_samples"], mono: bool) -> Array:
-    """Average stereo to mono `(1, L)` when `mono=True`, else keep `(C, L)`."""
-    if samples.ndim == 1:
-        return samples[None, :]
+    """Prepare float32 `(C, L)` audio: average to `(1, L)` when `mono=True`, else preserve/duplicate `(2, L)`.
+
+    Upcasting to float32 once at the stem entry ensures every downstream STFT op (including
+    short-window slicing on fp16 inputs) stays inside Core ML's FP32 input region.
+    """
+    samples_f32 = samples.astype(jnp.float32)
+    if samples_f32.ndim == 1:
+        if mono:
+            return samples_f32[None, :]
+        return jnp.stack([samples_f32, samples_f32], axis=0)
+    if samples_f32.ndim != 2:
+        raise ValueError(f"Expected 1D or 2D audio array, got shape {samples.shape}")
     if mono:
-        return jnp.mean(samples.astype(jnp.float32), axis=0, keepdims=True)
-    return samples
+        return jnp.mean(samples_f32, axis=0, keepdims=True)
+    if samples_f32.shape[0] == 1:
+        return jnp.concatenate([samples_f32, samples_f32], axis=0)
+    if samples_f32.shape[0] == 2:
+        return samples_f32
+    raise ValueError(f"Expected 1 or 2 audio channels when mono=False, got shape {samples.shape}")
 
 
 class DFTStem(eqx.Module):
@@ -862,7 +875,7 @@ class DFTStem(eqx.Module):
         fmax: Optional[float] = DEFAULT_FMAX,
         filterbank: str = "mel",
         log_scale: float = DEFAULT_LOG_SCALE,
-        mono: bool = True,
+        mono: bool = False,
         use_fft: bool = True,
         backbone_channels: Sequence[int] = DEFAULT_BACKBONE_CHANNELS,
         out_dim: int = 256,
@@ -970,7 +983,7 @@ class MultiResDFTStem(eqx.Module):
         fmax: Optional[float] = DEFAULT_FMAX,
         filterbank: str = "mel",
         log_scale: float = DEFAULT_LOG_SCALE,
-        mono: bool = True,
+        mono: bool = False,
         use_fft: bool = True,
         backbone_channels: Sequence[int] = DEFAULT_BACKBONE_CHANNELS,
         out_dim: int = 256,

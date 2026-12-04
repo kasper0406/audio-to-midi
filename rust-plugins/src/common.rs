@@ -327,6 +327,37 @@ pub fn key_to_piano_index(midi_key: i32) -> Option<u8> {
     }
 }
 
+fn split_csv_fields(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut current = String::new();
+    let mut chars = line.chars().peekable();
+    let mut in_quotes = false;
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    current.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                current.push(c);
+            }
+        } else if c == ',' {
+            fields.push(current.trim().to_string());
+            current.clear();
+        } else if c == '"' && current.trim().is_empty() {
+            current.clear();
+            in_quotes = true;
+        } else {
+            current.push(c);
+        }
+    }
+    fields.push(current.trim().to_string());
+    fields
+}
+
 /// Parse note and optional sustain-pedal events from CSV text.
 ///
 /// Supports:
@@ -416,10 +447,11 @@ pub fn parse_events_csv_str(csv_contents: &str, pedal_csv_contents: Option<&str>
             .filter(|l| !l.is_empty() && !l.starts_with('%'))
             .collect();
         if !p_lines.is_empty() {
-            let first_col = p_lines[0].split(',').next().unwrap_or("").trim();
+            let first_fields = split_csv_fields(p_lines[0]);
+            let first_col = first_fields.first().map(String::as_str).unwrap_or("");
             let start_idx = if first_col.parse::<f64>().is_err() { 1 } else { 0 };
             for line in &p_lines[start_idx..] {
-                let cols: Vec<&str> = line.split(',').map(|c| c.trim()).collect();
+                let cols = split_csv_fields(line);
                 if cols.len() < 2 {
                     continue;
                 }
@@ -429,8 +461,11 @@ pub fn parse_events_csv_str(csv_contents: &str, pedal_csv_contents: Option<&str>
                 let Ok(duration) = cols[1].parse::<f64>() else {
                     continue;
                 };
-                let value = if cols.len() >= 3 {
-                    cols[2].parse::<f64>().map(normalize_velocity_f64).unwrap_or(1.0)
+                let value = if cols.len() >= 3 && !cols[2].is_empty() {
+                    let Ok(raw_val) = cols[2].parse::<f64>() else {
+                        continue;
+                    };
+                    normalize_velocity_f64(raw_val)
                 } else {
                     1.0
                 };
@@ -559,6 +594,9 @@ pub fn build_factored_frame_targets_with_bounds(
                 .then_with(|| a.offset_sec.total_cmp(&b.offset_sec))
         });
         for ped in &sorted_pedals {
+            if !pedal_value_is_sustained(ped.value) {
+                continue;
+            }
             let onset_pos = (ped.onset_sec - window_start_sec) / duration_per_frame;
             let raw_offset_pos = (ped.offset_sec - window_start_sec) / duration_per_frame;
             let offset_pos = raw_offset_pos.max(onset_pos + 1.0);

@@ -46,6 +46,15 @@ DEFAULT_LOSS_WEIGHTS: Dict[str, float] = {
     "velocity": 1.0,
     "pedal": 1.0,
 }
+# Calibrated v0.4.0 training head weights (balanced per-head gradient norms across
+# onset, offset, frame, velocity, and OOD sustain-pedal heads).
+DEFAULT_TRAIN_LOSS_WEIGHTS: Dict[str, float] = {
+    "onset": 3.0,
+    "offset": 2.5,
+    "frame": 1.0,
+    "velocity": 2.0,
+    "pedal": 2.5,
+}
 LOSS_HEAD_NAMES: Tuple[str, ...] = tuple(DEFAULT_LOSS_WEIGHTS.keys())
 
 
@@ -88,14 +97,23 @@ MAX_LABEL_SMOOTHING_ALPHA: float = 0.25
 
 @dataclass(frozen=True)
 class LossOptions:
-    velocity_corr_weight: float = 0.0   # >= 0.0, <= 1e6 (recommended: 0.02)
-    held_key_onset_weight: float = 1.0  # > 0.0, <= 1e6 (recommended: 2.5)
-    soft_onset_boost: float = 0.0       # >= 0.0, <= 1e6 (recommended: 1.0)
-    pedal_edge_weight: float = 1.0      # > 0.0, <= 1e6 (recommended: 2.0)
-    label_smoothing_alpha: float = 0.0  # in [0.0, 0.25]
+    velocity_corr_weight: float = 0.0      # >= 0.0, <= 1e6 (train default: 0.02)
+    held_key_onset_weight: float = 1.0     # > 0.0, <= 1e6 (train default: 2.5)
+    soft_onset_boost: float = 0.0          # >= 0.0, <= 1e6 (train default: 1.0)
+    pedal_edge_weight: float = 1.0         # > 0.0, <= 1e6 (train default: 2.5)
+    label_smoothing_alpha: float = 0.0     # in [0.0, 0.25]
+    active_offset_neg_weight: float = 1.0  # > 0.0, <= 1e6 (train default: 2.0)
 
 
 DEFAULT_LOSS_OPTIONS: LossOptions = LossOptions()
+DEFAULT_TRAIN_LOSS_OPTIONS: LossOptions = LossOptions(
+    velocity_corr_weight=0.02,
+    held_key_onset_weight=2.5,
+    soft_onset_boost=1.0,
+    pedal_edge_weight=2.5,
+    label_smoothing_alpha=0.0,
+    active_offset_neg_weight=2.0,
+)
 
 
 def _validate_loss_option_float(
@@ -141,6 +159,11 @@ def validate_loss_options(options: Optional[LossOptions]) -> LossOptions:
             options.label_smoothing_alpha,
             strictly_positive=False,
             max_value=MAX_LABEL_SMOOTHING_ALPHA,
+        ),
+        active_offset_neg_weight=_validate_loss_option_float(
+            "active_offset_neg_weight",
+            options.active_offset_neg_weight,
+            strictly_positive=True,
         ),
     )
 
@@ -203,6 +226,23 @@ def unpack_packed_targets(
     )
 
 
+def _dilate_time_mask(mask: Array, *, before: int, after: int) -> Array:
+    """Dilate a boolean ``(..., T, K)`` mask along time axis ``-2`` so an event at ``s`` covers ``[s - before, s + after]``."""
+    num_frames = int(mask.shape[-2])
+    if num_frames == 0 or (before == 0 and after == 0):
+        return mask
+    pad_width = [(0, 0)] * mask.ndim
+    pad_width[-2] = (after, before)
+    padded = jnp.pad(mask, pad_width, mode="constant", constant_values=False)
+    out = mask
+    for shift in range(-before, after + 1):
+        if shift == 0:
+            continue
+        start = after - shift
+        out = out | padded[..., start : start + num_frames, :]
+    return out
+
+
 def compute_factored_loss_breakdown(
     logits,
     expected_output,
@@ -245,6 +285,10 @@ def compute_factored_loss_breakdown(
     tgt_onset, tgt_offset, tgt_frame, tgt_velocity, tgt_pedal, pedal_mask, tgt_velocity_mask = (
         unpack_packed_targets(expected_output.astype(jnp.float32))
     )
+    if tgt_onset.size == 0:
+        raise ValueError(
+            f"Expected non-empty targets with T >= 1 and non-zero batch size, got shape {expected_output.shape}"
+        )
 
     onset_bce = optax.losses.sigmoid_binary_cross_entropy(pred_onset, tgt_onset)
     if opts.held_key_onset_weight != 1.0 or opts.soft_onset_boost > 0.0:
@@ -269,7 +313,27 @@ def compute_factored_loss_breakdown(
     else:
         loss_onset = jnp.mean(onset_bce)
 
-    loss_offset = jnp.mean(optax.losses.sigmoid_binary_cross_entropy(pred_offset, tgt_offset))
+    offset_bce = optax.losses.sigmoid_binary_cross_entropy(pred_offset, tgt_offset)
+    if opts.active_offset_neg_weight != 1.0:
+        offset_neg_thresh = jnp.float32(max(0.055, float(opts.label_smoothing_alpha) + 0.005))
+        offset_event = tgt_offset > 0.5
+        onset_event = (tgt_onset > 0.5) | (tgt_velocity_mask > 0.5)
+        offset_guard = _dilate_time_mask(offset_event, before=2, after=2)
+        onset_guard = _dilate_time_mask(onset_event, before=0, after=2)
+        active_offset_neg_mask = (
+            (tgt_frame > 0.5)
+            & (tgt_offset <= offset_neg_thresh)
+            & (~offset_guard)
+            & (~onset_guard)
+        )
+        offset_weight = jnp.where(
+            active_offset_neg_mask,
+            jnp.float32(opts.active_offset_neg_weight),
+            jnp.float32(1.0),
+        )
+        loss_offset = jnp.mean(offset_bce * offset_weight)
+    else:
+        loss_offset = jnp.mean(offset_bce)
     loss_frame = jnp.mean(optax.losses.sigmoid_binary_cross_entropy(pred_frame, tgt_frame))
 
     vel_pred = jax.nn.sigmoid(pred_velocity)

@@ -539,6 +539,8 @@ def build_factored_targets(
                 else sorted(pedals, key=lambda p: (p.onset_sec, p.offset_sec))
             )
             for ped in sorted_pedals:
+                if not pedal_value_is_sustained(ped.value):
+                    continue
                 onset_pos = (ped.onset_sec - window_start_sec) / duration_per_frame
                 raw_offset_pos = (ped.offset_sec - window_start_sec) / duration_per_frame
                 offset_pos = max(raw_offset_pos, onset_pos + 1.0)
@@ -1071,7 +1073,11 @@ def parse_events_csv(
                     try:
                         t_start = float(row[0].strip())
                         dur = float(row[1].strip())
-                        val = normalize_velocity(float(row[2].strip())) if len(row) >= 3 else 1.0
+                        val = (
+                            normalize_velocity(float(row[2].strip()))
+                            if len(row) >= 3 and row[2].strip()
+                            else 1.0
+                        )
                     except ValueError:
                         continue
                     pedals.append(PedalEvent(onset_sec=t_start, offset_sec=t_start + max(dur, 0.0), value=val))
