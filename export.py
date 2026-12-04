@@ -10,6 +10,7 @@ from jax._src.interpreters import mlir as jax_mlir
 from jax.export import export
 import matplotlib.pyplot as plt
 
+from export_transforms import fp32_input_region_selector, prepare_model_for_coreml_export
 from infer import change_fp_precision, get_model_attention_size, load_newest_checkpoint
 from rope import precompute_frequencies
 
@@ -30,8 +31,14 @@ def export_model_to_stablehlo(
     max_pos: int = 512,
     dtype=jnp.float16,
     unroll_transformer: bool = True,
+    optimize: bool = False,
 ):
-    """Export model.predict to a parsed StableHLO MLIR module (portable CPU/XLA ops)."""
+    """Export model.predict to a parsed StableHLO MLIR module (portable CPU/XLA ops).
+
+    ``optimize`` traces the export-only, numerically equivalent form of the model
+    (einsum attention, rotate-half RoPE; see ``export_transforms``) instead of
+    the training forward pass.
+    """
     context = jax_mlir.make_ir_context()
     input_sample_count = int(duration * sample_rate)
     example_samples = jnp.zeros((2, input_sample_count), dtype=dtype)
@@ -41,7 +48,10 @@ def export_model_to_stablehlo(
 
     if attention_size is None:
         attention_size = get_model_attention_size(export_model)
+    # The tables stay float32, like in training: RoPE computes in the table dtype.
     rope_freqs = precompute_frequencies(attention_size, max_pos)
+    if optimize:
+        export_model = prepare_model_for_coreml_export(export_model)
 
     @jax.jit
     def infer_fn(samples):
@@ -67,6 +77,56 @@ def export_model_to_stablehlo(
 
 COREML_OUTPUT_NAMES = ["onset", "offset", "frame", "velocity", "pedal"]
 
+# stablehlo-coreml passes the optimised export relies on (newer releases only).
+_GRAPH_FUSION_PASSES = ("common::fuse_layernorm", "common::fuse_matmul_to_linear")
+
+
+def build_coreml_pass_pipeline(
+    *,
+    optimize: bool = True,
+    unroll_transformer: bool = True,
+    fp16_compute: bool | None = None,
+):
+    """The Core ML pass pipeline for ``export_model_to_coreml``.
+
+    ``optimize=True``: stablehlo-coreml's layer-norm and dense-layer fusions and,
+    with ``fp16_compute``, fp16 compute everywhere except the float32 STFT front
+    end (``fp32_input_region_selector``). ``optimize=False``: the original export
+    -- no fp16 cast pass (unless ``fp16_compute=True``), so every float32 region
+    of the JAX program stays float32 -- and without those two fusions, so the
+    graph matches older exports.
+    """
+    from stablehlo_coreml import build_pass_pipeline
+
+    if fp16_compute is None:
+        fp16_compute = optimize
+
+    pass_pipeline = build_pass_pipeline()
+    if optimize:
+        missing = [name for name in _GRAPH_FUSION_PASSES if name not in pass_pipeline.passes]
+        if missing and not (fp16_compute and "common::fuse_layernorm" in missing):
+            print(
+                f"WARNING: the installed stablehlo-coreml has no {', '.join(missing)}; "
+                "the exported graph will be larger and slower than intended."
+            )
+    else:
+        pass_pipeline.remove_passes(list(_GRAPH_FUSION_PASSES))
+
+    if fp16_compute and "common::fuse_layernorm" not in pass_pipeline.passes:
+        print(
+            "WARNING: common::fuse_layernorm is not enabled; "
+            "disabling common::add_fp16_cast so unfused LayerNorm stays in float32."
+        )
+        fp16_compute = False
+    if fp16_compute:
+        pass_pipeline.set_options("common::add_fp16_cast", {"op_selector": fp32_input_region_selector()})
+    else:
+        pass_pipeline.remove_passes(["common::add_fp16_cast"])
+    if not unroll_transformer:
+        # CoreMLTools' loop_invariant_elimination fails on while_loop constant inputs from lax.scan
+        pass_pipeline.remove_passes(["common::loop_invariant_elimination"])
+    return pass_pipeline
+
 
 def export_model_to_coreml(
     model,
@@ -79,11 +139,35 @@ def export_model_to_coreml(
     dtype=jnp.float16,
     save_path: str | Path | None = "Audio2Midi.mlpackage",
     compute_units=None,
-    remove_fp16_cast: bool = True,
     unroll_transformer: bool = True,
+    optimize: bool = True,
+    fp16_compute: bool | None = None,
+    remove_fp16_cast: bool | None = None,
 ):
+    """Export to Core ML. ``optimize=False`` reproduces the original (pre-optimisation) export.
+
+    By default, the optimised export computes in fp16 (STFT front end excepted) only
+    for an fp16 export ``dtype``; a float32 export stays float32. Pass ``fp16_compute``
+    (or the legacy alias ``remove_fp16_cast=not fp16_compute``) to control the fp16
+    cast pass independently of the graph rewrites. Requesting ``fp16_compute=True``
+    requires ``dtype=jnp.float16`` so the stem emits the fp32->fp16 STFT boundary.
+    """
+    if fp16_compute is not None and remove_fp16_cast is not None:
+        raise ValueError("Pass at most one of fp16_compute and remove_fp16_cast")
+    if remove_fp16_cast is not None:
+        resolved_fp16_compute = not remove_fp16_cast
+    elif fp16_compute is not None:
+        resolved_fp16_compute = bool(fp16_compute)
+    else:
+        resolved_fp16_compute = bool(optimize and jnp.dtype(dtype) == jnp.float16)
+    if resolved_fp16_compute and jnp.dtype(dtype) != jnp.float16:
+        raise ValueError(
+            f"fp16_compute=True requires dtype=jnp.float16 so the STFT front-end boundary is "
+            f"preserved in float32, got dtype={jnp.dtype(dtype)}"
+        )
+
     import coremltools as ct
-    from stablehlo_coreml import build_pass_pipeline, convert
+    from stablehlo_coreml import convert
 
     _jax_exported, hlo_module = export_model_to_stablehlo(
         model,
@@ -94,14 +178,14 @@ def export_model_to_coreml(
         max_pos=max_pos,
         dtype=dtype,
         unroll_transformer=unroll_transformer,
+        optimize=optimize,
     )
 
-    pass_pipeline = build_pass_pipeline()
-    if remove_fp16_cast:
-        pass_pipeline.remove_passes(["common::add_fp16_cast"])
-    if not unroll_transformer:
-        # CoreMLTools' loop_invariant_elimination fails on while_loop constant inputs from lax.scan
-        pass_pipeline.remove_passes(["common::loop_invariant_elimination"])
+    pass_pipeline = build_coreml_pass_pipeline(
+        optimize=optimize,
+        unroll_transformer=unroll_transformer,
+        fp16_compute=resolved_fp16_compute,
+    )
 
     mil_program = convert(hlo_module, minimum_deployment_target=ct.target.iOS18)
     convert_kwargs = dict(
@@ -172,6 +256,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=False,
         help="Skip matplotlib visualization windows after export.",
     )
+    parser.add_argument(
+        "--legacy-export",
+        action="store_true",
+        default=False,
+        help=(
+            "Reproduce the original export for comparison: training-form attention/RoPE, "
+            "no fp16 compute pass (float32 regions stay float32), no layer-norm/linear fusion."
+        ),
+    )
     return parser
 
 
@@ -204,6 +297,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         attention_size=attention_size,
         dtype=export_dtype,
         save_path=args.output,
+        optimize=not args.legacy_export,
     )
 
     print("Done exporting model!")
