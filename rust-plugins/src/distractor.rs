@@ -869,7 +869,41 @@ impl DistractorBank {
             let rel_path = entry.path.ok_or_else(|| {
                 format!("Manifest entries[{}] is missing required 'path'", i)
             })?;
-            resolve_confined_path(canonical_dir, &rel_path)?;
+            if split == "train" {
+                let forbidden_split = Path::new(&rel_path).components().any(|comp| {
+                    matches!(
+                        comp,
+                        Component::Normal(name)
+                            if name.eq_ignore_ascii_case("val")
+                                || name.eq_ignore_ascii_case("test")
+                    )
+                });
+                if forbidden_split {
+                    return Err(format!(
+                        "Manifest entries[{}] for split 'train' must not reference held-out path '{}'",
+                        i, rel_path
+                    ));
+                }
+            }
+            let resolved = resolve_confined_path(canonical_dir, &rel_path)?;
+            if split == "train" {
+                let canon_rel = resolved.strip_prefix(canonical_dir).unwrap_or(&resolved);
+                let canon_forbidden = canon_rel.components().any(|comp| {
+                    matches!(
+                        comp,
+                        Component::Normal(name)
+                            if name.eq_ignore_ascii_case("val")
+                                || name.eq_ignore_ascii_case("test")
+                    )
+                });
+                if canon_forbidden {
+                    return Err(format!(
+                        "Manifest entries[{}] for split 'train' resolves to held-out path '{}'",
+                        i,
+                        canon_rel.display()
+                    ));
+                }
+            }
             let category = entry.category.ok_or_else(|| {
                 format!("Manifest entries[{}] is missing required 'category'", i)
             })?;
@@ -1470,6 +1504,31 @@ pub(crate) fn replace_with_negative_distractor_sample(
     Ok(true)
 }
 
+/// Sample a non-silent continuous full-window ambient crop `(left, right)` from `bank`.
+///
+/// Reuses the manifest v1 loader, split filter, path confinement, and byte-bounded LRU cache.
+/// Returns `Ok(None)` if no non-silent clip could be drawn after `MAX_NON_SILENT_RETRIES`.
+pub(crate) fn sample_continuous_ambient_crop(
+    bank: &DistractorBank,
+    window_len: usize,
+    sample_rate: u32,
+    rng: &mut impl Rng,
+) -> Result<Option<(Vec<f32>, Vec<f32>)>, String> {
+    if window_len == 0 {
+        return Ok(None);
+    }
+    for _attempt in 0..MAX_NON_SILENT_RETRIES {
+        let entry_idx = bank.sample_entry_index(rng);
+        let clip = bank.get_or_load_clip(entry_idx, sample_rate)?;
+        let (dl, dr) = extract_crop(&clip, window_len, sample_rate, rng);
+        let rms = mono_downmix_rms_slice(&dl, &dr);
+        if rms.is_finite() && rms >= DISTRACTOR_SILENCE_FLOOR {
+            return Ok(Some((dl, dr)));
+        }
+    }
+    Ok(None)
+}
+
 /// Derive a domain-separated per-sample RNG from `post_seed` without disturbing legacy RNG draws.
 #[inline]
 pub(crate) fn derive_distractor_rng(post_seed: u64) -> StdRng {
@@ -1477,6 +1536,16 @@ pub(crate) fn derive_distractor_rng(post_seed: u64) -> StdRng {
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
         .rotate_left(27)
         ^ 0xD157_AC70_5EED_0001;
+    StdRng::seed_from_u64(mixed)
+}
+
+/// Derive a domain-separated per-sample RNG for far-field profile routing and synthesis.
+#[inline]
+pub(crate) fn derive_farfield_rng(seed: u64) -> StdRng {
+    let mixed = seed
+        .wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        .rotate_left(31)
+        ^ 0xFA2F_1E1D_5EED_0002;
     StdRng::seed_from_u64(mixed)
 }
 

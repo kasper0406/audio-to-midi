@@ -31,11 +31,15 @@ pub const VELOCITY_OFFSET: usize = 3 * NUM_PIANO_KEYS;
 pub const PEDAL_OFFSET: usize = 4 * NUM_PIANO_KEYS;
 pub const PEDAL_MASK_INDEX: usize = PEDAL_OFFSET + NUM_PEDAL_CHANNELS;
 pub const VELOCITY_MASK_OFFSET: usize = PEDAL_MASK_INDEX + 1;
+pub const KEY_OFFSET_OFFSET: usize = VELOCITY_MASK_OFFSET + NUM_PIANO_KEYS;
+pub const KEY_FRAME_OFFSET: usize = KEY_OFFSET_OFFSET + NUM_PIANO_KEYS;
 
 /// Model prediction width: 4 * 88 + 3 = 355 (unchanged).
 pub const PACKED_HEAD_DIM: usize = PEDAL_MASK_INDEX;
 /// Training target width: 356 + 88 (attack-only velocity_mask) = 444.
 pub const PACKED_TARGET_DIM: usize = VELOCITY_MASK_OFFSET + NUM_PIANO_KEYS;
+/// Extended training target width with auxiliary raw finger-release targets: 444 + 88 (key_offset) + 88 (key_frame) = 620.
+pub const PACKED_TARGET_WITH_KEY_RELEASE_DIM: usize = KEY_FRAME_OFFSET + NUM_PIANO_KEYS;
 
 /// Kong et al. (2021) triangular regression radius (50 ms -> J=5 @ 10 ms, J=2.5 @ 20 ms).
 pub const DEFAULT_ONSET_RADIUS_SECS: f64 = 0.05;

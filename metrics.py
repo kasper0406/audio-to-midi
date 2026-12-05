@@ -137,7 +137,7 @@ class TrainingMetricsLogger:
             self.summary_writer.add_scalar("train/learning_rate_adam", adam_learning_rate, step)
 
     def log_head_losses(self, step: int, head_losses: Mapping[str, float]):
-        for head_name in ("onset", "offset", "frame", "velocity", "pedal"):
+        for head_name in ("onset", "offset", "frame", "velocity", "pedal", "key_rel"):
             if head_name in head_losses:
                 self.summary_writer.add_scalar(
                     f"train/loss_{head_name}", float(head_losses[head_name]), step

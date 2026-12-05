@@ -32,6 +32,7 @@ from labels import (
     NUM_PIANO_KEYS,
     PACKED_HEAD_DIM,
     PACKED_TARGET_DIM,
+    PACKED_TARGET_WITH_KEY_RELEASE_DIM,
 )
 
 # Packed target channel count: 88*4 (onset/offset/frame/velocity) + 3 (pedal) + 1 (pedal_mask) + 88 (velocity_mask)
@@ -331,7 +332,10 @@ class AudioToMidiDatasetLoader:
         audio_duration: float,
         skip_cache: bool = False,
         apply_sustain: bool = True,
+        include_finger_release: bool = False,
     ):
+        extra_kw = {"include_finger_release": True} if include_finger_release else {}
+        target_dim = PACKED_TARGET_WITH_KEY_RELEASE_DIM if include_finger_release else MIDI_EVENT_VOCCAB_SIZE
         if cls._should_use_preloaded_rust(
             "load_events_and_audio",
             "load_events_and_preloaded_audio",
@@ -349,6 +353,7 @@ class AudioToMidiDatasetLoader:
                         audio_duration,
                         num_model_output_frames,
                         apply_sustain=apply_sustain,
+                        **extra_kw,
                     )
                     return events_arr, audio_arr, sample_names
 
@@ -361,9 +366,10 @@ class AudioToMidiDatasetLoader:
                 num_model_output_frames,
                 skip_cache,
                 apply_sustain=apply_sustain,
+                **extra_kw,
             )
         except TypeError as exc:
-            if not cls._is_unsupported_apply_sustain_error(exc):
+            if not cls._is_unsupported_apply_sustain_error(exc) or include_finger_release:
                 raise
             if apply_sustain:
                 raise RuntimeError(
@@ -380,7 +386,7 @@ class AudioToMidiDatasetLoader:
             )
         if len(audio_samples) == 0:
             audio_samples = np.zeros((0, 2, int(sample_rate * audio_duration)), dtype=np.float32)
-            midi_events = np.zeros((0, num_model_output_frames, MIDI_EVENT_VOCCAB_SIZE), dtype=np.float32)
+            midi_events = np.zeros((0, num_model_output_frames, target_dim), dtype=np.float32)
         else:
             audio_samples = np.stack(audio_samples)
             midi_events = np.stack(midi_events)
@@ -398,7 +404,10 @@ class AudioToMidiDatasetLoader:
         transform_settings: modelutil.DatasetTransfromSettings,
         skip_cache: bool = False,
         apply_sustain: bool = True,
+        include_finger_release: bool = False,
     ):
+        extra_kw = {"include_finger_release": True} if include_finger_release else {}
+        target_dim = PACKED_TARGET_WITH_KEY_RELEASE_DIM if include_finger_release else MIDI_EVENT_VOCCAB_SIZE
         if cls._should_use_preloaded_rust(
             "load_events_and_audio_with_transformations",
             "load_events_and_preloaded_audio_with_transformations",
@@ -418,6 +427,7 @@ class AudioToMidiDatasetLoader:
                             num_model_output_frames,
                             transform_settings,
                             apply_sustain=apply_sustain,
+                            **extra_kw,
                         )
                     )
                     return events_arr, audio_arr, sample_names
@@ -432,9 +442,10 @@ class AudioToMidiDatasetLoader:
                 transform_settings,
                 skip_cache,
                 apply_sustain=apply_sustain,
+                **extra_kw,
             )
         except TypeError as exc:
-            if not cls._is_unsupported_apply_sustain_error(exc):
+            if not cls._is_unsupported_apply_sustain_error(exc) or include_finger_release:
                 raise
             if apply_sustain:
                 raise RuntimeError(
@@ -452,7 +463,7 @@ class AudioToMidiDatasetLoader:
             )
         if len(audio_samples) == 0:
             audio_samples = np.zeros((0, 2, int(sample_rate * audio_duration)), dtype=np.float32)
-            midi_events = np.zeros((0, num_model_output_frames, MIDI_EVENT_VOCCAB_SIZE), dtype=np.float32)
+            midi_events = np.zeros((0, num_model_output_frames, target_dim), dtype=np.float32)
         else:
             audio_samples = np.stack(audio_samples)
             midi_events = np.stack(midi_events)

@@ -325,7 +325,7 @@ def test_all_stems_shapes_and_param_counts(stem):
     assert counts["dft_backbone"] > 0
     assert counts["fixed_buffers"] > 0
     assert not jax.tree.leaves(eqx.filter(
-        model.dft_stem.long_stft if stem == "dft-multires" else model.dft_stem.stft,
+        model.dft_stem.long_stft if stem in ("dft-multires", "dft-harmonic") else model.dft_stem.stft,
         eqx.is_inexact_array,
     ))
 

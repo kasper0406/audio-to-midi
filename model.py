@@ -35,11 +35,18 @@ from stems import (
     DEFAULT_BACKBONE_CHANNELS,
     DEFAULT_FMAX,
     DEFAULT_FMIN,
+    DEFAULT_HARMONIC_BASE_BINS,
+    DEFAULT_HARMONIC_BINS_PER_OCTAVE,
+    DEFAULT_HARMONIC_CONTRAST_MARGIN,
+    DEFAULT_HARMONIC_CONTRAST_SCALE,
+    DEFAULT_HARMONIC_FLOOR_FRAMES,
+    DEFAULT_HARMONIC_FLOOR_TAU,
     DEFAULT_LOG_SCALE,
     DEFAULT_N_BINS,
     DEFAULT_SAMPLE_RATE,
     DEFAULT_SHORT_N_BINS,
     DFTStem,
+    HarmonicMultiResDFTStem,
     MultiResDFTStem,
     resolve_dft_config,
 )
@@ -61,6 +68,12 @@ model_config = {
     "dft_filterbank": "mel",
     "dft_log_scale": DEFAULT_LOG_SCALE,
     "dft_backbone_channels": list(DEFAULT_BACKBONE_CHANNELS),
+    "harmonic_bins_per_octave": DEFAULT_HARMONIC_BINS_PER_OCTAVE,
+    "harmonic_base_bins": DEFAULT_HARMONIC_BASE_BINS,
+    "harmonic_contrast_scale": DEFAULT_HARMONIC_CONTRAST_SCALE,
+    "harmonic_floor_frames": DEFAULT_HARMONIC_FLOOR_FRAMES,
+    "harmonic_floor_tau": DEFAULT_HARMONIC_FLOOR_TAU,
+    "harmonic_contrast_margin": DEFAULT_HARMONIC_CONTRAST_MARGIN,
 
     "transformer_hidden_dim": 256,
 
@@ -86,6 +99,7 @@ model_config = {
     "sdd_rate": 0.1,
     "num_piano_keys": NUM_PIANO_KEYS,
     "num_pedal_channels": NUM_PEDAL_CHANNELS,
+    "finger_release_head": False,
     "output_onset_prior": DEFAULT_ONSET_PRIOR,
     "output_offset_prior": DEFAULT_OFFSET_PRIOR,
     "output_frame_prior": DEFAULT_FRAME_PRIOR,
@@ -115,11 +129,24 @@ def validate_model_config(conf: Mapping[str, any]) -> None:
             f"transcription ABI, got {num_pedal_channels}"
         )
 
+    finger_release_head = conf.get("finger_release_head", False)
+    if not isinstance(finger_release_head, bool):
+        raise ValueError(f"finger_release_head must be a bool, got {finger_release_head!r}")
+
     if backbone == "dual-axis":
         resolve_config_attention_size(conf)
+        dual_axis_dim = int(conf.get("dual_axis_dim", model_config["dual_axis_dim"]))
         dual_axis_layers = int(conf.get("num_dual_axis_layers", model_config["num_dual_axis_layers"]))
         if dual_axis_layers <= 0:
             raise ValueError(f"num_dual_axis_layers must be positive, got {dual_axis_layers}")
+        raw_ffn_exp = conf.get("dual_axis_ffn_expansion", model_config["dual_axis_ffn_expansion"])
+        if isinstance(raw_ffn_exp, bool):
+            raise ValueError(f"dual_axis_ffn_expansion must be a positive float, got {raw_ffn_exp!r}")
+        ffn_exp = float(raw_ffn_exp)
+        if not (ffn_exp > 0.0) or ffn_exp == float("inf") or int(dual_axis_dim * ffn_exp) < 1:
+            raise ValueError(
+                f"dual_axis_ffn_expansion must be finite and > 0 (yielding intermediate_dim >= 1), got {raw_ffn_exp!r}"
+            )
         dual_axis_version = int(conf.get("dual_axis_version", model_config["dual_axis_version"]))
         if dual_axis_version not in (1, 2):
             raise ValueError(f"dual_axis_version must be 1 or 2, got {dual_axis_version}")
@@ -172,17 +199,38 @@ class TranscriptionHeads:
     frame: Float[Array, "... 88"]
     velocity: Float[Array, "... 88"]
     pedal: Float[Array, "... 3"]  # [pedal_onset, pedal_offset, pedal_frame]
+    key_frame: Optional[Float[Array, "... 88"]] = None
+    key_offset: Optional[Float[Array, "... 88"]] = None
+
+    def core_heads(self) -> "TranscriptionHeads":
+        """Return only the 5 core v4-ABI heads without optional auxiliary key-release outputs."""
+        return TranscriptionHeads(
+            onset=self.onset,
+            offset=self.offset,
+            frame=self.frame,
+            velocity=self.velocity,
+            pedal=self.pedal,
+        )
 
     def to_packed(self) -> Array:
-        """Pack the 5 heads along the last axis into shape `(..., 355)` for stitching/decoding."""
+        """Pack the 5 core heads along the last axis into shape `(..., 355)` for stitching/decoding."""
         return jnp.concatenate(
             [self.onset, self.offset, self.frame, self.velocity, self.pedal],
             axis=-1,
         )
 
+    def to_packed_with_key_release(self) -> Array:
+        """Pack the 5 core heads plus auxiliary `[key_offset(88), key_frame(88)]` into `(..., 531)`."""
+        if self.key_offset is None or self.key_frame is None:
+            raise ValueError("Auxiliary key_frame/key_offset heads are not populated on this TranscriptionHeads")
+        return jnp.concatenate(
+            [self.onset, self.offset, self.frame, self.velocity, self.pedal, self.key_offset, self.key_frame],
+            axis=-1,
+        )
+
     @classmethod
     def from_packed(cls, arr: Array) -> "TranscriptionHeads":
-        """Unpack the five heads from a packed model output."""
+        """Unpack the five core heads from a packed model output."""
         if arr.ndim < 2 or arr.shape[-1] != PACKED_HEAD_DIM:
             raise ValueError(f"Expected packed output with last dim {PACKED_HEAD_DIM}, got {arr.shape}")
         return cls(
@@ -233,6 +281,8 @@ class ConditionedDecoder(eqx.Module):
     cond_conv: eqx.nn.Conv1d
     cond_norm: eqx.nn.LayerNorm
     cond_gamma: Array
+    key_frame_head: Optional[eqx.nn.Linear]
+    key_offset_head: Optional[eqx.nn.Linear]
 
     def __init__(
         self,
@@ -243,6 +293,7 @@ class ConditionedDecoder(eqx.Module):
         pedal_onset_prior: float = DEFAULT_PEDAL_ONSET_PRIOR,
         pedal_offset_prior: float = DEFAULT_PEDAL_OFFSET_PRIOR,
         pedal_frame_prior: float = DEFAULT_PEDAL_FRAME_PRIOR,
+        finger_release_head: bool = False,
         key: Optional[jax.random.PRNGKey] = None,
     ):
         onset_key, offset_key, frame_key, velocity_key, pedal_key, cond_conv_key = _split_key(key, 6)
@@ -293,6 +344,25 @@ class ConditionedDecoder(eqx.Module):
         self.cond_norm = eqx.nn.LayerNorm(dim)
         self.cond_gamma = jnp.ones((dim,), dtype=jnp.float32) * 1e-2
 
+        if finger_release_head:
+            aux_key = None if key is None else jax.random.fold_in(key, 1)
+            kf_key, ko_key = _split_key(aux_key, 2)
+            self.key_frame_head = _linear_with_bias(
+                dim,
+                NUM_PIANO_KEYS,
+                jnp.full((NUM_PIANO_KEYS,), prior_to_bias(frame_prior), dtype=jnp.float32),
+                kf_key,
+            )
+            self.key_offset_head = _linear_with_bias(
+                dim,
+                NUM_PIANO_KEYS,
+                jnp.full((NUM_PIANO_KEYS,), prior_to_bias(offset_prior), dtype=jnp.float32),
+                ko_key,
+            )
+        else:
+            self.key_frame_head = None
+            self.key_offset_head = None
+
     def __call__(
         self,
         x,
@@ -324,6 +394,16 @@ class ConditionedDecoder(eqx.Module):
         offset_logits = _apply_head_linear(h_cond, self.offset_head)
         frame_logits = _apply_head_linear(h_cond, self.frame_head)
         velocity_logits = _apply_head_linear(h_cond, self.velocity_head)
+        if self.key_frame_head is not None and self.key_offset_head is not None:
+            key_frame_logits = _apply_head_linear(h_cond, self.key_frame_head)
+            key_offset_logits = _apply_head_linear(h_cond, self.key_offset_head)
+            key_frame_probs = jax.nn.sigmoid(key_frame_logits)
+            key_offset_probs = jax.nn.sigmoid(key_offset_logits)
+        else:
+            key_frame_logits = None
+            key_offset_logits = None
+            key_frame_probs = None
+            key_offset_probs = None
 
         logits = TranscriptionHeads(
             onset=onset_logits,
@@ -331,6 +411,8 @@ class ConditionedDecoder(eqx.Module):
             frame=frame_logits,
             velocity=velocity_logits,
             pedal=pedal_logits,
+            key_frame=key_frame_logits,
+            key_offset=key_offset_logits,
         )
         probs = TranscriptionHeads(
             onset=onset_probs,
@@ -338,6 +420,8 @@ class ConditionedDecoder(eqx.Module):
             frame=jax.nn.sigmoid(frame_logits),
             velocity=jax.nn.sigmoid(velocity_logits),
             pedal=pedal_probs,
+            key_frame=key_frame_probs,
+            key_offset=key_offset_probs,
         )
         return logits, probs
 
@@ -370,6 +454,8 @@ class DualAxisConditionedDecoder(eqx.Module):
     cond_conv: eqx.nn.Conv2d
     cond_norm: eqx.nn.LayerNorm
     cond_gamma: Array
+    key_frame_head: Optional[eqx.nn.Linear]
+    key_offset_head: Optional[eqx.nn.Linear]
 
     def __init__(
         self,
@@ -380,6 +466,7 @@ class DualAxisConditionedDecoder(eqx.Module):
         pedal_onset_prior: float = DEFAULT_PEDAL_ONSET_PRIOR,
         pedal_offset_prior: float = DEFAULT_PEDAL_OFFSET_PRIOR,
         pedal_frame_prior: float = DEFAULT_PEDAL_FRAME_PRIOR,
+        finger_release_head: bool = False,
         key: Optional[jax.random.PRNGKey] = None,
     ):
         if key is None:
@@ -450,6 +537,24 @@ class DualAxisConditionedDecoder(eqx.Module):
         self.cond_norm = eqx.nn.LayerNorm(dim)
         self.cond_gamma = jnp.ones((dim,), dtype=jnp.float32) * 1e-2
 
+        if finger_release_head:
+            kf_key, ko_key = _split_key(jax.random.fold_in(key, 1), 2)
+            self.key_frame_head = _linear_with_bias(
+                dim,
+                1,
+                jnp.full((1,), prior_to_bias(frame_prior), dtype=jnp.float32),
+                kf_key,
+            )
+            self.key_offset_head = _linear_with_bias(
+                dim,
+                1,
+                jnp.full((1,), prior_to_bias(offset_prior), dtype=jnp.float32),
+                ko_key,
+            )
+        else:
+            self.key_frame_head = None
+            self.key_offset_head = None
+
     def __call__(
         self,
         x: Float[Array, "frames keys dim"],
@@ -490,6 +595,16 @@ class DualAxisConditionedDecoder(eqx.Module):
         offset_logits = _apply_head_linear(h_cond, self.offset_head)[..., 0]
         frame_logits = _apply_head_linear(h_cond, self.frame_head)[..., 0]
         velocity_logits = _apply_head_linear(h_cond, self.velocity_head)[..., 0]
+        if self.key_frame_head is not None and self.key_offset_head is not None:
+            key_frame_logits = _apply_head_linear(h_cond, self.key_frame_head)[..., 0]
+            key_offset_logits = _apply_head_linear(h_cond, self.key_offset_head)[..., 0]
+            key_frame_probs = jax.nn.sigmoid(key_frame_logits)
+            key_offset_probs = jax.nn.sigmoid(key_offset_logits)
+        else:
+            key_frame_logits = None
+            key_offset_logits = None
+            key_frame_probs = None
+            key_offset_probs = None
 
         logits = TranscriptionHeads(
             onset=onset_logits,
@@ -497,6 +612,8 @@ class DualAxisConditionedDecoder(eqx.Module):
             frame=frame_logits,
             velocity=velocity_logits,
             pedal=pedal_logits,
+            key_frame=key_frame_logits,
+            key_offset=key_offset_logits,
         )
         probs = TranscriptionHeads(
             onset=onset_probs,
@@ -504,6 +621,8 @@ class DualAxisConditionedDecoder(eqx.Module):
             frame=jax.nn.sigmoid(frame_logits),
             velocity=jax.nn.sigmoid(velocity_logits),
             pedal=pedal_probs,
+            key_frame=key_frame_probs,
+            key_offset=key_offset_probs,
         )
         return logits, probs
 
@@ -1573,7 +1692,7 @@ class DualAxisTransformerStack(eqx.Module):
 class OutputSequenceGenerator(eqx.Module):
     stem_type: str = eqx.field(static=True)
     backbone_type: str = eqx.field(static=True)
-    dft_stem: DFTStem | MultiResDFTStem
+    dft_stem: DFTStem | MultiResDFTStem | HarmonicMultiResDFTStem
     transformer: TransformerStack | DualAxisTransformerStack
     decoder: ConditionedDecoder | DualAxisConditionedDecoder
 
@@ -1607,7 +1726,31 @@ class OutputSequenceGenerator(eqx.Module):
         else:
             stem_out_dim = conf.get("transformer_hidden_dim", model_config["transformer_hidden_dim"])
 
-        if self.stem_type == "dft-multires":
+        if self.stem_type == "dft-harmonic":
+            self.dft_stem = HarmonicMultiResDFTStem(
+                sample_rate=dft_cfg["sample_rate"],
+                long_n_fft=dft_cfg["n_fft"],
+                short_n_fft=dft_cfg["short_n_fft"],
+                hop_length=dft_cfg["hop_length"],
+                base_bins=dft_cfg["harmonic_base_bins"],
+                bins_per_octave=dft_cfg["harmonic_bins_per_octave"],
+                fmin=dft_cfg["fmin"],
+                fmax=dft_cfg["fmax"],
+                log_scale=dft_cfg["log_scale"],
+                contrast_scale=dft_cfg["harmonic_contrast_scale"],
+                floor_frames=dft_cfg["harmonic_floor_frames"],
+                floor_tau=dft_cfg["harmonic_floor_tau"],
+                contrast_margin=dft_cfg["harmonic_contrast_margin"],
+                mono=dft_cfg["mono"],
+                backbone_channels=dft_cfg["backbone_channels"],
+                out_dim=stem_out_dim,
+                sdd_rate=conf["sdd_rate"],
+                preserve_freq=is_dual_axis,
+                out_freq_tokens=num_piano_keys,
+                max_freq_downsamples=dual_axis_max_down if is_dual_axis else 2,
+                key=dft_key,
+            )
+        elif self.stem_type == "dft-multires":
             self.dft_stem = MultiResDFTStem(
                 sample_rate=dft_cfg["sample_rate"],
                 long_n_fft=dft_cfg["n_fft"],
@@ -1684,6 +1827,7 @@ class OutputSequenceGenerator(eqx.Module):
             pedal_onset_prior=conf.get("output_pedal_onset_prior", DEFAULT_PEDAL_ONSET_PRIOR),
             pedal_offset_prior=conf.get("output_pedal_offset_prior", DEFAULT_PEDAL_OFFSET_PRIOR),
             pedal_frame_prior=conf.get("output_pedal_frame_prior", DEFAULT_PEDAL_FRAME_PRIOR),
+            finger_release_head=bool(conf.get("finger_release_head", False)),
             key=decoder_key,
         )
 
@@ -1778,7 +1922,18 @@ def estimate_model_macs(
         "decoder": 0,
     }
     stem = model.dft_stem
-    if isinstance(stem, MultiResDFTStem):
+    if isinstance(stem, HarmonicMultiResDFTStem):
+        dft_frames = int(num_samples) // int(stem.long_stft.hop_length)
+        c_audio = 1 if stem.mono else 2
+        macs["dft_frontend"] += c_audio * dft_frames * (
+            2 * stem.long_stft.n_freqs * stem.long_stft.n_fft
+            + stem.long_freq_proj.n_bins * stem.long_freq_proj.n_freqs
+            + 2 * stem.short_stft.n_freqs * stem.short_stft.n_fft
+            + stem.short_freq_proj.n_bins * stem.short_freq_proj.n_freqs
+            + stem.long_valid_bins * stem.floor_frames
+        )
+        freq_in = stem.base_bins
+    elif isinstance(stem, MultiResDFTStem):
         dft_frames = int(num_samples) // int(stem.long_stft.hop_length)
         c_audio = 1 if stem.mono else 2
         macs["dft_frontend"] += c_audio * dft_frames * (
@@ -1859,20 +2014,22 @@ def estimate_model_macs(
         macs["transformer"] += n_layers * (linear_attn + sdpa + ffn)
 
     dec = model.decoder
+    has_key_release = getattr(dec, "key_frame_head", None) is not None
+    num_key_heads = 6 if has_key_release else 4
     if isinstance(dec, DualAxisConditionedDecoder):
         c_dim = int(dec.onset_head.in_features)
         n_keys = int(model.transformer.num_keys)
         macs["decoder"] += (
             num_frames * 3 * int(dec.pedal_conv.in_channels) * int(dec.pedal_conv.out_channels)
             + num_frames * c_dim * NUM_PEDAL_CHANNELS
-            + 4 * num_frames * n_keys * c_dim
+            + num_key_heads * num_frames * n_keys * c_dim
         )
         macs["decoder"] += (
             num_frames * n_keys * 3 * int(dec.cond_conv.in_channels) * int(dec.cond_conv.out_channels)
         )
     else:
         c_dim = int(dec.onset_head.in_features)
-        macs["decoder"] += num_frames * c_dim * (4 * NUM_PIANO_KEYS + NUM_PEDAL_CHANNELS)
+        macs["decoder"] += num_frames * c_dim * (num_key_heads * NUM_PIANO_KEYS + NUM_PEDAL_CHANNELS)
         macs["decoder"] += (
             num_frames * 3 * int(dec.cond_conv.in_channels) * int(dec.cond_conv.out_channels)
         )

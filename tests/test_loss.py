@@ -774,7 +774,7 @@ def test_train_cli_phase1_presets_label_smoothing_and_lr_min_ratio(tmp_path):
     assert defaults.rir_dir is None
     assert not hasattr(defaults, "aug_preset")
     assert not hasattr(defaults, "label_smoothing")
-    assert not hasattr(defaults, "lr_min_ratio")
+    assert defaults.lr_min_ratio == pytest.approx(0.05)
     assert not hasattr(defaults, "allow_stereo_augment_on_mono")
     assert not hasattr(defaults, "prior_sample_count")
     assert train_module.DEFAULT_LR_MIN_RATIO == pytest.approx(0.05)
@@ -818,14 +818,18 @@ def test_train_cli_phase1_presets_label_smoothing_and_lr_min_ratio(tmp_path):
     empty_rir_dir = tmp_path / "empty_rirs"
     empty_rir_dir.mkdir()
 
-    # Pruned CLI flags, missing --rir-dir, and empty --rir-dir are rejected
+    # Valid --lr-min-ratio parses cleanly
+    assert train_module.parse_args(["--lr-min-ratio", "0.10"]).lr_min_ratio == pytest.approx(0.10)
+
+    # Pruned CLI flags, out-of-range --lr-min-ratio, missing --rir-dir, and empty --rir-dir are rejected
     for bad_argv in (
         ["--aug-preset", "mild"],
         ["--aug-preset", "clean"],
         ["--label-smoothing", "0.02"],
         ["--allow-stereo-augment-on-mono"],
         ["--prior-sample-count", "16"],
-        ["--lr-min-ratio", "0.10"],
+        ["--lr-min-ratio", "1.5"],
+        ["--lr-min-ratio", "-0.1"],
         ["--rir-dir", str(tmp_path / "does_not_exist")],
         ["--rir-dir", str(empty_rir_dir)],
     ):
