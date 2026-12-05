@@ -17,6 +17,8 @@ from dataclasses import dataclass
 import math
 import os
 from pathlib import Path
+import sys
+import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 import warnings
 
@@ -747,6 +749,97 @@ def init_prefetch_worker() -> None:
             os.setpgrp()
         except OSError:
             pass
+
+
+def pool_warmup_noop(
+    ready_dir: Optional[str] = None,
+    go_file: Optional[str] = None,
+    timeout_sec: float = 15.0,
+) -> Tuple[int, Optional[int]]:
+    """JAX-free warmup barrier task: pre-spawns all workers before CUDA init and records PGID."""
+    pid = os.getpid()
+    pgid: Optional[int] = None
+    if hasattr(os, "getpgid"):
+        try:
+            pgid = int(os.getpgid(0))
+        except OSError:
+            pgid = None
+    if ready_dir is not None and go_file is not None:
+        marker = Path(ready_dir) / f"ready_{pid}"
+        marker.write_text(f"{pid}\n{'' if pgid is None else pgid}\n", encoding="utf-8")
+        go_path = Path(go_file)
+        deadline = time.monotonic() + max(0.1, float(timeout_sec))
+        while not go_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.005)
+    return pid, pgid
+
+
+def count_decoded_ghost_events(
+    stitched_probs_np: np.ndarray,
+    duration_per_frame: float,
+    *,
+    decode_config: Any,
+    decoder: str = "python",
+) -> Tuple[int, int]:
+    """Decode stitched probabilities in a JAX-free worker and return ``(num_notes, num_pedals)``."""
+    decoded = decode_packed_with_backend(
+        stitched_probs_np,
+        duration_per_frame=duration_per_frame,
+        config=decode_config,
+        decoder=decoder,
+    )
+    return len(decoded.notes), len(decoded.pedals)
+
+
+class EvalProgress:
+    """Lightweight periodic progress reporter for long evaluation runs (writes to ``stderr``)."""
+
+    def __init__(
+        self,
+        total: int,
+        *,
+        label: str = "eval",
+        enabled: bool = True,
+        min_interval_sec: float = 5.0,
+        log_every: Optional[int] = None,
+        stream: Any = None,
+    ) -> None:
+        self.total = max(0, int(total))
+        self.label = str(label)
+        self.enabled = bool(enabled) and self.total > 0
+        self.min_interval_sec = max(0.0, float(min_interval_sec))
+        if log_every is not None:
+            self.log_every = max(1, int(log_every))
+        else:
+            self.log_every = max(1, min(20, max(1, self.total // 10)))
+        self.stream = sys.stderr if stream is None else stream
+        self._start = time.monotonic()
+        self._last_log = self._start
+        self._done = 0
+
+    def update(self, step: int = 1, *, force: bool = False) -> None:
+        if not self.enabled:
+            return
+        self._done = min(self.total, self._done + int(step))
+        now = time.monotonic()
+        is_final = self._done >= self.total
+        due_by_count = (self._done % self.log_every) == 0
+        due_by_time = (now - self._last_log) >= self.min_interval_sec
+        if not (force or is_final or due_by_count or due_by_time):
+            return
+        elapsed = max(0.0, now - self._start)
+        if self._done > 0 and self._done < self.total:
+            rate = elapsed / float(self._done)
+            eta_str = f"{rate * float(self.total - self._done):.1f}s"
+        else:
+            eta_str = "0.0s"
+        prefix = f"[{self.label}] " if self.label else ""
+        print(
+            f"{prefix}[{self._done}/{self.total}] elapsed={elapsed:.1f}s eta={eta_str}",
+            file=self.stream,
+            flush=True,
+        )
+        self._last_log = now
 
 
 def normalize_stereo_rms(stereo: np.ndarray) -> np.ndarray:
