@@ -34,6 +34,8 @@ from losses import (
     DEFAULT_FRAME_PRIOR,
     DEFAULT_LOSS_OPTIONS,
     DEFAULT_LOSS_WEIGHTS,
+    DEFAULT_TRAIN_LOSS_OPTIONS,
+    DEFAULT_TRAIN_LOSS_WEIGHTS,
     LOSS_HEAD_NAMES,
     LossOptions,
     compute_factored_loss_breakdown,
@@ -98,6 +100,8 @@ DEFAULT_BATCH_SIZE = 64
 DEFAULT_DUAL_AXIS_MINIBATCH_SIZE = 2
 DEFAULT_LR_MIN_RATIO = 0.05
 DEFAULT_PRIOR_SAMPLE_COUNT = 32
+DEFAULT_CHANNEL_SWITCH_PROBABILITY = 0.50
+DEFAULT_MONO_FOLD_PROBABILITY = 0.25
 DEFAULT_PHONE_MIC_PROBABILITY = 0.20
 DEFAULT_EMA_DECAY = 0.999
 
@@ -473,6 +477,7 @@ def resolve_training_model_config(
     *,
     stem: str,
     backbone: Optional[str] = None,
+    stem_mono: Optional[bool] = None,
     dual_axis_dim: Optional[int] = None,
     dual_axis_heads: Optional[int] = None,
     num_dual_axis_layers: Optional[int] = None,
@@ -484,6 +489,7 @@ def resolve_training_model_config(
     """
     explicit = set(explicit_args)
     resolved_backbone = model_config["backbone"] if backbone is None else str(backbone)
+    resolved_stem_mono = bool(model_config["stem_mono"]) if stem_mono is None else bool(stem_mono)
     resolved_da_dim = model_config["dual_axis_dim"] if dual_axis_dim is None else int(dual_axis_dim)
     resolved_da_heads = model_config["dual_axis_heads"] if dual_axis_heads is None else int(dual_axis_heads)
     resolved_da_layers = (
@@ -508,6 +514,7 @@ def resolve_training_model_config(
         active_config = dict(model_config)
         active_config["stem"] = stem
         active_config["backbone"] = resolved_backbone
+        active_config["stem_mono"] = resolved_stem_mono
         active_config["dual_axis_dim"] = resolved_da_dim
         active_config["dual_axis_heads"] = resolved_da_heads
         active_config["num_dual_axis_layers"] = resolved_da_layers
@@ -524,6 +531,11 @@ def resolve_training_model_config(
         raise ValueError(
             f"Cannot resume checkpoint at {ckpt_dir} (step {step_to_restore}) with "
             f"--backbone={resolved_backbone!r}: checkpoint was saved with backbone={resolved['backbone']!r}."
+        )
+    if "stem_mono" in explicit and resolved_stem_mono != bool(resolved["stem_mono"]):
+        raise ValueError(
+            f"Cannot resume checkpoint at {ckpt_dir} (step {step_to_restore}) with "
+            f"--stem-mono={resolved_stem_mono}: checkpoint was saved with stem_mono={bool(resolved['stem_mono'])}."
         )
     if "dual_axis_dim" in explicit and resolved_da_dim != int(resolved["dual_axis_dim"]):
         raise ValueError(
@@ -620,6 +632,8 @@ def restore_training_checkpoint(
 def build_transform_settings(
     *,
     rir_dir: Optional[Path | str] = None,
+    channel_switch_probability: float = DEFAULT_CHANNEL_SWITCH_PROBABILITY,
+    mono_fold_probability: float = DEFAULT_MONO_FOLD_PROBABILITY,
     phone_mic_probability: float = DEFAULT_PHONE_MIC_PROBABILITY,
     distractor_dir: Optional[Path | str] = None,
     distractor_probability: float = 0.0,
@@ -628,7 +642,8 @@ def build_transform_settings(
     """Build default training ``TransformSettings`` with optional RIR and distractor overrides."""
     settings = TransformSettings(
         pan_probability=0.15,
-        channel_switch_probability=0.0,
+        channel_switch_probability=channel_switch_probability,
+        mono_fold_probability=mono_fold_probability,
         random_erasing_probability=0.0,
         mixup_probability=0.0,
         gain_probability=0.4,
@@ -637,7 +652,7 @@ def build_transform_settings(
         tuning_jitter_probability=0.2,
         reverb_probability=0.2,
         eq_probability=0.25,
-        phone_mic_probability=float(phone_mic_probability),
+        phone_mic_probability=phone_mic_probability,
         rir_dir=None if rir_dir is None else str(rir_dir),
         gain_max_db=3.0,
         eq_max_db=3.0,
@@ -654,8 +669,8 @@ def build_transform_settings(
         settings = replace(
             settings,
             distractor_dir=None if distractor_dir is None else str(distractor_dir),
-            distractor_probability=float(distractor_probability),
-            distractor_negative_probability=float(distractor_negative_probability),
+            distractor_probability=distractor_probability,
+            distractor_negative_probability=distractor_negative_probability,
         )
 
     return settings
@@ -2166,7 +2181,7 @@ def should_mono_downmix_before_resample(
     ``transform_settings is None``) so stereo-dependent augmentations (pan, channel switch,
     reverb, EQ, tuning jitter, and audio-hash seeding) never diverge when augmentation is enabled.
     """
-    return bool(active_config.get("stem_mono", True)) and (
+    return bool(active_config.get("stem_mono", False)) and (
         not augment_maestro or transform_settings is None
     )
 
@@ -2332,6 +2347,15 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         help=f"Audio front-end stem architecture (default: {model_config['stem']}).",
     )
     parser.add_argument(
+        "--stem-mono",
+        action=_TrackExplicitBooleanOptionalAction,
+        default=bool(model_config["stem_mono"]),
+        help=(
+            "Average stereo input to mono before the STFT stem "
+            f"(default: {bool(model_config['stem_mono'])}; stereo phase-intact STFT by default)."
+        ),
+    )
+    parser.add_argument(
         "--backbone",
         choices=VALID_BACKBONES,
         default=model_config["backbone"],
@@ -2371,67 +2395,77 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
     parser.add_argument(
         "--onset-weight",
         type=float,
-        default=DEFAULT_LOSS_WEIGHTS["onset"],
-        help=f"Loss weight for the onset head (default: {DEFAULT_LOSS_WEIGHTS['onset']}).",
+        default=DEFAULT_TRAIN_LOSS_WEIGHTS["onset"],
+        help=f"Loss weight for the onset head (default: {DEFAULT_TRAIN_LOSS_WEIGHTS['onset']}).",
     )
     parser.add_argument(
         "--offset-weight",
         type=float,
-        default=DEFAULT_LOSS_WEIGHTS["offset"],
-        help=f"Loss weight for the offset head (default: {DEFAULT_LOSS_WEIGHTS['offset']}).",
+        default=DEFAULT_TRAIN_LOSS_WEIGHTS["offset"],
+        help=f"Loss weight for the offset head (default: {DEFAULT_TRAIN_LOSS_WEIGHTS['offset']}).",
     )
     parser.add_argument(
         "--frame-weight",
         type=float,
-        default=DEFAULT_LOSS_WEIGHTS["frame"],
-        help=f"Loss weight for the frame head (default: {DEFAULT_LOSS_WEIGHTS['frame']}).",
+        default=DEFAULT_TRAIN_LOSS_WEIGHTS["frame"],
+        help=f"Loss weight for the frame head (default: {DEFAULT_TRAIN_LOSS_WEIGHTS['frame']}).",
     )
     parser.add_argument(
         "--velocity-weight",
         type=float,
-        default=DEFAULT_LOSS_WEIGHTS["velocity"],
-        help=f"Loss weight for the velocity head (default: {DEFAULT_LOSS_WEIGHTS['velocity']}).",
+        default=DEFAULT_TRAIN_LOSS_WEIGHTS["velocity"],
+        help=f"Loss weight for the velocity head (default: {DEFAULT_TRAIN_LOSS_WEIGHTS['velocity']}).",
     )
     parser.add_argument(
         "--pedal-weight",
         type=float,
-        default=DEFAULT_LOSS_WEIGHTS["pedal"],
-        help=f"Loss weight for the pedal head (default: {DEFAULT_LOSS_WEIGHTS['pedal']}).",
+        default=DEFAULT_TRAIN_LOSS_WEIGHTS["pedal"],
+        help=f"Loss weight for the pedal head (default: {DEFAULT_TRAIN_LOSS_WEIGHTS['pedal']}).",
     )
     parser.add_argument(
         "--velocity-corr-weight",
         type=float,
-        default=DEFAULT_LOSS_OPTIONS.velocity_corr_weight,
+        default=DEFAULT_TRAIN_LOSS_OPTIONS.velocity_corr_weight,
         help=(
             "Weight for within-window Pearson velocity correlation loss >= 0.0 "
-            f"(default: {DEFAULT_LOSS_OPTIONS.velocity_corr_weight}; recommended: 0.02)."
+            f"(default: {DEFAULT_TRAIN_LOSS_OPTIONS.velocity_corr_weight})."
         ),
     )
     parser.add_argument(
         "--held-key-onset-weight",
         type=float,
-        default=DEFAULT_LOSS_OPTIONS.held_key_onset_weight,
+        default=DEFAULT_TRAIN_LOSS_OPTIONS.held_key_onset_weight,
         help=(
             "Onset BCE negative weight > 0.0 while a key is already sustaining "
-            f"(default: {DEFAULT_LOSS_OPTIONS.held_key_onset_weight}; recommended: 2.5)."
+            f"(default: {DEFAULT_TRAIN_LOSS_OPTIONS.held_key_onset_weight})."
         ),
     )
     parser.add_argument(
         "--soft-onset-boost",
         type=float,
-        default=DEFAULT_LOSS_OPTIONS.soft_onset_boost,
+        default=DEFAULT_TRAIN_LOSS_OPTIONS.soft_onset_boost,
         help=(
             "Per-attack onset BCE positive boost in [0.0, 1e6] for soft (pp, velocity < 0.5) "
-            f"note attacks (default: {DEFAULT_LOSS_OPTIONS.soft_onset_boost}; recommended: 1.0)."
+            f"note attacks (default: {DEFAULT_TRAIN_LOSS_OPTIONS.soft_onset_boost})."
+        ),
+    )
+    parser.add_argument(
+        "--active-offset-neg-weight",
+        type=float,
+        default=DEFAULT_TRAIN_LOSS_OPTIONS.active_offset_neg_weight,
+        help=(
+            "Offset BCE negative weight > 0.0 on interior active sustained frames "
+            "(excluding +/-2 frames around offsets and +2 frames after onsets; "
+            f"default: {DEFAULT_TRAIN_LOSS_OPTIONS.active_offset_neg_weight})."
         ),
     )
     parser.add_argument(
         "--pedal-edge-weight",
         type=float,
-        default=DEFAULT_LOSS_OPTIONS.pedal_edge_weight,
+        default=DEFAULT_TRAIN_LOSS_OPTIONS.pedal_edge_weight,
         help=(
             "Channel weight > 0.0 for pedal onset/offset edges relative to pedal frame "
-            f"(default: {DEFAULT_LOSS_OPTIONS.pedal_edge_weight}; recommended: 2.0)."
+            f"(default: {DEFAULT_TRAIN_LOSS_OPTIONS.pedal_edge_weight})."
         ),
     )
     parser.add_argument(
@@ -2598,6 +2632,7 @@ def parse_args(
                 soft_onset_boost=args.soft_onset_boost,
                 pedal_edge_weight=args.pedal_edge_weight,
                 label_smoothing_alpha=0.0,
+                active_offset_neg_weight=args.active_offset_neg_weight,
             )
         )
     except ValueError as exc:
@@ -2677,6 +2712,7 @@ def main():
         checkpoint_path,
         stem=args.stem,
         backbone=args.backbone,
+        stem_mono=bool(args.stem_mono),
         dual_axis_dim=int(args.dual_axis_dim),
         dual_axis_heads=int(args.dual_axis_heads),
         num_dual_axis_layers=int(args.dual_axis_layers),
@@ -2749,6 +2785,7 @@ def main():
             soft_onset_boost=args.soft_onset_boost,
             pedal_edge_weight=args.pedal_edge_weight,
             label_smoothing_alpha=float(transform_settings.label_smoothing_alpha),
+            active_offset_neg_weight=args.active_offset_neg_weight,
         )
     )
 
@@ -2765,6 +2802,8 @@ def main():
     h_params["train/warmup_steps"] = warmup_steps
     h_params["train/label_smoothing"] = float(transform_settings.label_smoothing_alpha)
     h_params["train/lr_min_ratio"] = float(DEFAULT_LR_MIN_RATIO)
+    h_params["train/channel_switch_probability"] = float(transform_settings.channel_switch_probability)
+    h_params["train/mono_fold_probability"] = float(transform_settings.mono_fold_probability)
     h_params["train/phone_mic_probability"] = float(transform_settings.phone_mic_probability)
     h_params["train/rir_dir"] = str(transform_settings.rir_dir or "")
     h_params["train/optimizer"] = str(args.optimizer)
@@ -2782,6 +2821,7 @@ def main():
     h_params["train/velocity_corr_weight"] = float(loss_options.velocity_corr_weight)
     h_params["train/held_key_onset_weight"] = float(loss_options.held_key_onset_weight)
     h_params["train/soft_onset_boost"] = float(loss_options.soft_onset_boost)
+    h_params["train/active_offset_neg_weight"] = float(loss_options.active_offset_neg_weight)
     h_params["train/pedal_edge_weight"] = float(loss_options.pedal_edge_weight)
     summary_writer.add_hparams(h_params, {})
 
@@ -2976,9 +3016,12 @@ def main():
     dataset_loader_iter = iter(dataset_loader)
 
     print(
-        f"Starting training with loss weights: {loss_weights}, "
+        f"Starting training with stem_mono={active_config['stem_mono']}, "
+        f"loss weights: {loss_weights}, "
         f"loss_options={loss_options}, "
         f"label_smoothing={transform_settings.label_smoothing_alpha}, lr_min_ratio={DEFAULT_LR_MIN_RATIO}, "
+        f"channel_switch_probability={transform_settings.channel_switch_probability}, "
+        f"mono_fold_probability={transform_settings.mono_fold_probability}, "
         f"phone_mic_probability={transform_settings.phone_mic_probability}, rir_dir={transform_settings.rir_dir}, "
         f"optimizer={args.optimizer}, "
         f"ema_decay={args.ema_decay}, "

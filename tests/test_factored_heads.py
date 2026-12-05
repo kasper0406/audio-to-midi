@@ -327,7 +327,7 @@ def test_pr3_cpu_smoke_train_factored_heads_loss_decreases():
     y = jnp.asarray(np.stack([tgt_0, tgt_1], axis=0))
     x = jax.random.normal(jax.random.PRNGKey(81), (2, 2, 200), dtype=jnp.float32)  # 200 / 10 = 20 frames
 
-    tx = optax.chain(optax.clip_by_global_norm(1.0), optax.adamw(learning_rate=2e-2))
+    tx = optax.chain(optax.clip_by_global_norm(1.0), optax.adamw(learning_rate=1e-2))
     opt_state = tx.init(eqx.filter(model, eqx.is_inexact_array))
 
     def loss_fn(m):
@@ -341,7 +341,7 @@ def test_pr3_cpu_smoke_train_factored_heads_loss_decreases():
         return eqx.apply_updates(m, updates), new_opt_s, loss
 
     losses = []
-    for _ in range(12):
+    for _ in range(16):
         model, opt_state, loss = step_fn(model, opt_state)
         losses.append(float(loss))
 
@@ -571,3 +571,69 @@ def test_exact_5s_boundary_200_frames_not_duplicated_across_adjacent_windows(tmp
 
     np.testing.assert_array_equal(rust_events[0][:, VELOCITY_MASK_SLICE], py_win0[:, VELOCITY_MASK_SLICE])
     np.testing.assert_array_equal(rust_events[1][:, VELOCITY_MASK_SLICE], py_win1[:, VELOCITY_MASK_SLICE])
+
+
+def test_synthetic_pedal_csv_loading_masking_and_value_threshold(tmp_path):
+    """Sidecar .pedal.csv sets pedal_mask=1.0 and supervises pedal (filtering CC64<64);
+    4-column CSV without .pedal.csv sets pedal_mask=0.0 -> zero pedal loss and zero grad."""
+    import soundfile as sf
+    from audio_to_midi_dataset import AudioToMidiDatasetLoader
+    from labels import PEDAL_MASK_INDEX, PEDAL_OFFSET, PEDAL_SLICE
+    from losses import compute_factored_loss_breakdown
+
+    sr = 16_000
+    t = np.arange(5 * sr, dtype=np.float32) / float(sr)
+    audio = np.stack([0.3 * np.sin(2 * np.pi * 261.63 * t), 0.3 * np.sin(2 * np.pi * 261.63 * t)], axis=1)
+
+    # Clip 1: 4-col CSV + sidecar .pedal.csv with sustained ("0.8" quoted + "" empty -> 1.0),
+    # non-sustained (0.25), and malformed ("invalid") values
+    sf.write(str(tmp_path / "with_pedal.wav"), audio, sr)
+    (tmp_path / "with_pedal.csv").write_text("time,duration,key,velocity\n0.5,0.4,60,0.8\n")
+    (tmp_path / "with_pedal.pedal.csv").write_text(
+        "time,duration,value\n"
+        '0.4,1.2,"0.8"\n'
+        '1.8,0.4,""\n'
+        "2.5,0.8,0.25\n"
+        "3.6,0.5,invalid\n"
+        '4.2,0.3,"0.8,0.9"\n'
+        '4.6,0.3,""""\n'
+    )
+
+    # Clip 2: legacy 4-col CSV with NO .pedal.csv -> pedal_mask must stay 0.0
+    sf.write(str(tmp_path / "no_pedal.wav"), audio, sr)
+    (tmp_path / "no_pedal.csv").write_text("time,duration,key,velocity\n0.5,0.4,60,0.8\n")
+
+    ev_with, _, _ = AudioToMidiDatasetLoader.load_samples(
+        tmp_path, 250, ["with_pedal"], sr, 5.0, skip_cache=True, apply_sustain=True
+    )
+    ev_without, _, _ = AudioToMidiDatasetLoader.load_samples(
+        tmp_path, 250, ["no_pedal"], sr, 5.0, skip_cache=True, apply_sustain=True
+    )
+
+    assert np.all(ev_with[0, :, PEDAL_MASK_INDEX] == 1.0)
+    # Sustained pedals [0.4, 1.6] (quoted "0.8") and [1.8, 2.2] (quoted "" -> 1.0) are active;
+    # non-sustained [2.5, 3.3] and malformed [3.6, 4.1] must both be ignored in Rust & Python
+    assert float(ev_with[0, 40, PEDAL_OFFSET + 2]) == 1.0
+    assert float(ev_with[0, 95, PEDAL_OFFSET + 2]) == 1.0
+    assert float(np.max(ev_with[0, 120:, PEDAL_SLICE])) == 0.0
+
+    # Python build_factored_targets matches Rust bit-for-bit on the sidecar clip
+    py_notes, py_pedals, py_has_pedal = parse_events_csv(tmp_path / "with_pedal.csv")
+    assert py_has_pedal is True
+    from labels import sustain_extend_notes
+    py_targets = build_factored_targets(
+        sustain_extend_notes(py_notes, py_pedals),
+        num_frames=250,
+        duration_per_frame=0.02,
+        pedals=py_pedals,
+        has_pedal=py_has_pedal,
+    )
+    np.testing.assert_allclose(ev_with[0], py_targets, atol=1e-6)
+
+    # Missing .pedal.csv -> pedal_mask == 0 -> exact zero pedal loss & zero pedal gradient
+    assert np.all(ev_without[0, :, PEDAL_MASK_INDEX] == 0.0)
+    logits = jnp.ones((1, 250, PACKED_HEAD_DIM), dtype=jnp.float32) * 0.7
+    bd = compute_factored_loss_breakdown(logits, jnp.asarray(ev_without))
+    assert float(bd.pedal) == 0.0
+    g_ped = jax.grad(lambda l: compute_factored_loss_breakdown(l, jnp.asarray(ev_without)).pedal)(logits)
+    assert float(jnp.max(jnp.abs(g_ped))) == 0.0

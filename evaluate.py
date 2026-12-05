@@ -254,10 +254,12 @@ def coerce_stereo_audio_array(
     arr = np.asarray(audio, dtype=np.float32)
     if arr.ndim == 1:
         stereo = np.stack([arr, arr], axis=0)
+    elif arr.ndim == 2 and arr.shape[0] == 1:
+        stereo = np.ascontiguousarray(np.concatenate([arr, arr], axis=0), dtype=np.float32)
     elif arr.ndim == 2 and arr.shape[0] == 2:
         stereo = np.ascontiguousarray(arr, dtype=np.float32)
     else:
-        raise ValueError(f"Expected audio array of shape (N,) or (2, N), got {arr.shape}")
+        raise ValueError(f"Expected audio array of shape (N,), (1, N), or (2, N), got {arr.shape}")
     if normalize:
         return _normalize_stereo_rms(stereo)
     return stereo

@@ -956,6 +956,43 @@ fn channel_switch_sample(
     std::mem::swap(&mut sample.0, &mut sample.1);
 }
 
+fn mono_fold_sample(
+    sample: &mut (Vec<f32>, Vec<f32>),
+    mono_fold_probability: f64,
+    stereo_eligible: bool,
+    rng: &mut impl Rng,
+) {
+    if mono_fold_probability <= 0.0 || !mono_fold_probability.is_finite() || !stereo_eligible {
+        return;
+    }
+    if rng.gen::<f64>() >= mono_fold_probability {
+        return;
+    }
+    let n = sample.0.len().min(sample.1.len());
+    if n == 0 {
+        return;
+    }
+    let orig_rms = stereo_rms(&sample.0[..n], &sample.1[..n]);
+    let orig_peak = stereo_peak(&sample.0[..n], &sample.1[..n]);
+    let mut mono = Vec::with_capacity(n);
+    let mut mono_sq_sum = 0.0f64;
+    for i in 0..n {
+        let m = 0.5f32 * (sample.0[i] + sample.1[i]);
+        let m_f64 = m as f64;
+        mono_sq_sum += m_f64 * m_f64;
+        mono.push(m);
+    }
+    let mono_rms = (mono_sq_sum / (n as f64)).sqrt();
+    // Guard against anti-phase stereo collapsing non-quiet labeled audio to silence.
+    if orig_rms > 1e-6 && mono_rms <= 0.1 * orig_rms {
+        return;
+    }
+    sample.0[..n].copy_from_slice(&mono);
+    sample.1[..n].copy_from_slice(&mono);
+    let max_peak = orig_peak.max(1.0);
+    match_rms_and_guard_peak(&mut sample.0[..n], &mut sample.1[..n], orig_rms, max_peak);
+}
+
 fn pan_sample(
     sample: &mut (Vec<f32>, Vec<f32>),
     pan_probability: f64,
@@ -2873,7 +2910,7 @@ struct DatasetTransfromSettings {
     #[pyo3(get, set)]
     pan_probability: f64,
 
-    #[pyo3(get, set)]
+    #[pyo3(get)]
     channel_switch_probability: f64,
 
     #[pyo3(get, set)]
@@ -2933,8 +2970,11 @@ struct DatasetTransfromSettings {
     #[pyo3(get, set)]
     distractor_split: String,
 
-    #[pyo3(get, set)]
+    #[pyo3(get)]
     phone_mic_probability: f64,
+
+    #[pyo3(get)]
+    mono_fold_probability: f64,
 }
 
 fn validate_transform_ranges(
@@ -2977,14 +3017,34 @@ fn validate_transform_ranges(
     Ok(())
 }
 
-fn validate_phone_mic_probability(phone_mic_probability: f64) -> Result<(), String> {
-    if !phone_mic_probability.is_finite() || !(0.0..=1.0).contains(&phone_mic_probability) {
+fn validate_unit_probability(name: &str, value: f64) -> Result<(), String> {
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
         return Err(format!(
-            "phone_mic_probability must be finite and in [0.0, 1.0], got {}",
-            phone_mic_probability
+            "{} must be finite and in [0.0, 1.0], got {}",
+            name, value
         ));
     }
     Ok(())
+}
+
+fn extract_f64_no_bool(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<f64> {
+    if obj.is_instance_of::<PyBool>()
+        || obj
+            .get_type()
+            .name()
+            .map(|n| n == "bool" || n == "bool_")
+            .unwrap_or(false)
+    {
+        return Err(PyValueError::new_err(format!(
+            "{} must be a finite float, not bool",
+            name
+        )));
+    }
+    obj.extract::<f64>()
+}
+
+fn extract_f64_no_bool_arg(obj: &Bound<'_, PyAny>) -> PyResult<f64> {
+    extract_f64_no_bool(obj, "probability")
 }
 
 fn validate_distractor_settings(
@@ -3074,6 +3134,7 @@ impl DatasetTransfromSettings {
         distractor_negative_probability: f64,
         distractor_split: String,
         phone_mic_probability: f64,
+        mono_fold_probability: f64,
     ) -> Result<Self, String> {
         validate_transform_ranges(
             gain_max_db,
@@ -3082,7 +3143,9 @@ impl DatasetTransfromSettings {
             reverb_max_wet,
             reverb_max_rt60,
         )?;
-        validate_phone_mic_probability(phone_mic_probability)?;
+        validate_unit_probability("channel_switch_probability", channel_switch_probability)?;
+        validate_unit_probability("phone_mic_probability", phone_mic_probability)?;
+        validate_unit_probability("mono_fold_probability", mono_fold_probability)?;
         validate_distractor_settings(
             &distractor_dir,
             distractor_probability,
@@ -3112,6 +3175,7 @@ impl DatasetTransfromSettings {
             distractor_negative_probability,
             distractor_split,
             phone_mic_probability,
+            mono_fold_probability,
         })
     }
 
@@ -3124,7 +3188,11 @@ impl DatasetTransfromSettings {
             self.reverb_max_rt60,
         )
         .map_err(PyValueError::new_err)?;
-        validate_phone_mic_probability(self.phone_mic_probability)
+        validate_unit_probability("channel_switch_probability", self.channel_switch_probability)
+            .map_err(PyValueError::new_err)?;
+        validate_unit_probability("phone_mic_probability", self.phone_mic_probability)
+            .map_err(PyValueError::new_err)?;
+        validate_unit_probability("mono_fold_probability", self.mono_fold_probability)
             .map_err(PyValueError::new_err)?;
         validate_distractor_settings(
             &self.distractor_dir,
@@ -3162,11 +3230,12 @@ impl DatasetTransfromSettings {
         distractor_negative_probability = 0.0,
         distractor_split = String::from("train"),
         phone_mic_probability = 0.0,
+        mono_fold_probability = 0.0,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         pan_probability: f64,
-        channel_switch_probability: f64,
+        #[pyo3(from_py_with = "extract_f64_no_bool_arg")] channel_switch_probability: f64,
         random_erasing_probability: f64,
         mixup_probability: f64,
         gain_probability: f64,
@@ -3186,7 +3255,8 @@ impl DatasetTransfromSettings {
         distractor_probability: f64,
         distractor_negative_probability: f64,
         distractor_split: String,
-        phone_mic_probability: f64,
+        #[pyo3(from_py_with = "extract_f64_no_bool_arg")] phone_mic_probability: f64,
+        #[pyo3(from_py_with = "extract_f64_no_bool_arg")] mono_fold_probability: f64,
     ) -> PyResult<Self> {
         Self::try_new(
             pan_probability,
@@ -3211,8 +3281,33 @@ impl DatasetTransfromSettings {
             distractor_negative_probability,
             distractor_split,
             phone_mic_probability,
+            mono_fold_probability,
         )
         .map_err(PyValueError::new_err)
+    }
+
+    #[setter]
+    fn set_channel_switch_probability(&mut self, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let v = extract_f64_no_bool(value, "channel_switch_probability")?;
+        validate_unit_probability("channel_switch_probability", v).map_err(PyValueError::new_err)?;
+        self.channel_switch_probability = v;
+        Ok(())
+    }
+
+    #[setter]
+    fn set_phone_mic_probability(&mut self, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let v = extract_f64_no_bool(value, "phone_mic_probability")?;
+        validate_unit_probability("phone_mic_probability", v).map_err(PyValueError::new_err)?;
+        self.phone_mic_probability = v;
+        Ok(())
+    }
+
+    #[setter]
+    fn set_mono_fold_probability(&mut self, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let v = extract_f64_no_bool(value, "mono_fold_probability")?;
+        validate_unit_probability("mono_fold_probability", v).map_err(PyValueError::new_err)?;
+        self.mono_fold_probability = v;
+        Ok(())
     }
 
     fn __repr__(&self) -> String {
@@ -3239,7 +3334,8 @@ impl DatasetTransfromSettings {
                 distractor_probability={},
                 distractor_negative_probability={},
                 distractor_split={:?},
-                phone_mic_probability={}
+                phone_mic_probability={},
+                mono_fold_probability={}
             )"#,
             self.pan_probability,
             self.channel_switch_probability,
@@ -3262,7 +3358,8 @@ impl DatasetTransfromSettings {
             self.distractor_probability,
             self.distractor_negative_probability,
             self.distractor_split,
-            self.phone_mic_probability
+            self.phone_mic_probability,
+            self.mono_fold_probability
         )
     }
 }
@@ -3319,6 +3416,7 @@ fn try_transform_for_training_with_rng(
                     &mut sample_rng,
                 );
                 eq_sample(sample, settings.eq_probability, settings.eq_max_db, sample_rate, &mut sample_rng);
+                mono_fold_sample(sample, settings.mono_fold_probability, stereo_eligible, &mut sample_rng);
             }
             random_erasing_sample(idx, sample, events, settings.random_erasing_probability, &mut sample_rng);
         });
@@ -4414,6 +4512,7 @@ mod tests {
             3.0, 3.0, 0.10, 0.35, 0.60,
             None, 0.0, 0.0, String::from("train"),
             0.0,
+            0.0,
         )
         .unwrap()
     }
@@ -4787,6 +4886,7 @@ mod tests {
             0.0,
             String::from("train"),
             0.3, // phone_mic
+            0.25, // mono_fold
         )
         .unwrap();
         let is_mono: Vec<bool> = (0..16).map(|i| i % 3 == 0).collect();
@@ -5960,14 +6060,68 @@ mod tests {
             compressed_deltas
         );
 
-        // 3. Validation rejects out-of-range / non-finite phone_mic_probability
+        // 3. Validation rejects out-of-range / non-finite phone_mic_probability and mono_fold_probability
         for bad_p in [-0.01f64, 1.01, f64::NAN, f64::INFINITY] {
             let res = DatasetTransfromSettings::try_new(
                 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None, None,
                 3.0, 3.0, 0.10, 0.35, 0.60, None, 0.0, 0.0, String::from("train"),
                 bad_p,
+                0.0,
             );
             assert!(res.is_err(), "expected error for phone_mic_probability={bad_p}");
+            let res_mf = DatasetTransfromSettings::try_new(
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None, None,
+                3.0, 3.0, 0.10, 0.35, 0.60, None, 0.0, 0.0, String::from("train"),
+                0.0,
+                bad_p,
+            );
+            assert!(res_mf.is_err(), "expected error for mono_fold_probability={bad_p}");
         }
+    }
+
+    #[test]
+    fn mono_fold_duplicates_mono_preserves_rms_and_skips_when_phone_mic_active() {
+        let n = 4000;
+        let left: Vec<f32> = (0..n).map(|i| 0.5 * (2.0 * PI * 440.0 * (i as f64) / 16000.0).sin() as f32).collect();
+        let right: Vec<f32> = (0..n).map(|i| 0.3 * (2.0 * PI * 660.0 * (i as f64) / 16000.0).cos() as f32).collect();
+        let orig_rms = stereo_rms(&left, &right);
+
+        let mut sample = (left.clone(), right.clone());
+        let mut rng = StdRng::seed_from_u64(42);
+        mono_fold_sample(&mut sample, 1.0, true, &mut rng);
+        assert_eq!(sample.0, sample.1, "mono_fold must duplicate L == R exactly");
+        let new_rms = stereo_rms(&sample.0, &sample.1);
+        assert!((new_rms - orig_rms).abs() < 1e-4, "expected RMS preservation: orig={orig_rms}, got={new_rms}");
+
+        // Anti-phase stereo must NOT collapse labeled audio to silence (cancellation guard skips fold)
+        let anti_right: Vec<f32> = left.iter().map(|v| -v).collect();
+        let mut anti = (left.clone(), anti_right.clone());
+        mono_fold_sample(&mut anti, 1.0, true, &mut rng);
+        assert_eq!(anti.0, left, "anti-phase left channel must be preserved");
+        assert_eq!(anti.1, anti_right, "anti-phase right channel must be preserved");
+
+        // Skipped when stereo_eligible is false
+        let mut ineligible = (left.clone(), right.clone());
+        mono_fold_sample(&mut ineligible, 1.0, false, &mut rng);
+        assert_eq!(ineligible.0, left);
+        assert_eq!(ineligible.1, right);
+
+        // Skipped when phone_mic fires (bit-exact parity with mono_fold_probability=0.0)
+        let make_batch = || EventsAndAudio {
+            samples: vec![(left.clone(), right.clone())],
+            events: vec![vec![vec![0.0f32; PACKED_TARGET_DIM]; 10]],
+            sample_names: vec![String::from("phone_mono_fold_test")],
+        };
+        let mut s_phone_only = zero_settings(Some(777));
+        s_phone_only.phone_mic_probability = 1.0;
+        let mut s_phone_and_fold = zero_settings(Some(777));
+        s_phone_and_fold.phone_mic_probability = 1.0;
+        s_phone_and_fold.mono_fold_probability = 1.0;
+
+        let mut b1 = make_batch();
+        let mut b2 = make_batch();
+        transform_for_training(&mut b1, 16000, &s_phone_only);
+        transform_for_training(&mut b2, 16000, &s_phone_and_fold);
+        assert_eq!(b1.samples, b2.samples, "mono_fold must be skipped when phone_mic fires");
     }
 }

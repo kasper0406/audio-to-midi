@@ -498,3 +498,62 @@ def test_dft_model_exports_to_coreml_and_matches_jax():
         assert cml_arr.shape == expected_shapes[name]
         assert np.all(np.isfinite(cml_arr))
         np.testing.assert_allclose(cml_arr, jax_arr, atol=1e-3, rtol=1e-3)
+
+
+def test_multires_stereo_default_mono_invariance_and_lr_swap():
+    """MultiResDFTStem defaults to stereo (mono=False), preserves anti-phase stereo,
+    matches 1D/(1, L)/[M, M] mono identically, and preserves exact L/R swap symmetry."""
+    assert model_config["stem_mono"] is False
+    assert resolve_dft_config({})["mono"] is False
+
+    stem_fused = MultiResDFTStem(
+        sample_rate=1600,
+        long_n_fft=64,
+        short_n_fft=32,
+        hop_length=20,
+        long_n_bins=24,
+        short_n_bins=16,
+        fmin=27.5,
+        fmax=800.0,
+        backbone_channels=[8],
+        out_dim=16,
+        fuse_channels=True,
+        preserve_freq=True,
+        key=jax.random.PRNGKey(7),
+    )
+    assert stem_fused.mono is False
+    assert stem_fused.backbone.blocks[0].conv1.in_channels == 4
+
+    rng = np.random.default_rng(123)
+    left = rng.normal(size=(400,)).astype(np.float32)
+    right = rng.normal(size=(400,)).astype(np.float32)
+    stereo = jnp.stack([left, right], axis=0)
+    swapped = jnp.stack([right, left], axis=0)
+    antiphase = jnp.stack([left, -left], axis=0)
+    mono_dup = jnp.stack([left, left], axis=0)
+
+    # Anti-phase stereo must NOT cancel (magnitude is invariant to sign)
+    spec_anti = stem_fused.extract_spectrogram(antiphase)
+    spec_mono_dup = stem_fused.extract_spectrogram(mono_dup)
+    assert spec_anti.shape == (4, 20, 24)
+    np.testing.assert_allclose(np.asarray(spec_anti), np.asarray(spec_mono_dup), atol=1e-5, rtol=1e-5)
+
+    # 1D (L,) and 2D (1, L) mono inputs duplicate identically to [M, M]
+    spec_1d = stem_fused.extract_spectrogram(jnp.asarray(left))
+    spec_2d_1ch = stem_fused.extract_spectrogram(jnp.asarray(left)[None, :])
+    np.testing.assert_allclose(np.asarray(spec_1d), np.asarray(spec_mono_dup), atol=1e-6)
+    np.testing.assert_allclose(np.asarray(spec_2d_1ch), np.asarray(spec_mono_dup), atol=1e-6)
+    np.testing.assert_allclose(np.asarray(spec_mono_dup[0]), np.asarray(spec_mono_dup[1]), atol=1e-6)
+    np.testing.assert_allclose(np.asarray(spec_mono_dup[2]), np.asarray(spec_mono_dup[3]), atol=1e-6)
+
+    # L/R swap symmetry: [long_L, long_R, short_L, short_R] -> [long_R, long_L, short_R, short_L]
+    spec_stereo = stem_fused.extract_spectrogram(stereo)
+    spec_swapped = stem_fused.extract_spectrogram(swapped)
+    np.testing.assert_allclose(np.asarray(spec_swapped), np.asarray(spec_stereo[jnp.array([1, 0, 3, 2])]), atol=1e-6)
+    # Non-trivial L/R difference preserved
+    assert float(jnp.max(jnp.abs(spec_stereo[0] - spec_stereo[1]))) > 0.1
+    assert float(jnp.max(jnp.abs(spec_stereo[2] - spec_stereo[3]))) > 0.1
+
+    # FFT vs Conv1d STFT parity holds on stereo input
+    spec_conv = stem_fused.extract_spectrogram(stereo, use_fft=False)
+    np.testing.assert_allclose(np.asarray(spec_stereo), np.asarray(spec_conv), atol=1e-4, rtol=1e-4)

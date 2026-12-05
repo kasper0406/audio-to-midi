@@ -50,7 +50,7 @@ model_config = {
     "stem": "dft",
     "backbone": "transformer",
     "sample_rate": DEFAULT_SAMPLE_RATE,
-    "stem_mono": True,
+    "stem_mono": False,
     "dft_n_fft": None,          # auto-scaled from sample_rate (2048 @ 16 kHz, 4096 @ 32 kHz)
     "dft_short_n_fft": None,    # auto-scaled for dft-multires (512 @ 16 kHz, 1024 @ 32 kHz)
     "dft_hop_length": None,     # auto-matched to model frame hop (320 -> 20 ms @ 16 kHz)

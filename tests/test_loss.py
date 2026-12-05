@@ -41,6 +41,7 @@ from losses import (
     DEFAULT_PEDAL_FRAME_PRIOR,
     DEFAULT_PEDAL_OFFSET_PRIOR,
     DEFAULT_PEDAL_ONSET_PRIOR,
+    DEFAULT_TRAIN_LOSS_WEIGHTS,
     LOSS_HEAD_NAMES,
     compute_factored_loss_breakdown,
     compute_transcription_loss,
@@ -519,11 +520,11 @@ def test_validate_loss_weights_and_weighted_gradient_scaling():
 
 def test_train_cli_loss_weight_parsing_and_validation():
     defaults = train_module.parse_args([])
-    assert defaults.onset_weight == pytest.approx(1.0)
-    assert defaults.offset_weight == pytest.approx(1.0)
-    assert defaults.frame_weight == pytest.approx(1.0)
-    assert defaults.velocity_weight == pytest.approx(1.0)
-    assert defaults.pedal_weight == pytest.approx(1.0)
+    assert defaults.onset_weight == pytest.approx(DEFAULT_TRAIN_LOSS_WEIGHTS["onset"])
+    assert defaults.offset_weight == pytest.approx(DEFAULT_TRAIN_LOSS_WEIGHTS["offset"])
+    assert defaults.frame_weight == pytest.approx(DEFAULT_TRAIN_LOSS_WEIGHTS["frame"])
+    assert defaults.velocity_weight == pytest.approx(DEFAULT_TRAIN_LOSS_WEIGHTS["velocity"])
+    assert defaults.pedal_weight == pytest.approx(DEFAULT_TRAIN_LOSS_WEIGHTS["pedal"])
 
     custom = train_module.parse_args([
         "--onset-weight", "5.0",
@@ -778,15 +779,18 @@ def test_train_cli_phase1_presets_label_smoothing_and_lr_min_ratio(tmp_path):
     assert not hasattr(defaults, "prior_sample_count")
     assert train_module.DEFAULT_LR_MIN_RATIO == pytest.approx(0.05)
     assert train_module.DEFAULT_PRIOR_SAMPLE_COUNT == 32
+    assert train_module.DEFAULT_CHANNEL_SWITCH_PROBABILITY == pytest.approx(0.50)
+    assert train_module.DEFAULT_MONO_FOLD_PROBABILITY == pytest.approx(0.25)
     assert train_module.DEFAULT_PHONE_MIC_PROBABILITY == pytest.approx(0.20)
 
-    # Default training augmentations: zero mixup/erasing/channel_switch/label_smoothing,
-    # mild audio ranges + phone_mic_probability=0.20
+    # Default training augmentations: zero mixup/erasing/label_smoothing,
+    # stereo channel_switch=0.50 + mono_fold=0.25 + phone_mic=0.20 + mild audio ranges
     default_ts = train_module.build_transform_settings()
     assert default_ts.mixup_probability == 0.0
     assert default_ts.random_erasing_probability == 0.0
     assert default_ts.label_smoothing_alpha == 0.0
-    assert default_ts.channel_switch_probability == 0.0
+    assert default_ts.channel_switch_probability == pytest.approx(0.50)
+    assert default_ts.mono_fold_probability == pytest.approx(0.25)
     assert default_ts.pan_probability == pytest.approx(0.15)
     assert default_ts.gain_probability == pytest.approx(0.4)
     assert default_ts.noise_probability == pytest.approx(0.25)

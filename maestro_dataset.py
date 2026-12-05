@@ -1575,6 +1575,32 @@ def _apply_transformations_numpy(
                 continue
             aug_audio[idx] = aug_audio[idx, ::-1].copy()
 
+    # 2b. Random mono fold-down duplicate [M, M] with stereo RMS preservation
+    #     (skip if severe phase cancellation would silence non-quiet labeled audio)
+    if settings.mono_fold_probability > 0.0 and num_samples > 0:
+        for idx in range(size):
+            if not allow_stereo_augment_on_mono and bool(is_mono[idx]):
+                continue
+            if float(rng.random()) >= settings.mono_fold_probability:
+                continue
+            left = aug_audio[idx, 0].astype(np.float64)
+            right = aug_audio[idx, 1].astype(np.float64)
+            orig_rms = float(np.sqrt(np.mean(0.5 * (left * left + right * right))))
+            orig_peak = float(max(np.max(np.abs(left)), np.max(np.abs(right))))
+            mono = 0.5 * (left + right)
+            out_rms = float(np.sqrt(np.mean(mono * mono)))
+            if orig_rms > 1e-6:
+                if out_rms <= 0.1 * orig_rms:
+                    continue
+                mono = mono * (orig_rms / out_rms)
+            max_peak = max(orig_peak, 1.0)
+            peak = float(np.max(np.abs(mono)))
+            if peak > max_peak and max_peak > 0.0:
+                mono = mono * (max_peak / peak)
+            mono_f32 = mono.astype(np.float32)
+            aug_audio[idx, 0] = mono_f32
+            aug_audio[idx, 1] = mono_f32
+
     # 3. Random erasing (frame-aligned audio + label masking with re-attack onset labeling)
     if settings.random_erasing_probability > 0.0 and num_samples > 0 and num_frames > 0:
         min_frames = min(num_frames, max(1, int(math.ceil(0.01 * num_frames))))

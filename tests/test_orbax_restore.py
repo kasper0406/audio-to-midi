@@ -206,3 +206,23 @@ for idx, leaf in enumerate(single_leaves):
         env=env_4,
         check=True,
     )
+
+
+def test_resolve_checkpoint_model_config_preserves_legacy_missing_stem_mono():
+    """Legacy checkpoints omitting stem_mono resolve to stem_mono=True, while new checkpoints
+    with explicit stem_mono=False preserve stereo."""
+    from infer import resolve_checkpoint_model_config
+
+    legacy_cfg = resolve_checkpoint_model_config({"model": {"stem": "dft", "backbone": "transformer"}})
+    assert legacy_cfg["stem_mono"] is True
+
+    explicit_mono = resolve_checkpoint_model_config({"model": {"stem": "dft-multires", "stem_mono": True}})
+    assert explicit_mono["stem_mono"] is True
+
+    explicit_stereo = resolve_checkpoint_model_config({"model": {"stem": "dft-multires", "stem_mono": False}})
+    assert explicit_stereo["stem_mono"] is False
+
+    # Empty legacy metadata also resolves to stem_mono=True so pre-v0.4.0 checkpoints without
+    # saved model metadata still restore their 1-channel stem weights cleanly.
+    empty_cfg = resolve_checkpoint_model_config({})
+    assert empty_cfg["stem_mono"] is True

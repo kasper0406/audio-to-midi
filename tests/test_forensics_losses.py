@@ -29,6 +29,7 @@ from labels import (
 )
 from losses import (
     DEFAULT_LOSS_OPTIONS,
+    DEFAULT_TRAIN_LOSS_OPTIONS,
     LOSS_HEAD_NAMES,
     MAX_LABEL_SMOOTHING_ALPHA,
     MAX_LOSS_OPTION_WEIGHT,
@@ -140,12 +141,14 @@ def test_validate_loss_options():
         "soft_onset_boost",
         "pedal_edge_weight",
         "label_smoothing_alpha",
+        "active_offset_neg_weight",
     )
     weight_fields = (
         "velocity_corr_weight",
         "held_key_onset_weight",
         "soft_onset_boost",
         "pedal_edge_weight",
+        "active_offset_neg_weight",
     )
     assert all(type(getattr(normalized, f)) is float for f in all_fields)
 
@@ -177,8 +180,8 @@ def test_validate_loss_options():
         ok_max = validate_loss_options(LossOptions(**{field: MAX_LOSS_OPTION_WEIGHT}))
         assert getattr(ok_max, field) == MAX_LOSS_OPTION_WEIGHT
 
-    # Strictly positive (> 0.0 in float32) enforced for held_key_onset_weight and pedal_edge_weight
-    for field in ("held_key_onset_weight", "pedal_edge_weight"):
+    # Strictly positive (> 0.0 in float32) enforced for held_key_onset_weight, pedal_edge_weight, active_offset_neg_weight
+    for field in ("held_key_onset_weight", "pedal_edge_weight", "active_offset_neg_weight"):
         for bad_val in (0.0, 1e-50):
             with pytest.raises(ValueError):
                 validate_loss_options(LossOptions(**{field: bad_val}))
@@ -746,21 +749,27 @@ def test_pedal_edge_weight_channels_and_mask():
 def test_train_cli_parsing_and_make_loss_fn_smoke():
     """train.py CLI flags parse/validate cleanly and make_loss_fn produces finite grads & exact total invariant."""
     default_args = train_module.parse_args([])
-    assert default_args.velocity_corr_weight == DEFAULT_LOSS_OPTIONS.velocity_corr_weight
-    assert default_args.held_key_onset_weight == DEFAULT_LOSS_OPTIONS.held_key_onset_weight
-    assert default_args.soft_onset_boost == DEFAULT_LOSS_OPTIONS.soft_onset_boost
-    assert default_args.pedal_edge_weight == DEFAULT_LOSS_OPTIONS.pedal_edge_weight
+    assert default_args.velocity_corr_weight == DEFAULT_TRAIN_LOSS_OPTIONS.velocity_corr_weight
+    assert default_args.held_key_onset_weight == DEFAULT_TRAIN_LOSS_OPTIONS.held_key_onset_weight
+    assert default_args.soft_onset_boost == DEFAULT_TRAIN_LOSS_OPTIONS.soft_onset_boost
+    assert default_args.active_offset_neg_weight == DEFAULT_TRAIN_LOSS_OPTIONS.active_offset_neg_weight
+    assert default_args.pedal_edge_weight == DEFAULT_TRAIN_LOSS_OPTIONS.pedal_edge_weight
+    assert default_args.stem_mono is False
 
     custom_args = train_module.parse_args([
         "--velocity-corr-weight", "0.02",
         "--held-key-onset-weight", "2.5",
         "--soft-onset-boost", "1.0",
-        "--pedal-edge-weight", "2.0",
+        "--active-offset-neg-weight", "2.0",
+        "--pedal-edge-weight", "2.5",
+        "--stem-mono",
     ])
     assert custom_args.velocity_corr_weight == pytest.approx(0.02)
     assert custom_args.held_key_onset_weight == pytest.approx(2.5)
     assert custom_args.soft_onset_boost == pytest.approx(1.0)
-    assert custom_args.pedal_edge_weight == pytest.approx(2.0)
+    assert custom_args.active_offset_neg_weight == pytest.approx(2.0)
+    assert custom_args.pedal_edge_weight == pytest.approx(2.5)
+    assert custom_args.stem_mono is True
 
     for bad_argv in (
         ["--velocity-corr-weight", "-0.01"],
@@ -770,6 +779,9 @@ def test_train_cli_parsing_and_make_loss_fn_smoke():
         ["--held-key-onset-weight", "3e38"],
         ["--soft-onset-boost", "nan"],
         ["--soft-onset-boost", "2e6"],
+        ["--active-offset-neg-weight", "0.0"],
+        ["--active-offset-neg-weight", "-1.0"],
+        ["--active-offset-neg-weight", "inf"],
         ["--pedal-edge-weight", "0.0"],
         ["--pedal-edge-weight", "inf"],
         ["--pedal-edge-weight", "3e38"],
@@ -857,3 +869,131 @@ def test_compute_testset_loss_threads_loss_options(monkeypatch):
     assert np.isfinite(float(res_base["loss"][0]))
     assert np.isfinite(float(res_opts["loss"][0]))
     assert float(res_opts["loss"][0]) != pytest.approx(float(res_base["loss"][0]), abs=1e-6)
+
+
+def test_active_offset_neg_weight_mask_geometry_and_guards():
+    """active_offset_neg_weight scales ONLY interior sustained frames (frame>0.5, offset<=thresh)
+    excluding +/-2 frames around every offset>0.5 and +2 frames after every onset>0.5/vel_mask>0.5."""
+    T = 20
+    rng = np.random.default_rng(101)
+    logits = jnp.asarray(rng.normal(size=(T, PACKED_HEAD_DIM)).astype(np.float32))
+    targets = np.zeros((T, PACKED_TARGET_DIM), dtype=np.float32)
+
+    # Key 10: sustained note onset=2, offset=15 -> frame=1 on [2..14]
+    #   onset guard [0, +2] -> {2, 3, 4}; offset guard [-2, +2] -> {13, 14, 15, 16, 17}
+    #   interior sustained frames upweighted -> strictly {5, 6, 7, 8, 9, 10, 11, 12}
+    targets[2, ONSET_OFFSET + 10] = 1.0
+    targets[2, VELOCITY_MASK_OFFSET + 10] = 1.0
+    targets[2:15, FRAME_OFFSET + 10] = 1.0
+    targets[15, OFFSET_OFFSET + 10] = 1.0
+
+    # Key 12: isolated post-offset guard check (frame=1 spans [0..19], offset=10 only, no onset)
+    #   offset guard [-2, +2] -> {8, 9, 10, 11, 12} stay 1.0 (proves +1/+2 post-offset guard!),
+    #   while {0..7} and {13..19} get w!
+    targets[:, FRAME_OFFSET + 12] = 1.0
+    targets[10, OFFSET_OFFSET + 12] = 1.0
+
+    # Key 15: isolated onset_target trigger (onset=4 only, vel_mask=0, frame=1 on [0..19])
+    #   onset guard [0, +2] -> {4, 5, 6} stay 1.0; all other frames get w
+    targets[:, FRAME_OFFSET + 15] = 1.0
+    targets[4, ONSET_OFFSET + 15] = 1.0
+
+    # Key 16: isolated velocity_mask trigger (vel_mask=4 only, onset=0, frame=1 on [0..19])
+    #   onset guard [0, +2] -> {4, 5, 6} stay 1.0; all other frames get w
+    targets[:, FRAME_OFFSET + 16] = 1.0
+    targets[4, VELOCITY_MASK_OFFSET + 16] = 1.0
+
+    # Key 20: short note onset=4, offset=8 -> frame=1 on [4..7]
+    #   onset guard -> {4, 5, 6}; offset guard -> {6, 7, 8, 9, 10} -> zero interior frames!
+    targets[4, ONSET_OFFSET + 20] = 1.0
+    targets[4, VELOCITY_MASK_OFFSET + 20] = 1.0
+    targets[4:8, FRAME_OFFSET + 20] = 1.0
+    targets[8, OFFSET_OFFSET + 20] = 1.0
+
+    # Key 30: inactive everywhere -> zero leakage
+    targets_j = jnp.asarray(targets)
+
+    def offset_grad(lg, tg, w: float, alpha: float = 0.0):
+        return np.asarray(
+            jax.grad(
+                lambda l: compute_factored_loss_breakdown(
+                    l,
+                    tg,
+                    loss_options=LossOptions(
+                        active_offset_neg_weight=w,
+                        label_smoothing_alpha=alpha,
+                    ),
+                ).offset
+            )(lg)
+        )[..., OFFSET_OFFSET : OFFSET_OFFSET + NUM_PIANO_KEYS]
+
+    g1 = offset_grad(logits, targets_j, 1.0)
+    w = 3.5
+    gw = offset_grad(logits, targets_j, w)
+    assert np.all(np.isfinite(gw))
+
+    ratios = gw / np.where(np.abs(g1) > 1e-12, g1, 1.0)
+    expected_interior_k10 = set(range(5, 13))
+    expected_guard_k12 = {8, 9, 10, 11, 12}
+    expected_guard_k15_16 = {4, 5, 6}
+    for t in range(T):
+        assert ratios[t, 10] == pytest.approx(w if t in expected_interior_k10 else 1.0, rel=1e-5, abs=1e-5), f"t={t} key=10"
+        assert ratios[t, 12] == pytest.approx(1.0 if t in expected_guard_k12 else w, rel=1e-5, abs=1e-5), f"t={t} key=12"
+        assert ratios[t, 15] == pytest.approx(1.0 if t in expected_guard_k15_16 else w, rel=1e-5, abs=1e-5), f"t={t} key=15"
+        assert ratios[t, 16] == pytest.approx(1.0 if t in expected_guard_k15_16 else w, rel=1e-5, abs=1e-5), f"t={t} key=16"
+        assert ratios[t, 20] == pytest.approx(1.0, rel=1e-5, abs=1e-5), f"t={t} key=20 (short note)"
+        assert ratios[t, 30] == pytest.approx(1.0, rel=1e-5, abs=1e-5), f"t={t} key=30 (inactive)"
+
+    # Explicit batched (B=2, T=20) parity check
+    logits_b = jnp.stack([logits, logits * 0.5], axis=0)
+    targets_b = jnp.stack([targets_j, targets_j], axis=0)
+    g1_b = offset_grad(logits_b, targets_b, 1.0)
+    gw_b = offset_grad(logits_b, targets_b, w)
+    ratios_b = gw_b / np.where(np.abs(g1_b) > 1e-12, g1_b, 1.0)
+    for b in range(2):
+        for t in range(T):
+            assert ratios_b[b, t, 10] == pytest.approx(w if t in expected_interior_k10 else 1.0, rel=1e-5, abs=1e-5)
+            assert ratios_b[b, t, 12] == pytest.approx(1.0 if t in expected_guard_k12 else w, rel=1e-5, abs=1e-5)
+
+    # Zero-frame windows (T=0) rejected cleanly instead of returning NaN
+    with pytest.raises(ValueError, match="non-empty"):
+        compute_factored_loss_breakdown(
+            jnp.zeros((0, PACKED_HEAD_DIM), dtype=jnp.float32),
+            jnp.zeros((0, PACKED_TARGET_DIM), dtype=jnp.float32),
+            loss_options=LossOptions(active_offset_neg_weight=2.0),
+        )
+
+    # Short edge-length windows (T=1, T=2) produce finite loss and finite gradients
+    for t_edge in (1, 2):
+        lg_e = logits[:t_edge]
+        tg_e = targets_j[:t_edge]
+        bd = compute_factored_loss_breakdown(
+            lg_e, tg_e, loss_options=LossOptions(active_offset_neg_weight=2.0)
+        )
+        g_e = jax.grad(
+            lambda l: compute_factored_loss_breakdown(
+                l, tg_e, loss_options=LossOptions(active_offset_neg_weight=2.0)
+            ).total
+        )(lg_e)
+        assert np.isfinite(float(bd.offset))
+        assert bool(jnp.all(jnp.isfinite(g_e)))
+
+    # Label smoothing (alpha=0.10) + bfloat16 rounding safety
+    alpha = 0.10
+    tgt_smooth = targets.copy()
+    tgt_smooth[:, ONSET_OFFSET : ONSET_OFFSET + NUM_PIANO_KEYS] = np.clip(
+        tgt_smooth[:, ONSET_OFFSET : ONSET_OFFSET + NUM_PIANO_KEYS], alpha, 1.0 - alpha
+    )
+    tgt_smooth[:, OFFSET_OFFSET : OFFSET_OFFSET + NUM_PIANO_KEYS] = np.clip(
+        tgt_smooth[:, OFFSET_OFFSET : OFFSET_OFFSET + NUM_PIANO_KEYS], alpha, 1.0 - alpha
+    )
+    tgt_smooth[:, FRAME_OFFSET : FRAME_OFFSET + NUM_PIANO_KEYS] = np.clip(
+        tgt_smooth[:, FRAME_OFFSET : FRAME_OFFSET + NUM_PIANO_KEYS], alpha, 1.0 - alpha
+    )
+    tgt_smooth_j = jnp.asarray(tgt_smooth, dtype=jnp.bfloat16)
+    g1_s = offset_grad(logits, tgt_smooth_j, 1.0, alpha=alpha)
+    gw_s = offset_grad(logits, tgt_smooth_j, 2.0, alpha=alpha)
+    ratios_s = gw_s / np.where(np.abs(g1_s) > 1e-12, g1_s, 1.0)
+    for t in range(T):
+        assert ratios_s[t, 10] == pytest.approx(2.0 if t in expected_interior_k10 else 1.0, rel=1e-4, abs=1e-4)
+        assert ratios_s[t, 12] == pytest.approx(1.0 if t in expected_guard_k12 else 2.0, rel=1e-4, abs=1e-4)

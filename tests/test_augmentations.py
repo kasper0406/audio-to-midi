@@ -455,3 +455,70 @@ def test_mild_gain_range_and_velocity_mask_under_augmentations():
         assert np.all((scales_r >= min_scale - 1e-5) & (scales_r <= max_scale + 1e-5))
         np.testing.assert_array_equal(ev_r[:, :, VELOCITY_MASK_SLICE], base_events[:, :, VELOCITY_MASK_SLICE])
         np.testing.assert_array_equal(ev_r[:, :, PEDAL_MASK_INDEX], base_events[:, :, PEDAL_MASK_INDEX])
+
+
+def test_mono_fold_augmentation_rust_and_numpy_parity_and_validation():
+    """mono_fold_probability duplicates mono [M, M], preserves stereo RMS, guards against
+    anti-phase cancellation, respects is_mono, and rejects bool/NaN/out-of-range values
+    consistently across TransformSettings, train.build_transform_settings, and Rust modelutil."""
+    from maestro_dataset import _apply_transformations_numpy
+    import train as train_module
+
+    for field in ("channel_switch_probability", "phone_mic_probability", "mono_fold_probability"):
+        for bad_p in (-0.01, 1.01, float("nan"), float("inf"), True, np.bool_(True)):
+            with pytest.raises(ValueError):
+                TransformSettings(**{field: bad_p})  # type: ignore[arg-type]
+            with pytest.raises(ValueError):
+                train_module.build_transform_settings(**{field: bad_p})  # type: ignore[arg-type]
+            if HAS_RUST_AUGS:
+                with pytest.raises(ValueError):
+                    modelutil.DatasetTransfromSettings(**{field: bad_p})
+                rs = modelutil.DatasetTransfromSettings()
+                with pytest.raises(ValueError):
+                    setattr(rs, field, bad_p)
+        if HAS_RUST_AUGS:
+            with pytest.raises(TypeError):
+                modelutil.DatasetTransfromSettings(**{field: None})
+            rs = modelutil.DatasetTransfromSettings()
+            with pytest.raises(TypeError):
+                setattr(rs, field, None)
+
+    sr = 16000
+    n = 4000
+    t = np.arange(n, dtype=np.float32) / float(sr)
+    left = 0.5 * np.sin(2.0 * np.pi * 440.0 * t)
+    right = 0.3 * np.cos(2.0 * np.pi * 660.0 * t)
+    stereo = np.stack([left, right], axis=0).astype(np.float32)
+    antiphase = np.stack([left, -left], axis=0).astype(np.float32)
+    orig_rms = float(np.sqrt(np.mean(0.5 * (left.astype(np.float64) ** 2 + right.astype(np.float64) ** 2))))
+
+    audio = np.stack([stereo, stereo, antiphase], axis=0)
+    events = np.zeros((3, 40, MIDI_EVENT_VOCCAB_SIZE), dtype=np.float32)
+    ts = TransformSettings(mono_fold_probability=1.0, seed=17)
+
+    # NumPy path: item 0 folded to [M, M] with preserved RMS; item 1 is_mono -> untouched;
+    # item 2 anti-phase -> cancellation guard skips fold so labeled audio is NOT silenced!
+    ev_np, au_np = _apply_transformations_numpy(
+        events, audio, ts, is_mono=[False, True, False], allow_stereo_augment_on_mono=False, rng=np.random.default_rng(17)
+    )
+    np.testing.assert_array_equal(au_np[0, 0], au_np[0, 1])
+    np.testing.assert_array_equal(au_np[1], audio[1])
+    np.testing.assert_array_equal(au_np[2], antiphase)
+    np.testing.assert_array_equal(ev_np, events)
+    folded_rms_np = float(np.sqrt(np.mean(au_np[0].astype(np.float64) ** 2)))
+    assert folded_rms_np == pytest.approx(orig_rms, rel=1e-4, abs=1e-4)
+
+    if HAS_RUST_AUGS:
+        au_r, ev_r = modelutil.transform_events_and_audio(
+            audio,
+            events,
+            ts.to_modelutils(),
+            is_mono=[False, True, False],
+            allow_stereo_augment_on_mono=False,
+            sample_rate=sr,
+        )
+        np.testing.assert_array_equal(au_r[0, 0], au_r[0, 1])
+        np.testing.assert_array_equal(au_r[1], audio[1])
+        np.testing.assert_array_equal(au_r[2], antiphase)
+        np.testing.assert_array_equal(ev_r, events)
+        np.testing.assert_allclose(au_r[0], au_np[0], atol=1e-5, rtol=1e-5)

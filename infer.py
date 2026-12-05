@@ -492,6 +492,8 @@ def resolve_checkpoint_model_config(ckpt_metadata) -> dict:
     metadata = getattr(ckpt_metadata, "custom_metadata", ckpt_metadata) or {}
     saved = metadata.get("model", {})
     config = {**model_config, **{key: saved[key] for key in model_config.keys() & saved.keys()}}
+    if "stem_mono" not in saved:
+        config["stem_mono"] = True
     if saved.get("backbone") == "dual-axis" and "dual_axis_version" not in saved:
         config["dual_axis_version"] = 1
     if "dims" in saved:
@@ -595,6 +597,8 @@ def load_newest_checkpoint(
         override = dict(config)
         if override.get("backbone") == "dual-axis" and "dual_axis_version" not in override:
             override["dual_axis_version"] = saved_config["dual_axis_version"]
+        if "stem_mono" not in override:
+            override["stem_mono"] = saved_config["stem_mono"]
         active_config = resolve_checkpoint_model_config({"model": override})
     else:
         active_config = saved_config
