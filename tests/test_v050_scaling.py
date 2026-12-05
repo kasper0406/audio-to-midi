@@ -794,3 +794,208 @@ def test_full_scale_stablehlo_fp16_audit_all_four_arms(arm: str):
             include_finger_release=False,
         )
         assert len(jax_exported_v4.out_avals) == 5
+
+
+# ---------------------------------------------------------------------------
+# 7. Regression tests for Codex P1 findings (resume WSD, paired head aug,
+#    exact Muon/AdamW telemetry partition, and pinned eval checkpoint safety)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_wsd_resume_restores_schedule_counts_for_muon_and_adamw():
+    cfg = _small_dual_axis_config()
+    model, _ = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(0))
+    params = eqx.filter(model, eqx.is_inexact_array)
+
+    tx_muon, muon_sched = train_mod.setup_optimizers(
+        base_learning_rate=1e-4,
+        weight_decay=0.005,
+        warmup_steps=2000,
+        num_steps=20_000,
+        lr_min_ratio=0.05,
+        optimizer="muon",
+        lr_schedule="wsd",
+        lr_decay_steps=5000,
+    )
+    opt_state = tx_muon.init(params)
+    # Simulate resuming at step 15,000 -> both Muon & AdamW schedule counters advance to 15,000
+    resumed = train_mod.set_optimizer_schedule_count(opt_state, 15_000)
+    sched_nodes = [
+        n
+        for n in jax.tree_util.tree_leaves(
+            resumed, is_leaf=lambda x: isinstance(x, optax.ScaleByScheduleState)
+        )
+        if isinstance(n, optax.ScaleByScheduleState)
+    ]
+    assert len(sched_nodes) == 2
+    assert all(int(n.count) == 15_000 for n in sched_nodes)
+    assert train_mod.extract_optimizer_update_count(resumed, 0) == 15_000
+    # After 5000 more updates, schedule lands cleanly at 0.05 * peak
+    assert np.isclose(float(muon_sched(15_000 + 5000)), 3e-3 * 0.05, rtol=1e-5)
+
+    # Also verify ensemble-batched per-member count restoration
+    batched = jax.tree_util.tree_map(lambda x: jnp.stack([x, x]), opt_state)
+    resumed_ens = train_mod.set_optimizer_schedule_count(batched, [14_995, 15_000])
+    assert train_mod.extract_optimizer_update_count(resumed_ens, 0) == 14_995
+    assert train_mod.extract_optimizer_update_count(resumed_ens, 1) == 15_000
+
+
+def test_p1_finger_release_head_does_not_alter_paired_maestro_or_mixed_augmentations(tmp_path: Path):
+    bouncer_dir = _create_synthetic_bouncer_dir(tmp_path / "bouncer", num_clips=4)
+    maestro_dir = _create_synthetic_maestro_dir(tmp_path / "maestro", num_pieces=2)
+    dist_dir, ff_dir = _create_synthetic_distractor_and_farfield(tmp_path / "aug")
+
+    settings = TransformSettings(
+        pan_probability=0.5,
+        channel_switch_probability=0.5,
+        mono_fold_probability=0.25,
+        mixup_probability=0.4,
+        gain_probability=0.5,
+        noise_probability=0.5,
+        tuning_jitter_probability=0.5,
+        reverb_probability=0.5,
+        eq_probability=0.5,
+        phone_mic_probability=0.3,
+        distractor_dir=str(dist_dir),
+        distractor_probability=0.3,
+        distractor_negative_probability=0.1,
+        farfield_dir=str(ff_dir),
+        farfield_probability=0.2,
+        farfield_negative_probability=0.1,
+        seed=5555,
+    )
+
+    loader_444 = create_mixed_dataset_loader(
+        bouncer_dir=bouncer_dir,
+        maestro_dir=maestro_dir,
+        batch_size=4,
+        num_workers=0,
+        num_epochs=2,
+        maestro_ratio=0.5,
+        sample_rate=16_000,
+        duration=5.0,
+        output_divisions=250,
+        transform_settings=settings,
+        seed=42,
+        mini_batch_size=2,
+        include_finger_release=False,
+    )
+    loader_620 = create_mixed_dataset_loader(
+        bouncer_dir=bouncer_dir,
+        maestro_dir=maestro_dir,
+        batch_size=4,
+        num_workers=0,
+        num_epochs=2,
+        maestro_ratio=0.5,
+        sample_rate=16_000,
+        duration=5.0,
+        output_divisions=250,
+        transform_settings=settings,
+        seed=42,
+        mini_batch_size=2,
+        include_finger_release=True,
+    )
+    for step_idx in range(2):
+        ev_444, au_444 = next(loader_444)
+        ev_620, au_620 = next(loader_620)
+        assert ev_444.shape == (4, 250, PACKED_TARGET_DIM)
+        assert ev_620.shape == (4, 250, PACKED_TARGET_WITH_KEY_RELEASE_DIM)
+        assert np.array_equal(au_444, au_620), f"step {step_idx}: finger_release_head changed audio draws!"
+        assert np.array_equal(ev_444, ev_620[..., :PACKED_TARGET_DIM]), (
+            f"step {step_idx}: finger_release_head changed core 444 target draws!"
+        )
+
+
+def test_p1_muon_telemetry_flags_match_param_leaves_1to1_and_adamw_is_all_adam():
+    cfg = _small_dual_axis_config(finger_release_head=True)
+    model, _ = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(0))
+    params = eqx.filter(model, eqx.is_inexact_array)
+    leaves = jax.tree_util.tree_leaves(params)
+
+    tx_muon, _ = train_mod.setup_optimizers(1e-4, 0.005, 10, 100, optimizer="muon")
+    muon_flags = train_mod.build_muon_telemetry_flags(params, tx_muon.init(params))
+    assert len(muon_flags) == len(leaves)
+    muon_count, adamw_count = train_mod.summarize_muon_param_routing(params)
+    flagged_muon_elems = sum(int(l.size) for l, is_m in zip(leaves, muon_flags) if is_m)
+    flagged_adam_elems = sum(int(l.size) for l, is_m in zip(leaves, muon_flags) if not is_m)
+    assert flagged_muon_elems == muon_count
+    assert flagged_adam_elems == adamw_count
+
+    tx_adamw, _ = train_mod.setup_optimizers(1e-4, 0.005, 10, 100, optimizer="adamw")
+    adamw_flags = train_mod.build_muon_telemetry_flags(params, tx_adamw.init(params))
+    assert len(adamw_flags) == len(leaves)
+    assert not any(adamw_flags)
+
+
+def test_p1_pinned_eval_step_saved_on_skipped_update_and_sidecar_persists_across_resume(tmp_path: Path):
+    ckpt_dir = tmp_path / "pinned_resume_ckpt"
+    # Sidecar persists eval_save_steps & per-step schedule counts across resume even if CLI omits them
+    train_mod.save_checkpoint_sidecar(ckpt_dir, eval_save_steps=(10000, 15000, 20000))
+    train_mod.save_checkpoint_sidecar(ckpt_dir, schedule_step=15000, schedule_counts=[14998])
+    loaded = train_mod.load_checkpoint_sidecar(ckpt_dir)
+    assert loaded["eval_save_steps"] == [10000, 15000, 20000]
+    assert loaded["schedule_counts"]["15000"] == [14998]
+
+    # Pinned step 2 must still save last valid weights even if step 2 has NaN audio
+    cfg = _small_dual_axis_config(finger_release_head=False)
+
+    @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
+    def make_ens(k):
+        return eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, k)
+
+    model_ens, state_ens = make_ens(jnp.stack([jax.random.key(1)]))
+    tx, lr_sched = train_mod.setup_optimizers(1e-4, 0.005, 1, 4, optimizer="adamw")
+
+    @eqx.filter_vmap
+    def init_opt(m):
+        return tx.init(eqx.filter(m, eqx.is_inexact_array))
+
+    opt_state_ens = init_opt(model_ens)
+    rope = precompute_frequencies(get_model_attention_size(model_ens), 64)
+    mgr = train_mod.create_training_checkpoint_manager(
+        ckpt_dir / "run",
+        active_config=cfg,
+        options=train_mod.build_checkpoint_manager_options(
+            checkpoint_every=10,
+            max_checkpoints_to_keep=2,
+            eval_save_steps=(2,),
+        ),
+        item_names=("params", "state"),
+    )
+
+    class _NoopWriter:
+        def add_scalar(self, *args, **kwargs): pass
+        def add_figure(self, *args, **kwargs): pass
+        def flush(self): pass
+
+    valid_ev = np.zeros((2, 50, PACKED_TARGET_DIM), dtype=np.float32)
+    valid_ev[:, :, PEDAL_MASK_INDEX] = 1.0
+    valid_au = np.random.default_rng(0).normal(scale=0.1, size=(2, 2, 16_000)).astype(np.float32)
+    nan_au = np.full_like(valid_au, np.nan)
+
+    batches = [(valid_ev, valid_au), (valid_ev, nan_au)]
+    train_mod.train(
+        _NoopWriter(),
+        model_ens,
+        state_ens,
+        tx,
+        iter(batches),
+        opt_state_ens,
+        mgr,
+        learning_rate_schedule=lr_sched,
+        device_mesh=np.array(jax.devices()[:1]),
+        num_model_output_frames=50,
+        rope_freqs=rope,
+        testset_dirs={},
+        minibatch_size=2,
+        num_steps=2,
+        print_every=10,
+        testset_loss_every=99,
+        key=jax.random.PRNGKey(0),
+        attention_implementation="xla",
+    )
+    mgr.wait_until_finished()
+    assert 2 in mgr.all_steps()
+    sidecar = train_mod.load_checkpoint_sidecar(ckpt_dir / "run")
+    assert sidecar["schedule_counts"]["2"] == [1]
+

@@ -3,6 +3,7 @@ from pathlib import Path
 from typing import Callable, Dict, Mapping, Optional, Sequence
 import argparse
 import inspect
+import json
 import math
 import os
 import queue
@@ -1198,16 +1199,21 @@ def train(
         # reusing their key handle after `train()` never hit a donated-buffer error.
         key = _place_replicated(jnp.array(key, copy=True), replicate_everywhere)
 
-    # Precompute static per-leaf Muon/AdamW partition flags once outside JIT for zero-overhead
-    # update-to-weight RMS ratio telemetry.
+    # Precompute static 1-to-1 per-leaf Muon/AdamW partition flags once outside JIT for
+    # zero-overhead update-to-weight RMS ratio telemetry (all-AdamW for AdamW-only runs).
     _single_member_params = jax.tree_util.tree_map(
         lambda x: x[0], eqx.filter(model_ensemble, eqx.is_inexact_array)
     )
-    _muon_dim_nums = build_muon_dimension_numbers(_single_member_params)
-    _muon_leaf_flags = tuple(
-        dn is not None for dn in jax.tree_util.tree_leaves(_muon_dim_nums, is_leaf=lambda n: n is None)
-    )
+    _muon_leaf_flags = build_muon_telemetry_flags(_single_member_params, opt_state_ensemble)
     _has_finger_release = getattr(getattr(model_ensemble, "decoder", None), "key_frame_head", None) is not None
+    _pinned_eval_steps = frozenset(
+        getattr(getattr(checkpoint_manager, "_options", None), "save_on_steps", None) or ()
+    )
+    _checkpoint_dir = (
+        Path(checkpoint_manager.directory)
+        if getattr(checkpoint_manager, "directory", None) is not None
+        else None
+    )
 
     def _partition_update_weight_rms_ratios(updates_tree, params_tree):
         u_leaves = jax.tree_util.tree_leaves(updates_tree)
@@ -1601,7 +1607,13 @@ def train(
                 last_step_any_valid = bool(np.any(last_valid))
 
             if should_save:
-                if last_step_any_valid:
+                is_pinned_step = step in _pinned_eval_steps
+                if last_step_any_valid or is_pinned_step:
+                    if not last_step_any_valid:
+                        print(
+                            f"Encountered non-finite loss or gradients at pinned eval step {step}; "
+                            "saving last valid model weights."
+                        )
                     model_ensemble = jax.tree.unflatten(treedef_model, flat_model)
                     state_ensemble = jax.tree.unflatten(treedef_state, flat_state)
                     filtered_model = eqx.filter(model_ensemble, eqx.is_inexact_array)
@@ -1622,6 +1634,18 @@ def train(
                         step,
                         args=ocp.args.Composite(**save_items),
                     )
+                    if _checkpoint_dir is not None:
+                        opt_state_for_save = jax.tree.unflatten(treedef_opt_state, flat_opt_state)
+                        sched_counts = [
+                            extract_optimizer_update_count(opt_state_for_save, i)
+                            for i in range(ensemble_size)
+                        ]
+                        if all(c is not None for c in sched_counts):
+                            save_checkpoint_sidecar(
+                                _checkpoint_dir,
+                                schedule_step=step,
+                                schedule_counts=[int(c) for c in sched_counts],
+                            )
                 else:
                     print(
                         f"Encountered non-finite loss or gradients at step {step}; "
@@ -2248,6 +2272,36 @@ def summarize_muon_param_routing(params) -> tuple[int, int]:
     return muon_count, adamw_count
 
 
+def is_muon_opt_state(opt_state) -> bool:
+    """Return True if ``opt_state`` contains Optax Muon partition state."""
+    muon_state_cls = getattr(optax.contrib, "MuonState", None)
+    if muon_state_cls is None:
+        return False
+    return any(
+        isinstance(node, muon_state_cls)
+        for node in jax.tree_util.tree_leaves(
+            opt_state, is_leaf=lambda n: isinstance(n, muon_state_cls)
+        )
+    )
+
+
+def build_muon_telemetry_flags(single_member_params, opt_state) -> tuple[bool, ...]:
+    """Return one boolean per inexact leaf of ``single_member_params`` indicating Muon routing."""
+    num_leaves = len(jax.tree_util.tree_leaves(single_member_params))
+    if not is_muon_opt_state(opt_state):
+        return (False,) * num_leaves
+    dim_nums = build_muon_dimension_numbers(single_member_params)
+    flags: list[bool] = []
+
+    def _collect(leaf, dn):
+        flags.append(dn is not None)
+        return None
+
+    jax.tree_util.tree_map(_collect, single_member_params, dim_nums)
+    assert len(flags) == num_leaves, f"Expected {num_leaves} telemetry flags, got {len(flags)}"
+    return tuple(flags)
+
+
 def extract_optimizer_update_count(opt_state, member_idx: int = 0) -> Optional[int]:
     """Return the Optax schedule update counter for `member_idx` (or None if unavailable)."""
     schedule_states = [
@@ -2265,6 +2319,75 @@ def extract_optimizer_update_count(opt_state, member_idx: int = 0) -> Optional[i
         return None
     idx = min(max(0, int(member_idx)), int(counts.size) - 1)
     return int(counts[idx])
+
+
+def set_optimizer_schedule_count(opt_state, counts: int | Sequence[int]):
+    """Set all Optax ``ScaleByScheduleState.count`` leaves (Muon & AdamW) on checkpoint resume."""
+    def _update(node):
+        if isinstance(node, optax.ScaleByScheduleState):
+            if isinstance(counts, (int, np.integer)):
+                arr = jnp.full_like(node.count, max(0, int(counts)))
+            else:
+                vals = jnp.asarray([max(0, int(c)) for c in counts], dtype=node.count.dtype)
+                arr = vals.reshape(node.count.shape)
+            return optax.ScaleByScheduleState(count=arr)
+        return node
+
+    return jax.tree_util.tree_map(
+        _update,
+        opt_state,
+        is_leaf=lambda n: isinstance(n, optax.ScaleByScheduleState),
+    )
+
+
+_CHECKPOINT_SIDECAR_NAME = "train_checkpoint_state.json"
+
+
+def load_checkpoint_sidecar(checkpoint_dir: Path) -> dict:
+    """Load persisted eval_save_steps & per-step optimizer schedule counts (returns empty defaults if absent)."""
+    sidecar_path = Path(checkpoint_dir) / _CHECKPOINT_SIDECAR_NAME
+    if not sidecar_path.is_file():
+        return {"eval_save_steps": [], "schedule_counts": {}}
+    try:
+        data = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {"eval_save_steps": [], "schedule_counts": {}}
+        raw_steps = data.get("eval_save_steps", [])
+        steps = sorted({int(s) for s in raw_steps if isinstance(s, (int, float)) and int(s) >= 1})
+        raw_counts = data.get("schedule_counts", {})
+        counts = {}
+        if isinstance(raw_counts, dict):
+            for k, v in raw_counts.items():
+                if isinstance(v, list) and all(isinstance(x, (int, float)) for x in v):
+                    counts[str(k)] = [int(x) for x in v]
+        return {"eval_save_steps": steps, "schedule_counts": counts}
+    except Exception:
+        return {"eval_save_steps": [], "schedule_counts": {}}
+
+
+def save_checkpoint_sidecar(
+    checkpoint_dir: Path,
+    *,
+    eval_save_steps: Optional[Sequence[int]] = None,
+    schedule_step: Optional[int] = None,
+    schedule_counts: Optional[Sequence[int]] = None,
+) -> dict:
+    """Atomically merge and persist pinned eval_save_steps and per-step schedule counts."""
+    ckpt_dir = Path(checkpoint_dir)
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    state = load_checkpoint_sidecar(ckpt_dir)
+    if eval_save_steps is not None:
+        merged = sorted(
+            set(state["eval_save_steps"]) | {int(s) for s in eval_save_steps if int(s) >= 1}
+        )
+        state["eval_save_steps"] = merged
+    if schedule_step is not None and schedule_counts is not None:
+        state["schedule_counts"][str(int(schedule_step))] = [int(c) for c in schedule_counts]
+    sidecar_path = ckpt_dir / _CHECKPOINT_SIDECAR_NAME
+    tmp_path = ckpt_dir / f".{_CHECKPOINT_SIDECAR_NAME}.{os.getpid()}.tmp"
+    tmp_path.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(tmp_path, sidecar_path)
+    return state
 
 
 def setup_optimizers(
@@ -3405,10 +3528,20 @@ def main():
     audio_to_midi_ensemble = change_fp_precision(audio_to_midi_ensemble, dtype=MODEL_DTYPE)
     print(audio_to_midi_ensemble)
 
+    persisted_sidecar = load_checkpoint_sidecar(checkpoint_path) if existing_step is not None else {
+        "eval_save_steps": [],
+        "schedule_counts": {},
+    }
+    effective_eval_save_steps = tuple(
+        sorted(set(persisted_sidecar["eval_save_steps"]) | set(args.eval_save_steps))
+    )
+    if effective_eval_save_steps:
+        save_checkpoint_sidecar(checkpoint_path, eval_save_steps=effective_eval_save_steps)
+
     checkpoint_options = build_checkpoint_manager_options(
         checkpoint_every=checkpoint_every,
         max_checkpoints_to_keep=checkpoints_to_keep,
-        eval_save_steps=args.eval_save_steps,
+        eval_save_steps=effective_eval_save_steps,
     )
     checkpoint_item_names = (
         ('params', 'state', 'ema_params', 'ema_state')
@@ -3530,12 +3663,23 @@ def main():
     def make_opt_states(model):
         # The filtering is necessary to have the opt-state flattening working
         return tx.init(eqx.filter(model, eqx.is_inexact_array))
-    opt_state_ensemble = _place_replicated(make_opt_states(audio_to_midi_ensemble), replicate_everywhere)
+    opt_state_ensemble = make_opt_states(audio_to_midi_ensemble)
     if step_to_restore is not None:
+        ensemble_size_restored = _ensemble_size_from_tree(audio_to_midi_ensemble)
+        saved_sched_counts = persisted_sidecar["schedule_counts"].get(str(int(step_to_restore)))
+        if (
+            isinstance(saved_sched_counts, list)
+            and len(saved_sched_counts) == ensemble_size_restored
+        ):
+            resume_counts = [int(c) for c in saved_sched_counts]
+        else:
+            resume_counts = [int(step_to_restore)] * ensemble_size_restored
+        opt_state_ensemble = set_optimizer_schedule_count(opt_state_ensemble, resume_counts)
         print(
-            f"Note: optimizer state is reinitialized on checkpoint resume (step {step_to_restore}); "
-            "LR warmup restarts from optimizer update 0."
+            f"Note: optimizer momentum state is reinitialized on checkpoint resume (step {step_to_restore}); "
+            f"LR schedule resumes at update count {resume_counts}."
         )
+    opt_state_ensemble = _place_replicated(opt_state_ensemble, replicate_everywhere)
     training_key = _place_replicated(training_key, replicate_everywhere)
 
     print("Setting up dataset loader...")
@@ -3594,7 +3738,7 @@ def main():
         f"lr_schedule={args.lr_schedule}, lr_decay_steps={args.lr_decay_steps}, "
         f"label_smoothing={transform_settings.label_smoothing_alpha}, lr_min_ratio={args.lr_min_ratio}, "
         f"seed={loader_seed}, aug_seed={aug_seed}, "
-        f"max_checkpoints_to_keep={checkpoints_to_keep}, eval_save_steps={args.eval_save_steps}, "
+        f"max_checkpoints_to_keep={checkpoints_to_keep}, eval_save_steps={effective_eval_save_steps}, "
         f"channel_switch_probability={transform_settings.channel_switch_probability}, "
         f"mono_fold_probability={transform_settings.mono_fold_probability}, "
         f"phone_mic_probability={transform_settings.phone_mic_probability}, rir_dir={transform_settings.rir_dir}, "

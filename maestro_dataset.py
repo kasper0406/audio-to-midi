@@ -51,7 +51,7 @@ from audio_to_midi_dataset import (
     MODEL_AUDIO_LENGTH,
 )
 from eval_metrics import NoteList, NUM_PIANO_KEYS, PIANO_MAX_MIDI, PIANO_MIN_MIDI
-from grain_loader import TransformSettings, create_dataset_loader, rebatch_chunks
+from grain_loader import TransformSettings, create_dataset_loader, derive_deterministic_seed, rebatch_chunks
 from labels import (
     FRAME_OFFSET,
     FRAME_SLICE,
@@ -1794,17 +1794,19 @@ def apply_maestro_augmentations(
     if rng is None and transform_settings.seed is not None:
         # The Rust pipeline derives its seeded stream from ``seed ^ hash(sample_names)``, and
         # MAESTRO batches always carry the same placeholder names, so a fixed seed would replay
-        # identical augmentation draws on every batch. Fold the deterministic global batch index
-        # (when available) and a digest of the batch contents into the seed: reproducible across
-        # runs and worker counts, yet distinct across batches and epochs.
-        digest = hashlib.blake2b(digest_size=8)
+        # identical augmentation draws on every batch. When a deterministic global batch index is
+        # supplied by Grain (`map_with_index`), derive the seed strictly from `(seed, batch_index)`
+        # so enabling auxiliary target heads (444 vs 620 columns) never alters augmentation draws.
+        # For unindexed direct calls, hash audio + core 444 target columns only.
         if batch_index is not None:
-            digest.update((int(batch_index) & ((1 << 64) - 1)).to_bytes(8, "little"))
-        digest.update(audio_f32)
-        digest.update(events_f32)
-        batch_seed = (int(transform_settings.seed) ^ int.from_bytes(digest.digest(), "little")) & (
-            (1 << 64) - 1
-        )
+            batch_seed = derive_deterministic_seed(int(transform_settings.seed), int(batch_index))
+        else:
+            digest = hashlib.blake2b(digest_size=8)
+            digest.update(audio_f32)
+            digest.update(np.ascontiguousarray(events_f32[..., :PACKED_TARGET_DIM]))
+            batch_seed = (
+                int(transform_settings.seed) ^ int.from_bytes(digest.digest(), "little")
+            ) & ((1 << 64) - 1)
         transform_settings = replace(transform_settings, seed=batch_seed)
 
     if rng is None and hasattr(modelutil, "transform_events_and_audio"):
