@@ -996,6 +996,18 @@ def test_p1_pinned_eval_step_saved_on_skipped_update_and_sidecar_persists_across
     )
     mgr.wait_until_finished()
     assert 2 in mgr.all_steps()
+    # Schedule counts commit atomically in Orbax per-step custom_metadata (even without sidecar!)
+    atomic_counts = train_mod.extract_checkpoint_schedule_counts(
+        mgr, 2, ensemble_size=1, sidecar=None
+    )
+    assert atomic_counts == [1]
     sidecar = train_mod.load_checkpoint_sidecar(ckpt_dir / "run")
     assert sidecar["schedule_counts"]["2"] == [1]
+
+    # Resume seed offset leaves fresh seeds intact and deterministically advances resumed seeds
+    assert train_mod.resolve_effective_seeds(42, 42, resume_step=None) == (42, 42)
+    res_l, res_a = train_mod.resolve_effective_seeds(42, 42, resume_step=15_000)
+    assert (res_l, res_a) != (42, 42)
+    assert train_mod.resolve_effective_seeds(42, 42, resume_step=15_000) == (res_l, res_a)
+
 

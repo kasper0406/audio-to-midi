@@ -68,7 +68,12 @@ from infer import (
     make_sharded_restore_target,
     resolve_checkpoint_model_config,
 )
-from grain_loader import TransformSettings, AudioToMidiSource, create_dataset_loader
+from grain_loader import (
+    AudioToMidiSource,
+    TransformSettings,
+    create_dataset_loader,
+    derive_deterministic_seed,
+)
 from maestro_dataset import create_mixed_dataset_loader
 from rope import precompute_frequencies, RopeFreqs
 
@@ -1630,22 +1635,36 @@ def train(
                                 "ema_step": [int(x) for x in np.asarray(ema_step_ensemble).reshape(-1)],
                             }
                         )
-                    checkpoint_manager.save(
-                        step,
-                        args=ocp.args.Composite(**save_items),
+                    opt_state_for_save = jax.tree.unflatten(treedef_opt_state, flat_opt_state)
+                    sched_counts = [
+                        extract_optimizer_update_count(opt_state_for_save, i)
+                        for i in range(ensemble_size)
+                    ]
+                    valid_sched_counts = (
+                        [int(c) for c in sched_counts]
+                        if all(c is not None for c in sched_counts)
+                        else None
                     )
-                    if _checkpoint_dir is not None:
-                        opt_state_for_save = jax.tree.unflatten(treedef_opt_state, flat_opt_state)
-                        sched_counts = [
-                            extract_optimizer_update_count(opt_state_for_save, i)
-                            for i in range(ensemble_size)
-                        ]
-                        if all(c is not None for c in sched_counts):
-                            save_checkpoint_sidecar(
-                                _checkpoint_dir,
-                                schedule_step=step,
-                                schedule_counts=[int(c) for c in sched_counts],
-                            )
+                    save_kwargs = {"args": ocp.args.Composite(**save_items)}
+                    if valid_sched_counts is not None:
+                        try:
+                            save_params = inspect.signature(checkpoint_manager.save).parameters
+                            if "custom_metadata" in save_params or any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD
+                                for p in save_params.values()
+                            ):
+                                save_kwargs["custom_metadata"] = {
+                                    "schedule_counts": valid_sched_counts,
+                                }
+                        except (TypeError, ValueError):
+                            pass
+                    checkpoint_manager.save(step, **save_kwargs)
+                    if _checkpoint_dir is not None and valid_sched_counts is not None:
+                        save_checkpoint_sidecar(
+                            _checkpoint_dir,
+                            schedule_step=step,
+                            schedule_counts=valid_sched_counts,
+                        )
                 else:
                     print(
                         f"Encountered non-finite loss or gradients at step {step}; "
@@ -2338,6 +2357,73 @@ def set_optimizer_schedule_count(opt_state, counts: int | Sequence[int]):
         opt_state,
         is_leaf=lambda n: isinstance(n, optax.ScaleByScheduleState),
     )
+
+
+def resolve_effective_seeds(
+    loader_seed: int,
+    aug_seed: int,
+    resume_step: Optional[int] = None,
+) -> tuple[int, int]:
+    """Return deterministic ``(effective_loader_seed, effective_aug_seed)``.
+
+    Fresh runs (``resume_step is None``) use ``(loader_seed, aug_seed)`` directly for paired
+    reproducibility across arms; resumed runs deterministically fold ``resume_step`` into both
+    seeds so resumed training never replays steps 1..N.
+    """
+    if resume_step is None or int(resume_step) <= 0:
+        return int(loader_seed), int(aug_seed)
+    step_int = int(resume_step)
+    eff_loader = int(derive_deterministic_seed(int(loader_seed), step_int) & 0x7FFFFFFF)
+    eff_aug = int(derive_deterministic_seed(int(aug_seed), step_int))
+    return eff_loader, eff_aug
+
+
+def extract_checkpoint_schedule_counts(
+    checkpoint_manager: ocp.CheckpointManager,
+    step: int,
+    *,
+    ensemble_size: int,
+    sidecar: Optional[Mapping[str, object]] = None,
+) -> list[int]:
+    """Read atomic per-step schedule counts from Orbax `_CHECKPOINT_METADATA`, sidecar, or step fallback."""
+    def _extract_valid(custom) -> Optional[list[int]]:
+        if isinstance(custom, dict):
+            raw = custom.get("schedule_counts")
+            if (
+                isinstance(raw, list)
+                and len(raw) == int(ensemble_size)
+                and all(isinstance(x, (int, float)) for x in raw)
+            ):
+                return [int(x) for x in raw]
+        return None
+
+    ckpt_dir = getattr(checkpoint_manager, "directory", None)
+    if ckpt_dir is not None:
+        step_prefix = getattr(getattr(checkpoint_manager, "_options", None), "step_prefix", None)
+        step_name = f"{step_prefix}_{int(step)}" if step_prefix else str(int(step))
+        meta_file = Path(ckpt_dir) / step_name / "_CHECKPOINT_METADATA"
+        if meta_file.is_file():
+            try:
+                parsed = json.loads(meta_file.read_text(encoding="utf-8"))
+                found = _extract_valid(parsed.get("custom_metadata") if isinstance(parsed, dict) else None)
+                if found is not None:
+                    return found
+            except Exception:
+                pass
+    try:
+        step_meta = checkpoint_manager.metadata(int(step))
+        found = _extract_valid(getattr(step_meta, "custom_metadata", None))
+        if found is not None:
+            return found
+    except Exception:
+        pass
+    if sidecar is not None:
+        raw_map = sidecar.get("schedule_counts")
+        if isinstance(raw_map, dict):
+            saved = raw_map.get(str(int(step)))
+            if isinstance(saved, list) and len(saved) == int(ensemble_size):
+                return [int(x) for x in saved]
+    return [int(step)] * int(ensemble_size)
 
 
 _CHECKPOINT_SIDECAR_NAME = "train_checkpoint_state.json"
@@ -3417,8 +3503,13 @@ def main():
             # jax.random.key(5),
         ])
 
-    loader_seed = int(args.seed)
-    aug_seed = int(args.aug_seed) if args.aug_seed is not None else loader_seed
+    base_loader_seed = int(args.seed)
+    base_aug_seed = int(args.aug_seed) if args.aug_seed is not None else base_loader_seed
+    loader_seed, aug_seed = resolve_effective_seeds(
+        base_loader_seed,
+        base_aug_seed,
+        resume_step=existing_step,
+    )
     transform_settings = build_transform_settings(
         rir_dir=args.rir_dir,
         phone_mic_probability=args.phone_mic_probability,
@@ -3436,7 +3527,9 @@ def main():
     checkpoints_to_keep = int(args.max_checkpoints_to_keep)
     dataset_num_workers = args.num_workers
 
-    main_key = jax.random.PRNGKey(loader_seed)
+    main_key = jax.random.PRNGKey(base_loader_seed)
+    if existing_step is not None:
+        main_key = jax.random.fold_in(main_key, int(existing_step))
     training_key, = jax.random.split(main_key, num=1)
 
     print(f"Running on {num_devices} devices with an effective batch size of {batch_size} with mini-batches {minibatch_size}")
@@ -3666,14 +3759,12 @@ def main():
     opt_state_ensemble = make_opt_states(audio_to_midi_ensemble)
     if step_to_restore is not None:
         ensemble_size_restored = _ensemble_size_from_tree(audio_to_midi_ensemble)
-        saved_sched_counts = persisted_sidecar["schedule_counts"].get(str(int(step_to_restore)))
-        if (
-            isinstance(saved_sched_counts, list)
-            and len(saved_sched_counts) == ensemble_size_restored
-        ):
-            resume_counts = [int(c) for c in saved_sched_counts]
-        else:
-            resume_counts = [int(step_to_restore)] * ensemble_size_restored
+        resume_counts = extract_checkpoint_schedule_counts(
+            checkpoint_manager,
+            step_to_restore,
+            ensemble_size=ensemble_size_restored,
+            sidecar=persisted_sidecar,
+        )
         opt_state_ensemble = set_optimizer_schedule_count(opt_state_ensemble, resume_counts)
         print(
             f"Note: optimizer momentum state is reinitialized on checkpoint resume (step {step_to_restore}); "

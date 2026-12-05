@@ -3669,13 +3669,34 @@ fn resolve_farfield_rir_dir(
     farfield_dir: &Option<String>,
 ) -> Option<String> {
     if let Some(explicit) = farfield_rir_dir.as_deref().filter(|s| !s.trim().is_empty()) {
+        let p = Path::new(explicit);
+        if let Ok(canon) = std::fs::canonicalize(p) {
+            if has_heldout_split_component(&canon) {
+                return None;
+            }
+        }
         return Some(explicit.to_owned());
     }
     let root = farfield_dir.as_deref().filter(|s| !s.trim().is_empty())?;
     let base = Path::new(root);
+    let Ok(canon_base) = std::fs::canonicalize(base) else {
+        return None;
+    };
+    if has_heldout_split_component(&canon_base) {
+        return None;
+    }
     for candidate in ["rirs_stereo", "rirs_mono"] {
         let sub = base.join(candidate);
-        if sub.is_dir() {
+        let Ok(meta) = std::fs::symlink_metadata(&sub) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let Ok(canon_sub) = std::fs::canonicalize(&sub) else {
+            continue;
+        };
+        if canon_sub.starts_with(&canon_base) && !has_heldout_split_component(&canon_sub) {
             return Some(sub.to_string_lossy().into_owned());
         }
     }
@@ -7189,5 +7210,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn resolve_farfield_rir_dir_rejects_symlink_to_heldout_split() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "a2m_ff_rir_symlink_test_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        let ff_dir = root.join("farfield");
+        let val_dir = root.join("val");
+        std::fs::create_dir_all(&ff_dir).unwrap();
+        std::fs::create_dir_all(&val_dir).unwrap();
+        write_test_f32_mono_wav(&val_dir.join("leak.wav"), 16_000, &[1.0, 0.2]);
+        std::os::unix::fs::symlink(&val_dir, ff_dir.join("rirs_stereo")).unwrap();
+
+        let resolved = resolve_farfield_rir_dir(
+            &None,
+            &Some(ff_dir.to_string_lossy().into_owned()),
+        );
+        assert!(resolved.is_none(), "symlinked rirs_stereo -> val/ must be rejected");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
