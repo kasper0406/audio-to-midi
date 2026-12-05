@@ -1,7 +1,9 @@
+from functools import lru_cache
 from pathlib import Path
 import json
 import math
-from typing import List, Optional, Sequence, Tuple
+import tempfile
+from typing import Any, List, Optional, Sequence, Tuple
 
 import os
 import equinox as eqx
@@ -23,7 +25,13 @@ import matplotlib
 import optax
 
 from losses import compute_transcription_loss
-from model import OutputSequenceGenerator, model_config
+from model import (
+    OutputSequenceGenerator,
+    TranscriptionHeads,
+    disable_cudnn_inference_fallback,
+    model_config,
+    resolve_eval_attention_implementation,
+)
 from audio_to_midi_dataset import NUM_VELOCITY_CATEGORIES, MIDI_EVENT_VOCCAB_SIZE, plot_output_probs, AudioToMidiDatasetLoader, MODEL_AUDIO_LENGTH
 from labels import (
     FRAME_SLICE,
@@ -47,12 +55,195 @@ from eval_metrics import (
 import modelutil
 from rope import precompute_frequencies, RopeFreqs
 
+VALID_EVAL_PRECISIONS: Tuple[str, ...] = ("auto", "bf16", "fp32")
+
+
 def change_fp_precision(model, dtype):
     def to_dtype(leaf):
         if eqx.is_inexact_array(leaf):
             return leaf.astype(dtype)
         return leaf
     return jax.tree_util.tree_map(to_dtype, model)
+
+
+def configure_jax_eval_cache(cache_dir: Optional[Path | str] = None) -> Optional[Path]:
+    """Configure JAX's persistent compilation cache for evaluation CLIs with graceful fallback.
+
+    Resolution priority:
+      1. Explicit ``cache_dir`` argument (empty/whitespace disables the cache explicitly).
+      2. ``JAX_COMPILATION_CACHE_DIR`` environment variable (empty/whitespace disables).
+      3. ``$XDG_CACHE_HOME/audio_to_midi/jax_eval_cache`` (or ``~/.cache/audio_to_midi/jax_eval_cache``),
+         lazily falling back to ``<tempdir>/audio_to_midi_jax_cache`` only if the primary location
+         is unavailable or read-only.
+    """
+    def _disable_cache() -> None:
+        jax.config.update("jax_compilation_cache_dir", "")
+
+    def _try_candidate(candidate: Path) -> Optional[Path]:
+        resolved = candidate.expanduser().resolve()
+        resolved.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryFile(dir=resolved):
+            pass
+        jax.config.update("jax_compilation_cache_dir", str(resolved))
+        jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
+        jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
+        jax.config.update(
+            "jax_persistent_cache_enable_xla_caches",
+            "xla_gpu_per_fusion_autotune_cache_dir",
+        )
+        return resolved
+
+    candidate_factories: List[Any] = []
+    if cache_dir is not None:
+        raw = str(cache_dir).strip()
+        if not raw:
+            _disable_cache()
+            return None
+        candidate_factories.append(lambda p=Path(raw): p)
+    elif "JAX_COMPILATION_CACHE_DIR" in os.environ:
+        env_raw = os.environ["JAX_COMPILATION_CACHE_DIR"].strip()
+        if not env_raw:
+            _disable_cache()
+            return None
+        candidate_factories.append(lambda p=Path(env_raw): p)
+    else:
+        def _primary_cache_path() -> Path:
+            xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+            base_cache = Path(xdg) if xdg else (Path.home() / ".cache")
+            return base_cache / "audio_to_midi" / "jax_eval_cache"
+
+        def _fallback_temp_cache_path() -> Path:
+            return Path(tempfile.gettempdir()) / "audio_to_midi_jax_cache"
+
+        candidate_factories.append(_primary_cache_path)
+        candidate_factories.append(_fallback_temp_cache_path)
+
+    last_exc: Optional[Exception] = None
+    for make_candidate in candidate_factories:
+        try:
+            candidate = make_candidate()
+            return _try_candidate(candidate)
+        except Exception as exc:
+            last_exc = exc
+            continue
+
+    _disable_cache()
+    print(
+        f"WARNING: Could not initialize persistent JAX compilation cache ({last_exc}); "
+        "continuing without disk cache.",
+        file=sys.stderr,
+        flush=True,
+    )
+    return None
+
+
+def resolve_eval_precision(
+    precision: str = "auto",
+    *,
+    backend: Optional[str] = None,
+    allow_cpu_bf16: bool = False,
+) -> str:
+    """Resolve ``'auto'``/``'bf16'``/``'fp32'`` to concrete ``'bf16'`` or ``'fp32'``.
+
+    ``'auto'`` enables BF16 on GPU backends (matching training/CoreML precision with FP32 STFT
+    stem & FP32 output probabilities) and stays strictly FP32 on CPU. Requesting ``'bf16'`` on
+    CPU falls back to ``'fp32'`` with a warning unless ``allow_cpu_bf16=True`` (for unit tests).
+    """
+    if not isinstance(precision, str) or precision not in VALID_EVAL_PRECISIONS:
+        raise ValueError(
+            f"precision must be one of {VALID_EVAL_PRECISIONS}, got {precision!r}"
+        )
+    active_backend = jax.default_backend() if backend is None else str(backend)
+    if precision == "fp32":
+        return "fp32"
+    if precision == "auto":
+        return "bf16" if active_backend == "gpu" else "fp32"
+    # precision == "bf16"
+    if active_backend != "gpu" and not allow_cpu_bf16:
+        print(
+            f"WARNING: --precision bf16 requested on {active_backend!r} backend; "
+            "falling back to fp32 so CPU inference stays strictly FP32.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return "fp32"
+    return "bf16"
+
+
+def prepare_model_for_eval(
+    model: Any,
+    precision: str = "auto",
+    *,
+    backend: Optional[str] = None,
+    allow_cpu_bf16: bool = False,
+) -> Tuple[Any, str]:
+    """Cast model weights for evaluation precision while keeping STFT stem & outputs in FP32.
+
+    ``DFTStem`` and ``MultiResDFTStem`` compute the Hann-windowed STFT, ``log1p`` magnitude, and
+    log-frequency filterbank projection strictly in FP32 regardless of backbone weight dtype, then
+    cast only the backbone/transformer/decoder to BF16 when ``effective_precision == 'bf16'``.
+    """
+    effective = resolve_eval_precision(
+        precision, backend=backend, allow_cpu_bf16=allow_cpu_bf16
+    )
+    if model is None:
+        return None, effective
+    target_dtype = jnp.bfloat16 if effective == "bf16" else jnp.float32
+    prepared = change_fp_precision(model, dtype=target_dtype)
+    prepared = eqx.nn.inference_mode(prepared)
+    return prepared, effective
+
+
+def get_model_attention_dtype_and_backend(model: Any) -> Tuple[jnp.dtype, str]:
+    """Return the actual attention projection dtype and execution backend of ``model``."""
+    transformer = getattr(model, "transformer", None)
+    layers = getattr(transformer, "layers", None)
+    attn_weight = None
+    for attr in ("time_attn", "attention_block", "freq_attn"):
+        attn = getattr(layers, attr, None)
+        q_proj = getattr(attn, "query_proj", None)
+        w = getattr(q_proj, "weight", None)
+        if w is not None and hasattr(w, "dtype"):
+            attn_weight = w
+            break
+    if attn_weight is None:
+        for leaf in jax.tree_util.tree_leaves(model):
+            if eqx.is_inexact_array(leaf):
+                attn_weight = leaf
+                break
+    dtype = jnp.dtype(attn_weight.dtype) if attn_weight is not None else jnp.dtype(jnp.float32)
+    backend = str(jax.default_backend())
+    if attn_weight is not None:
+        try:
+            devices = attn_weight.devices()
+            if devices:
+                platform = getattr(next(iter(devices)), "platform", None)
+                if platform:
+                    backend = str(platform)
+        except Exception:
+            pass
+    return dtype, backend
+
+
+def resolve_model_eval_attention_impl(model: Any) -> str:
+    """Resolve safe inference attention implementation (``'cudnn'`` or ``'xla'``) for ``model``."""
+    if not isinstance(model, OutputSequenceGenerator):
+        return "auto"
+    attn_dtype, backend = get_model_attention_dtype_and_backend(model)
+    head_dim = get_model_attention_size(model)
+    return resolve_eval_attention_implementation(
+        "auto", attn_dtype, head_dim, backend=backend
+    )
+
+
+@lru_cache(maxsize=32)
+def _cached_rope_freqs(attention_size: int, rope_len: int, _backend: str) -> RopeFreqs:
+    return precompute_frequencies(int(attention_size), int(rope_len))
+
+
+def get_cached_rope_freqs(attention_size: int, rope_len: int) -> RopeFreqs:
+    """Return cached device-resident RoPE frequencies for ``(attention_size, rope_len)``."""
+    return _cached_rope_freqs(int(attention_size), int(rope_len), str(jax.default_backend()))
 
 
 def make_sharded_restore_target(tree, sharding: NamedSharding):
@@ -141,12 +332,44 @@ def get_model_attention_size(model, default: int | None = None) -> int:
     return int(model_config["attention_size"])
 
 
-DEFAULT_INFERENCE_BATCH_SIZE = 16
+DEFAULT_INFERENCE_BATCH_SIZE = 8
 
 
 @eqx.filter_jit
+def _predict_window_batch_jit(model, state, windows, rope_freqs, attention_implementation):
+    def _run_one(sample):
+        if isinstance(model, OutputSequenceGenerator):
+            logits, _probs = model.predict(
+                state,
+                sample,
+                rope_freqs,
+                attention_implementation=attention_implementation,
+            )
+            packed_probs = jax.nn.sigmoid(logits.to_packed().astype(jnp.float32))
+            return logits, TranscriptionHeads.from_packed(packed_probs)
+        return model.predict(state, sample, rope_freqs)
+
+    return jax.vmap(_run_one)(windows)
+
+
 def _predict_window_batch(model, state, windows, rope_freqs):
-    return jax.vmap(model.predict, in_axes=(None, 0, None))(state, windows, rope_freqs)
+    attn_impl = resolve_model_eval_attention_impl(model)
+    windows_f32 = jnp.asarray(windows, dtype=jnp.float32)
+    try:
+        return _predict_window_batch_jit(model, state, windows_f32, rope_freqs, attn_impl)
+    except Exception as exc:
+        if attn_impl != "cudnn":
+            raise
+        attn_dtype, backend = get_model_attention_dtype_and_backend(model)
+        head_dim = get_model_attention_size(model)
+        disable_cudnn_inference_fallback(head_dim, attn_dtype, backend=backend)
+        print(
+            f"WARNING: cuDNN FlashAttention inference failed on batch ({exc}); "
+            "caching XLA fallback for remaining inference.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return _predict_window_batch_jit(model, state, windows_f32, rope_freqs, "xla")
 
 
 def get_model_sample_rate(model, default: int = AudioToMidiDatasetLoader.SAMPLE_RATE) -> int:
@@ -200,8 +423,8 @@ def predict_and_stitch(
         raise ValueError(f"batch_size must be >= 1, got {batch_size}")
 
     rope_len = get_model_rope_length(model, window_samples=int(samples_arr.shape[-1]))
-    rope_freqs = precompute_frequencies(get_model_attention_size(model), rope_len)
-    chunk_size = max(1, min(int(batch_size), int(samples_arr.shape[0])))
+    rope_freqs = get_cached_rope_freqs(get_model_attention_size(model), rope_len)
+    chunk_size = int(batch_size)
     chunks = []
     for start in range(0, int(samples_arr.shape[0]), chunk_size):
         chunk = samples_arr[start : start + chunk_size]
@@ -209,7 +432,9 @@ def predict_and_stitch(
         if num_valid < chunk_size:
             padding = np.zeros((chunk_size - num_valid, *chunk.shape[1:]), dtype=chunk.dtype)
             chunk = np.concatenate([chunk, padding], axis=0)
-        _logits, probs = _predict_window_batch(model, state, jnp.asarray(chunk), rope_freqs)
+        _logits, probs = _predict_window_batch(
+            model, state, jnp.asarray(chunk, dtype=jnp.float32), rope_freqs
+        )
         chunk_packed = probs.to_packed()
         chunks.append(np.asarray(chunk_packed, dtype=np.float32)[:num_valid])
     packed_probs = np.concatenate(chunks, axis=0)  # Convert probs to f32 for stitching/decoding

@@ -825,8 +825,9 @@ def test_pipelined_eval_workers_bit_identical_to_serial_and_cli_defaults(tmp_pat
             evaluate_module.evaluate_dataset(None, None, bouncer_dir, eval_workers=bad_w, predict_fn=fake_predict_and_stitch)
 
     parsed_default = evaluate_module.parse_args([str(bouncer_dir)])
-    assert parsed_default.batch_size == 16
+    assert parsed_default.batch_size == evaluate_module.DEFAULT_EVAL_BATCH_SIZE == 8
     assert parsed_default.eval_workers == 4
+    assert parsed_default.precision == "auto"
     for bad_argv in (
         [str(bouncer_dir), "--batch-size", "0"],
         [str(bouncer_dir), "--batch-size", "-4"],

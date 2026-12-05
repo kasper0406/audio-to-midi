@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, wait as wait_futures
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 import glob
 import inspect
 import json
@@ -22,7 +24,10 @@ import multiprocessing
 import os
 from pathlib import Path
 import signal
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+import sys
+import tempfile
+import time
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -30,6 +35,7 @@ from eval_metrics import (
     DEFAULT_OFFSET_MIN_TOLERANCE,
     DEFAULT_OFFSET_RATIO,
     DEFAULT_ONSET_TOLERANCE,
+    EvalProgress,
     NoteList,
     TranscriptionMetrics,
     aggregate_metrics,
@@ -38,6 +44,7 @@ from eval_metrics import (
     load_full_audio_fallback as _load_full_audio_fallback,
     load_notes_from_csv,
     normalize_stereo_rms as _normalize_stereo_rms,
+    pool_warmup_noop,
     score_stitched_probs,
 )
 from labels import (
@@ -57,15 +64,26 @@ if _IS_MAIN_PROCESS:
 
     from audio_to_midi_dataset import AudioToMidiDatasetLoader, MODEL_AUDIO_LENGTH
     from infer import (
+        VALID_EVAL_PRECISIONS,
         compute_stitch_layout,
+        configure_jax_eval_cache,
+        get_cached_rope_freqs,
+        get_model_attention_dtype_and_backend,
         get_model_attention_size,
         get_model_rope_length,
         get_model_sample_rate,
         load_newest_checkpoint,
+        prepare_model_for_eval,
+        resolve_model_eval_attention_impl,
         stitch_output_probs,
     )
     from maestro_dataset import is_maestro_dir, load_maestro_metadata, parse_midi_file
-    from model import model_config
+    from model import (
+        OutputSequenceGenerator,
+        TranscriptionHeads,
+        disable_cudnn_inference_fallback,
+        model_config,
+    )
     from rope import precompute_frequencies
     import modelutil
 
@@ -77,9 +95,10 @@ else:
     # scoring workers never initialize JAX or allocate GPU memory.
     DEFAULT_SAMPLE_RATE = 16000
     DEFAULT_WINDOW_DURATION = 5.0
+    VALID_EVAL_PRECISIONS = ("auto", "bf16", "fp32")
 
 SUPPORTED_AUDIO_EXTENSIONS = (".aif", ".aac", ".wav", ".flac")
-DEFAULT_EVAL_BATCH_SIZE = 16
+DEFAULT_EVAL_BATCH_SIZE = 8
 DEFAULT_CLI_EVAL_WORKERS = 4
 VALID_DECODERS = ("python", "rust")
 
@@ -102,12 +121,93 @@ def _validate_eval_workers(eval_workers: int) -> int:
     return val
 
 
-def _predict_window_batch(model, state, windows, rope_freqs):
-    return jax.vmap(model.predict, in_axes=(None, 0, None))(state, windows, rope_freqs)
+def _predict_window_batch_impl(model, state, windows, rope_freqs, attention_implementation):
+    def _run_one(sample):
+        if isinstance(model, OutputSequenceGenerator):
+            logits, _probs = model.predict(
+                state,
+                sample,
+                rope_freqs,
+                attention_implementation=attention_implementation,
+            )
+            packed_probs = jax.nn.sigmoid(logits.to_packed().astype(jnp.float32))
+            return logits, TranscriptionHeads.from_packed(packed_probs)
+        return model.predict(state, sample, rope_freqs)
+
+    return jax.vmap(_run_one)(windows)
 
 
 if _IS_MAIN_PROCESS:
-    _predict_window_batch = eqx.filter_jit(_predict_window_batch)
+    _predict_window_batch_jit = eqx.filter_jit(_predict_window_batch_impl)
+
+
+def _predict_window_batch(model, state, windows, rope_freqs):
+    attn_impl = resolve_model_eval_attention_impl(model)
+    windows_f32 = jnp.asarray(windows, dtype=jnp.float32)
+    try:
+        return _predict_window_batch_jit(model, state, windows_f32, rope_freqs, attn_impl)
+    except Exception as exc:
+        if attn_impl != "cudnn":
+            raise
+        attn_dtype, backend = get_model_attention_dtype_and_backend(model)
+        head_dim = get_model_attention_size(model)
+        disable_cudnn_inference_fallback(head_dim, attn_dtype, backend=backend)
+        print(
+            f"WARNING: cuDNN FlashAttention inference failed on batch ({exc}); "
+            "caching XLA fallback for remaining inference.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return _predict_window_batch_jit(model, state, windows_f32, rope_freqs, "xla")
+
+
+def _stitch_window_probs(
+    probs: np.ndarray,
+    window_duration: float,
+    overlap: float,
+    *,
+    valid_samples: Optional[int] = None,
+    window_samples: Optional[int] = None,
+    sample_rate: Optional[int] = None,
+    trim_tail: bool = False,
+) -> Tuple[np.ndarray, float]:
+    """Stitch per-window probabilities into a recording timeline and optionally trim tail frames."""
+    duration_per_frame = float(window_duration) / float(probs.shape[1])
+    if valid_samples is not None:
+        if window_samples is None:
+            raise ValueError("window_samples is required when valid_samples is provided")
+        sr = int(sample_rate) if sample_rate is not None else int(round(window_samples / window_duration))
+        overlap_samples = int(round(overlap * sr))
+        window_frame_starts, valid_frames = compute_stitch_layout(
+            num_windows=int(probs.shape[0]),
+            frames_per_window=int(probs.shape[1]),
+            window_samples=int(window_samples),
+            overlap_samples=overlap_samples,
+            valid_samples=int(valid_samples),
+        )
+        stitched = stitch_output_probs(
+            probs,
+            duration_per_frame,
+            overlap,
+            valid_frames=valid_frames,
+            window_frame_starts=window_frame_starts,
+        )
+    else:
+        stitched = stitch_output_probs(probs, duration_per_frame, overlap)
+
+    stitched_np = np.asarray(stitched, dtype=np.float32)
+    if trim_tail and valid_samples is not None and duration_per_frame > 0.0:
+        eff_sr = (
+            int(sample_rate)
+            if sample_rate is not None
+            else (int(round(window_samples / window_duration)) if window_samples is not None else 0)
+        )
+        if eff_sr > 0:
+            hop_samples = duration_per_frame * float(eff_sr)
+            trim_frames = max(1, int(math.floor(int(valid_samples) / hop_samples + 0.5)))
+            if stitched_np.shape[0] > trim_frames:
+                stitched_np = stitched_np[:trim_frames]
+    return stitched_np, duration_per_frame
 
 
 def predict_and_stitch(
@@ -133,7 +233,7 @@ def predict_and_stitch(
         raise ValueError("Expected at least one audio window")
     chunk_size = _validate_batch_size(batch_size)
     rope_len = get_model_rope_length(model, window_samples=int(windows.shape[-1]))
-    rope_freqs = precompute_frequencies(get_model_attention_size(model), rope_len)
+    rope_freqs = get_cached_rope_freqs(get_model_attention_size(model), rope_len)
     chunks = []
     for start in range(0, windows.shape[0], chunk_size):
         chunk = windows[start : start + chunk_size]
@@ -141,32 +241,231 @@ def predict_and_stitch(
         if num_valid < chunk_size:
             padding = np.zeros((chunk_size - num_valid, *chunk.shape[1:]), dtype=chunk.dtype)
             chunk = np.concatenate([chunk, padding], axis=0)
-        _logits, probs = _predict_window_batch(model, state, jnp.asarray(chunk), rope_freqs)
+        _logits, probs = _predict_window_batch(
+            model, state, jnp.asarray(chunk, dtype=jnp.float32), rope_freqs
+        )
         packed_probs = probs.to_packed()
         chunks.append(np.asarray(packed_probs, dtype=np.float32)[:num_valid])
     probs = np.concatenate(chunks, axis=0)
-    duration_per_frame = window_duration / probs.shape[1]
-    if valid_samples is not None:
-        window_samples = int(windows.shape[-1])
-        sr = int(sample_rate) if sample_rate is not None else int(round(window_samples / window_duration))
-        overlap_samples = int(round(overlap * sr))
-        window_frame_starts, valid_frames = compute_stitch_layout(
-            num_windows=int(probs.shape[0]),
-            frames_per_window=int(probs.shape[1]),
-            window_samples=window_samples,
-            overlap_samples=overlap_samples,
-            valid_samples=valid_samples,
-        )
-        stitched = stitch_output_probs(
-            probs,
-            duration_per_frame,
-            overlap,
-            valid_frames=valid_frames,
-            window_frame_starts=window_frame_starts,
-        )
-    else:
-        stitched = stitch_output_probs(probs, duration_per_frame, overlap)
+    stitched, duration_per_frame = _stitch_window_probs(
+        probs,
+        window_duration,
+        overlap,
+        valid_samples=valid_samples,
+        window_samples=int(windows.shape[-1]),
+        sample_rate=sample_rate,
+        trim_tail=False,
+    )
     return probs, stitched, duration_per_frame
+
+
+_DEFAULT_PREDICT_AND_STITCH = predict_and_stitch
+
+
+def _can_use_packed_predictor(model: Any, predict_fn: Optional[Callable]) -> bool:
+    """Return True when the real default model path is active and cross-clip packing is safe."""
+    return (
+        predict_fn is None
+        and predict_and_stitch is _DEFAULT_PREDICT_AND_STITCH
+        and model is not None
+    )
+
+
+@dataclass
+class _PackedClipState:
+    item: Any
+    valid_samples: int
+    total_windows: int
+    window_duration: float
+    window_samples: int
+    collected_chunks: List[np.ndarray] = field(default_factory=list)
+    collected_windows: int = 0
+
+
+class PackedWindowPredictor:
+    """Streaming cross-clip window packer for fixed-shape XLA inference without per-clip pad waste.
+
+    Accumulates audio windows across consecutive clips into exact ``(batch_size, 2, window_samples)``
+    GPU batches, dispatches each full batch immediately so RAM stays O(single piece + batch_size),
+    stitches each clip with ``_stitch_window_probs`` as soon as its final window finishes, and emits
+    ``(item, stitched_probs_np, duration_per_frame, valid_samples)`` in strict FIFO submission order.
+    Only the single trailing remainder batch across the entire stream is zero-padded on ``flush()``.
+    """
+
+    def __init__(
+        self,
+        model,
+        state,
+        *,
+        sample_rate: int = DEFAULT_SAMPLE_RATE,
+        window_duration: float = DEFAULT_WINDOW_DURATION,
+        overlap: float = 0.5,
+        batch_size: int = DEFAULT_EVAL_BATCH_SIZE,
+    ) -> None:
+        self.model = model
+        self.state = state
+        self.sample_rate = int(sample_rate)
+        self.window_duration = float(window_duration)
+        self.overlap = float(overlap)
+        self.batch_size = _validate_batch_size(batch_size)
+        self._window_samples: Optional[int] = None
+        self._rope_freqs: Any = None
+        self._pending_windows: List[np.ndarray] = []
+        self._pending_count: int = 0
+        self._active_clips: deque[_PackedClipState] = deque()
+        self.batches_executed: int = 0
+        self.windows_processed: int = 0
+        self.padded_windows: int = 0
+
+    def _ensure_rope_freqs(self, window_samples: int):
+        if self._rope_freqs is None or self._window_samples != window_samples:
+            rope_len = get_model_rope_length(self.model, window_samples=int(window_samples))
+            self._rope_freqs = get_cached_rope_freqs(
+                get_model_attention_size(self.model), rope_len
+            )
+            self._window_samples = int(window_samples)
+        return self._rope_freqs
+
+    def _drain_ready_clips(self) -> List[Tuple[Any, np.ndarray, float, int]]:
+        completed: List[Tuple[Any, np.ndarray, float, int]] = []
+        while self._active_clips:
+            head = self._active_clips[0]
+            if head.total_windows == 0:
+                self._active_clips.popleft()
+                completed.append(
+                    (
+                        head.item,
+                        np.zeros((0, PACKED_HEAD_DIM), dtype=np.float32),
+                        float(head.window_duration) / 250.0,
+                        0,
+                    )
+                )
+                continue
+            if head.collected_windows < head.total_windows:
+                break
+            self._active_clips.popleft()
+            clip_probs = (
+                head.collected_chunks[0]
+                if len(head.collected_chunks) == 1
+                else np.concatenate(head.collected_chunks, axis=0)
+            )
+            head.collected_chunks.clear()
+            stitched_np, dpf = _stitch_window_probs(
+                clip_probs,
+                head.window_duration,
+                self.overlap,
+                valid_samples=head.valid_samples,
+                window_samples=head.window_samples,
+                sample_rate=self.sample_rate,
+                trim_tail=True,
+            )
+            completed.append((head.item, stitched_np, dpf, head.valid_samples))
+        return completed
+
+    def _dispatch_pending_batch(self) -> List[Tuple[Any, np.ndarray, float, int]]:
+        if self._pending_count == 0:
+            return self._drain_ready_clips()
+        batch = (
+            self._pending_windows[0]
+            if len(self._pending_windows) == 1
+            else np.concatenate(self._pending_windows, axis=0)
+        )
+        self._pending_windows.clear()
+        num_valid = int(batch.shape[0])
+        self._pending_count = 0
+
+        if num_valid < self.batch_size:
+            pad_n = self.batch_size - num_valid
+            padding = np.zeros((pad_n, *batch.shape[1:]), dtype=batch.dtype)
+            batch = np.concatenate([batch, padding], axis=0)
+            self.padded_windows += pad_n
+
+        rope_freqs = self._ensure_rope_freqs(int(batch.shape[-1]))
+        _logits, probs = _predict_window_batch(
+            self.model, self.state, jnp.asarray(batch, dtype=jnp.float32), rope_freqs
+        )
+        batch_probs = np.asarray(probs.to_packed(), dtype=np.float32)[:num_valid]
+        self.batches_executed += 1
+        self.windows_processed += num_valid
+
+        cursor = 0
+        completed: List[Tuple[Any, np.ndarray, float, int]] = []
+        while cursor < num_valid:
+            # Drain any already-complete or empty leading clips in strict FIFO order
+            completed.extend(self._drain_ready_clips())
+            clip = self._active_clips[0]
+            need = clip.total_windows - clip.collected_windows
+            take = min(need, num_valid - cursor)
+            clip.collected_chunks.append(batch_probs[cursor : cursor + take].copy())
+            clip.collected_windows += take
+            cursor += take
+            if clip.collected_windows == clip.total_windows:
+                completed.extend(self._drain_ready_clips())
+
+        completed.extend(self._drain_ready_clips())
+        return completed
+
+    def push(
+        self,
+        item: Any,
+        audio: np.ndarray,
+        *,
+        normalize_audio: bool = False,
+    ) -> List[Tuple[Any, np.ndarray, float, int]]:
+        """Add one audio clip and return any clips whose inference & stitching completed."""
+        stereo = coerce_stereo_audio_array(audio, normalize=normalize_audio)
+        valid_samples = int(stereo.shape[1])
+        if valid_samples == 0:
+            self._active_clips.append(
+                _PackedClipState(
+                    item=item,
+                    valid_samples=0,
+                    total_windows=0,
+                    window_duration=self.window_duration,
+                    window_samples=0,
+                )
+            )
+            return self._drain_ready_clips()
+
+        windows, win_dur = slice_audio_windows(
+            stereo, self.sample_rate, window_duration=self.window_duration, overlap=self.overlap
+        )
+        n_windows = int(windows.shape[0])
+        self._active_clips.append(
+            _PackedClipState(
+                item=item,
+                valid_samples=valid_samples,
+                total_windows=n_windows,
+                window_duration=float(win_dur),
+                window_samples=int(windows.shape[-1]),
+            )
+        )
+
+        completed: List[Tuple[Any, np.ndarray, float, int]] = []
+        offset = 0
+        while offset < n_windows:
+            space = self.batch_size - self._pending_count
+            take = min(space, n_windows - offset)
+            chunk_view = windows[offset : offset + take]
+            offset += take
+            if self._pending_count + take == self.batch_size:
+                self._pending_windows.append(chunk_view)
+                self._pending_count += take
+                completed.extend(self._dispatch_pending_batch())
+            else:
+                # Copy only the small leftover (< batch_size) slice so the full clip's
+                # window allocation is immediately eligible for GC after push() returns.
+                self._pending_windows.append(
+                    chunk_view.copy() if take < n_windows else chunk_view
+                )
+                self._pending_count += take
+        return completed
+
+    def flush(self) -> List[Tuple[Any, np.ndarray, float, int]]:
+        """Pad and execute any final partial batch and return all remaining completed clips."""
+        completed = self._dispatch_pending_batch()
+        completed.extend(self._drain_ready_clips())
+        return completed
 
 
 def discover_dataset_samples(dataset_dir: Path) -> List[Tuple[str, Path, Path]]:
@@ -443,6 +742,47 @@ def evaluate_sample(
     )
 
 
+def _await_future_with_peers(
+    target_fut: Any,
+    peer_futures: Sequence[Any] = (),
+    *,
+    pool: Optional[ProcessPoolExecutor] = None,
+    pools: Sequence[Optional[ProcessPoolExecutor]] = (),
+    poll_interval_sec: float = 0.25,
+) -> Any:
+    """Wait for ``target_fut`` while promptly surfacing peer future failures or worker crashes.
+
+    Polls via ``concurrent.futures.wait`` rather than catching ``TimeoutError`` from ``result()``
+    so a task's own ``TimeoutError`` always propagates faithfully.
+    """
+    active_pools: List[ProcessPoolExecutor] = []
+    if pool is not None:
+        active_pools.append(pool)
+    for extra in pools:
+        if extra is not None and extra not in active_pools:
+            active_pools.append(extra)
+
+    while True:
+        done, _ = wait_futures((target_fut,), timeout=poll_interval_sec)
+        if target_fut in done:
+            return target_fut.result()
+        for peer in peer_futures:
+            if peer is target_fut or not peer.done():
+                continue
+            exc = peer.exception()
+            if exc is not None:
+                raise exc
+        for active_pool in active_pools:
+            if getattr(active_pool, "_broken", False):
+                raise RuntimeError("Worker pool entered broken state while awaiting task")
+            for proc in list((getattr(active_pool, "_processes", None) or {}).values()):
+                if proc.exitcode not in (None, 0):
+                    raise RuntimeError(
+                        f"Worker process pid={proc.pid} terminated unexpectedly "
+                        f"with exitcode={proc.exitcode}"
+                    )
+
+
 def _terminate_pool_processes(
     pool: ProcessPoolExecutor,
     *,
@@ -450,9 +790,18 @@ def _terminate_pool_processes(
 ) -> None:
     """Forcibly terminate and reap worker processes (and optionally their process groups)."""
     processes = list((getattr(pool, "_processes", None) or {}).values())
+    recorded_pgids = set(getattr(pool, "_a2m_worker_pgids", ()) or ())
     result_queue = getattr(pool, "_result_queue", None)
     call_queue = getattr(pool, "_call_queue", None)
     pool.shutdown(wait=False, cancel_futures=True)
+
+    parent_pgrp = os.getpgrp() if hasattr(os, "getpgrp") else None
+    pgids_to_kill: set[int] = set()
+    if kill_process_groups and hasattr(os, "killpg"):
+        for pgid in recorded_pgids:
+            if parent_pgrp is None or pgid != parent_pgrp:
+                pgids_to_kill.add(int(pgid))
+
     for proc in processes:
         pid = proc.pid
         if (
@@ -464,11 +813,19 @@ def _terminate_pool_processes(
         ):
             try:
                 if os.getpgid(pid) == pid and pid != os.getpgrp():
-                    os.killpg(pid, signal.SIGKILL)
+                    pgids_to_kill.add(int(pid))
             except (ProcessLookupError, PermissionError, OSError):
                 pass
         if proc.is_alive():
             proc.terminate()
+
+    if kill_process_groups and hasattr(os, "killpg"):
+        for pgid in pgids_to_kill:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+
     for proc in processes:
         proc.join(timeout=1.0)
         if proc.is_alive():
@@ -498,6 +855,143 @@ def _terminate_pool_processes(
                 pass
 
 
+def _warmup_process_pool(
+    pool: ProcessPoolExecutor,
+    max_workers: int,
+    *,
+    require_isolated_pgrp: bool = False,
+    timeout_sec: float = 30.0,
+) -> set[int]:
+    """Deterministically spawn all ``max_workers`` processes via a release barrier and record PGIDs."""
+    seen_pids: set[int] = set()
+    recorded_pgids: set[int] = set()
+    parent_pgrp = os.getpgrp() if hasattr(os, "getpgrp") else None
+
+    with tempfile.TemporaryDirectory(prefix="a2m_pool_warmup_") as warmup_dir:
+        ready_root = Path(warmup_dir)
+        go_file = ready_root / "go"
+        futs = [
+            pool.submit(pool_warmup_noop, str(ready_root), str(go_file), timeout_sec)
+            for _ in range(max_workers)
+        ]
+        deadline = time.monotonic() + max(1.0, float(timeout_sec))
+        try:
+            while time.monotonic() < deadline:
+                ready_markers = list(ready_root.glob("ready_*"))
+                if len(ready_markers) >= max_workers:
+                    break
+                for fut in futs:
+                    if fut.done():
+                        exc = fut.exception()
+                        if exc is not None:
+                            raise exc
+                if getattr(pool, "_broken", False):
+                    raise RuntimeError("Worker pool broke during pre-spawn warmup handshake")
+                time.sleep(0.005)
+        finally:
+            try:
+                go_file.write_text("go\n", encoding="utf-8")
+            except OSError:
+                pass
+
+        for fut in futs:
+            pid, pgid = fut.result(timeout=max(1.0, float(timeout_sec)))
+            seen_pids.add(int(pid))
+            if pgid is not None:
+                recorded_pgids.add(int(pgid))
+
+    if len(seen_pids) < max_workers:
+        raise RuntimeError(
+            f"Worker pool warmup incomplete: expected {max_workers} distinct workers, "
+            f"got {len(seen_pids)}"
+        )
+    if require_isolated_pgrp and hasattr(os, "setpgrp"):
+        if len(recorded_pgids) < max_workers or (
+            parent_pgrp is not None and parent_pgrp in recorded_pgids
+        ):
+            raise RuntimeError(
+                f"I/O worker pool failed process-group isolation verification "
+                f"(pgids={sorted(recorded_pgids)}, parent_pgrp={parent_pgrp})"
+            )
+    setattr(pool, "_a2m_worker_pgids", recorded_pgids)
+    return recorded_pgids
+
+
+def create_eval_worker_pools(
+    eval_workers: int,
+    *,
+    num_items: Optional[int] = None,
+    with_io_pool: bool = True,
+    max_io_workers: int = 4,
+) -> Tuple[Optional[ProcessPoolExecutor], Optional[ProcessPoolExecutor]]:
+    """Pre-create and pre-spawn JAX-free worker pools BEFORE JAX initializes CUDA.
+
+    Spawning all worker processes prior to ``jax.devices()`` / checkpoint loading guarantees
+    no ``fork()``/``vfork()`` ever runs while CUDA/XLA background threads are active (even on
+    1-item runs that decode audio via FFmpeg).
+    """
+    workers_int = _validate_eval_workers(eval_workers)
+    if workers_int == 0 or (num_items is not None and num_items <= 0):
+        return None, None
+
+    score_workers = workers_int if num_items is None else max(1, min(workers_int, int(num_items)))
+    io_workers = max(1, min(score_workers, int(max_io_workers)))
+    mp_ctx = multiprocessing.get_context("spawn")
+    io_pool: Optional[ProcessPoolExecutor] = None
+    score_pool: Optional[ProcessPoolExecutor] = None
+    try:
+        if with_io_pool:
+            io_pool = ProcessPoolExecutor(
+                max_workers=io_workers,
+                mp_context=mp_ctx,
+                initializer=init_prefetch_worker,
+            )
+            _warmup_process_pool(io_pool, io_workers, require_isolated_pgrp=True)
+        score_pool = ProcessPoolExecutor(max_workers=score_workers, mp_context=mp_ctx)
+        _warmup_process_pool(score_pool, score_workers, require_isolated_pgrp=False)
+    except BaseException:
+        if io_pool is not None:
+            _terminate_pool_processes(io_pool, kill_process_groups=True)
+        if score_pool is not None:
+            _terminate_pool_processes(score_pool)
+        raise
+    return io_pool, score_pool
+
+
+@contextmanager
+def eval_worker_pools(
+    eval_workers: int,
+    *,
+    num_items: Optional[int] = None,
+    with_io_pool: bool = True,
+    max_io_workers: int = 4,
+) -> Iterator[Tuple[Optional[ProcessPoolExecutor], Optional[ProcessPoolExecutor]]]:
+    """Context manager for pre-spawned JAX-free eval worker pools with safe error teardown."""
+    io_pool, score_pool = create_eval_worker_pools(
+        eval_workers,
+        num_items=num_items,
+        with_io_pool=with_io_pool,
+        max_io_workers=max_io_workers,
+    )
+    failed = False
+    try:
+        yield io_pool, score_pool
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        if failed:
+            if io_pool is not None:
+                _terminate_pool_processes(io_pool, kill_process_groups=True)
+            if score_pool is not None:
+                _terminate_pool_processes(score_pool)
+        else:
+            if io_pool is not None:
+                io_pool.shutdown(wait=True)
+            if score_pool is not None:
+                score_pool.shutdown(wait=True)
+
+
 def _evaluate_items(
     model,
     state,
@@ -515,11 +1009,17 @@ def _evaluate_items(
     decode_config: Optional[DecodeConfig] = None,
     decoder: str = "python",
     predict_fn: Optional[Callable] = None,
+    io_pool: Optional[ProcessPoolExecutor] = None,
+    score_pool: Optional[ProcessPoolExecutor] = None,
+    show_progress: bool = False,
+    progress_label: str = "eval",
 ) -> Tuple[TranscriptionMetrics, Dict[str, TranscriptionMetrics]]:
     """Evaluate ordered ``(sample_name, audio_path, ref_loader)`` items.
 
     At matched ``batch_size``, ``eval_workers > 0`` produces bit-exact ``TranscriptionMetrics``
-    and identical ``per_sample`` ordering to ``eval_workers == 0``.
+    and identical ``per_sample`` ordering to ``eval_workers == 0``. When using the default
+    model path (``predict_fn is None``), windows are packed across clips into full fixed-shape
+    ``batch_size`` batches so short-clip datasets incur at most one trailing padded batch.
     """
     active_decode_config = _validate_decode_config(
         decode_config if decode_config is not None else DecodeConfig()
@@ -527,9 +1027,45 @@ def _evaluate_items(
     active_decoder = _validate_decoder(decoder)
     batch_size_int = _validate_batch_size(batch_size)
     workers_int = _validate_eval_workers(eval_workers)
+    use_packed = _can_use_packed_predictor(model, predict_fn)
+    progress = EvalProgress(len(items), label=progress_label, enabled=show_progress)
 
     per_sample: Dict[str, TranscriptionMetrics] = {}
-    if workers_int == 0 or len(items) <= 1:
+    if workers_int == 0 or len(items) == 0:
+        if use_packed and len(items) > 0:
+            packer = PackedWindowPredictor(
+                model,
+                state,
+                sample_rate=sample_rate,
+                window_duration=window_duration,
+                overlap=overlap,
+                batch_size=batch_size_int,
+            )
+
+            def _score_completed(completed_list):
+                for (done_name, done_ref_notes), stitched_np, dpf, _valid_samples in completed_list:
+                    per_sample[done_name] = score_stitched_probs(
+                        stitched_np,
+                        dpf,
+                        done_ref_notes,
+                        decode_config=active_decode_config,
+                        decoder=active_decoder,
+                        include_velocity=include_velocity,
+                        onset_tolerance=onset_tolerance,
+                        offset_ratio=offset_ratio,
+                        offset_min_tolerance=offset_min_tolerance,
+                    )
+                    progress.update()
+
+            for sample_name, audio_path, ref_loader in items:
+                audio = _load_full_audio_fallback(audio_path, sample_rate)
+                ref_notes = ref_loader()
+                completed = packer.push((sample_name, ref_notes), audio, normalize_audio=False)
+                del audio
+                _score_completed(completed)
+            _score_completed(packer.flush())
+            return aggregate_metrics(list(per_sample.values())), per_sample
+
         for sample_name, audio_path, ref_loader in items:
             ref_notes = ref_loader()
             metrics = evaluate_sample(
@@ -550,6 +1086,7 @@ def _evaluate_items(
                 predict_fn=predict_fn,
             )
             per_sample[sample_name] = metrics
+            progress.update()
         return aggregate_metrics(list(per_sample.values())), per_sample
 
     if active_decoder == "rust" and not hasattr(modelutil, "decode_factored_events_rust"):
@@ -561,20 +1098,75 @@ def _evaluate_items(
     io_workers = min(score_workers, 4)
     prefetch_limit = min(len(items), max(2, io_workers))
     max_in_flight_scores = max(2, score_workers * 2)
-    mp_ctx = multiprocessing.get_context("spawn")
 
-    # Run audio prefetch in JAX-free spawned processes with their own process groups so any
-    # blocked decoder subprocess (e.g. ffprobe/ffmpeg on a broken file) is cleanly killed on error.
-    io_pool = ProcessPoolExecutor(
-        max_workers=io_workers,
-        mp_context=mp_ctx,
-        initializer=init_prefetch_worker,
+    owns_io_pool = io_pool is None
+    owns_score_pool = score_pool is None
+    if owns_io_pool or owns_score_pool:
+        mp_ctx = multiprocessing.get_context("spawn")
+        try:
+            if owns_io_pool:
+                # Run audio prefetch in JAX-free spawned processes with their own process groups so any
+                # blocked decoder subprocess (e.g. ffprobe/ffmpeg on a broken file) is cleanly killed on error.
+                io_pool = ProcessPoolExecutor(
+                    max_workers=io_workers,
+                    mp_context=mp_ctx,
+                    initializer=init_prefetch_worker,
+                )
+                _warmup_process_pool(io_pool, io_workers, require_isolated_pgrp=True)
+            if owns_score_pool:
+                score_pool = ProcessPoolExecutor(max_workers=score_workers, mp_context=mp_ctx)
+                _warmup_process_pool(score_pool, score_workers, require_isolated_pgrp=False)
+        except BaseException:
+            if owns_io_pool and io_pool is not None:
+                _terminate_pool_processes(io_pool, kill_process_groups=True)
+            if owns_score_pool and score_pool is not None:
+                _terminate_pool_processes(score_pool)
+            raise
+
+    assert io_pool is not None and score_pool is not None
+    packer = (
+        PackedWindowPredictor(
+            model,
+            state,
+            sample_rate=sample_rate,
+            window_duration=window_duration,
+            overlap=overlap,
+            batch_size=batch_size_int,
+        )
+        if use_packed
+        else None
     )
-    score_pool = ProcessPoolExecutor(max_workers=score_workers, mp_context=mp_ctx)
+
     io_queue: deque = deque()
     pending_scores: deque = deque()
     next_to_submit = 0
     failed = False
+
+    def _submit_score(s_name: str, stitched_np: np.ndarray, dpf: float, r_notes: NoteList) -> None:
+        probs_snapshot = np.array(stitched_np, dtype=np.float32, copy=True)
+        score_fut = score_pool.submit(
+            score_stitched_probs,
+            probs_snapshot,
+            dpf,
+            r_notes,
+            decode_config=active_decode_config,
+            decoder=active_decoder,
+            include_velocity=include_velocity,
+            onset_tolerance=onset_tolerance,
+            offset_ratio=offset_ratio,
+            offset_min_tolerance=offset_min_tolerance,
+        )
+        pending_scores.append((s_name, score_fut))
+        del probs_snapshot
+        while len(pending_scores) >= max_in_flight_scores:
+            done_name, done_fut = pending_scores.popleft()
+            per_sample[done_name] = _await_future_with_peers(
+                done_fut,
+                [f for _, _, f in io_queue] + [f for _, f in pending_scores],
+                pools=(io_pool, score_pool),
+            )
+            progress.update()
+
     try:
         while next_to_submit < len(items) and len(io_queue) < prefetch_limit:
             s_name, a_path, r_loader = items[next_to_submit]
@@ -592,45 +1184,46 @@ def _evaluate_items(
                 )
                 next_to_submit += 1
 
-            audio = io_fut.result()
+            audio = _await_future_with_peers(
+                io_fut,
+                [f for _, _, f in io_queue] + [f for _, f in pending_scores],
+                pools=(io_pool, score_pool),
+            )
             ref_notes = ref_loader()
 
-            stitched_probs_np, dpf, _valid_samples = predict_stitched_audio_array(
-                model,
-                state,
-                audio,
-                sample_rate=sample_rate,
-                window_duration=window_duration,
-                overlap=overlap,
-                batch_size=batch_size_int,
-                predict_fn=predict_fn,
-                normalize_audio=False,
-            )
-            del audio
-            probs_snapshot = np.array(stitched_probs_np, dtype=np.float32, copy=True)
-            del stitched_probs_np
+            if packer is not None:
+                completed = packer.push((sample_name, ref_notes), audio, normalize_audio=False)
+                del audio
+                for (done_name, done_ref_notes), stitched_np, dpf, _valid_samples in completed:
+                    _submit_score(done_name, stitched_np, dpf, done_ref_notes)
+            else:
+                stitched_probs_np, dpf, _valid_samples = predict_stitched_audio_array(
+                    model,
+                    state,
+                    audio,
+                    sample_rate=sample_rate,
+                    window_duration=window_duration,
+                    overlap=overlap,
+                    batch_size=batch_size_int,
+                    predict_fn=predict_fn,
+                    normalize_audio=False,
+                )
+                del audio
+                _submit_score(sample_name, stitched_probs_np, dpf, ref_notes)
+                del stitched_probs_np
 
-            score_fut = score_pool.submit(
-                score_stitched_probs,
-                probs_snapshot,
-                dpf,
-                ref_notes,
-                decode_config=active_decode_config,
-                decoder=active_decoder,
-                include_velocity=include_velocity,
-                onset_tolerance=onset_tolerance,
-                offset_ratio=offset_ratio,
-                offset_min_tolerance=offset_min_tolerance,
-            )
-            pending_scores.append((sample_name, score_fut))
-            del probs_snapshot
-            if len(pending_scores) >= max_in_flight_scores:
-                done_name, done_fut = pending_scores.popleft()
-                per_sample[done_name] = done_fut.result()
+        if packer is not None:
+            for (done_name, done_ref_notes), stitched_np, dpf, _valid_samples in packer.flush():
+                _submit_score(done_name, stitched_np, dpf, done_ref_notes)
 
         while pending_scores:
             done_name, done_fut = pending_scores.popleft()
-            per_sample[done_name] = done_fut.result()
+            per_sample[done_name] = _await_future_with_peers(
+                done_fut,
+                [f for _, _, f in io_queue] + [f for _, f in pending_scores],
+                pools=(io_pool, score_pool),
+            )
+            progress.update()
     except BaseException:
         failed = True
         for _, _, fut in io_queue:
@@ -640,11 +1233,15 @@ def _evaluate_items(
         raise
     finally:
         if failed:
-            _terminate_pool_processes(io_pool, kill_process_groups=True)
-            _terminate_pool_processes(score_pool)
+            if owns_io_pool:
+                _terminate_pool_processes(io_pool, kill_process_groups=True)
+            if owns_score_pool:
+                _terminate_pool_processes(score_pool)
         else:
-            io_pool.shutdown(wait=True)
-            score_pool.shutdown(wait=True)
+            if owns_io_pool:
+                io_pool.shutdown(wait=True)
+            if owns_score_pool:
+                score_pool.shutdown(wait=True)
 
     summary = aggregate_metrics(list(per_sample.values()))
     return summary, per_sample
@@ -667,6 +1264,9 @@ def evaluate_dataset(
     decode_config: Optional[DecodeConfig] = None,
     decoder: str = "python",
     predict_fn: Optional[Callable] = None,
+    io_pool: Optional[ProcessPoolExecutor] = None,
+    score_pool: Optional[ProcessPoolExecutor] = None,
+    show_progress: bool = False,
 ) -> Tuple[TranscriptionMetrics, Dict[str, TranscriptionMetrics]]:
     """Evaluate a checkpoint over a SwiftMidiBouncer-layout dataset directory.
 
@@ -708,6 +1308,9 @@ def evaluate_dataset(
         decode_config=resolved_decode_config,
         decoder=decoder,
         predict_fn=predict_fn,
+        io_pool=io_pool,
+        score_pool=score_pool,
+        show_progress=show_progress,
     )
 
 
@@ -730,6 +1333,9 @@ def evaluate_maestro_split(
     decoder: str = "python",
     metadata_file: Optional[Path] = None,
     predict_fn: Optional[Callable] = None,
+    io_pool: Optional[ProcessPoolExecutor] = None,
+    score_pool: Optional[ProcessPoolExecutor] = None,
+    show_progress: bool = False,
 ) -> Tuple[TranscriptionMetrics, Dict[str, TranscriptionMetrics]]:
     """Evaluate a checkpoint over a MAESTRO v3.0.0 split (default: ``test``).
 
@@ -773,6 +1379,9 @@ def evaluate_maestro_split(
         decode_config=resolved_decode_config,
         decoder=decoder,
         predict_fn=predict_fn,
+        io_pool=io_pool,
+        score_pool=score_pool,
+        show_progress=show_progress,
     )
 
 
@@ -948,6 +1557,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Factored decoder backend to use (default: python; rust uses modelutil.decode_factored_events_rust).",
     )
     parser.add_argument(
+        "--precision",
+        choices=VALID_EVAL_PRECISIONS,
+        default="auto",
+        help=(
+            "Inference compute precision: 'auto' uses BF16 on GPU and FP32 on CPU, "
+            "'fp32' forces FP32 everywhere, 'bf16' uses BF16 on GPU (STFT stem and output "
+            "probabilities always stay FP32; default: auto)."
+        ),
+    )
+    parser.add_argument(
+        "--jax-cache-dir",
+        type=str,
+        default=None,
+        help=(
+            "Persistent JAX/XLA compilation cache directory (defaults to JAX_COMPILATION_CACHE_DIR "
+            "or ~/.cache/audio_to_midi/jax_eval_cache; pass '' to disable)."
+        ),
+    )
+    parser.add_argument(
+        "--no-progress",
+        action="store_true",
+        default=False,
+        help="Disable periodic evaluation progress logging to stderr.",
+    )
+    parser.add_argument(
         "--max-samples",
         type=int,
         default=None,
@@ -990,6 +1624,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         parser.error(f"--batch-size must be >= 1, got {args.batch_size}")
     if args.eval_workers < 0:
         parser.error(f"--eval-workers must be >= 0, got {args.eval_workers}")
+    if args.max_samples is not None and args.max_samples < 0:
+        parser.error(f"--max-samples must be >= 0, got {args.max_samples}")
     return args
 
 
@@ -1048,47 +1684,70 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     args = parse_args(argv)
     decode_config = build_decode_config(args)
 
-    jax.threefry_partitionable(True)
-    model, state = load_newest_checkpoint(args.checkpoint)
+    configure_jax_eval_cache(args.jax_cache_dir)
 
     use_maestro = args.dataset_format == "maestro" or (
         args.dataset_format == "auto" and is_maestro_dir(args.dataset_dir)
     )
     if use_maestro:
-        summary, per_sample = evaluate_maestro_split(
-            model,
-            state,
-            args.dataset_dir,
-            split=args.split,
-            overlap=args.overlap,
-            batch_size=args.batch_size,
-            eval_workers=args.eval_workers,
-            include_velocity=args.include_velocity,
-            apply_sustain=args.apply_sustain,
-            max_samples=args.max_samples,
-            onset_tolerance=args.onset_tolerance,
-            offset_ratio=args.offset_ratio,
-            offset_min_tolerance=args.offset_min_tolerance,
-            decode_config=decode_config,
-            decoder=args.decoder,
-        )
+        preview_entries = load_maestro_metadata(args.dataset_dir, split=args.split)
+        if args.max_samples is not None:
+            preview_entries = preview_entries[:args.max_samples]
+        num_items = len(preview_entries)
     else:
-        summary, per_sample = evaluate_dataset(
-            model,
-            state,
-            args.dataset_dir,
-            overlap=args.overlap,
-            batch_size=args.batch_size,
-            eval_workers=args.eval_workers,
-            include_velocity=args.include_velocity,
-            apply_sustain=args.apply_sustain,
-            max_samples=args.max_samples,
-            onset_tolerance=args.onset_tolerance,
-            offset_ratio=args.offset_ratio,
-            offset_min_tolerance=args.offset_min_tolerance,
-            decode_config=decode_config,
-            decoder=args.decoder,
-        )
+        preview_samples = discover_dataset_samples(args.dataset_dir)
+        if args.max_samples is not None:
+            preview_samples = preview_samples[:args.max_samples]
+        num_items = len(preview_samples)
+
+    # Pre-spawn JAX-free CPU worker pools BEFORE JAX initializes CUDA so no fork/vfork
+    # ever runs while CUDA/XLA background threads are active.
+    with eval_worker_pools(args.eval_workers, num_items=num_items) as (io_pool, score_pool):
+        jax.threefry_partitionable(True)
+        model, state = load_newest_checkpoint(args.checkpoint)
+        model, effective_precision = prepare_model_for_eval(model, precision=args.precision)
+
+        if use_maestro:
+            summary, per_sample = evaluate_maestro_split(
+                model,
+                state,
+                args.dataset_dir,
+                split=args.split,
+                overlap=args.overlap,
+                batch_size=args.batch_size,
+                eval_workers=args.eval_workers,
+                include_velocity=args.include_velocity,
+                apply_sustain=args.apply_sustain,
+                max_samples=args.max_samples,
+                onset_tolerance=args.onset_tolerance,
+                offset_ratio=args.offset_ratio,
+                offset_min_tolerance=args.offset_min_tolerance,
+                decode_config=decode_config,
+                decoder=args.decoder,
+                io_pool=io_pool,
+                score_pool=score_pool,
+                show_progress=not args.no_progress,
+            )
+        else:
+            summary, per_sample = evaluate_dataset(
+                model,
+                state,
+                args.dataset_dir,
+                overlap=args.overlap,
+                batch_size=args.batch_size,
+                eval_workers=args.eval_workers,
+                include_velocity=args.include_velocity,
+                apply_sustain=args.apply_sustain,
+                max_samples=args.max_samples,
+                onset_tolerance=args.onset_tolerance,
+                offset_ratio=args.offset_ratio,
+                offset_min_tolerance=args.offset_min_tolerance,
+                decode_config=decode_config,
+                decoder=args.decoder,
+                io_pool=io_pool,
+                score_pool=score_pool,
+                show_progress=not args.no_progress,
+            )
 
     if args.individual:
         for name, metrics in per_sample.items():
@@ -1112,6 +1771,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             "apply_sustain": bool(args.apply_sustain),
             "reference_offset_mode": "sustain_extended" if args.apply_sustain else "raw_note_off",
             "decoder": args.decoder,
+            "precision": effective_precision,
+            "batch_size": int(args.batch_size),
             "decode_config": {
                 "onset_threshold": decode_config.onset_threshold,
                 "offset_threshold": decode_config.offset_threshold,

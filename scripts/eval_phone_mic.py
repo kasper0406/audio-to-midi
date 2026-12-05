@@ -19,16 +19,18 @@ Evaluates 4 paired conditions on MAESTRO ``validation`` or ``test``:
 from __future__ import annotations
 
 import argparse
+from collections import deque
+from concurrent.futures import ProcessPoolExecutor
 import hashlib
 import json
 import math
+import multiprocessing
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-import jax
 import numpy as np
 from scipy import signal
 import soundfile as sf
@@ -38,23 +40,50 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from audio_to_midi_dataset import AudioToMidiDatasetLoader, MODEL_AUDIO_LENGTH
 from eval_metrics import (
     DEFAULT_OFFSET_MIN_TOLERANCE,
     DEFAULT_OFFSET_RATIO,
     DEFAULT_ONSET_TOLERANCE,
+    EvalProgress,
     TranscriptionMetrics,
     aggregate_metrics,
+    init_prefetch_worker,
+    score_stitched_probs,
 )
 from evaluate import (
+    DEFAULT_CLI_EVAL_WORKERS,
+    DEFAULT_EVAL_BATCH_SIZE,
     VALID_DECODERS,
+    VALID_EVAL_PRECISIONS,
+    PackedWindowPredictor,
+    _await_future_with_peers,
+    _can_use_packed_predictor,
     _load_full_audio_fallback,
+    _terminate_pool_processes,
+    _validate_batch_size,
+    _validate_eval_workers,
+    _warmup_process_pool,
     build_decode_config,
+    eval_worker_pools,
     evaluate_audio_array,
+    predict_stitched_audio_array,
 )
-from infer import load_newest_checkpoint
 from labels import DecodeConfig, VALID_VELOCITY_READOUTS, validate_decode_config
-from maestro_dataset import load_maestro_metadata, parse_midi_file
+
+_IS_MAIN_PROCESS = multiprocessing.current_process().name == "MainProcess"
+
+if _IS_MAIN_PROCESS:
+    import jax
+
+    from audio_to_midi_dataset import AudioToMidiDatasetLoader, MODEL_AUDIO_LENGTH
+    from infer import configure_jax_eval_cache, load_newest_checkpoint, prepare_model_for_eval
+    from maestro_dataset import load_maestro_metadata, parse_midi_file
+
+    DEFAULT_SAMPLE_RATE: int = AudioToMidiDatasetLoader.SAMPLE_RATE
+    DEFAULT_WINDOW_DURATION: float = MODEL_AUDIO_LENGTH
+else:
+    DEFAULT_SAMPLE_RATE = 16000
+    DEFAULT_WINDOW_DURATION = 5.0
 
 PHONE_MIC_PROFILES = (
     "music_stand_close",
@@ -686,6 +715,64 @@ def _metrics_deltas(
     }
 
 
+def _prepare_phone_mic_piece(
+    audio_path: Path,
+    entry_id: str,
+    active_profiles: Tuple[str, ...],
+    sample_rate: int,
+    seed: int,
+    table_rir_arr: Optional[np.ndarray],
+    profile_rir_arrs: Dict[str, Optional[np.ndarray]],
+) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
+    """Load clean audio and render all requested phone-mic profiles in a JAX-free CPU worker.
+
+    Returns ``(clean_stereo_f32, {profile_name: degraded_mono_1d_f32})`` where mono profiles are
+    transferred as 1D arrays to halve IPC bandwidth (expanded to exact ``L == R`` stereo on receipt).
+    """
+    piece_audio = _load_full_audio_fallback(audio_path, sample_rate)
+
+    cached_table_capture: Optional[np.ndarray] = None
+    if "living_room_table" in active_profiles or "voice_memo_aac64" in active_profiles:
+        table_seed = _stable_seed(seed, "phone_mic_profile", "living_room_table", entry_id)
+        cached_table_capture = degrade_phone_mic_profile(
+            piece_audio,
+            "living_room_table",
+            sample_rate=sample_rate,
+            rir=table_rir_arr,
+            seed=table_seed,
+        )
+
+    piece_orig_rms = _stereo_rms(piece_audio)
+    piece_max_peak = max(float(np.max(np.abs(piece_audio))) if piece_audio.size > 0 else 0.0, 1.0)
+
+    rendered_profiles: Dict[str, np.ndarray] = {}
+    for prof in active_profiles:
+        if prof == "living_room_table":
+            assert cached_table_capture is not None
+            degraded_audio = cached_table_capture
+        elif prof == "voice_memo_aac64":
+            assert cached_table_capture is not None
+            degraded_audio = _encode_voice_memo_aac64_from_table_capture(
+                cached_table_capture,
+                target_rms=piece_orig_rms,
+                max_allowed_peak=piece_max_peak,
+                sample_rate=sample_rate,
+            )
+        else:
+            prof_seed = _stable_seed(seed, "phone_mic_profile", prof, entry_id)
+            degraded_audio = degrade_phone_mic_profile(
+                piece_audio,
+                prof,
+                sample_rate=sample_rate,
+                rir=profile_rir_arrs.get(prof),
+                seed=prof_seed,
+            )
+        # All phone-mic profiles are exact mono (L == R); return 1D mono to halve IPC bytes.
+        rendered_profiles[prof] = np.ascontiguousarray(degraded_audio[0], dtype=np.float32)
+
+    return piece_audio, rendered_profiles
+
+
 def run_phone_mic_benchmark(
     model,
     state,
@@ -696,9 +783,11 @@ def run_phone_mic_benchmark(
     rir_split: Optional[str] = None,
     profiles: Sequence[str] = PHONE_MIC_PROFILES,
     max_pieces: Optional[int] = None,
-    sample_rate: int = AudioToMidiDatasetLoader.SAMPLE_RATE,
-    window_duration: float = MODEL_AUDIO_LENGTH,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    window_duration: float = DEFAULT_WINDOW_DURATION,
     overlap: float = 0.5,
+    batch_size: int = DEFAULT_EVAL_BATCH_SIZE,
+    eval_workers: int = 0,
     apply_sustain: bool = True,
     include_velocity: bool = False,
     onset_tolerance: float = DEFAULT_ONSET_TOLERANCE,
@@ -708,8 +797,11 @@ def run_phone_mic_benchmark(
     decoder: str = "python",
     seed: int = 42,
     predict_fn: Optional[Callable] = None,
+    io_pool: Optional[ProcessPoolExecutor] = None,
+    score_pool: Optional[ProcessPoolExecutor] = None,
+    show_progress: bool = False,
 ) -> Dict[str, object]:
-    """Run clean + iPhone-mic profile benchmark across MAESTRO pieces in O(single piece) RAM."""
+    """Run clean + iPhone-mic profile benchmark across MAESTRO pieces in bounded RAM."""
     active_decode_config = validate_decode_config(
         decode_config
         if decode_config is not None
@@ -717,6 +809,8 @@ def run_phone_mic_benchmark(
     )
     if decoder not in VALID_DECODERS:
         raise ValueError(f"decoder must be one of {VALID_DECODERS}, got {decoder!r}")
+    batch_size_int = _validate_batch_size(batch_size)
+    workers_int = _validate_eval_workers(eval_workers)
 
     active_profiles = list(profiles)
     if not active_profiles:
@@ -724,6 +818,7 @@ def run_phone_mic_benchmark(
     for p in active_profiles:
         if p not in PHONE_MIC_PROFILES:
             raise ValueError(f"Unknown profile {p!r}; expected one of {PHONE_MIC_PROFILES}")
+    profiles_tuple = tuple(active_profiles)
 
     resolved_rir_split = (
         rir_split
@@ -743,92 +838,275 @@ def run_phone_mic_benchmark(
         p: {} for p in active_profiles
     }
 
-    for piece_idx, entry in enumerate(maestro_entries):
-        parsed = parse_midi_file(entry.midi_path)
-        ref_notes = parsed.to_note_list(apply_sustain=apply_sustain, include_velocity=True)
-
-        piece_audio = _load_full_audio_fallback(entry.audio_path, sample_rate)
-        clean_metrics = evaluate_audio_array(
-            model,
-            state,
-            piece_audio,
-            ref_notes,
-            sample_rate=sample_rate,
-            window_duration=window_duration,
-            overlap=overlap,
-            include_velocity=include_velocity,
-            onset_tolerance=onset_tolerance,
-            offset_ratio=offset_ratio,
-            offset_min_tolerance=offset_min_tolerance,
-            decode_config=active_decode_config,
-            decoder=decoder,
-            predict_fn=predict_fn,
-            normalize_audio=False,
-        )
-        clean_per_piece[entry.entry_id] = clean_metrics
-
-        # Render living_room_table ONCE per piece when either living_room_table or voice_memo_aac64
-        # is requested so voice_memo_aac64 strictly isolates the AAC 64 kbps codec on the exact same
-        # room RIR and pink-noise realization.
-        cached_table_capture: Optional[np.ndarray] = None
-        if "living_room_table" in active_profiles or "voice_memo_aac64" in active_profiles:
-            table_rir_choice = _select_rir_for_profile(
+    def _build_piece_rirs(piece_idx: int) -> Tuple[Optional[np.ndarray], Dict[str, Optional[np.ndarray]]]:
+        table_rir_arr: Optional[np.ndarray] = None
+        if "living_room_table" in profiles_tuple or "voice_memo_aac64" in profiles_tuple:
+            table_choice = _select_rir_for_profile(
                 heldout_rirs, "living_room_table", piece_idx, seed
             )
-            table_rir_arr = table_rir_choice[1] if table_rir_choice is not None else None
-            table_seed = _stable_seed(seed, "phone_mic_profile", "living_room_table", entry.entry_id)
-            cached_table_capture = degrade_phone_mic_profile(
-                piece_audio,
-                "living_room_table",
-                sample_rate=sample_rate,
-                rir=table_rir_arr,
-                seed=table_seed,
-            )
+            table_rir_arr = table_choice[1] if table_choice is not None else None
+        prof_rirs: Dict[str, Optional[np.ndarray]] = {}
+        for prof in profiles_tuple:
+            if prof not in ("living_room_table", "voice_memo_aac64"):
+                choice = _select_rir_for_profile(heldout_rirs, prof, piece_idx, seed)
+                prof_rirs[prof] = choice[1] if choice is not None else None
+        return table_rir_arr, prof_rirs
 
-        piece_orig_rms = _stereo_rms(piece_audio)
-        piece_max_peak = max(float(np.max(np.abs(piece_audio))) if piece_audio.size > 0 else 0.0, 1.0)
+    use_packed = _can_use_packed_predictor(model, predict_fn)
+    total_variants = len(maestro_entries) * (1 + len(active_profiles))
+    progress = EvalProgress(total_variants, label="phone_mic", enabled=show_progress)
 
-        for prof in active_profiles:
-            if prof == "living_room_table":
-                assert cached_table_capture is not None
-                degraded_audio = cached_table_capture
-            elif prof == "voice_memo_aac64":
-                assert cached_table_capture is not None
-                degraded_audio = _encode_voice_memo_aac64_from_table_capture(
-                    cached_table_capture,
-                    target_rms=piece_orig_rms,
-                    max_allowed_peak=piece_max_peak,
-                    sample_rate=sample_rate,
-                )
-            else:
-                rir_choice = _select_rir_for_profile(heldout_rirs, prof, piece_idx, seed)
-                rir_arr = rir_choice[1] if rir_choice is not None else None
-                prof_seed = _stable_seed(seed, "phone_mic_profile", prof, entry.entry_id)
-                degraded_audio = degrade_phone_mic_profile(
-                    piece_audio,
-                    prof,
-                    sample_rate=sample_rate,
-                    rir=rir_arr,
-                    seed=prof_seed,
-                )
-            prof_metrics = evaluate_audio_array(
+    def _record_result(cond: str, entry_id: str, metrics: TranscriptionMetrics) -> None:
+        if cond == "clean":
+            clean_per_piece[entry_id] = metrics
+        else:
+            profile_per_piece[cond][entry_id] = metrics
+        progress.update()
+
+    if workers_int == 0:
+        packer = (
+            PackedWindowPredictor(
                 model,
                 state,
-                degraded_audio,
-                ref_notes,
                 sample_rate=sample_rate,
                 window_duration=window_duration,
                 overlap=overlap,
+                batch_size=batch_size_int,
+            )
+            if use_packed
+            else None
+        )
+
+        def _score_completed_serial(completed_list) -> None:
+            for (cond, eid, r_notes), stitched_np, dpf, _valid_samples in completed_list:
+                metrics = score_stitched_probs(
+                    stitched_np,
+                    dpf,
+                    r_notes,
+                    decode_config=active_decode_config,
+                    decoder=decoder,
+                    include_velocity=include_velocity,
+                    onset_tolerance=onset_tolerance,
+                    offset_ratio=offset_ratio,
+                    offset_min_tolerance=offset_min_tolerance,
+                )
+                _record_result(cond, eid, metrics)
+
+        for piece_idx, entry in enumerate(maestro_entries):
+            parsed = parse_midi_file(entry.midi_path)
+            ref_notes = parsed.to_note_list(apply_sustain=apply_sustain, include_velocity=True)
+            table_rir_arr, prof_rirs = _build_piece_rirs(piece_idx)
+            piece_audio, rendered_profiles = _prepare_phone_mic_piece(
+                entry.audio_path,
+                entry.entry_id,
+                profiles_tuple,
+                sample_rate,
+                seed,
+                table_rir_arr,
+                prof_rirs,
+            )
+
+            variants: List[Tuple[str, np.ndarray]] = [("clean", piece_audio)] + [
+                (prof, rendered_profiles[prof]) for prof in active_profiles
+            ]
+            for cond, audio_arr in variants:
+                if packer is not None:
+                    completed = packer.push((cond, entry.entry_id, ref_notes), audio_arr, normalize_audio=False)
+                    _score_completed_serial(completed)
+                else:
+                    metrics = evaluate_audio_array(
+                        model,
+                        state,
+                        audio_arr,
+                        ref_notes,
+                        sample_rate=sample_rate,
+                        window_duration=window_duration,
+                        overlap=overlap,
+                        batch_size=batch_size_int,
+                        include_velocity=include_velocity,
+                        onset_tolerance=onset_tolerance,
+                        offset_ratio=offset_ratio,
+                        offset_min_tolerance=offset_min_tolerance,
+                        decode_config=active_decode_config,
+                        decoder=decoder,
+                        predict_fn=predict_fn,
+                        normalize_audio=False,
+                    )
+                    _record_result(cond, entry.entry_id, metrics)
+            del piece_audio, rendered_profiles, variants
+
+        if packer is not None:
+            _score_completed_serial(packer.flush())
+    else:
+        score_workers = min(workers_int, total_variants)
+        io_workers = min(workers_int, len(maestro_entries), 4)
+        # Bound piece prefetch to 2 in-flight pieces so RAM stays O(2 pieces) while overlapping
+        # CPU RIR FFT convolution + FFmpeg AAC round-trip with GPU inference.
+        prefetch_limit = min(len(maestro_entries), max(1, min(io_workers, 2)))
+        max_in_flight_scores = max(2, score_workers * 2)
+
+        owns_io_pool = io_pool is None
+        owns_score_pool = score_pool is None
+        if owns_io_pool or owns_score_pool:
+            mp_ctx = multiprocessing.get_context("spawn")
+            try:
+                if owns_io_pool:
+                    io_pool = ProcessPoolExecutor(
+                        max_workers=io_workers,
+                        mp_context=mp_ctx,
+                        initializer=init_prefetch_worker,
+                    )
+                    _warmup_process_pool(io_pool, io_workers, require_isolated_pgrp=True)
+                if owns_score_pool:
+                    score_pool = ProcessPoolExecutor(max_workers=score_workers, mp_context=mp_ctx)
+                    _warmup_process_pool(score_pool, score_workers, require_isolated_pgrp=False)
+            except BaseException:
+                if owns_io_pool and io_pool is not None:
+                    _terminate_pool_processes(io_pool, kill_process_groups=True)
+                if owns_score_pool and score_pool is not None:
+                    _terminate_pool_processes(score_pool)
+                raise
+
+        assert io_pool is not None and score_pool is not None
+        packer = (
+            PackedWindowPredictor(
+                model,
+                state,
+                sample_rate=sample_rate,
+                window_duration=window_duration,
+                overlap=overlap,
+                batch_size=batch_size_int,
+            )
+            if use_packed
+            else None
+        )
+
+        prep_queue: deque = deque()
+        pending_scores: deque = deque()
+        next_piece = 0
+        failed = False
+
+        def _submit_piece_prep(p_idx: int) -> None:
+            ent = maestro_entries[p_idx]
+            table_rir_arr, prof_rirs = _build_piece_rirs(p_idx)
+            fut = io_pool.submit(
+                _prepare_phone_mic_piece,
+                ent.audio_path,
+                ent.entry_id,
+                profiles_tuple,
+                sample_rate,
+                seed,
+                table_rir_arr,
+                prof_rirs,
+            )
+            prep_queue.append((ent, fut))
+
+        def _submit_variant_score(cond: str, eid: str, stitched_np: np.ndarray, dpf: float, r_notes) -> None:
+            probs_snapshot = np.array(stitched_np, dtype=np.float32, copy=True)
+            fut = score_pool.submit(
+                score_stitched_probs,
+                probs_snapshot,
+                dpf,
+                r_notes,
+                decode_config=active_decode_config,
+                decoder=decoder,
                 include_velocity=include_velocity,
                 onset_tolerance=onset_tolerance,
                 offset_ratio=offset_ratio,
                 offset_min_tolerance=offset_min_tolerance,
-                decode_config=active_decode_config,
-                decoder=decoder,
-                predict_fn=predict_fn,
-                normalize_audio=False,
             )
-            profile_per_piece[prof][entry.entry_id] = prof_metrics
+            pending_scores.append((cond, eid, fut))
+            del probs_snapshot
+            while len(pending_scores) >= max_in_flight_scores:
+                d_cond, d_eid, d_fut = pending_scores.popleft()
+                _record_result(
+                    d_cond,
+                    d_eid,
+                    _await_future_with_peers(
+                        d_fut,
+                        [f for _, f in prep_queue] + [f for _, _, f in pending_scores],
+                        pools=(io_pool, score_pool),
+                    ),
+                )
+
+        try:
+            while next_piece < len(maestro_entries) and len(prep_queue) < prefetch_limit:
+                _submit_piece_prep(next_piece)
+                next_piece += 1
+
+            while prep_queue:
+                entry, prep_fut = prep_queue.popleft()
+                if next_piece < len(maestro_entries):
+                    _submit_piece_prep(next_piece)
+                    next_piece += 1
+
+                piece_audio, rendered_profiles = _await_future_with_peers(
+                    prep_fut,
+                    [f for _, f in prep_queue] + [f for _, _, f in pending_scores],
+                    pools=(io_pool, score_pool),
+                )
+                parsed = parse_midi_file(entry.midi_path)
+                ref_notes = parsed.to_note_list(apply_sustain=apply_sustain, include_velocity=True)
+
+                variants = [("clean", piece_audio)] + [
+                    (prof, rendered_profiles[prof]) for prof in active_profiles
+                ]
+                for cond, audio_arr in variants:
+                    if packer is not None:
+                        completed = packer.push(
+                            (cond, entry.entry_id, ref_notes), audio_arr, normalize_audio=False
+                        )
+                        for (d_cond, d_eid, d_ref), stitched_np, dpf, _valid_samples in completed:
+                            _submit_variant_score(d_cond, d_eid, stitched_np, dpf, d_ref)
+                    else:
+                        stitched_np, dpf, _valid_samples = predict_stitched_audio_array(
+                            model,
+                            state,
+                            audio_arr,
+                            sample_rate=sample_rate,
+                            window_duration=window_duration,
+                            overlap=overlap,
+                            batch_size=batch_size_int,
+                            predict_fn=predict_fn,
+                            normalize_audio=False,
+                        )
+                        _submit_variant_score(cond, entry.entry_id, stitched_np, dpf, ref_notes)
+                        del stitched_np
+                del piece_audio, rendered_profiles, variants
+
+            if packer is not None:
+                for (d_cond, d_eid, d_ref), stitched_np, dpf, _valid_samples in packer.flush():
+                    _submit_variant_score(d_cond, d_eid, stitched_np, dpf, d_ref)
+
+            while pending_scores:
+                d_cond, d_eid, d_fut = pending_scores.popleft()
+                _record_result(
+                    d_cond,
+                    d_eid,
+                    _await_future_with_peers(
+                        d_fut,
+                        [f for _, f in prep_queue] + [f for _, _, f in pending_scores],
+                        pools=(io_pool, score_pool),
+                    ),
+                )
+        except BaseException:
+            failed = True
+            for _, fut in prep_queue:
+                fut.cancel()
+            for _, _, fut in pending_scores:
+                fut.cancel()
+            raise
+        finally:
+            if failed:
+                if owns_io_pool:
+                    _terminate_pool_processes(io_pool, kill_process_groups=True)
+                if owns_score_pool:
+                    _terminate_pool_processes(score_pool)
+            else:
+                if owns_io_pool:
+                    io_pool.shutdown(wait=True)
+                if owns_score_pool:
+                    score_pool.shutdown(wait=True)
 
     clean_summary = aggregate_metrics(list(clean_per_piece.values()))
     profiles_report: Dict[str, Dict[str, object]] = {}
@@ -854,6 +1132,7 @@ def run_phone_mic_benchmark(
             "apply_sustain": bool(apply_sustain),
             "include_velocity": bool(include_velocity),
             "overlap": float(overlap),
+            "batch_size": int(batch_size_int),
             "sample_rate": int(sample_rate),
             "decoder": decoder,
             "seed": int(seed),
@@ -1075,6 +1354,45 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Factored decoder backend (default: python).",
     )
     parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=DEFAULT_EVAL_BATCH_SIZE,
+        help=f"Fixed window batch size per XLA inference call (default: {DEFAULT_EVAL_BATCH_SIZE}).",
+    )
+    parser.add_argument(
+        "--eval-workers",
+        type=int,
+        default=DEFAULT_CLI_EVAL_WORKERS,
+        help=(
+            "Number of JAX-free CPU worker processes for parallel RIR/FFmpeg prefetch and mir_eval "
+            f"scoring (0 runs serially; default: {DEFAULT_CLI_EVAL_WORKERS})."
+        ),
+    )
+    parser.add_argument(
+        "--precision",
+        choices=VALID_EVAL_PRECISIONS,
+        default="auto",
+        help=(
+            "Inference precision: 'auto' uses BF16 on GPU and FP32 on CPU, 'fp32' forces FP32, "
+            "'bf16' uses BF16 on GPU (STFT stem and output probabilities stay FP32; default: auto)."
+        ),
+    )
+    parser.add_argument(
+        "--jax-cache-dir",
+        type=str,
+        default=None,
+        help=(
+            "Persistent JAX/XLA compilation cache directory (defaults to JAX_COMPILATION_CACHE_DIR "
+            "or ~/.cache/audio_to_midi/jax_eval_cache; pass '' to disable)."
+        ),
+    )
+    parser.add_argument(
+        "--no-progress",
+        action="store_true",
+        default=False,
+        help="Disable periodic progress logging to stderr.",
+    )
+    parser.add_argument(
         "--seed",
         type=int,
         default=42,
@@ -1094,6 +1412,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     args = parser.parse_args(argv)
     decode_config = build_decode_config(args)
 
+    if args.batch_size <= 0:
+        parser.error(f"--batch-size must be >= 1, got {args.batch_size}")
+    if args.eval_workers < 0:
+        parser.error(f"--eval-workers must be >= 0, got {args.eval_workers}")
+    if args.max_pieces is not None and args.max_pieces <= 0:
+        parser.error(f"--max-pieces must be >= 1, got {args.max_pieces}")
+
     profiles = [p.strip() for p in args.profiles.split(",") if p.strip()]
     for p in profiles:
         if p not in PHONE_MIC_PROFILES:
@@ -1101,28 +1426,49 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     if not profiles:
         parser.error("--profiles must specify at least one profile")
 
-    jax.threefry_partitionable(True)
-    model, state = load_newest_checkpoint(args.checkpoint)
+    configure_jax_eval_cache(args.jax_cache_dir)
 
-    report = run_phone_mic_benchmark(
-        model,
-        state,
-        maestro_dir=args.maestro_dir,
-        maestro_split=args.split,
-        rir_dir=args.rir_dir,
-        rir_split=args.rir_split,
-        profiles=profiles,
-        max_pieces=args.max_pieces,
-        overlap=args.overlap,
-        apply_sustain=args.apply_sustain,
-        include_velocity=args.include_velocity,
-        onset_tolerance=args.onset_tolerance,
-        offset_ratio=args.offset_ratio,
-        offset_min_tolerance=args.offset_min_tolerance,
-        decode_config=decode_config,
-        decoder=args.decoder,
-        seed=args.seed,
-    )
+    preview_entries = load_maestro_metadata(args.maestro_dir, split=args.split)
+    if args.max_pieces is not None:
+        preview_entries = preview_entries[:args.max_pieces]
+    num_pieces = len(preview_entries)
+    num_variants = num_pieces * (1 + len(profiles))
+    max_io = max(1, min(num_pieces, 4))
+
+    # Pre-spawn JAX-free CPU workers BEFORE JAX initializes CUDA (also ensures FFmpeg AAC
+    # subprocesses run strictly inside CUDA-free worker processes).
+    with eval_worker_pools(
+        args.eval_workers, num_items=num_variants, max_io_workers=max_io
+    ) as (io_pool, score_pool):
+        jax.threefry_partitionable(True)
+        model, state = load_newest_checkpoint(args.checkpoint)
+        model, effective_precision = prepare_model_for_eval(model, precision=args.precision)
+
+        report = run_phone_mic_benchmark(
+            model,
+            state,
+            maestro_dir=args.maestro_dir,
+            maestro_split=args.split,
+            rir_dir=args.rir_dir,
+            rir_split=args.rir_split,
+            profiles=profiles,
+            max_pieces=args.max_pieces,
+            overlap=args.overlap,
+            batch_size=args.batch_size,
+            eval_workers=args.eval_workers,
+            apply_sustain=args.apply_sustain,
+            include_velocity=args.include_velocity,
+            onset_tolerance=args.onset_tolerance,
+            offset_ratio=args.offset_ratio,
+            offset_min_tolerance=args.offset_min_tolerance,
+            decode_config=decode_config,
+            decoder=args.decoder,
+            seed=args.seed,
+            io_pool=io_pool,
+            score_pool=score_pool,
+            show_progress=not args.no_progress,
+        )
+    report["config"]["precision"] = effective_precision
 
     print(format_markdown_summary(report))
     if args.output_json is not None:

@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from functools import partial
+from functools import lru_cache, partial
 from typing import Dict, List, Mapping, Tuple, Optional
 import types
 import json
@@ -656,6 +656,86 @@ def resolve_training_attention_implementation(
     if requested == "cudnn":
         return "cudnn"
     if probe_cudnn_attention_available(head_dim=head_dim, dtype=dtype, backend=backend):
+        return "cudnn"
+    return "xla"
+
+
+_CUDNN_INFERENCE_DISABLED_KEYS: set[Tuple[int, str, str]] = set()
+
+
+@lru_cache(maxsize=32)
+def _probe_cudnn_inference_cached(head_dim: int, dtype_name: str, active_backend: str) -> bool:
+    dtype = jnp.dtype(dtype_name)
+    resolved = resolve_attention_implementation(
+        "auto", dtype, head_dim, unroll=False, backend=active_backend
+    )
+    if resolved != "cudnn":
+        return False
+
+    q = jax.ShapeDtypeStruct((1, 16, 1, int(head_dim)), dtype)
+    k = jax.ShapeDtypeStruct((1, 16, 1, int(head_dim)), dtype)
+    v = jax.ShapeDtypeStruct((1, 16, 1, int(head_dim)), dtype)
+
+    @jax.jit
+    def _probe_fwd(q_in, k_in, v_in):
+        return jax.nn.dot_product_attention(
+            q_in, k_in, v_in, is_causal=False, implementation="cudnn"
+        )
+
+    try:
+        _probe_fwd.lower(q, k, v).compile()
+        return True
+    except Exception as exc:
+        print(
+            f"WARNING: cuDNN FlashAttention inference probe failed "
+            f"(dtype={dtype}, head_dim={head_dim}): {exc}. Falling back to XLA attention."
+        )
+        return False
+
+
+def disable_cudnn_inference_fallback(
+    head_dim: int,
+    dtype: jnp.dtype,
+    *,
+    backend: Optional[str] = None,
+) -> None:
+    """Record that cuDNN inference failed for ``(head_dim, dtype, backend)`` so future calls use XLA."""
+    active_backend = jax.default_backend() if backend is None else str(backend)
+    _CUDNN_INFERENCE_DISABLED_KEYS.add((int(head_dim), jnp.dtype(dtype).name, active_backend))
+
+
+def probe_cudnn_inference_available(
+    head_dim: int = 64,
+    dtype: jnp.dtype = jnp.bfloat16,
+    *,
+    backend: Optional[str] = None,
+) -> bool:
+    """Compile a tiny forward-only cuDNN attention probe (cached per backend/dtype/head_dim)."""
+    active_backend = jax.default_backend() if backend is None else str(backend)
+    key = (int(head_dim), jnp.dtype(dtype).name, active_backend)
+    if key in _CUDNN_INFERENCE_DISABLED_KEYS:
+        return False
+    return _probe_cudnn_inference_cached(*key)
+
+
+def resolve_eval_attention_implementation(
+    requested: Optional[str],
+    dtype: jnp.dtype,
+    head_dim: int,
+    *,
+    backend: Optional[str] = None,
+) -> str:
+    """Resolve inference attention implementation (``'auto'``, ``'xla'``, or ``'cudnn'``) safely."""
+    if requested is None or requested == "xla":
+        return "xla"
+    if requested not in VALID_ATTENTION_IMPLEMENTATIONS:
+        raise ValueError(
+            f"Unknown attention_implementation {requested!r}; "
+            f"expected one of {VALID_ATTENTION_IMPLEMENTATIONS}"
+        )
+    if requested == "cudnn":
+        return "cudnn"
+    if probe_cudnn_inference_available(head_dim=head_dim, dtype=dtype, backend=backend):
         return "cudnn"
     return "xla"
 
