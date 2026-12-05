@@ -834,3 +834,27 @@ def test_eval_progress_formatting_and_disable():
     for _ in range(5):
         prog_off.update()
     assert buf_off.getvalue() == ""
+
+
+def test_ffmpeg_aac_roundtrip_decode_disables_stdin_for_background_workers(monkeypatch):
+    """Ensure ffmpeg decode never triggers SIGTTIN inside os.setpgrp() prefetch workers."""
+    sr = 16000
+    x = (0.25 * np.sin(2.0 * np.pi * 440.0 * np.arange(sr // 2, dtype=np.float32) / sr)).astype(np.float32)
+    captured_calls = []
+
+    def fake_run(cmd, **kwargs):
+        captured_calls.append((list(cmd), dict(kwargs)))
+        if "pipe:0" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+        # Return the exact payload written to encode so lag measurement finds the pilot impulse at lag=0
+        encode_bytes = captured_calls[0][1]["input"]
+        return subprocess.CompletedProcess(cmd, 0, stdout=encode_bytes, stderr=b"")
+
+    monkeypatch.setattr(eval_phone_mic.subprocess, "run", fake_run)
+    out = eval_phone_mic.apply_ffmpeg_aac_roundtrip(x, sample_rate=sr)
+    assert out.shape == x.shape
+    assert len(captured_calls) == 2
+    dec_cmd, dec_kwargs = captured_calls[1]
+    assert "-nostdin" in dec_cmd
+    assert dec_kwargs.get("stdin") == subprocess.DEVNULL
+

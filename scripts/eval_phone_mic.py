@@ -470,6 +470,7 @@ def apply_ffmpeg_aac_roundtrip(
 
         dec_cmd = [
             "ffmpeg",
+            "-nostdin",
             "-hide_banner",
             "-loglevel",
             "error",
@@ -486,6 +487,7 @@ def apply_ffmpeg_aac_roundtrip(
         try:
             proc = subprocess.run(
                 dec_cmd,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 check=True,
