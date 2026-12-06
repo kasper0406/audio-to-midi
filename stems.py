@@ -24,7 +24,7 @@ import jax.numpy as jnp
 from jaxtyping import Array, Float, PRNGKeyArray
 import numpy as np
 
-VALID_STEMS = ("dft", "dft-multires")
+VALID_STEMS = ("dft", "dft-multires", "dft-harmonic")
 DEFAULT_HOP_LENGTH = 320
 VALID_FILTERBANKS: Tuple[str, ...] = ("mel", "cqt")
 
@@ -38,6 +38,14 @@ DEFAULT_FMAX: float = 8000.0
 DEFAULT_LOG_SCALE: float = 1.0
 DEFAULT_BACKBONE_CHANNELS: Tuple[int, ...] = (32, 48, 64)
 STFT_MAG_EPS: float = 1e-8
+
+DEFAULT_HARMONIC_BINS_PER_OCTAVE: int = 36
+DEFAULT_HARMONIC_BASE_BINS: int = 264  # 88 piano keys * 3 bins/semitone
+DEFAULT_HARMONIC_MULTIPLIERS: Tuple[int, ...] = (1, 2, 3)
+DEFAULT_HARMONIC_CONTRAST_SCALE: float = 20.0
+DEFAULT_HARMONIC_FLOOR_FRAMES: int = 15
+DEFAULT_HARMONIC_FLOOR_TAU: float = 0.15
+DEFAULT_HARMONIC_CONTRAST_MARGIN: float = 0.15
 
 def _split_key(key, num: int = 2):
     if key is None:
@@ -162,6 +170,55 @@ def resolve_dft_config(conf: Mapping[str, Any]) -> Dict[str, Any]:
     if len(backbone_channels) == 0 or any(c <= 0 for c in backbone_channels):
         raise ValueError(f"dft_backbone_channels must be a non-empty sequence of positive ints, got {backbone_channels}")
 
+    harmonic_bins_per_octave = int(
+        conf.get("harmonic_bins_per_octave", DEFAULT_HARMONIC_BINS_PER_OCTAVE)
+    )
+    if harmonic_bins_per_octave < 12:
+        raise ValueError(
+            f"harmonic_bins_per_octave must be >= 12, got {harmonic_bins_per_octave}"
+        )
+    harmonic_base_bins = int(conf.get("harmonic_base_bins", DEFAULT_HARMONIC_BASE_BINS))
+    if harmonic_base_bins <= 0:
+        raise ValueError(f"harmonic_base_bins must be positive, got {harmonic_base_bins}")
+    harmonic_contrast_scale = float(
+        conf.get("harmonic_contrast_scale", DEFAULT_HARMONIC_CONTRAST_SCALE)
+    )
+    if (
+        not math.isfinite(harmonic_contrast_scale)
+        or not np.isfinite(np.float32(harmonic_contrast_scale))
+        or float(np.float32(harmonic_contrast_scale)) <= 0.0
+    ):
+        raise ValueError(
+            f"harmonic_contrast_scale must be finite and positive in float32, got {harmonic_contrast_scale}"
+        )
+    harmonic_floor_frames = int(conf.get("harmonic_floor_frames", DEFAULT_HARMONIC_FLOOR_FRAMES))
+    if harmonic_floor_frames <= 0:
+        raise ValueError(f"harmonic_floor_frames must be positive, got {harmonic_floor_frames}")
+    harmonic_floor_tau = float(conf.get("harmonic_floor_tau", DEFAULT_HARMONIC_FLOOR_TAU))
+    tau_f32 = np.float32(harmonic_floor_tau)
+    with np.errstate(over="ignore", divide="ignore"):
+        inv_tau_ok = bool(np.isfinite(np.float32(1.0) / tau_f32))
+    if (
+        not math.isfinite(harmonic_floor_tau)
+        or not np.isfinite(tau_f32)
+        or float(tau_f32) <= 0.0
+        or not inv_tau_ok
+    ):
+        raise ValueError(
+            f"harmonic_floor_tau must have a finite positive float32 value and reciprocal, got {harmonic_floor_tau}"
+        )
+    harmonic_contrast_margin = float(
+        conf.get("harmonic_contrast_margin", DEFAULT_HARMONIC_CONTRAST_MARGIN)
+    )
+    if (
+        not math.isfinite(harmonic_contrast_margin)
+        or not np.isfinite(np.float32(harmonic_contrast_margin))
+        or float(np.float32(harmonic_contrast_margin)) < 0.0
+    ):
+        raise ValueError(
+            f"harmonic_contrast_margin must be finite and >= 0.0 in float32, got {harmonic_contrast_margin}"
+        )
+
     return {
         "stem": stem,
         "sample_rate": sample_rate,
@@ -176,6 +233,12 @@ def resolve_dft_config(conf: Mapping[str, Any]) -> Dict[str, Any]:
         "log_scale": log_scale,
         "mono": mono,
         "backbone_channels": backbone_channels,
+        "harmonic_bins_per_octave": harmonic_bins_per_octave,
+        "harmonic_base_bins": harmonic_base_bins,
+        "harmonic_contrast_scale": harmonic_contrast_scale,
+        "harmonic_floor_frames": harmonic_floor_frames,
+        "harmonic_floor_tau": harmonic_floor_tau,
+        "harmonic_contrast_margin": harmonic_contrast_margin,
     }
 
 
@@ -361,6 +424,165 @@ def _cached_filterbank_np(
     return fb
 
 
+def harmonic_bin_centers(
+    n_bins: int,
+    fmin: float = DEFAULT_FMIN,
+    bins_per_octave: int = DEFAULT_HARMONIC_BINS_PER_OCTAVE,
+    *,
+    center_offset: int = 1,
+) -> np.ndarray:
+    """Return constant-ratio geometric bin centers `f[i] = fmin * 2^((i - center_offset) / B)`.
+
+    With defaults (`fmin=27.5 Hz`, `bins_per_octave=36`, `center_offset=1`), every piano key
+    `k in 0..87` (MIDI 21..108) lands at exact bin `3 * k + 1` (`1, 4, 7, ..., 262`), and
+    harmonics `2f` and `3f` correspond to exact constant integer bin shifts `+36` and `+57`.
+    """
+    if n_bins <= 0:
+        raise ValueError(f"n_bins must be positive, got {n_bins}")
+    if fmin <= 0.0:
+        raise ValueError(f"fmin must be positive, got {fmin}")
+    if bins_per_octave <= 0:
+        raise ValueError(f"bins_per_octave must be positive, got {bins_per_octave}")
+    idx = np.arange(n_bins, dtype=np.float64)
+    return np.asarray(fmin * (2.0 ** ((idx - float(center_offset)) / float(bins_per_octave))), dtype=np.float64)
+
+
+def harmonic_bin_shifts(
+    harmonics: Sequence[int] = DEFAULT_HARMONIC_MULTIPLIERS,
+    bins_per_octave: int = DEFAULT_HARMONIC_BINS_PER_OCTAVE,
+) -> Tuple[int, ...]:
+    """Return constant integer bin shifts `round(B * log2(h))` for each harmonic multiplier `h`."""
+    if bins_per_octave <= 0:
+        raise ValueError(f"bins_per_octave must be positive, got {bins_per_octave}")
+    shifts: list[int] = []
+    for h in harmonics:
+        h_int = int(h)
+        if h_int < 1:
+            raise ValueError(f"Harmonic multiplier must be >= 1, got {h}")
+        shifts.append(int(round(float(bins_per_octave) * math.log2(float(h_int)))))
+    if not shifts:
+        raise ValueError("harmonics must be non-empty")
+    return tuple(shifts)
+
+
+def count_valid_harmonic_bins(
+    max_bins: int,
+    fmin: float,
+    fmax: float,
+    bins_per_octave: int = DEFAULT_HARMONIC_BINS_PER_OCTAVE,
+    *,
+    center_offset: int = 1,
+) -> int:
+    """Count leading bins on the geometric harmonic grid whose center frequency is `<= fmax`."""
+    centers = harmonic_bin_centers(
+        max_bins,
+        fmin=fmin,
+        bins_per_octave=bins_per_octave,
+        center_offset=center_offset,
+    )
+    valid = int(np.sum(centers <= float(fmax) + 1e-9))
+    return max(1, min(int(max_bins), valid))
+
+
+def build_harmonic_filterbank(
+    sample_rate: int,
+    n_fft: int,
+    n_bins: int,
+    fmin: float = DEFAULT_FMIN,
+    fmax: Optional[float] = DEFAULT_FMAX,
+    bins_per_octave: int = DEFAULT_HARMONIC_BINS_PER_OCTAVE,
+    *,
+    center_offset: int = 1,
+) -> np.ndarray:
+    """Build a row-normalized triangular filterbank on an exact constant-ratio geometric grid.
+
+    Filter centers follow `f[m] = fmin * 2^((m - center_offset) / bins_per_octave)` with
+    triangular edges `(f[m - 1], f[m], f[m + 1])` clamped to `[0, nyquist]`. Narrow low-frequency
+    filters that fall strictly between adjacent FFT bins fall back to linear interpolation between
+    the bracketing FFT bins so every row sums to 1.0 with zero dead rows.
+    """
+    if sample_rate <= 0:
+        raise ValueError(f"sample_rate must be positive, got {sample_rate}")
+    if n_fft < 2 or n_fft % 2 != 0:
+        raise ValueError(f"n_fft must be an even integer >= 2, got {n_fft}")
+    if n_bins <= 0:
+        raise ValueError(f"n_bins must be positive, got {n_bins}")
+    if bins_per_octave <= 0:
+        raise ValueError(f"bins_per_octave must be positive, got {bins_per_octave}")
+
+    nyquist = sample_rate / 2.0
+    fmax_eff = nyquist if fmax is None else min(float(fmax), nyquist)
+    if not (0.0 < fmin < fmax_eff <= nyquist):
+        raise ValueError(f"Require 0 < fmin ({fmin}) < fmax ({fmax_eff}) <= nyquist ({nyquist})")
+
+    edge_idx = np.arange(-1, n_bins + 1, dtype=np.float64)
+    raw_edges = fmin * (2.0 ** ((edge_idx - float(center_offset)) / float(bins_per_octave)))
+    if float(raw_edges[-2]) > fmax_eff + 1e-9:
+        raise ValueError(
+            f"Top harmonic bin center ({raw_edges[-2]:.2f} Hz) exceeds fmax ({fmax_eff:.2f} Hz); "
+            "use count_valid_harmonic_bins() to bound n_bins"
+        )
+    hz_edges = np.clip(raw_edges, 0.0, nyquist)
+
+    n_freqs = n_fft // 2 + 1
+    freqs = np.linspace(0.0, nyquist, n_freqs, dtype=np.float64)
+    df = float(sample_rate) / float(n_fft)
+
+    fb = np.zeros((n_bins, n_freqs), dtype=np.float64)
+    for m in range(n_bins):
+        f_left = float(hz_edges[m])
+        f_center = float(hz_edges[m + 1])
+        f_right = float(hz_edges[m + 2])
+
+        if f_center > f_left:
+            rising = (freqs - f_left) / (f_center - f_left)
+        else:
+            rising = np.where(freqs >= f_center, 1.0, 0.0)
+
+        if f_right > f_center:
+            falling = (f_right - freqs) / (f_right - f_center)
+        else:
+            falling = np.where(freqs <= f_center, 1.0, 0.0)
+
+        tri = np.maximum(0.0, np.minimum(rising, falling))
+        weight_sum = float(np.sum(tri))
+        if weight_sum <= 0.0:
+            bin_pos = float(np.clip(f_center / df, 0.0, n_freqs - 1.0))
+            k_lo = int(math.floor(bin_pos))
+            k_hi = min(k_lo + 1, n_freqs - 1)
+            alpha = bin_pos - k_lo
+            tri[k_lo] += 1.0 - alpha
+            tri[k_hi] += alpha
+            weight_sum = float(np.sum(tri))
+
+        fb[m] = tri / weight_sum
+
+    return fb.astype(np.float32)
+
+
+@lru_cache(maxsize=32)
+def _cached_harmonic_filterbank_np(
+    sample_rate: int,
+    n_fft: int,
+    n_bins: int,
+    fmin: float,
+    fmax: float,
+    bins_per_octave: int,
+    center_offset: int,
+) -> np.ndarray:
+    fb = build_harmonic_filterbank(
+        sample_rate=sample_rate,
+        n_fft=n_fft,
+        n_bins=n_bins,
+        fmin=fmin,
+        fmax=fmax,
+        bins_per_octave=bins_per_octave,
+        center_offset=center_offset,
+    )
+    fb.setflags(write=False)
+    return fb
+
+
 def stft_frame_padding(num_samples: int, n_fft: int, hop_length: int) -> Tuple[int, int, int, int]:
     """Compute centered STFT slice/padding so frame `f` centers on sample `f * hop_length`.
 
@@ -488,6 +710,21 @@ class STFTConv1d(eqx.Module):
         re, im = self.stft(waveform_1d, use_fft=use_fft)
         return jnp.sqrt(re * re + im * im + jnp.asarray(self.eps, dtype=jnp.float32))
 
+    def linear_magnitude(
+        self,
+        waveform_1d: Float[Array, "num_samples"],
+        *,
+        use_fft: Optional[bool] = None,
+    ) -> Array:
+        """Compute zero-anchored STFT magnitude `max(sqrt(re^2 + im^2 + eps) - sqrt(eps), 0)`.
+
+        Preserves smooth finite gradients near zero while returning exact `0.0` on digital
+        silence so high-gain contrast transforms (`log1p(20 * P)`) remain strictly zero.
+        """
+        mag = self.magnitude(waveform_1d, use_fft=use_fft)
+        eps_floor = jnp.asarray(math.sqrt(self.eps), dtype=jnp.float32)
+        return jnp.maximum(mag - eps_floor, jnp.float32(0.0))
+
     def __call__(
         self,
         waveform_1d: Float[Array, "num_samples"],
@@ -566,6 +803,75 @@ class LogFreqProjection(eqx.Module):
     def __call__(self, log_mag: Float[Array, "frames n_freqs"]) -> Float[Array, "frames n_bins"]:
         weight = self.get_weight()  # (n_bins, n_freqs)
         return jnp.matmul(log_mag.astype(jnp.float32), jnp.transpose(weight, (1, 0)))
+
+
+class HarmonicFilterProjection(eqx.Module):
+    """Frozen linear projection from linear FFT magnitudes onto an exact geometric harmonic grid."""
+
+    sample_rate: int = eqx.field(static=True)
+    n_fft: int = eqx.field(static=True)
+    n_bins: int = eqx.field(static=True)
+    fmin: float = eqx.field(static=True)
+    fmax: float = eqx.field(static=True)
+    bins_per_octave: int = eqx.field(static=True)
+    center_offset: int = eqx.field(static=True)
+
+    def __init__(
+        self,
+        sample_rate: int,
+        n_fft: int,
+        n_bins: int,
+        *,
+        fmin: float = DEFAULT_FMIN,
+        fmax: Optional[float] = DEFAULT_FMAX,
+        bins_per_octave: int = DEFAULT_HARMONIC_BINS_PER_OCTAVE,
+        center_offset: int = 1,
+    ):
+        nyquist = sample_rate / 2.0
+        fmax_eff = nyquist if fmax is None else min(float(fmax), nyquist)
+        self.sample_rate = int(sample_rate)
+        self.n_fft = int(n_fft)
+        self.n_bins = int(n_bins)
+        self.fmin = float(fmin)
+        self.fmax = float(fmax_eff)
+        self.bins_per_octave = int(bins_per_octave)
+        self.center_offset = int(center_offset)
+
+        _cached_harmonic_filterbank_np(
+            sample_rate=self.sample_rate,
+            n_fft=self.n_fft,
+            n_bins=self.n_bins,
+            fmin=self.fmin,
+            fmax=self.fmax,
+            bins_per_octave=self.bins_per_octave,
+            center_offset=self.center_offset,
+        )
+
+    @property
+    def n_freqs(self) -> int:
+        return self.n_fft // 2 + 1
+
+    @property
+    def num_buffer_elements(self) -> int:
+        return self.n_bins * self.n_freqs
+
+    def get_weight(self) -> Array:
+        return jnp.asarray(
+            _cached_harmonic_filterbank_np(
+                self.sample_rate,
+                self.n_fft,
+                self.n_bins,
+                self.fmin,
+                self.fmax,
+                self.bins_per_octave,
+                self.center_offset,
+            ),
+            dtype=jnp.float32,
+        )
+
+    def __call__(self, lin_mag: Float[Array, "frames n_freqs"]) -> Float[Array, "frames n_bins"]:
+        weight = self.get_weight()  # (n_bins, n_freqs)
+        return jnp.matmul(lin_mag.astype(jnp.float32), jnp.transpose(weight, (1, 0)))
 
 
 def _channel_layer_norm_2d(norm: eqx.nn.LayerNorm, x: Array) -> Array:
@@ -1066,6 +1372,283 @@ class MultiResDFTStem(eqx.Module):
         if self.fuse_channels:
             return jnp.concatenate([long_spec, short_spec], axis=0)
         return jnp.concatenate([long_spec, short_spec], axis=-1)
+
+    def __call__(
+        self,
+        samples: Float[Array, "channels num_samples"],
+        *,
+        enable_dropout: bool = False,
+        key: Optional[PRNGKeyArray] = None,
+        use_fft: Optional[bool] = None,
+    ) -> Array:
+        backbone_dtype = self.backbone.blocks[0].conv1.weight.dtype
+        spec = self.extract_spectrogram(samples, use_fft=use_fft).astype(backbone_dtype)
+        return self.backbone(spec, enable_dropout=enable_dropout, key=key)
+
+
+class HarmonicMultiResDFTStem(eqx.Module):
+    """Harmonic-aligned + smooth-floor contrast dual-resolution stereo STFT stem.
+
+    Projects zero-anchored linear STFT magnitudes onto an exact constant-ratio geometric grid
+    `f[i] = fmin * 2^((i - 1) / B)` (`B = 36` bins/octave = 3 bins/semitone, `base_bins = 264`),
+    where harmonics `f`, `2f`, and `3f` align via exact static integer slices (`+0`, `+36`, `+57`
+    with ZERO `gather` ops).
+
+    In parallel, computes a stationary-noise-floor contrast branch on the long STFT using a
+    15-frame VALID temporal moving average over fully-supported interior frames followed by a
+    smooth lower-order reduction (`m - tau * log(mean(exp((m - Y) / tau)))`, ZERO `while` loops),
+    giving approximate gain and stationary-roar invariance while the raw `log1p(P)` channels
+    preserve sustained notes and clean velocity calibration.
+
+    Channel layout (14 channels for stereo `L/R`, 7 for mono):
+        `[long_raw_h1, long_raw_h2, long_raw_h3, short_raw_h1,
+          long_excess_h1, long_excess_h2, long_excess_h3]`
+    """
+
+    long_stft: STFTConv1d
+    long_freq_proj: HarmonicFilterProjection
+    short_stft: STFTConv1d
+    short_freq_proj: HarmonicFilterProjection
+    backbone: AcousticConv2dBackbone
+    sample_rate: int = eqx.field(static=True)
+    mono: bool = eqx.field(static=True)
+    preserve_freq: bool = eqx.field(static=True)
+    base_bins: int = eqx.field(static=True)
+    bins_per_octave: int = eqx.field(static=True)
+    harmonic_shifts: Tuple[int, ...] = eqx.field(static=True)
+    long_valid_bins: int = eqx.field(static=True)
+    short_valid_bins: int = eqx.field(static=True)
+    contrast_scale: float = eqx.field(static=True)
+    floor_frames: int = eqx.field(static=True)
+    floor_tau: float = eqx.field(static=True)
+    contrast_margin: float = eqx.field(static=True)
+
+    def __init__(
+        self,
+        *,
+        sample_rate: int = DEFAULT_SAMPLE_RATE,
+        long_n_fft: int = DEFAULT_BASE_N_FFT,
+        short_n_fft: int = DEFAULT_BASE_SHORT_N_FFT,
+        hop_length: int = DEFAULT_HOP_LENGTH,
+        base_bins: int = DEFAULT_HARMONIC_BASE_BINS,
+        bins_per_octave: int = DEFAULT_HARMONIC_BINS_PER_OCTAVE,
+        harmonics: Sequence[int] = DEFAULT_HARMONIC_MULTIPLIERS,
+        fmin: float = DEFAULT_FMIN,
+        fmax: Optional[float] = DEFAULT_FMAX,
+        log_scale: float = DEFAULT_LOG_SCALE,
+        contrast_scale: float = DEFAULT_HARMONIC_CONTRAST_SCALE,
+        floor_frames: int = DEFAULT_HARMONIC_FLOOR_FRAMES,
+        floor_tau: float = DEFAULT_HARMONIC_FLOOR_TAU,
+        contrast_margin: float = DEFAULT_HARMONIC_CONTRAST_MARGIN,
+        mono: bool = False,
+        use_fft: bool = True,
+        backbone_channels: Sequence[int] = DEFAULT_BACKBONE_CHANNELS,
+        out_dim: int = 256,
+        sdd_rate: float = 0.0,
+        preserve_freq: bool = False,
+        out_freq_tokens: int = 88,
+        max_freq_downsamples: int = 2,
+        key: Optional[PRNGKeyArray] = None,
+    ):
+        if key is None:
+            key = jax.random.PRNGKey(0)
+        if base_bins <= 0:
+            raise ValueError(f"base_bins must be positive, got {base_bins}")
+        if bins_per_octave < 12:
+            raise ValueError(f"bins_per_octave must be >= 12, got {bins_per_octave}")
+        if (
+            not math.isfinite(contrast_scale)
+            or not np.isfinite(np.float32(contrast_scale))
+            or float(np.float32(contrast_scale)) <= 0.0
+        ):
+            raise ValueError(
+                f"contrast_scale must be finite and positive in float32, got {contrast_scale}"
+            )
+        if floor_frames <= 0:
+            raise ValueError(f"floor_frames must be positive, got {floor_frames}")
+        tau_f32 = np.float32(floor_tau)
+        with np.errstate(over="ignore", divide="ignore"):
+            inv_tau_ok = bool(np.isfinite(np.float32(1.0) / tau_f32))
+        if (
+            not math.isfinite(floor_tau)
+            or not np.isfinite(tau_f32)
+            or float(tau_f32) <= 0.0
+            or not inv_tau_ok
+        ):
+            raise ValueError(
+                f"floor_tau must have a finite positive float32 value and reciprocal, got {floor_tau}"
+            )
+        if (
+            not math.isfinite(contrast_margin)
+            or not np.isfinite(np.float32(contrast_margin))
+            or float(np.float32(contrast_margin)) < 0.0
+        ):
+            raise ValueError(
+                f"contrast_margin must be finite and >= 0.0 in float32, got {contrast_margin}"
+            )
+
+        nyquist = sample_rate / 2.0
+        fmax_eff = nyquist if fmax is None else min(float(fmax), nyquist)
+        shifts = harmonic_bin_shifts(harmonics, bins_per_octave)
+        total_ext_bins = int(base_bins) + max(shifts)
+        long_valid = count_valid_harmonic_bins(
+            total_ext_bins, fmin=fmin, fmax=fmax_eff, bins_per_octave=bins_per_octave
+        )
+        short_valid = min(int(base_bins), long_valid)
+
+        self.sample_rate = int(sample_rate)
+        self.mono = bool(mono)
+        self.preserve_freq = bool(preserve_freq)
+        self.base_bins = int(base_bins)
+        self.bins_per_octave = int(bins_per_octave)
+        self.harmonic_shifts = shifts
+        self.long_valid_bins = int(long_valid)
+        self.short_valid_bins = int(short_valid)
+        self.contrast_scale = float(contrast_scale)
+        self.floor_frames = int(floor_frames)
+        self.floor_tau = float(floor_tau)
+        self.contrast_margin = float(contrast_margin)
+
+        self.long_stft = STFTConv1d(
+            n_fft=long_n_fft,
+            hop_length=hop_length,
+            log_scale=log_scale,
+            use_fft=use_fft,
+        )
+        self.long_freq_proj = HarmonicFilterProjection(
+            sample_rate=sample_rate,
+            n_fft=long_n_fft,
+            n_bins=self.long_valid_bins,
+            fmin=fmin,
+            fmax=fmax_eff,
+            bins_per_octave=self.bins_per_octave,
+        )
+        self.short_stft = STFTConv1d(
+            n_fft=short_n_fft,
+            hop_length=hop_length,
+            log_scale=log_scale,
+            use_fft=use_fft,
+        )
+        self.short_freq_proj = HarmonicFilterProjection(
+            sample_rate=sample_rate,
+            n_fft=short_n_fft,
+            n_bins=self.short_valid_bins,
+            fmin=fmin,
+            fmax=fmax_eff,
+            bins_per_octave=self.bins_per_octave,
+        )
+
+        c_audio = 1 if self.mono else 2
+        in_channels = c_audio * (2 * len(self.harmonic_shifts) + 1)
+        self.backbone = AcousticConv2dBackbone(
+            in_channels=in_channels,
+            freq_bins=self.base_bins,
+            channels=backbone_channels,
+            out_dim=out_dim,
+            sdd_rate=sdd_rate,
+            preserve_freq=self.preserve_freq,
+            out_freq_tokens=out_freq_tokens,
+            max_freq_downsamples=max_freq_downsamples,
+            key=key,
+        )
+
+    @property
+    def num_buffer_elements(self) -> int:
+        return (
+            self.long_stft.num_buffer_elements
+            + self.long_freq_proj.num_buffer_elements
+            + self.short_stft.num_buffer_elements
+            + self.short_freq_proj.num_buffer_elements
+        )
+
+    def _compute_smooth_floor_contrast(
+        self,
+        long_lin: Float[Array, "c_audio frames n_valid"],
+        num_samples: int,
+    ) -> Float[Array, "c_audio frames n_valid"]:
+        """Compute parallel FP32 stationary-floor excess over fully-supported interior frames."""
+        x_contrast = jnp.log1p(
+            jnp.asarray(self.contrast_scale, dtype=jnp.float32) * long_lin
+        )
+        c_audio, num_frames, n_valid = x_contrast.shape
+
+        half_win = self.long_stft.n_fft // 2
+        hop = self.long_stft.hop_length
+        edge_left = (half_win + hop - 1) // hop
+        last_center = (int(num_frames) - 1) * hop
+        right_overhang = max(0, last_center + half_win - int(num_samples))
+        edge_right = (right_overhang + hop - 1) // hop
+        interior_start = edge_left
+        interior_end = int(num_frames) - edge_right
+        interior_count = interior_end - interior_start
+        if interior_count <= 0:
+            return jnp.zeros_like(x_contrast)
+
+        interior = x_contrast[:, interior_start:interior_end, :]
+        k_eff = min(self.floor_frames, interior_count)
+
+        t_int = int(interior.shape[1])
+        if k_eff > 1:
+            x_ncw = jnp.transpose(interior, (0, 2, 1)).reshape(c_audio * n_valid, 1, t_int)
+            avg_kernel = jnp.full((1, 1, k_eff), 1.0 / float(k_eff), dtype=jnp.float32)
+            y_ncw = jax.lax.conv_general_dilated(
+                lhs=x_ncw,
+                rhs=avg_kernel,
+                window_strides=(1,),
+                padding="VALID",
+                dimension_numbers=("NCW", "OIW", "NCW"),
+            )
+            y = y_ncw[:, 0, :].reshape(c_audio, n_valid, -1)
+        else:
+            y = jnp.transpose(interior, (0, 2, 1))
+
+        m = jnp.min(y, axis=-1, keepdims=True)
+        tau = jnp.asarray(self.floor_tau, dtype=jnp.float32)
+        inv_tau = jnp.asarray(1.0 / self.floor_tau, dtype=jnp.float32)
+        bg = m - tau * jnp.log(jnp.mean(jnp.exp((m - y) * inv_tau), axis=-1, keepdims=True))
+        bg_ctf = jnp.transpose(bg, (0, 2, 1))  # (C_audio, 1, n_valid)
+        margin = jnp.asarray(self.contrast_margin, dtype=jnp.float32)
+        return jax.nn.relu(x_contrast - bg_ctf - margin)
+
+    def extract_spectrogram(
+        self,
+        samples: Float[Array, "channels num_samples"],
+        *,
+        use_fft: Optional[bool] = None,
+    ) -> Array:
+        """Compute 14-channel (stereo) or 7-channel (mono) harmonic + contrast spectrogram in FP32."""
+        audio = _prepare_audio_channels(samples, self.mono)
+        num_samples = int(audio.shape[-1])
+        long_lin = jax.vmap(
+            lambda ch: self.long_freq_proj(self.long_stft.linear_magnitude(ch, use_fft=use_fft))
+        )(audio)
+        short_lin = jax.vmap(
+            lambda ch: self.short_freq_proj(self.short_stft.linear_magnitude(ch, use_fft=use_fft))
+        )(audio)
+
+        log_scale = jnp.asarray(self.long_stft.log_scale, dtype=jnp.float32)
+        long_raw = jnp.log1p(log_scale * long_lin)
+        short_raw = jnp.log1p(log_scale * short_lin)
+        long_excess = self._compute_smooth_floor_contrast(long_lin, num_samples=num_samples)
+
+        total_ext = self.base_bins + max(self.harmonic_shifts)
+        long_pad = total_ext - self.long_valid_bins
+        if long_pad > 0:
+            long_raw = jnp.pad(
+                long_raw, ((0, 0), (0, 0), (0, long_pad)), constant_values=jnp.float32(0.0)
+            )
+            long_excess = jnp.pad(
+                long_excess, ((0, 0), (0, 0), (0, long_pad)), constant_values=jnp.float32(0.0)
+            )
+        short_pad = self.base_bins - self.short_valid_bins
+        if short_pad > 0:
+            short_raw = jnp.pad(
+                short_raw, ((0, 0), (0, 0), (0, short_pad)), constant_values=jnp.float32(0.0)
+            )
+
+        raw_slices = [long_raw[:, :, s : s + self.base_bins] for s in self.harmonic_shifts]
+        excess_slices = [long_excess[:, :, s : s + self.base_bins] for s in self.harmonic_shifts]
+        return jnp.concatenate([*raw_slices, short_raw, *excess_slices], axis=0)
 
     def __call__(
         self,

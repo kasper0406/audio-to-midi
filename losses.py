@@ -10,11 +10,14 @@ from jaxtyping import Array
 
 from labels import (
     FRAME_SLICE,
+    KEY_FRAME_SLICE,
+    KEY_OFFSET_SLICE,
     NUM_PIANO_KEYS,
     OFFSET_SLICE,
     ONSET_SLICE,
     PACKED_HEAD_DIM,
     PACKED_TARGET_DIM,
+    PACKED_TARGET_WITH_KEY_RELEASE_DIM,
     PEDAL_MASK_INDEX,
     PEDAL_SLICE,
     VELOCITY_MASK_SLICE,
@@ -103,6 +106,8 @@ class LossOptions:
     pedal_edge_weight: float = 1.0         # > 0.0, <= 1e6 (train default: 2.5)
     label_smoothing_alpha: float = 0.0     # in [0.0, 0.25]
     active_offset_neg_weight: float = 1.0  # > 0.0, <= 1e6 (train default: 2.0)
+    onset_pos_weight: float = 1.0          # > 0.0, <= 1e6 (train default: 1.0)
+    finger_release_weight: float = 0.5     # >= 0.0, <= 1e6 (train default: 0.5)
 
 
 DEFAULT_LOSS_OPTIONS: LossOptions = LossOptions()
@@ -113,6 +118,8 @@ DEFAULT_TRAIN_LOSS_OPTIONS: LossOptions = LossOptions(
     pedal_edge_weight=2.5,
     label_smoothing_alpha=0.0,
     active_offset_neg_weight=2.0,
+    onset_pos_weight=1.0,
+    finger_release_weight=0.5,
 )
 
 
@@ -151,6 +158,9 @@ def validate_loss_options(options: Optional[LossOptions]) -> LossOptions:
         soft_onset_boost=_validate_loss_option_float(
             "soft_onset_boost", options.soft_onset_boost, strictly_positive=False
         ),
+        onset_pos_weight=_validate_loss_option_float(
+            "onset_pos_weight", options.onset_pos_weight, strictly_positive=True
+        ),
         pedal_edge_weight=_validate_loss_option_float(
             "pedal_edge_weight", options.pedal_edge_weight, strictly_positive=True
         ),
@@ -165,6 +175,11 @@ def validate_loss_options(options: Optional[LossOptions]) -> LossOptions:
             options.active_offset_neg_weight,
             strictly_positive=True,
         ),
+        finger_release_weight=_validate_loss_option_float(
+            "finger_release_weight",
+            options.finger_release_weight,
+            strictly_positive=False,
+        ),
     )
 
 
@@ -176,6 +191,7 @@ class LossBreakdown:
     frame: Array
     velocity: Array
     pedal: Array
+    key_release: Optional[Array] = None
 
 
 def prior_to_bias(prior: float) -> float:
@@ -216,9 +232,15 @@ def _unpack_packed_heads(packed: Array) -> Tuple[Array, Array, Array, Array, Arr
 def unpack_packed_targets(
     packed: Array,
 ) -> Tuple[Array, Array, Array, Array, Array, Array, Array]:
-    """Unpack the five heads, pedal validity, and attack velocity mask."""
-    if packed.ndim < 2 or packed.shape[-1] != PACKED_TARGET_DIM:
-        raise ValueError(f"Expected packed targets with last dim {PACKED_TARGET_DIM}, got {packed.shape}")
+    """Unpack the five core heads, pedal validity, and attack velocity mask."""
+    if packed.ndim < 2 or packed.shape[-1] not in (
+        PACKED_TARGET_DIM,
+        PACKED_TARGET_WITH_KEY_RELEASE_DIM,
+    ):
+        raise ValueError(
+            f"Expected packed targets with last dim {PACKED_TARGET_DIM} or "
+            f"{PACKED_TARGET_WITH_KEY_RELEASE_DIM}, got {packed.shape}"
+        )
     return (
         *_unpack_packed_heads(packed),
         packed[..., PEDAL_MASK_INDEX : PEDAL_MASK_INDEX + 1],
@@ -290,7 +312,14 @@ def compute_factored_loss_breakdown(
             f"Expected non-empty targets with T >= 1 and non-zero batch size, got shape {expected_output.shape}"
         )
 
-    onset_bce = optax.losses.sigmoid_binary_cross_entropy(pred_onset, tgt_onset)
+    if opts.onset_pos_weight != 1.0:
+        pos_w = jnp.float32(opts.onset_pos_weight)
+        onset_bce = (
+            pos_w * tgt_onset * jax.nn.softplus(-pred_onset)
+            + (jnp.float32(1.0) - tgt_onset) * jax.nn.softplus(pred_onset)
+        )
+    else:
+        onset_bce = optax.losses.sigmoid_binary_cross_entropy(pred_onset, tgt_onset)
     if opts.held_key_onset_weight != 1.0 or opts.soft_onset_boost > 0.0:
         onset_weight = jnp.ones_like(onset_bce)
         onset_neg_thresh = jnp.float32(max(0.055, float(opts.label_smoothing_alpha) + 0.005))
@@ -384,6 +413,48 @@ def compute_factored_loss_breakdown(
             valid_pedal_frames * NUM_PIANO_KEYS, 1.0
         )
 
+    loss_key_release = jnp.float32(0.0)
+    pred_key_frame = getattr(logits, "key_frame", None)
+    pred_key_offset = getattr(logits, "key_offset", None)
+    if (
+        pred_key_frame is not None
+        and pred_key_offset is not None
+        and expected_output.shape[-1] == PACKED_TARGET_WITH_KEY_RELEASE_DIM
+    ):
+        expected_f32 = expected_output.astype(jnp.float32)
+        tgt_key_offset = expected_f32[..., KEY_OFFSET_SLICE]
+        tgt_key_frame = expected_f32[..., KEY_FRAME_SLICE]
+        pred_key_frame_f32 = pred_key_frame.astype(jnp.float32)
+        pred_key_offset_f32 = pred_key_offset.astype(jnp.float32)
+
+        loss_key_frame = jnp.mean(
+            optax.losses.sigmoid_binary_cross_entropy(pred_key_frame_f32, tgt_key_frame)
+        )
+        key_offset_bce = optax.losses.sigmoid_binary_cross_entropy(
+            pred_key_offset_f32, tgt_key_offset
+        )
+        if opts.active_offset_neg_weight != 1.0:
+            offset_neg_thresh = jnp.float32(max(0.055, float(opts.label_smoothing_alpha) + 0.005))
+            key_offset_event = tgt_key_offset > 0.5
+            key_onset_event = (tgt_onset > 0.5) | (tgt_velocity_mask > 0.5)
+            key_offset_guard = _dilate_time_mask(key_offset_event, before=2, after=2)
+            key_onset_guard = _dilate_time_mask(key_onset_event, before=0, after=2)
+            active_key_offset_neg_mask = (
+                (tgt_key_frame > 0.5)
+                & (tgt_key_offset <= offset_neg_thresh)
+                & (~key_offset_guard)
+                & (~key_onset_guard)
+            )
+            key_offset_weight = jnp.where(
+                active_key_offset_neg_mask,
+                jnp.float32(opts.active_offset_neg_weight),
+                jnp.float32(1.0),
+            )
+            loss_key_offset = jnp.mean(key_offset_bce * key_offset_weight)
+        else:
+            loss_key_offset = jnp.mean(key_offset_bce)
+        loss_key_release = loss_key_frame + loss_key_offset
+
     total = (
         w["onset"] * loss_onset
         + w["offset"] * loss_offset
@@ -391,6 +462,8 @@ def compute_factored_loss_breakdown(
         + w["velocity"] * loss_velocity
         + w["pedal"] * loss_pedal
     )
+    if opts.finger_release_weight > 0.0:
+        total = total + jnp.float32(opts.finger_release_weight) * loss_key_release
     return LossBreakdown(
         total=total,
         onset=loss_onset,
@@ -398,6 +471,7 @@ def compute_factored_loss_breakdown(
         frame=loss_frame,
         velocity=loss_velocity,
         pedal=loss_pedal,
+        key_release=loss_key_release,
     )
 
 

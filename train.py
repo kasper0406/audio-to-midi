@@ -3,6 +3,7 @@ from pathlib import Path
 from typing import Callable, Dict, Mapping, Optional, Sequence
 import argparse
 import inspect
+import json
 import math
 import os
 import queue
@@ -18,6 +19,7 @@ import jax.flatten_util
 import jax.numpy as jnp
 import optax
 import orbax.checkpoint as ocp
+from orbax.checkpoint.checkpoint_managers import preservation_policy as ocp_preservation_policy
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 from jaxtyping import Array, Float
 from functools import reduce
@@ -66,7 +68,12 @@ from infer import (
     make_sharded_restore_target,
     resolve_checkpoint_model_config,
 )
-from grain_loader import TransformSettings, AudioToMidiSource, create_dataset_loader
+from grain_loader import (
+    AudioToMidiSource,
+    TransformSettings,
+    create_dataset_loader,
+    derive_deterministic_seed,
+)
 from maestro_dataset import create_mixed_dataset_loader
 from rope import precompute_frequencies, RopeFreqs
 
@@ -89,6 +96,10 @@ BACKWARD_DTYPE = jnp.bfloat16
 
 VALID_OPTIMIZERS = ("muon", "adamw")
 DEFAULT_OPTIMIZER = "muon"
+VALID_LR_SCHEDULES = ("cosine", "wsd")
+DEFAULT_LR_SCHEDULE = "cosine"
+DEFAULT_MAX_CHECKPOINTS_TO_KEEP = 5
+DEFAULT_SEED = 42
 # With consistent_rms=0.2, Muon's elementwise update RMS scales as 0.2 * lr; empirically
 # 30x base_learning_rate (3e-3 Muon / 1e-4 AdamW) sits cleanly in the flat optimum with
 # >=2x stability headroom below 6e-3 and cuts 1,200-step loss by 58% vs AdamW.
@@ -113,12 +124,18 @@ class StepAccumulators:
 
     loss_sum: Array                   # (E,) float32
     head_loss_sums: Dict[str, Array]  # {head: (E,) float32}
+    key_rel_loss_sum: Array           # (E,) float32
     loss_counts: Array                # (E,) int32
     valid_step_count: Array           # () int32
     all_invalid_skip_count: Array     # () int32
     partial_skip_count: Array         # () int32
     last_step_valid: Array            # (E,) bool
     last_step_loss: Array             # (E,) float32
+    grad_norm_sum: Array              # (E,) float32
+    grad_norm_max: Array              # (E,) float32
+    clipped_step_count: Array         # (E,) int32
+    muon_upd_ratio_sum: Array         # (E,) float32
+    adam_upd_ratio_sum: Array         # (E,) float32
 
 
 def create_training_shardings(device_mesh) -> tuple[Mesh, NamedSharding, NamedSharding]:
@@ -152,12 +169,18 @@ def init_step_accumulators(
     acc = StepAccumulators(
         loss_sum=jnp.zeros((e,), dtype=jnp.float32),
         head_loss_sums={name: jnp.zeros((e,), dtype=jnp.float32) for name in LOSS_HEAD_NAMES},
+        key_rel_loss_sum=jnp.zeros((e,), dtype=jnp.float32),
         loss_counts=jnp.zeros((e,), dtype=jnp.int32),
         valid_step_count=jnp.zeros((), dtype=jnp.int32),
         all_invalid_skip_count=jnp.zeros((), dtype=jnp.int32),
         partial_skip_count=jnp.zeros((), dtype=jnp.int32),
         last_step_valid=jnp.zeros((e,), dtype=jnp.bool_),
         last_step_loss=jnp.zeros((e,), dtype=jnp.float32),
+        grad_norm_sum=jnp.zeros((e,), dtype=jnp.float32),
+        grad_norm_max=jnp.zeros((e,), dtype=jnp.float32),
+        clipped_step_count=jnp.zeros((e,), dtype=jnp.int32),
+        muon_upd_ratio_sum=jnp.zeros((e,), dtype=jnp.float32),
+        adam_upd_ratio_sum=jnp.zeros((e,), dtype=jnp.float32),
     )
     if sharding is not None:
         acc = _place_replicated(acc, sharding)
@@ -481,6 +504,8 @@ def resolve_training_model_config(
     dual_axis_dim: Optional[int] = None,
     dual_axis_heads: Optional[int] = None,
     num_dual_axis_layers: Optional[int] = None,
+    dual_axis_ffn_expansion: Optional[float] = None,
+    finger_release_head: Optional[bool] = None,
     explicit_args: Sequence[str] | set[str] = (),
 ) -> tuple[dict, int | None]:
     """Resolve the model config before constructing the model, honoring any existing checkpoint.
@@ -496,6 +521,16 @@ def resolve_training_model_config(
         model_config["num_dual_axis_layers"]
         if num_dual_axis_layers is None
         else int(num_dual_axis_layers)
+    )
+    resolved_da_ffn_exp = (
+        float(model_config["dual_axis_ffn_expansion"])
+        if dual_axis_ffn_expansion is None
+        else float(dual_axis_ffn_expansion)
+    )
+    resolved_finger_release = (
+        bool(model_config["finger_release_head"])
+        if finger_release_head is None
+        else bool(finger_release_head)
     )
 
     ckpt_dir = Path(checkpoint_path)
@@ -518,6 +553,8 @@ def resolve_training_model_config(
         active_config["dual_axis_dim"] = resolved_da_dim
         active_config["dual_axis_heads"] = resolved_da_heads
         active_config["num_dual_axis_layers"] = resolved_da_layers
+        active_config["dual_axis_ffn_expansion"] = resolved_da_ffn_exp
+        active_config["finger_release_head"] = resolved_finger_release
         validate_model_config(active_config)
         return active_config, None
 
@@ -554,6 +591,22 @@ def resolve_training_model_config(
             f"Cannot resume checkpoint at {ckpt_dir} (step {step_to_restore}) with "
             f"--dual-axis-layers={resolved_da_layers}: checkpoint was saved with "
             f"num_dual_axis_layers={resolved['num_dual_axis_layers']}."
+        )
+    if "dual_axis_ffn_expansion" in explicit and abs(
+        resolved_da_ffn_exp - float(resolved["dual_axis_ffn_expansion"])
+    ) > 1e-6:
+        raise ValueError(
+            f"Cannot resume checkpoint at {ckpt_dir} (step {step_to_restore}) with "
+            f"--dual-axis-ffn-expansion={resolved_da_ffn_exp}: checkpoint was saved with "
+            f"dual_axis_ffn_expansion={resolved['dual_axis_ffn_expansion']}."
+        )
+    if "finger_release_head" in explicit and resolved_finger_release != bool(
+        resolved.get("finger_release_head", False)
+    ):
+        raise ValueError(
+            f"Cannot resume checkpoint at {ckpt_dir} (step {step_to_restore}) with "
+            f"--finger-release-head={resolved_finger_release}: checkpoint was saved with "
+            f"finger_release_head={bool(resolved.get('finger_release_head', False))}."
         )
     validate_model_config(resolved)
     return resolved, step_to_restore
@@ -638,8 +691,13 @@ def build_transform_settings(
     distractor_dir: Optional[Path | str] = None,
     distractor_probability: float = 0.0,
     distractor_negative_probability: float = 0.0,
+    farfield_dir: Optional[Path | str] = None,
+    farfield_rir_dir: Optional[Path | str] = None,
+    farfield_probability: float = 0.0,
+    farfield_negative_probability: float = 0.0,
+    seed: Optional[int] = None,
 ) -> TransformSettings:
-    """Build default training ``TransformSettings`` with optional RIR and distractor overrides."""
+    """Build default training ``TransformSettings`` with optional RIR, distractor, and far-field overrides."""
     settings = TransformSettings(
         pan_probability=0.15,
         channel_switch_probability=channel_switch_probability,
@@ -654,6 +712,7 @@ def build_transform_settings(
         eq_probability=0.25,
         phone_mic_probability=phone_mic_probability,
         rir_dir=None if rir_dir is None else str(rir_dir),
+        seed=None if seed is None else int(seed),
         gain_max_db=3.0,
         eq_max_db=3.0,
         reverb_min_wet=0.10,
@@ -671,6 +730,20 @@ def build_transform_settings(
             distractor_dir=None if distractor_dir is None else str(distractor_dir),
             distractor_probability=distractor_probability,
             distractor_negative_probability=distractor_negative_probability,
+        )
+
+    if (
+        farfield_dir is not None
+        or farfield_rir_dir is not None
+        or farfield_probability != 0.0
+        or farfield_negative_probability != 0.0
+    ):
+        settings = replace(
+            settings,
+            farfield_dir=None if farfield_dir is None else str(farfield_dir),
+            farfield_rir_dir=None if farfield_rir_dir is None else str(farfield_rir_dir),
+            farfield_probability=farfield_probability,
+            farfield_negative_probability=farfield_negative_probability,
         )
 
     return settings
@@ -738,6 +811,11 @@ def make_loss_fn(
             "frame": breakdown.frame,
             "velocity": breakdown.velocity,
             "pedal": breakdown.pedal,
+            "key_rel": (
+                breakdown.key_release
+                if breakdown.key_release is not None
+                else jnp.float32(0.0)
+            ),
         }
         return breakdown.total, head_losses
 
@@ -747,8 +825,9 @@ def make_loss_fn(
         batch_size = audio.shape[0]
         batched_keys = jax.random.split(key, num=batch_size)
         model_forward = change_fp_precision(model_back_precision, dtype=FORWARD_DTYPE)
-        audio = audio.astype(dtype=FORWARD_DTYPE)
         if isinstance(model_forward, OutputSequenceGenerator):
+            # Promote audio directly to float32 for the FP32 STFT stem (avoids lossy f16->bf16->f32 truncation).
+            audio = audio.astype(dtype=jnp.float32)
             (logits, probs), state = jax.vmap(
                 lambda a, s, rf, k: model_forward(
                     a,
@@ -764,6 +843,7 @@ def make_loss_fn(
                 axis_name="batch",
             )(audio, state, rope_freqs, batched_keys)
         else:
+            audio = audio.astype(dtype=FORWARD_DTYPE)
             (logits, probs), state = jax.vmap(
                 model_forward, in_axes=(0, None, None, 0, None), out_axes=(0, None), axis_name="batch",
             )(audio, state, rope_freqs, batched_keys, True)
@@ -1126,6 +1206,57 @@ def train(
         # reusing their key handle after `train()` never hit a donated-buffer error.
         key = _place_replicated(jnp.array(key, copy=True), replicate_everywhere)
 
+    # Precompute static 1-to-1 per-leaf Muon/AdamW partition flags once outside JIT for
+    # zero-overhead update-to-weight RMS ratio telemetry (all-AdamW for AdamW-only runs).
+    _single_member_params = jax.tree_util.tree_map(
+        lambda x: x[0], eqx.filter(model_ensemble, eqx.is_inexact_array)
+    )
+    _muon_leaf_flags = build_muon_telemetry_flags(_single_member_params, opt_state_ensemble)
+    _has_finger_release = getattr(getattr(model_ensemble, "decoder", None), "key_frame_head", None) is not None
+    _pinned_eval_steps = frozenset(
+        getattr(getattr(checkpoint_manager, "_options", None), "save_on_steps", None) or ()
+    )
+    _checkpoint_dir = (
+        Path(checkpoint_manager.directory)
+        if getattr(checkpoint_manager, "directory", None) is not None
+        else None
+    )
+
+    def _partition_update_weight_rms_ratios(updates_tree, params_tree):
+        u_leaves = jax.tree_util.tree_leaves(updates_tree)
+        w_leaves = jax.tree_util.tree_leaves(params_tree)
+        muon_u_sq = jnp.float32(0.0)
+        muon_w_sq = jnp.float32(0.0)
+        adam_u_sq = jnp.float32(0.0)
+        adam_w_sq = jnp.float32(0.0)
+        has_muon = False
+        has_adam = False
+        for idx, (u_leaf, w_leaf) in enumerate(zip(u_leaves, w_leaves)):
+            u_f32 = u_leaf.astype(jnp.float32)
+            w_f32 = w_leaf.astype(jnp.float32)
+            u_sq = jnp.sum(u_f32 * u_f32)
+            w_sq = jnp.sum(w_f32 * w_f32)
+            is_muon = _muon_leaf_flags[idx] if idx < len(_muon_leaf_flags) else False
+            if is_muon:
+                muon_u_sq = muon_u_sq + u_sq
+                muon_w_sq = muon_w_sq + w_sq
+                has_muon = True
+            else:
+                adam_u_sq = adam_u_sq + u_sq
+                adam_w_sq = adam_w_sq + w_sq
+                has_adam = True
+        muon_ratio = (
+            jnp.sqrt(muon_u_sq) / jnp.maximum(jnp.sqrt(muon_w_sq), jnp.float32(1e-8))
+            if has_muon
+            else jnp.float32(0.0)
+        )
+        adam_ratio = (
+            jnp.sqrt(adam_u_sq) / jnp.maximum(jnp.sqrt(adam_w_sq), jnp.float32(1e-8))
+            if has_adam
+            else jnp.float32(0.0)
+        )
+        return muon_ratio, adam_ratio
+
     @eqx.filter_vmap(
         in_axes=(
             None,
@@ -1139,6 +1270,10 @@ def train(
             None,
         ),
         out_axes=(
+            eqx.if_array(0),
+            eqx.if_array(0),
+            eqx.if_array(0),
+            eqx.if_array(0),
             eqx.if_array(0),
             eqx.if_array(0),
             eqx.if_array(0),
@@ -1244,11 +1379,14 @@ def train(
         grads_valid = jnp.isfinite(loss) & jnp.all(
             jnp.array([jnp.all(jnp.isfinite(g)) for g in jax.tree_util.tree_leaves(grads)])
         )
+        grad_norm = optax.tree.norm(grads).astype(jnp.float32)
+        grad_clipped = (grad_norm > jnp.float32(1.0)).astype(jnp.int32)
 
         params, static_model = eqx.partition(model, eqx.is_inexact_array)
 
         def apply_step(_):
             updates, next_opt_state = tx.update(grads, opt_state, params)
+            muon_ratio, adam_ratio = _partition_update_weight_rms_ratios(updates, params)
             next_params = eqx.apply_updates(params, updates)
             if use_ema:
                 next_ema_params, next_ema_step = update_ema_params(
@@ -1256,14 +1394,36 @@ def train(
                 )
             else:
                 next_ema_params, next_ema_step = ema_params, ema_step
-            return next_params, update_state, next_opt_state, next_ema_params, next_ema_step
+            return (
+                next_params,
+                update_state,
+                next_opt_state,
+                next_ema_params,
+                next_ema_step,
+                muon_ratio,
+                adam_ratio,
+            )
 
         def skip_step(_):
-            return params, state, opt_state, ema_params, ema_step
+            return (
+                params,
+                state,
+                opt_state,
+                ema_params,
+                ema_step,
+                jnp.float32(0.0),
+                jnp.float32(0.0),
+            )
 
-        update_params, update_state, update_opt_state, update_ema_params_tree, update_ema_step = jax.lax.cond(
-            grads_valid, apply_step, skip_step, operand=None
-        )
+        (
+            update_params,
+            update_state,
+            update_opt_state,
+            update_ema_params_tree,
+            update_ema_step,
+            muon_upd_ratio,
+            adam_upd_ratio,
+        ) = jax.lax.cond(grads_valid, apply_step, skip_step, operand=None)
         update_model = eqx.combine(update_params, static_model)
 
         update_flat_model = jax.tree_util.tree_leaves(update_model)
@@ -1280,6 +1440,10 @@ def train(
             update_flat_ema_params,
             update_ema_step,
             grads_valid,
+            grad_norm,
+            grad_clipped,
+            muon_upd_ratio,
+            adam_upd_ratio,
         )
 
     def _build_training_step(active_loss_fn):
@@ -1305,6 +1469,10 @@ def train(
                 update_flat_ema_params,
                 update_ema_step,
                 grads_valid,
+                grad_norm,
+                grad_clipped,
+                muon_upd_ratio,
+                adam_upd_ratio,
             ) = _per_member_step(
                 active_loss_fn,
                 flat_model_arg,
@@ -1324,19 +1492,33 @@ def train(
             is_all_invalid = ~any_valid
             is_partial_skip = any_valid & (~all_valid)
 
+            core_head_losses = {name: head_losses[name] for name in LOSS_HEAD_NAMES}
+            key_rel_loss = head_losses.get("key_rel", jnp.zeros_like(loss))
+            safe_gnorm = jnp.where(valid_mask, grad_norm, jnp.zeros_like(grad_norm))
+            safe_clipped = jnp.where(valid_mask, grad_clipped, jnp.zeros_like(grad_clipped))
+            safe_muon_r = jnp.where(valid_mask, muon_upd_ratio, jnp.zeros_like(muon_upd_ratio))
+            safe_adam_r = jnp.where(valid_mask, adam_upd_ratio, jnp.zeros_like(adam_upd_ratio))
+
             next_acc = StepAccumulators(
                 loss_sum=acc.loss_sum + jnp.where(valid_mask, loss, jnp.zeros_like(loss)),
                 head_loss_sums=jax.tree_util.tree_map(
                     lambda a, b: a + jnp.where(valid_mask, b, jnp.zeros_like(b)),
                     acc.head_loss_sums,
-                    head_losses,
+                    core_head_losses,
                 ),
+                key_rel_loss_sum=acc.key_rel_loss_sum
+                + jnp.where(valid_mask, key_rel_loss, jnp.zeros_like(key_rel_loss)),
                 loss_counts=acc.loss_counts + valid_mask.astype(jnp.int32),
                 valid_step_count=acc.valid_step_count + any_valid.astype(jnp.int32),
                 all_invalid_skip_count=acc.all_invalid_skip_count + is_all_invalid.astype(jnp.int32),
                 partial_skip_count=acc.partial_skip_count + is_partial_skip.astype(jnp.int32),
                 last_step_valid=valid_mask,
                 last_step_loss=loss,
+                grad_norm_sum=acc.grad_norm_sum + safe_gnorm,
+                grad_norm_max=jnp.maximum(acc.grad_norm_max, safe_gnorm),
+                clipped_step_count=acc.clipped_step_count + safe_clipped,
+                muon_upd_ratio_sum=acc.muon_upd_ratio_sum + safe_muon_r,
+                adam_upd_ratio_sum=acc.adam_upd_ratio_sum + safe_adam_r,
             )
 
             return (
@@ -1432,7 +1614,13 @@ def train(
                 last_step_any_valid = bool(np.any(last_valid))
 
             if should_save:
-                if last_step_any_valid:
+                is_pinned_step = step in _pinned_eval_steps
+                if last_step_any_valid or is_pinned_step:
+                    if not last_step_any_valid:
+                        print(
+                            f"Encountered non-finite loss or gradients at pinned eval step {step}; "
+                            "saving last valid model weights."
+                        )
                     model_ensemble = jax.tree.unflatten(treedef_model, flat_model)
                     state_ensemble = jax.tree.unflatten(treedef_state, flat_state)
                     filtered_model = eqx.filter(model_ensemble, eqx.is_inexact_array)
@@ -1449,10 +1637,36 @@ def train(
                                 "ema_step": [int(x) for x in np.asarray(ema_step_ensemble).reshape(-1)],
                             }
                         )
-                    checkpoint_manager.save(
-                        step,
-                        args=ocp.args.Composite(**save_items),
+                    opt_state_for_save = jax.tree.unflatten(treedef_opt_state, flat_opt_state)
+                    sched_counts = [
+                        extract_optimizer_update_count(opt_state_for_save, i)
+                        for i in range(ensemble_size)
+                    ]
+                    valid_sched_counts = (
+                        [int(c) for c in sched_counts]
+                        if all(c is not None for c in sched_counts)
+                        else None
                     )
+                    save_kwargs = {"args": ocp.args.Composite(**save_items)}
+                    if valid_sched_counts is not None:
+                        try:
+                            save_params = inspect.signature(checkpoint_manager.save).parameters
+                            if "custom_metadata" in save_params or any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD
+                                for p in save_params.values()
+                            ):
+                                save_kwargs["custom_metadata"] = {
+                                    "schedule_counts": valid_sched_counts,
+                                }
+                        except (TypeError, ValueError):
+                            pass
+                    checkpoint_manager.save(step, **save_kwargs)
+                    if _checkpoint_dir is not None and valid_sched_counts is not None:
+                        save_checkpoint_sidecar(
+                            _checkpoint_dir,
+                            schedule_step=step,
+                            schedule_counts=valid_sched_counts,
+                        )
                 else:
                     print(
                         f"Encountered non-finite loss or gradients at step {step}; "
@@ -1506,11 +1720,48 @@ def train(
                         )
                         for name in LOSS_HEAD_NAMES
                     }
+                    avg_key_rel = float(
+                        (np.asarray(acc_host.key_rel_loss_sum, dtype=np.float32) / denom)[
+                            best_member_idx
+                        ]
+                    )
+                    if _has_finger_release or avg_key_rel > 0.0:
+                        averaged_head_losses["key_rel"] = avg_key_rel
+
+                    mean_grad_norm = float(
+                        (np.asarray(acc_host.grad_norm_sum, dtype=np.float32) / denom)[
+                            best_member_idx
+                        ]
+                    )
+                    max_grad_norm = float(
+                        np.asarray(acc_host.grad_norm_max, dtype=np.float32)[best_member_idx]
+                    )
+                    clip_frac = float(
+                        (np.asarray(acc_host.clipped_step_count, dtype=np.float32) / denom)[
+                            best_member_idx
+                        ]
+                    )
+                    muon_upd_rms_ratio = float(
+                        (np.asarray(acc_host.muon_upd_ratio_sum, dtype=np.float32) / denom)[
+                            best_member_idx
+                        ]
+                    )
+                    adam_upd_rms_ratio = float(
+                        (np.asarray(acc_host.adam_upd_ratio_sum, dtype=np.float32) / denom)[
+                            best_member_idx
+                        ]
+                    )
+                    total_skips = all_invalid_skips + partial_skips
 
                     lr_desc = (
                         f"LR = {float(learning_rate)} (adam={adam_learning_rate})"
                         if adam_learning_rate is not None
                         else f"LR = {learning_rate}"
+                    )
+                    key_rel_desc = (
+                        f", key_rel={avg_key_rel:.4f}"
+                        if "key_rel" in averaged_head_losses
+                        else ""
                     )
                     print(
                         f"Step {step}/{num_steps}, Loss: {averaged_loss}, {lr_desc} | "
@@ -1518,7 +1769,10 @@ def train(
                         f"offset={averaged_head_losses['offset']:.4f}, "
                         f"frame={averaged_head_losses['frame']:.4f}, "
                         f"vel={averaged_head_losses['velocity']:.4f}, "
-                        f"pedal={averaged_head_losses['pedal']:.4f}"
+                        f"pedal={averaged_head_losses['pedal']:.4f}{key_rel_desc} | "
+                        f"gnorm={mean_grad_norm:.3f} (max={max_grad_norm:.3f}, "
+                        f"clip={clip_frac:.1%}, skip={total_skips}) | "
+                        f"u/w_rms: muon={muon_upd_rms_ratio:.2e}, adam={adam_upd_rms_ratio:.2e}"
                     )
 
                     model_ensemble = jax.tree.unflatten(treedef_model, flat_model)
@@ -1554,6 +1808,12 @@ def train(
                         adam_learning_rate=adam_learning_rate,
                     )
                     logger.log_head_losses(step, averaged_head_losses)
+                    summary_writer.add_scalar("train/grad_norm_mean", mean_grad_norm, step)
+                    summary_writer.add_scalar("train/grad_norm_max", max_grad_norm, step)
+                    summary_writer.add_scalar("train/grad_clip_frac", clip_frac, step)
+                    summary_writer.add_scalar("train/skipped_steps", float(total_skips), step)
+                    summary_writer.add_scalar("train/update_weight_rms_muon", muon_upd_rms_ratio, step)
+                    summary_writer.add_scalar("train/update_weight_rms_adam", adam_upd_rms_ratio, step)
                     monitoring_state.train_loss_history.append(train_loss)
                     logger.flush()
 
@@ -1728,12 +1988,92 @@ def train(
 
     return model_ensemble, state_ensemble, opt_state_ensemble
 
+def create_wsd_learning_rate_schedule(
+    base_learning_rate: float,
+    warmup_steps: int,
+    num_steps: int,
+    lr_decay_steps: int,
+    lr_min_ratio: float = DEFAULT_LR_MIN_RATIO,
+):
+    """Build a Warmup-Stable-Decay (WSD) schedule: linear warmup -> constant peak -> cosine cooldown."""
+    if not math.isfinite(lr_min_ratio) or not (0.0 <= lr_min_ratio <= 1.0):
+        raise ValueError(f"lr_min_ratio must be finite and in [0.0, 1.0], got {lr_min_ratio}")
+    if warmup_steps < 0:
+        raise ValueError(f"warmup_steps must be >= 0, got {warmup_steps}")
+    if lr_decay_steps < 0:
+        raise ValueError(f"lr_decay_steps must be >= 0, got {lr_decay_steps}")
+    if num_steps < 1:
+        raise ValueError(f"num_steps must be >= 1, got {num_steps}")
+    if warmup_steps + lr_decay_steps > num_steps:
+        raise ValueError(
+            f"warmup_steps ({warmup_steps}) + lr_decay_steps ({lr_decay_steps}) "
+            f"must be <= num_steps ({num_steps})"
+        )
+
+    peak = float(base_learning_rate)
+    stable_steps = int(num_steps) - int(warmup_steps) - int(lr_decay_steps)
+    decay_start = int(num_steps) - int(lr_decay_steps)
+
+    schedules = []
+    boundaries = []
+    if warmup_steps > 0:
+        schedules.append(
+            optax.linear_schedule(
+                init_value=0.0,
+                end_value=peak,
+                transition_steps=int(warmup_steps),
+            )
+        )
+        boundaries.append(int(warmup_steps))
+    if stable_steps > 0 or lr_decay_steps == 0:
+        schedules.append(optax.constant_schedule(peak))
+        if lr_decay_steps > 0:
+            boundaries.append(decay_start)
+    if lr_decay_steps > 0:
+        schedules.append(
+            optax.cosine_decay_schedule(
+                init_value=peak,
+                decay_steps=int(lr_decay_steps),
+                alpha=float(lr_min_ratio),
+            )
+        )
+    if len(schedules) == 1:
+        return schedules[0]
+    return optax.join_schedules(schedules=schedules, boundaries=boundaries)
+
+
 def create_learning_rate_schedule(
     base_learning_rate: float,
     warmup_steps: int,
     cosine_decay_steps: int,
     lr_min_ratio: float = DEFAULT_LR_MIN_RATIO,
+    *,
+    lr_schedule: str = DEFAULT_LR_SCHEDULE,
+    num_steps: Optional[int] = None,
+    lr_decay_steps: Optional[int] = None,
 ):
+    if lr_schedule not in VALID_LR_SCHEDULES:
+        raise ValueError(
+            f"Unknown lr_schedule {lr_schedule!r}; expected one of {VALID_LR_SCHEDULES}"
+        )
+    if lr_schedule == "wsd":
+        total_steps = (
+            int(num_steps)
+            if num_steps is not None
+            else int(warmup_steps) + int(cosine_decay_steps)
+        )
+        decay_steps = (
+            int(lr_decay_steps)
+            if lr_decay_steps is not None
+            else max(0, min(total_steps - int(warmup_steps), max(1, total_steps // 4)))
+        )
+        return create_wsd_learning_rate_schedule(
+            base_learning_rate,
+            warmup_steps=int(warmup_steps),
+            num_steps=total_steps,
+            lr_decay_steps=decay_steps,
+            lr_min_ratio=lr_min_ratio,
+        )
     if not math.isfinite(lr_min_ratio) or not (0.0 <= lr_min_ratio <= 1.0):
         raise ValueError(f"lr_min_ratio must be finite and in [0.0, 1.0], got {lr_min_ratio}")
     warmup_fn = optax.linear_schedule(
@@ -1953,6 +2293,36 @@ def summarize_muon_param_routing(params) -> tuple[int, int]:
     return muon_count, adamw_count
 
 
+def is_muon_opt_state(opt_state) -> bool:
+    """Return True if ``opt_state`` contains Optax Muon partition state."""
+    muon_state_cls = getattr(optax.contrib, "MuonState", None)
+    if muon_state_cls is None:
+        return False
+    return any(
+        isinstance(node, muon_state_cls)
+        for node in jax.tree_util.tree_leaves(
+            opt_state, is_leaf=lambda n: isinstance(n, muon_state_cls)
+        )
+    )
+
+
+def build_muon_telemetry_flags(single_member_params, opt_state) -> tuple[bool, ...]:
+    """Return one boolean per inexact leaf of ``single_member_params`` indicating Muon routing."""
+    num_leaves = len(jax.tree_util.tree_leaves(single_member_params))
+    if not is_muon_opt_state(opt_state):
+        return (False,) * num_leaves
+    dim_nums = build_muon_dimension_numbers(single_member_params)
+    flags: list[bool] = []
+
+    def _collect(leaf, dn):
+        flags.append(dn is not None)
+        return None
+
+    jax.tree_util.tree_map(_collect, single_member_params, dim_nums)
+    assert len(flags) == num_leaves, f"Expected {num_leaves} telemetry flags, got {len(flags)}"
+    return tuple(flags)
+
+
 def extract_optimizer_update_count(opt_state, member_idx: int = 0) -> Optional[int]:
     """Return the Optax schedule update counter for `member_idx` (or None if unavailable)."""
     schedule_states = [
@@ -1972,6 +2342,142 @@ def extract_optimizer_update_count(opt_state, member_idx: int = 0) -> Optional[i
     return int(counts[idx])
 
 
+def set_optimizer_schedule_count(opt_state, counts: int | Sequence[int]):
+    """Set all Optax ``ScaleByScheduleState.count`` leaves (Muon & AdamW) on checkpoint resume."""
+    def _update(node):
+        if isinstance(node, optax.ScaleByScheduleState):
+            if isinstance(counts, (int, np.integer)):
+                arr = jnp.full_like(node.count, max(0, int(counts)))
+            else:
+                vals = jnp.asarray([max(0, int(c)) for c in counts], dtype=node.count.dtype)
+                arr = vals.reshape(node.count.shape)
+            return optax.ScaleByScheduleState(count=arr)
+        return node
+
+    return jax.tree_util.tree_map(
+        _update,
+        opt_state,
+        is_leaf=lambda n: isinstance(n, optax.ScaleByScheduleState),
+    )
+
+
+def resolve_effective_seeds(
+    loader_seed: int,
+    aug_seed: int,
+    resume_step: Optional[int] = None,
+) -> tuple[int, int]:
+    """Return deterministic ``(effective_loader_seed, effective_aug_seed)``.
+
+    Fresh runs (``resume_step is None``) use ``(loader_seed, aug_seed)`` directly for paired
+    reproducibility across arms; resumed runs deterministically fold ``resume_step`` into both
+    seeds so resumed training never replays steps 1..N.
+    """
+    if resume_step is None or int(resume_step) <= 0:
+        return int(loader_seed), int(aug_seed)
+    step_int = int(resume_step)
+    eff_loader = int(derive_deterministic_seed(int(loader_seed), step_int) & 0x7FFFFFFF)
+    eff_aug = int(derive_deterministic_seed(int(aug_seed), step_int))
+    return eff_loader, eff_aug
+
+
+def extract_checkpoint_schedule_counts(
+    checkpoint_manager: ocp.CheckpointManager,
+    step: int,
+    *,
+    ensemble_size: int,
+    sidecar: Optional[Mapping[str, object]] = None,
+) -> list[int]:
+    """Read atomic per-step schedule counts from Orbax `_CHECKPOINT_METADATA`, sidecar, or step fallback."""
+    def _extract_valid(custom) -> Optional[list[int]]:
+        if isinstance(custom, dict):
+            raw = custom.get("schedule_counts")
+            if (
+                isinstance(raw, list)
+                and len(raw) == int(ensemble_size)
+                and all(isinstance(x, (int, float)) for x in raw)
+            ):
+                return [int(x) for x in raw]
+        return None
+
+    ckpt_dir = getattr(checkpoint_manager, "directory", None)
+    if ckpt_dir is not None:
+        step_prefix = getattr(getattr(checkpoint_manager, "_options", None), "step_prefix", None)
+        step_name = f"{step_prefix}_{int(step)}" if step_prefix else str(int(step))
+        meta_file = Path(ckpt_dir) / step_name / "_CHECKPOINT_METADATA"
+        if meta_file.is_file():
+            try:
+                parsed = json.loads(meta_file.read_text(encoding="utf-8"))
+                found = _extract_valid(parsed.get("custom_metadata") if isinstance(parsed, dict) else None)
+                if found is not None:
+                    return found
+            except Exception:
+                pass
+    try:
+        step_meta = checkpoint_manager.metadata(int(step))
+        found = _extract_valid(getattr(step_meta, "custom_metadata", None))
+        if found is not None:
+            return found
+    except Exception:
+        pass
+    if sidecar is not None:
+        raw_map = sidecar.get("schedule_counts")
+        if isinstance(raw_map, dict):
+            saved = raw_map.get(str(int(step)))
+            if isinstance(saved, list) and len(saved) == int(ensemble_size):
+                return [int(x) for x in saved]
+    return [int(step)] * int(ensemble_size)
+
+
+_CHECKPOINT_SIDECAR_NAME = "train_checkpoint_state.json"
+
+
+def load_checkpoint_sidecar(checkpoint_dir: Path) -> dict:
+    """Load persisted eval_save_steps & per-step optimizer schedule counts (returns empty defaults if absent)."""
+    sidecar_path = Path(checkpoint_dir) / _CHECKPOINT_SIDECAR_NAME
+    if not sidecar_path.is_file():
+        return {"eval_save_steps": [], "schedule_counts": {}}
+    try:
+        data = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {"eval_save_steps": [], "schedule_counts": {}}
+        raw_steps = data.get("eval_save_steps", [])
+        steps = sorted({int(s) for s in raw_steps if isinstance(s, (int, float)) and int(s) >= 1})
+        raw_counts = data.get("schedule_counts", {})
+        counts = {}
+        if isinstance(raw_counts, dict):
+            for k, v in raw_counts.items():
+                if isinstance(v, list) and all(isinstance(x, (int, float)) for x in v):
+                    counts[str(k)] = [int(x) for x in v]
+        return {"eval_save_steps": steps, "schedule_counts": counts}
+    except Exception:
+        return {"eval_save_steps": [], "schedule_counts": {}}
+
+
+def save_checkpoint_sidecar(
+    checkpoint_dir: Path,
+    *,
+    eval_save_steps: Optional[Sequence[int]] = None,
+    schedule_step: Optional[int] = None,
+    schedule_counts: Optional[Sequence[int]] = None,
+) -> dict:
+    """Atomically merge and persist pinned eval_save_steps and per-step schedule counts."""
+    ckpt_dir = Path(checkpoint_dir)
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    state = load_checkpoint_sidecar(ckpt_dir)
+    if eval_save_steps is not None:
+        merged = sorted(
+            set(state["eval_save_steps"]) | {int(s) for s in eval_save_steps if int(s) >= 1}
+        )
+        state["eval_save_steps"] = merged
+    if schedule_step is not None and schedule_counts is not None:
+        state["schedule_counts"][str(int(schedule_step))] = [int(c) for c in schedule_counts]
+    sidecar_path = ckpt_dir / _CHECKPOINT_SIDECAR_NAME
+    tmp_path = ckpt_dir / f".{_CHECKPOINT_SIDECAR_NAME}.{os.getpid()}.tmp"
+    tmp_path.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(tmp_path, sidecar_path)
+    return state
+
+
 def setup_optimizers(
     base_learning_rate: float,
     weight_decay: float,
@@ -1980,10 +2486,16 @@ def setup_optimizers(
     lr_min_ratio: float = DEFAULT_LR_MIN_RATIO,
     optimizer: str = DEFAULT_OPTIMIZER,
     muon_lr_multiplier: float | None = None,
+    lr_schedule: str = DEFAULT_LR_SCHEDULE,
+    lr_decay_steps: Optional[int] = None,
 ):
     if optimizer not in VALID_OPTIMIZERS:
         raise ValueError(
             f"Unknown optimizer {optimizer!r}; expected one of {VALID_OPTIMIZERS}"
+        )
+    if lr_schedule not in VALID_LR_SCHEDULES:
+        raise ValueError(
+            f"Unknown lr_schedule {lr_schedule!r}; expected one of {VALID_LR_SCHEDULES}"
         )
     if muon_lr_multiplier is None:
         muon_lr_multiplier = DEFAULT_MUON_LR_MULTIPLIER
@@ -2001,6 +2513,9 @@ def setup_optimizers(
         warmup_steps,
         max(1, num_steps - warmup_steps),
         lr_min_ratio=lr_min_ratio,
+        lr_schedule=lr_schedule,
+        num_steps=num_steps,
+        lr_decay_steps=lr_decay_steps,
     )
     if optimizer == "muon":
         muon_schedule = create_learning_rate_schedule(
@@ -2008,6 +2523,9 @@ def setup_optimizers(
             warmup_steps,
             max(1, num_steps - warmup_steps),
             lr_min_ratio=lr_min_ratio,
+            lr_schedule=lr_schedule,
+            num_steps=num_steps,
+            lr_decay_steps=lr_decay_steps,
         )
         tx = optax.chain(
             optax.clip_by_global_norm(1.0),
@@ -2040,6 +2558,61 @@ def setup_optimizers(
             ),
         )
         return tx, schedule
+
+
+def parse_eval_save_steps(raw: Optional[str]) -> tuple[int, ...]:
+    """Parse an optional comma-separated list of positive checkpoint steps to force-save & preserve."""
+    if raw is None:
+        return ()
+    text = str(raw).strip()
+    if not text:
+        return ()
+    steps = set()
+    for part in text.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        try:
+            step = int(token)
+        except ValueError as exc:
+            raise ValueError(f"--eval-save-steps entries must be positive integers, got {token!r}") from exc
+        if step < 1:
+            raise ValueError(f"--eval-save-steps entries must be >= 1, got {step}")
+        steps.add(step)
+    return tuple(sorted(steps))
+
+
+def build_checkpoint_manager_options(
+    *,
+    checkpoint_every: int,
+    max_checkpoints_to_keep: int = DEFAULT_MAX_CHECKPOINTS_TO_KEEP,
+    eval_save_steps: Sequence[int] = (),
+) -> ocp.CheckpointManagerOptions:
+    """Build Orbax CheckpointManagerOptions guaranteeing ``eval_save_steps`` are saved & never pruned."""
+    if int(checkpoint_every) < 1:
+        raise ValueError(f"checkpoint_every must be >= 1, got {checkpoint_every}")
+    if int(max_checkpoints_to_keep) < 1:
+        raise ValueError(f"max_checkpoints_to_keep must be >= 1, got {max_checkpoints_to_keep}")
+    pinned = tuple(sorted({int(s) for s in eval_save_steps}))
+    if any(s < 1 for s in pinned):
+        raise ValueError(f"eval_save_steps must all be >= 1, got {pinned}")
+    if pinned:
+        return ocp.CheckpointManagerOptions(
+            save_interval_steps=int(checkpoint_every),
+            save_on_steps=frozenset(pinned),
+            preservation_policy=ocp_preservation_policy.AnyPreservationPolicy(
+                [
+                    ocp_preservation_policy.LatestN(int(max_checkpoints_to_keep)),
+                    ocp_preservation_policy.CustomSteps(list(pinned)),
+                ]
+            ),
+            best_mode="max",
+        )
+    return ocp.CheckpointManagerOptions(
+        max_to_keep=int(max_checkpoints_to_keep),
+        save_interval_steps=int(checkpoint_every),
+        best_mode="max",
+    )
 
 
 def estimate_prior_from_dataset(
@@ -2384,6 +2957,76 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         help=f"Number of Dual-Axis (Freq+Time) blocks for --backbone dual-axis (default: {model_config['num_dual_axis_layers']}).",
     )
     parser.add_argument(
+        "--dual-axis-ffn-expansion",
+        type=float,
+        default=float(model_config["dual_axis_ffn_expansion"]),
+        action=_TrackExplicitInt,
+        help=(
+            "FFN intermediate expansion multiplier (> 0) for --backbone dual-axis "
+            f"(default: {model_config['dual_axis_ffn_expansion']})."
+        ),
+    )
+    parser.add_argument(
+        "--finger-release-head",
+        action=_TrackExplicitBooleanOptionalAction,
+        default=bool(model_config["finger_release_head"]),
+        help=(
+            "Add lightweight auxiliary raw key-release linear heads (key_frame + key_offset) "
+            "supervised by un-extended MIDI targets (default: disabled)."
+        ),
+    )
+    parser.add_argument(
+        "--finger-release-weight",
+        type=float,
+        default=DEFAULT_TRAIN_LOSS_OPTIONS.finger_release_weight,
+        help=(
+            "Auxiliary loss weight >= 0.0 for the finger-release head (key_frame + key_offset) "
+            f"(default: {DEFAULT_TRAIN_LOSS_OPTIONS.finger_release_weight})."
+        ),
+    )
+    parser.add_argument(
+        "--lr-schedule",
+        choices=VALID_LR_SCHEDULES,
+        default=DEFAULT_LR_SCHEDULE,
+        help=f"Learning rate schedule: 'cosine' or 'wsd' (warmup-stable-decay) (default: {DEFAULT_LR_SCHEDULE}).",
+    )
+    parser.add_argument(
+        "--lr-decay-steps",
+        type=int,
+        default=None,
+        help="Cooldown decay steps at the end of training for --lr-schedule wsd (e.g., 5000 for 15k->20k).",
+    )
+    parser.add_argument(
+        "--lr-min-ratio",
+        type=float,
+        default=DEFAULT_LR_MIN_RATIO,
+        help=f"Minimum LR floor as a fraction of peak LR in [0.0, 1.0] (default: {DEFAULT_LR_MIN_RATIO}).",
+    )
+    parser.add_argument(
+        "--max-checkpoints-to-keep",
+        type=int,
+        default=DEFAULT_MAX_CHECKPOINTS_TO_KEEP,
+        help=f"Maximum number of recent periodic checkpoints to retain (default: {DEFAULT_MAX_CHECKPOINTS_TO_KEEP}).",
+    )
+    parser.add_argument(
+        "--eval-save-steps",
+        type=str,
+        default=None,
+        help="Optional comma-separated training steps to force-save and never prune (e.g. '10000,15000,20000').",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=DEFAULT_SEED,
+        help=f"Deterministic seed for Grain data order, mixing, and training RNG (default: {DEFAULT_SEED}).",
+    )
+    parser.add_argument(
+        "--aug-seed",
+        type=int,
+        default=None,
+        help="Optional deterministic seed for per-sample Rust audio augmentations (defaults to --seed).",
+    )
+    parser.add_argument(
         "--ema-decay",
         type=float,
         default=DEFAULT_EMA_DECAY,
@@ -2450,6 +3093,15 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         ),
     )
     parser.add_argument(
+        "--onset-pos-weight",
+        type=float,
+        default=DEFAULT_TRAIN_LOSS_OPTIONS.onset_pos_weight,
+        help=(
+            "Positive-class BCE multiplier > 0.0 for the onset head "
+            f"(default: {DEFAULT_TRAIN_LOSS_OPTIONS.onset_pos_weight})."
+        ),
+    )
+    parser.add_argument(
         "--active-offset-neg-weight",
         type=float,
         default=DEFAULT_TRAIN_LOSS_OPTIONS.active_offset_neg_weight,
@@ -2500,6 +3152,39 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         type=float,
         default=0.0,
         help="Probability of replacing a training window with a pure-distractor negative in [0.0, 1.0] (default: 0.0).",
+    )
+    parser.add_argument(
+        "--phone-mic-probability",
+        type=float,
+        default=DEFAULT_PHONE_MIC_PROBABILITY,
+        help=(
+            "Probability of applying iPhone MEMS microphone augmentation in [0.0, 1.0] "
+            f"(default: {DEFAULT_PHONE_MIC_PROBABILITY})."
+        ),
+    )
+    parser.add_argument(
+        "--farfield-dir",
+        type=Path,
+        default=None,
+        help="Optional path to a far-field ambient corpus directory containing manifest.json (falls back to synthetic <500 Hz roar if omitted).",
+    )
+    parser.add_argument(
+        "--farfield-rir-dir",
+        type=Path,
+        default=None,
+        help="Optional path to a directory of large-hall RIR (.wav) files for far-field augmentation (falls back to synthetic RT60 1.2-3.5s RIR if omitted).",
+    )
+    parser.add_argument(
+        "--farfield-probability",
+        type=float,
+        default=0.0,
+        help="Probability of applying the exclusive far-field public-space augmentation profile in [0.0, 1.0] (default: 0.0).",
+    )
+    parser.add_argument(
+        "--farfield-negative-probability",
+        type=float,
+        default=0.0,
+        help="Probability of replacing a training window with a pure far-field ambient negative in [0.0, 1.0] (default: 0.0).",
     )
     return parser
 
@@ -2607,6 +3292,37 @@ def parse_args(
         manifest_path = Path(args.distractor_dir) / "manifest.json"
         if not manifest_path.is_file():
             parser.error(f"Distractor manifest not found: {manifest_path}")
+    if not math.isfinite(args.phone_mic_probability) or not (0.0 <= args.phone_mic_probability <= 1.0):
+        parser.error("--phone-mic-probability must be finite and in [0.0, 1.0]")
+    if not math.isfinite(args.farfield_probability) or not (0.0 <= args.farfield_probability <= 1.0):
+        parser.error("--farfield-probability must be finite and in [0.0, 1.0]")
+    if not math.isfinite(args.farfield_negative_probability) or not (
+        0.0 <= args.farfield_negative_probability <= 1.0
+    ):
+        parser.error("--farfield-negative-probability must be finite and in [0.0, 1.0]")
+    if args.farfield_probability + args.farfield_negative_probability > 1.0:
+        parser.error("--farfield-probability + --farfield-negative-probability must be <= 1.0")
+    if args.farfield_probability > 0.0 or args.farfield_negative_probability > 0.0:
+        if args.maestro_dir is not None and args.maestro_ratio == 1.0 and not args.maestro_augment:
+            parser.error(
+                "--farfield-probability / --farfield-negative-probability cannot be enabled "
+                "on a MAESTRO-only run (--maestro-ratio 1.0) with --no-maestro-augment"
+            )
+        if args.farfield_dir is not None:
+            ff_root = Path(args.farfield_dir).resolve()
+            if any(p.lower() in ("val", "test") for p in ff_root.parts):
+                parser.error(f"--farfield-dir must not reference a held-out val/test directory: {args.farfield_dir}")
+            ff_manifest = ff_root / "ambient" / "manifest.json"
+            if not ff_manifest.is_file():
+                ff_manifest = ff_root / "manifest.json"
+            if not ff_manifest.is_file():
+                parser.error(f"Far-field manifest not found under {ff_root}")
+    if args.farfield_rir_dir is not None:
+        ff_rir_root = Path(args.farfield_rir_dir).resolve()
+        if any(p.lower() in ("val", "test") for p in ff_rir_root.parts):
+            parser.error(f"--farfield-rir-dir must not reference a held-out val/test directory: {args.farfield_rir_dir}")
+        if not ff_rir_root.is_dir():
+            parser.error(f"--farfield-rir-dir directory not found: {args.farfield_rir_dir}")
     try:
         args.ema_decay = validate_ema_decay(args.ema_decay)
     except ValueError as exc:
@@ -2630,9 +3346,11 @@ def parse_args(
                 velocity_corr_weight=args.velocity_corr_weight,
                 held_key_onset_weight=args.held_key_onset_weight,
                 soft_onset_boost=args.soft_onset_boost,
+                onset_pos_weight=args.onset_pos_weight,
                 pedal_edge_weight=args.pedal_edge_weight,
                 label_smoothing_alpha=0.0,
                 active_offset_neg_weight=args.active_offset_neg_weight,
+                finger_release_weight=args.finger_release_weight,
             )
         )
     except ValueError as exc:
@@ -2644,6 +3362,10 @@ def parse_args(
         parser.error("--dual-axis-heads must be > 0")
     if args.dual_axis_layers < 1:
         parser.error("--dual-axis-layers must be >= 1")
+    if not math.isfinite(args.dual_axis_ffn_expansion) or args.dual_axis_ffn_expansion <= 0.0:
+        parser.error(
+            f"--dual-axis-ffn-expansion must be finite and > 0, got {args.dual_axis_ffn_expansion}"
+        )
     # Only enforce cross-field dim/heads and stem/backbone checks in parse_args when
     # BOTH conflicting flags were explicitly supplied; otherwise defer to
     # resolve_training_model_config() so resuming a saved checkpoint (e.g. dim=160,
@@ -2658,11 +3380,37 @@ def parse_args(
                 f"Dual-axis head_dim ({args.dual_axis_dim // args.dual_axis_heads}) must be even for RoPE"
             )
 
+    if not math.isfinite(args.lr_min_ratio) or not (0.0 <= args.lr_min_ratio <= 1.0):
+        parser.error(f"--lr-min-ratio must be finite and in [0.0, 1.0], got {args.lr_min_ratio}")
+    if args.max_checkpoints_to_keep < 1:
+        parser.error(
+            f"--max-checkpoints-to-keep must be >= 1, got {args.max_checkpoints_to_keep}"
+        )
+    try:
+        args.eval_save_steps = parse_eval_save_steps(args.eval_save_steps)
+    except ValueError as exc:
+        parser.error(str(exc))
+
     if "warmup_steps" in explicit_args:
         if args.warmup_steps > args.num_steps:
             parser.error("--warmup-steps must be <= --num-steps")
     elif args.warmup_steps > args.num_steps:
         args.warmup_steps = min(args.warmup_steps, max(0, args.num_steps - 1))
+
+    if args.lr_schedule == "wsd":
+        if args.lr_decay_steps is None:
+            args.lr_decay_steps = max(
+                0, min(args.num_steps - args.warmup_steps, max(1, args.num_steps // 4))
+            )
+        if args.lr_decay_steps < 0:
+            parser.error("--lr-decay-steps must be >= 0")
+        if args.warmup_steps + args.lr_decay_steps > args.num_steps:
+            parser.error(
+                f"--warmup-steps ({args.warmup_steps}) + --lr-decay-steps ({args.lr_decay_steps}) "
+                f"must be <= --num-steps ({args.num_steps})"
+            )
+    elif args.lr_decay_steps is not None:
+        parser.error("--lr-decay-steps is only valid with --lr-schedule wsd")
 
     return args
 
@@ -2716,6 +3464,8 @@ def main():
         dual_axis_dim=int(args.dual_axis_dim),
         dual_axis_heads=int(args.dual_axis_heads),
         num_dual_axis_layers=int(args.dual_axis_layers),
+        dual_axis_ffn_expansion=float(args.dual_axis_ffn_expansion),
+        finger_release_head=bool(args.finger_release_head),
         explicit_args=getattr(args, "_explicit_args", set()),
     )
     if existing_step is not None:
@@ -2755,18 +3505,33 @@ def main():
             # jax.random.key(5),
         ])
 
+    base_loader_seed = int(args.seed)
+    base_aug_seed = int(args.aug_seed) if args.aug_seed is not None else base_loader_seed
+    loader_seed, aug_seed = resolve_effective_seeds(
+        base_loader_seed,
+        base_aug_seed,
+        resume_step=existing_step,
+    )
     transform_settings = build_transform_settings(
         rir_dir=args.rir_dir,
+        phone_mic_probability=args.phone_mic_probability,
         distractor_dir=args.distractor_dir,
         distractor_probability=args.distractor_probability,
         distractor_negative_probability=args.distractor_negative_probability,
+        farfield_dir=args.farfield_dir,
+        farfield_rir_dir=args.farfield_rir_dir,
+        farfield_probability=args.farfield_probability,
+        farfield_negative_probability=args.farfield_negative_probability,
+        seed=aug_seed,
     )
 
     checkpoint_every = args.checkpoint_every
-    checkpoints_to_keep = 3
+    checkpoints_to_keep = int(args.max_checkpoints_to_keep)
     dataset_num_workers = args.num_workers
 
-    main_key = jax.random.PRNGKey(1234)
+    main_key = jax.random.PRNGKey(base_loader_seed)
+    if existing_step is not None:
+        main_key = jax.random.fold_in(main_key, int(existing_step))
     training_key, = jax.random.split(main_key, num=1)
 
     print(f"Running on {num_devices} devices with an effective batch size of {batch_size} with mini-batches {minibatch_size}")
@@ -2783,9 +3548,11 @@ def main():
             velocity_corr_weight=args.velocity_corr_weight,
             held_key_onset_weight=args.held_key_onset_weight,
             soft_onset_boost=args.soft_onset_boost,
+            onset_pos_weight=args.onset_pos_weight,
             pedal_edge_weight=args.pedal_edge_weight,
             label_smoothing_alpha=float(transform_settings.label_smoothing_alpha),
             active_offset_neg_weight=args.active_offset_neg_weight,
+            finger_release_weight=args.finger_release_weight,
         )
     )
 
@@ -2800,8 +3567,12 @@ def main():
     h_params["train/attention_impl"] = str(args.attention_impl)
     h_params["train/total_steps"] = num_steps
     h_params["train/warmup_steps"] = warmup_steps
+    h_params["train/lr_schedule"] = str(args.lr_schedule)
+    h_params["train/lr_decay_steps"] = int(args.lr_decay_steps or 0)
     h_params["train/label_smoothing"] = float(transform_settings.label_smoothing_alpha)
-    h_params["train/lr_min_ratio"] = float(DEFAULT_LR_MIN_RATIO)
+    h_params["train/lr_min_ratio"] = float(args.lr_min_ratio)
+    h_params["train/seed"] = loader_seed
+    h_params["train/aug_seed"] = aug_seed
     h_params["train/channel_switch_probability"] = float(transform_settings.channel_switch_probability)
     h_params["train/mono_fold_probability"] = float(transform_settings.mono_fold_probability)
     h_params["train/phone_mic_probability"] = float(transform_settings.phone_mic_probability)
@@ -2814,6 +3585,12 @@ def main():
         transform_settings.distractor_negative_probability
     )
     h_params["train/distractor_dir"] = str(transform_settings.distractor_dir or "")
+    h_params["train/farfield_probability"] = float(transform_settings.farfield_probability)
+    h_params["train/farfield_negative_probability"] = float(
+        transform_settings.farfield_negative_probability
+    )
+    h_params["train/farfield_dir"] = str(transform_settings.farfield_dir or "")
+    h_params["train/farfield_rir_dir"] = str(transform_settings.farfield_rir_dir or "")
     h_params["train/ema_decay"] = float(args.ema_decay)
     h_params["train/apply_sustain"] = bool(args.maestro_apply_sustain)
     for head_name in LOSS_HEAD_NAMES:
@@ -2821,8 +3598,10 @@ def main():
     h_params["train/velocity_corr_weight"] = float(loss_options.velocity_corr_weight)
     h_params["train/held_key_onset_weight"] = float(loss_options.held_key_onset_weight)
     h_params["train/soft_onset_boost"] = float(loss_options.soft_onset_boost)
+    h_params["train/onset_pos_weight"] = float(loss_options.onset_pos_weight)
     h_params["train/active_offset_neg_weight"] = float(loss_options.active_offset_neg_weight)
     h_params["train/pedal_edge_weight"] = float(loss_options.pedal_edge_weight)
+    h_params["train/finger_release_weight"] = float(loss_options.finger_release_weight)
     summary_writer.add_hparams(h_params, {})
 
     sample_rate = AudioToMidiDatasetLoader.SAMPLE_RATE
@@ -2844,11 +3623,20 @@ def main():
     audio_to_midi_ensemble = change_fp_precision(audio_to_midi_ensemble, dtype=MODEL_DTYPE)
     print(audio_to_midi_ensemble)
 
-    checkpoint_options = ocp.CheckpointManagerOptions(
-        max_to_keep=checkpoints_to_keep,
-        save_interval_steps=checkpoint_every,
-        best_mode='max',
-        # best_fn=score_by_checkpoint_metrics,
+    persisted_sidecar = load_checkpoint_sidecar(checkpoint_path) if existing_step is not None else {
+        "eval_save_steps": [],
+        "schedule_counts": {},
+    }
+    effective_eval_save_steps = tuple(
+        sorted(set(persisted_sidecar["eval_save_steps"]) | set(args.eval_save_steps))
+    )
+    if effective_eval_save_steps:
+        save_checkpoint_sidecar(checkpoint_path, eval_save_steps=effective_eval_save_steps)
+
+    checkpoint_options = build_checkpoint_manager_options(
+        checkpoint_every=checkpoint_every,
+        max_checkpoints_to_keep=checkpoints_to_keep,
+        eval_save_steps=effective_eval_save_steps,
     )
     checkpoint_item_names = (
         ('params', 'state', 'ema_params', 'ema_state')
@@ -2929,8 +3717,10 @@ def main():
         weight_decay,
         warmup_steps,
         num_steps,
-        lr_min_ratio=DEFAULT_LR_MIN_RATIO,
+        lr_min_ratio=float(args.lr_min_ratio),
         optimizer=args.optimizer,
+        lr_schedule=args.lr_schedule,
+        lr_decay_steps=args.lr_decay_steps,
     )
     single_member_params = jax.tree_util.tree_map(
         lambda x: x[0], eqx.filter(audio_to_midi_ensemble, eqx.is_inexact_array)
@@ -2955,7 +3745,10 @@ def main():
             base_learning_rate,
             warmup_steps,
             max(1, num_steps - warmup_steps),
-            lr_min_ratio=DEFAULT_LR_MIN_RATIO,
+            lr_min_ratio=float(args.lr_min_ratio),
+            lr_schedule=args.lr_schedule,
+            num_steps=num_steps,
+            lr_decay_steps=args.lr_decay_steps,
         )
         if args.optimizer == "muon"
         else None
@@ -2965,12 +3758,21 @@ def main():
     def make_opt_states(model):
         # The filtering is necessary to have the opt-state flattening working
         return tx.init(eqx.filter(model, eqx.is_inexact_array))
-    opt_state_ensemble = _place_replicated(make_opt_states(audio_to_midi_ensemble), replicate_everywhere)
+    opt_state_ensemble = make_opt_states(audio_to_midi_ensemble)
     if step_to_restore is not None:
-        print(
-            f"Note: optimizer state is reinitialized on checkpoint resume (step {step_to_restore}); "
-            "LR warmup restarts from optimizer update 0."
+        ensemble_size_restored = _ensemble_size_from_tree(audio_to_midi_ensemble)
+        resume_counts = extract_checkpoint_schedule_counts(
+            checkpoint_manager,
+            step_to_restore,
+            ensemble_size=ensemble_size_restored,
+            sidecar=persisted_sidecar,
         )
+        opt_state_ensemble = set_optimizer_schedule_count(opt_state_ensemble, resume_counts)
+        print(
+            f"Note: optimizer momentum state is reinitialized on checkpoint resume (step {step_to_restore}); "
+            f"LR schedule resumes at update count {resume_counts}."
+        )
+    opt_state_ensemble = _place_replicated(opt_state_ensemble, replicate_everywhere)
     training_key = _place_replicated(training_key, replicate_everywhere)
 
     print("Setting up dataset loader...")
@@ -2979,6 +3781,7 @@ def main():
         transform_settings,
         augment_maestro=args.maestro_augment,
     )
+    include_finger_release = bool(active_config.get("finger_release_head", False))
     if args.maestro_dir is not None:
         bouncer_dir = dataset_dir if args.maestro_ratio < 1.0 else None
         dataset_loader = create_mixed_dataset_loader(
@@ -2994,12 +3797,14 @@ def main():
             transform_settings=transform_settings,
             augment_maestro=args.maestro_augment,
             allow_stereo_augment_on_mono=False,
+            seed=loader_seed,
             apply_sustain=args.maestro_apply_sustain,
             rms_cache_path=args.maestro_rms_cache,
             precompute_rms=args.precompute_maestro_rms,
             midi_cache_path=args.maestro_midi_cache,
             precompute_midi=args.precompute_maestro_midi,
             mono_downmix_before_resample=mono_downmix_before_resample,
+            include_finger_release=include_finger_release,
         )
     else:
         dataset_loader = create_dataset_loader(
@@ -3011,15 +3816,22 @@ def main():
             duration=audio_duration,
             output_divisions=num_model_output_frames,
             transform_settings=transform_settings,
+            seed=loader_seed,
             apply_sustain=args.maestro_apply_sustain,
+            include_finger_release=include_finger_release,
         )
     dataset_loader_iter = iter(dataset_loader)
 
     print(
         f"Starting training with stem_mono={active_config['stem_mono']}, "
+        f"dual_axis_ffn_expansion={active_config['dual_axis_ffn_expansion']}, "
+        f"finger_release_head={include_finger_release}, "
         f"loss weights: {loss_weights}, "
         f"loss_options={loss_options}, "
-        f"label_smoothing={transform_settings.label_smoothing_alpha}, lr_min_ratio={DEFAULT_LR_MIN_RATIO}, "
+        f"lr_schedule={args.lr_schedule}, lr_decay_steps={args.lr_decay_steps}, "
+        f"label_smoothing={transform_settings.label_smoothing_alpha}, lr_min_ratio={args.lr_min_ratio}, "
+        f"seed={loader_seed}, aug_seed={aug_seed}, "
+        f"max_checkpoints_to_keep={checkpoints_to_keep}, eval_save_steps={effective_eval_save_steps}, "
         f"channel_switch_probability={transform_settings.channel_switch_probability}, "
         f"mono_fold_probability={transform_settings.mono_fold_probability}, "
         f"phone_mic_probability={transform_settings.phone_mic_probability}, rir_dir={transform_settings.rir_dir}, "

@@ -32,6 +32,7 @@ def export_model_to_stablehlo(
     dtype=jnp.float16,
     unroll_transformer: bool = True,
     optimize: bool = False,
+    include_finger_release: bool = True,
 ):
     """Export model.predict to a parsed StableHLO MLIR module (portable CPU/XLA ops).
 
@@ -65,6 +66,8 @@ def export_model_to_stablehlo(
                 attention_implementation="xla",
             )
         )(export_state, samples, rope_freqs)
+        if not include_finger_release and hasattr(probs, "core_heads"):
+            return probs.core_heads()
         return probs
 
     # Target portable CPU/XLA StableHLO so dot_product_attention lowers to standard
@@ -76,6 +79,7 @@ def export_model_to_stablehlo(
 
 
 COREML_OUTPUT_NAMES = ["onset", "offset", "frame", "velocity", "pedal"]
+COREML_FINGER_RELEASE_OUTPUT_NAMES = [*COREML_OUTPUT_NAMES, "key_frame", "key_offset"]
 
 # stablehlo-coreml passes the optimised export relies on (newer releases only).
 _GRAPH_FUSION_PASSES = ("common::fuse_layernorm", "common::fuse_matmul_to_linear")
@@ -143,6 +147,7 @@ def export_model_to_coreml(
     optimize: bool = True,
     fp16_compute: bool | None = None,
     remove_fp16_cast: bool | None = None,
+    include_finger_release: bool = True,
 ):
     """Export to Core ML. ``optimize=False`` reproduces the original (pre-optimisation) export.
 
@@ -179,6 +184,7 @@ def export_model_to_coreml(
         dtype=dtype,
         unroll_transformer=unroll_transformer,
         optimize=optimize,
+        include_finger_release=include_finger_release,
     )
 
     pass_pipeline = build_coreml_pass_pipeline(
@@ -201,7 +207,12 @@ def export_model_to_coreml(
     spec = coreml_model.get_spec()
     for input_description, new_name in zip(coreml_model.input_description, ["samples"]):
         ct.utils.rename_feature(spec, input_description, new_name)
-    for output_description, new_name in zip(coreml_model.output_description, COREML_OUTPUT_NAMES):
+    output_names = (
+        COREML_FINGER_RELEASE_OUTPUT_NAMES
+        if len(coreml_model.output_description) == len(COREML_FINGER_RELEASE_OUTPUT_NAMES)
+        else COREML_OUTPUT_NAMES
+    )
+    for output_description, new_name in zip(coreml_model.output_description, output_names):
         ct.utils.rename_feature(spec, output_description, new_name)
 
     weights_dir = coreml_model.weights_dir

@@ -1,3 +1,4 @@
+import hashlib
 import math
 from pathlib import Path
 from typing import Iterator, Optional, Tuple
@@ -8,7 +9,15 @@ import pprint
 
 from audio_to_midi_dataset import AudioToMidiDatasetLoader
 import modelutil
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+
+
+def derive_deterministic_seed(base_seed: int, index: int) -> int:
+    """Derive a reproducible 64-bit unsigned seed from ``(base_seed, index)``."""
+    h = hashlib.blake2b(digest_size=8)
+    h.update((int(base_seed) & ((1 << 64) - 1)).to_bytes(8, "little"))
+    h.update((int(index) & ((1 << 64) - 1)).to_bytes(8, "little"))
+    return int.from_bytes(h.digest(), "little")
 
 
 # Wrapper around modelutil.DatasetTransfromSettings to make it pickleable
@@ -37,6 +46,11 @@ class TransformSettings:
     distractor_split: str = "train"
     phone_mic_probability: float = 0.0
     mono_fold_probability: float = 0.0
+    farfield_probability: float = 0.0
+    farfield_negative_probability: float = 0.0
+    farfield_dir: Optional[str] = None
+    farfield_rir_dir: Optional[str] = None
+    farfield_split: str = "train"
 
     def __post_init__(self):
         for name, val in (
@@ -50,6 +64,8 @@ class TransformSettings:
             ("mono_fold_probability", self.mono_fold_probability),
             ("distractor_probability", self.distractor_probability),
             ("distractor_negative_probability", self.distractor_negative_probability),
+            ("farfield_probability", self.farfield_probability),
+            ("farfield_negative_probability", self.farfield_negative_probability),
         ):
             if isinstance(val, (bool, np.bool_)) or not math.isfinite(float(val)):
                 raise ValueError(f"{name} must be a finite float, got {val!r}")
@@ -103,6 +119,34 @@ class TransformSettings:
                 raise ValueError(
                     f"distractor_split must be a non-empty string, got {self.distractor_split!r}"
                 )
+        if not (0.0 <= self.farfield_probability <= 1.0):
+            raise ValueError(
+                f"farfield_probability must be in [0.0, 1.0], got {self.farfield_probability}"
+            )
+        if not (0.0 <= self.farfield_negative_probability <= 1.0):
+            raise ValueError(
+                "farfield_negative_probability must be in [0.0, 1.0], "
+                f"got {self.farfield_negative_probability}"
+            )
+        if self.farfield_probability + self.farfield_negative_probability > 1.0:
+            raise ValueError(
+                f"farfield_probability ({self.farfield_probability}) + "
+                f"farfield_negative_probability ({self.farfield_negative_probability}) must be <= 1.0"
+            )
+        if self.farfield_split != "train":
+            raise ValueError(
+                f"farfield_split for training transforms must be 'train', got {self.farfield_split!r}"
+            )
+        for dir_name, dir_val in (
+            ("farfield_dir", self.farfield_dir),
+            ("farfield_rir_dir", self.farfield_rir_dir),
+        ):
+            if dir_val is not None and str(dir_val).strip() != "":
+                parts = {p.lower() for p in Path(str(dir_val)).parts}
+                if "val" in parts or "test" in parts:
+                    raise ValueError(
+                        f"{dir_name} ({dir_val!r}) must not reference a held-out val/test split directory"
+                    )
 
     def to_modelutils(self):
         kwargs = dict(
@@ -141,6 +185,17 @@ class TransformSettings:
                 distractor_negative_probability=self.distractor_negative_probability,
                 distractor_split=self.distractor_split,
             )
+        if (
+            self.farfield_probability > 0.0
+            or self.farfield_negative_probability > 0.0
+        ):
+            kwargs.update(
+                farfield_probability=self.farfield_probability,
+                farfield_negative_probability=self.farfield_negative_probability,
+                farfield_dir=None if self.farfield_dir is None else str(self.farfield_dir),
+                farfield_rir_dir=None if self.farfield_rir_dir is None else str(self.farfield_rir_dir),
+                farfield_split=self.farfield_split,
+            )
         return modelutil.DatasetTransfromSettings(**kwargs)
 
 
@@ -154,6 +209,7 @@ class AudioToMidiSource(grain.RandomAccessDataSource):
     output_divisions: int
     transform_settings: Optional[TransformSettings]
     apply_sustain: bool
+    include_finger_release: bool
 
     def __init__(
             self,
@@ -164,6 +220,7 @@ class AudioToMidiSource(grain.RandomAccessDataSource):
             transform_settings: Optional[TransformSettings] = None,
             mini_batch_size: int = 32,
             apply_sustain: bool = True,
+            include_finger_release: bool = False,
     ):
         self.dataset_dir = dataset_dir
         self.sample_rate = sample_rate
@@ -172,6 +229,7 @@ class AudioToMidiSource(grain.RandomAccessDataSource):
         self.output_divisions = output_divisions
         self.transform_settings = transform_settings
         self.apply_sustain = bool(apply_sustain)
+        self.include_finger_release = bool(include_finger_release)
 
         # Do a deterministic permutation of the sample names
         rng = np.random.default_rng(0xBEEF)
@@ -179,24 +237,29 @@ class AudioToMidiSource(grain.RandomAccessDataSource):
         sample_name_mapping = rng.permutation(len(all_sample_names))
         self.all_sample_names = list(all_sample_names[sample_name_mapping])
 
-    def __getitem__(self, idx):
+    def load_chunk(self, idx: int, *, seed_override: Optional[int] = None):
         mini_batch_start_idx = idx * self.mini_batch_size
         sample_names_slice = slice(mini_batch_start_idx, min(len(self.all_sample_names), mini_batch_start_idx + self.mini_batch_size))
         samples_to_load = self.all_sample_names[sample_names_slice]
+        extra_kw = {"include_finger_release": True} if self.include_finger_release else {}
 
         if self.transform_settings:
-            # print(f"Loading idx {idx} with transformations")
+            settings = (
+                replace(self.transform_settings, seed=seed_override)
+                if seed_override is not None
+                else self.transform_settings
+            )
             midi_events, audio, sample_names = AudioToMidiDatasetLoader.load_samples_with_transformations(
                 self.dataset_dir,
                 self.output_divisions,
                 samples_to_load,
                 self.sample_rate,
                 self.audio_duration,
-                self.transform_settings.to_modelutils(),
+                settings.to_modelutils(),
                 apply_sustain=self.apply_sustain,
+                **extra_kw,
             )
         else:
-            # print(f"Loading idx {idx} without transformations")
             midi_events, audio, sample_names = AudioToMidiDatasetLoader.load_samples(
                 self.dataset_dir,
                 self.output_divisions,
@@ -204,15 +267,29 @@ class AudioToMidiSource(grain.RandomAccessDataSource):
                 self.sample_rate,
                 self.audio_duration,
                 apply_sustain=self.apply_sustain,
+                **extra_kw,
             )
-
-        # print(f"Audio for idx {idx} was loaded...")
 
         # Notice the result may be larger than the mini-batch size
         return midi_events.astype(np.float16), audio.astype(np.float16) # , sample_names
 
+    def __getitem__(self, idx):
+        return self.load_chunk(idx)
+
     def __len__(self):
         return math.ceil(len(self.all_sample_names) / self.mini_batch_size)
+
+
+@dataclass(frozen=True)
+class _IndexedBouncerChunkLoader:
+    """Pickleable map_with_index transform deriving a deterministic per-visit Rust aug seed."""
+
+    source: AudioToMidiSource
+    base_seed: int
+
+    def __call__(self, global_idx: int, chunk_idx: int):
+        chunk_seed = derive_deterministic_seed(self.base_seed, int(global_idx))
+        return self.source.load_chunk(int(chunk_idx), seed_override=chunk_seed)
 
 
 def rebatch_chunks(
@@ -278,6 +355,7 @@ def create_dataset_loader(
     mini_batch_size: int = 16,
     drop_remainder: bool = True,
     apply_sustain: bool = True,
+    include_finger_release: bool = False,
 ) -> Iterator[Tuple[np.ndarray, np.ndarray]]:
     source = AudioToMidiSource(
         dataset_dir,
@@ -287,13 +365,23 @@ def create_dataset_loader(
         transform_settings=transform_settings,
         mini_batch_size=mini_batch_size,
         apply_sustain=apply_sustain,
+        include_finger_release=include_finger_release,
     )
-    dataset = (
-        grain.MapDataset.source(source)
+    if transform_settings is not None and transform_settings.seed is not None:
+        dataset = (
+            grain.MapDataset.range(len(source))
             .seed(seed)
             .shuffle()
             .repeat(num_epochs)
-    )
+            .map_with_index(_IndexedBouncerChunkLoader(source, int(transform_settings.seed)))
+        )
+    else:
+        dataset = (
+            grain.MapDataset.source(source)
+            .seed(seed)
+            .shuffle()
+            .repeat(num_epochs)
+        )
 
     iter_dataset = dataset.to_iter_dataset(grain.ReadOptions(
         num_threads=1,

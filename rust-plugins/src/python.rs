@@ -1,14 +1,15 @@
 use crate::common::{
     build_factored_frame_targets_with_bounds, decode_packed_events, key_to_piano_index,
     normalize_velocity, parse_events_csv_str, try_stitch_probs_with_starts, DecodeConfig,
-    NoteEvent, ParsedTrackEvents, VelocityReadout, FRAME_OFFSET, NUM_PIANO_KEYS, ONSET_OFFSET,
-    PACKED_HEAD_DIM, PACKED_TARGET_DIM, PEDAL_MASK_INDEX, PEDAL_OFFSET, VELOCITY_MASK_OFFSET,
-    VELOCITY_OFFSET,
+    NoteEvent, ParsedTrackEvents, VelocityReadout, FRAME_OFFSET, KEY_FRAME_OFFSET,
+    KEY_OFFSET_OFFSET, NUM_PIANO_KEYS, OFFSET_OFFSET, ONSET_OFFSET, PACKED_HEAD_DIM,
+    PACKED_TARGET_DIM, PACKED_TARGET_WITH_KEY_RELEASE_DIM, PEDAL_MASK_INDEX, PEDAL_OFFSET,
+    VELOCITY_MASK_OFFSET, VELOCITY_OFFSET,
 };
 use crate::distractor::{
-    derive_distractor_rng, mix_positive_distractor_sample, probe_audio_channels_ffprobe,
-    read_plain_wav, replace_with_negative_distractor_sample, resample_1d_rate, ClipAudio,
-    DistractorBank,
+    derive_distractor_rng, derive_farfield_rng, mix_positive_distractor_sample,
+    probe_audio_channels_ffprobe, read_plain_wav, replace_with_negative_distractor_sample,
+    resample_1d_rate, sample_continuous_ambient_crop, ClipAudio, DistractorBank,
 };
 
 use std::cell::RefCell;
@@ -576,6 +577,7 @@ fn build_windowed_events_and_audio(
     model_duration: f64,
     num_model_outputs: i32,
     apply_sustain: bool,
+    include_finger_release: bool,
 ) -> EventsAndAudio {
     let duration_per_frame = model_duration / num_model_outputs as f64;
     let samples_per_model_call = (sample_rate as f64 * model_duration) as usize;
@@ -597,6 +599,8 @@ fn build_windowed_events_and_audio(
                 None
             };
             let active_notes = extended_notes.as_deref().unwrap_or(&events.notes);
+            let need_separate_raw =
+                include_finger_release && apply_sustain && !events.pedals.is_empty();
 
             let (left_samples, right_samples) = samples;
             let num_samples = left_samples.len().min(right_samples.len());
@@ -626,7 +630,7 @@ fn build_windowed_events_and_audio(
                     samples_to_copy, start_sample, split
                 ];
 
-                let frame_events = convert_notes_and_pedals_to_frame_events(
+                let mut frame_events = convert_notes_and_pedals_to_frame_events(
                     active_notes,
                     &events.pedals,
                     events.has_pedal,
@@ -635,6 +639,31 @@ fn build_windowed_events_and_audio(
                     num_frames_with_backing_samples,
                     duration_per_frame,
                 );
+                if include_finger_release {
+                    if need_separate_raw {
+                        let raw_events = convert_notes_and_pedals_to_frame_events(
+                            &events.notes,
+                            &events.pedals,
+                            events.has_pedal,
+                            num_model_outputs,
+                            start_frame,
+                            num_frames_with_backing_samples,
+                            duration_per_frame,
+                        );
+                        for (dst, raw) in frame_events.iter_mut().zip(raw_events.iter()) {
+                            dst.reserve(2 * NUM_PIANO_KEYS);
+                            dst.extend_from_slice(&raw[OFFSET_OFFSET..FRAME_OFFSET]);
+                            dst.extend_from_slice(&raw[FRAME_OFFSET..VELOCITY_OFFSET]);
+                        }
+                    } else {
+                        for dst in frame_events.iter_mut() {
+                            let mut aux = Vec::with_capacity(2 * NUM_PIANO_KEYS);
+                            aux.extend_from_slice(&dst[OFFSET_OFFSET..FRAME_OFFSET]);
+                            aux.extend_from_slice(&dst[FRAME_OFFSET..VELOCITY_OFFSET]);
+                            dst.extend_from_slice(&aux);
+                        }
+                    }
+                }
                 let mut split_samples_left = vec![0.0f32; samples_per_model_call];
                 let mut split_samples_right = vec![0.0f32; samples_per_model_call];
                 split_samples_left[..samples_to_copy]
@@ -675,6 +704,7 @@ async fn load_events_and_audio_rust(
     num_model_outputs: i32,
     skip_cache: bool,
     apply_sustain: bool,
+    include_finger_release: bool,
 ) -> EventsAndAudio {
     let mut audio_futures = vec![];
     let mut event_futures = vec![];
@@ -712,6 +742,7 @@ async fn load_events_and_audio_rust(
         model_duration,
         num_model_outputs,
         apply_sustain,
+        include_finger_release,
     )
 }
 
@@ -722,6 +753,7 @@ fn load_events_and_preloaded_audio_rust(
     model_duration: f64,
     num_model_outputs: i32,
     apply_sustain: bool,
+    include_finger_release: bool,
 ) -> Result<EventsAndAudio, String> {
     if sample_files.len() != raw_audio.len() {
         return Err(format!(
@@ -763,6 +795,7 @@ fn load_events_and_preloaded_audio_rust(
         model_duration,
         num_model_outputs,
         apply_sustain,
+        include_finger_release,
     ))
 }
 
@@ -850,13 +883,36 @@ fn is_stereo_eligible(
     !is_mono.and_then(|flags| flags.get(idx).copied()).unwrap_or(false)
 }
 
-fn mixup_transformation(events_and_audio: &mut EventsAndAudio, mixup_probability: f64, rng: &mut impl Rng) {
+fn mixup_transformation(
+    events_and_audio: &mut EventsAndAudio,
+    mixup_probability: f64,
+    farfield_roles: &[FarFieldRole],
+    rng: &mut impl Rng,
+) {
     let size = events_and_audio.samples.len();
     if size < 2 || mixup_probability <= 0.0 {
         return;
     }
 
-    let sample_range = Uniform::from(0..size);
+    let all_eligible = farfield_roles.iter().all(|&r| r == FarFieldRole::None);
+    let eligible_indices: Vec<usize> = if all_eligible {
+        Vec::new()
+    } else {
+        farfield_roles
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &r)| (r == FarFieldRole::None).then_some(i))
+            .collect()
+    };
+    if !all_eligible && eligible_indices.len() < 2 {
+        return;
+    }
+
+    let sample_range = if all_eligible {
+        Uniform::from(0..size)
+    } else {
+        Uniform::from(0..eligible_indices.len())
+    };
     let beta = Beta::new(2.0, 2.0).unwrap();
 
     // Pre-draw all mixup partner indices and lambdas sequentially so results are 100%
@@ -864,13 +920,26 @@ fn mixup_transformation(events_and_audio: &mut EventsAndAudio, mixup_probability
     let mut any_mixup = false;
     let plan: Vec<Option<(usize, f32)>> = (0..size)
         .map(|a| {
+            if !all_eligible && farfield_roles[a] != FarFieldRole::None {
+                return None;
+            }
             if rng.gen::<f64>() >= mixup_probability {
                 None
             } else {
-                let mut b = sample_range.sample(rng);
-                if b == a {
-                    b = (a + 1) % size;
-                }
+                let b = if all_eligible {
+                    let mut cand = sample_range.sample(rng);
+                    if cand == a {
+                        cand = (a + 1) % size;
+                    }
+                    cand
+                } else {
+                    let pos = sample_range.sample(rng);
+                    let mut cand = eligible_indices[pos];
+                    if cand == a {
+                        cand = eligible_indices[(pos + 1) % eligible_indices.len()];
+                    }
+                    cand
+                };
                 // Clamp lambda to [0.25, 0.75] so neither track becomes inaudibly quiet while labeled active
                 let lambda = (beta.sample(rng) as f32).clamp(0.25, 0.75);
                 any_mixup = true;
@@ -1586,16 +1655,22 @@ fn tuning_jitter_sample(
     // attacks are forward-projected so nearest-neighbor downsampling (ratio > 1) never drops them.
     let num_frames = events.len();
     if num_frames > 0 {
-        let mut new_events = vec![vec![0.0; PACKED_TARGET_DIM]; num_frames];
+        let vocab_size = events[0].len();
+        let mut new_events = vec![vec![0.0; vocab_size]; num_frames];
         for (frame, dst) in new_events.iter_mut().enumerate() {
             let src = (frame as f64 * ratio).round() as usize;
             if src < num_frames {
-                dst[..VELOCITY_MASK_OFFSET].copy_from_slice(&events[src][..VELOCITY_MASK_OFFSET]);
+                let copy_prefix = VELOCITY_MASK_OFFSET.min(vocab_size).min(events[src].len());
+                dst[..copy_prefix].copy_from_slice(&events[src][..copy_prefix]);
+                if vocab_size > PACKED_TARGET_DIM && events[src].len() >= vocab_size {
+                    dst[PACKED_TARGET_DIM..vocab_size]
+                        .copy_from_slice(&events[src][PACKED_TARGET_DIM..vocab_size]);
+                }
             }
         }
         for (frame, src) in events.iter().enumerate() {
             let dst = (frame as f64 / ratio).round() as usize;
-            if dst < num_frames {
+            if dst < num_frames && src.len() >= PACKED_TARGET_DIM {
                 for key in 0..NUM_PIANO_KEYS {
                     if src[VELOCITY_MASK_OFFSET + key] > 0.5 {
                         new_events[dst][VELOCITY_MASK_OFFSET + key] = 1.0;
@@ -2145,6 +2220,15 @@ fn generate_synthetic_rir(sample_rate: u32, rt60_secs: f64, rng: &mut impl Rng) 
 
 /// Minimal RIFF/WAVE reader for loading optional real RIR WAV files (PCM 16/24/32-bit or IEEE float32).
 fn read_wav_rir_mono(path: &Path, target_sample_rate: u32) -> Option<Vec<f32>> {
+    read_wav_rir_mono_with_max_secs(path, target_sample_rate, 2.0)
+}
+
+fn read_wav_rir_mono_with_max_secs(
+    path: &Path,
+    target_sample_rate: u32,
+    max_rir_secs: f64,
+) -> Option<Vec<f32>> {
+    let max_secs = max_rir_secs.clamp(0.1, 6.0);
     let bytes = std::fs::read(path).ok()?;
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return None;
@@ -2226,16 +2310,14 @@ fn read_wav_rir_mono(path: &Path, target_sample_rate: u32) -> Option<Vec<f32>> {
         .unwrap_or(0);
     let pre_margin = ((file_sr as f64) * 0.005).round() as usize;
     let src_start = raw_peak_idx.saturating_sub(pre_margin.clamp(16, 256));
-    let src_max_len = ((file_sr as f64) * 2.15).ceil() as usize;
+    let src_max_len = ((file_sr as f64) * (max_secs + 0.15)).ceil() as usize;
     let src_end = (raw_peak_idx.saturating_add(src_max_len)).min(mono.len());
     let mut work = mono[src_start..src_end].to_vec();
 
     // Band-limited anti-aliased resampling BEFORE target-rate direct-path peak alignment
     if file_sr != target_sample_rate && !work.is_empty() {
-        let max_target_frames = (target_sample_rate as usize)
-            .saturating_mul(2)
-            .saturating_add(((target_sample_rate as f64) * 0.25).ceil() as usize)
-            .max(64);
+        let max_target_frames = ((target_sample_rate as f64) * (max_secs + 0.25)).ceil() as usize;
+        let max_target_frames = max_target_frames.max(64);
         work = resample_1d_rate(&work, file_sr, target_sample_rate, max_target_frames).ok()?;
     }
 
@@ -2248,7 +2330,8 @@ fn read_wav_rir_mono(path: &Path, target_sample_rate: u32) -> Option<Vec<f32>> {
         .unwrap_or(0);
     let mut trimmed = work[target_peak_idx..].to_vec();
 
-    let max_rir_samples = (target_sample_rate as usize).saturating_mul(2).max(16);
+    let max_rir_samples = ((target_sample_rate as f64) * max_secs).ceil() as usize;
+    let max_rir_samples = max_rir_samples.max(16);
     if trimmed.len() > max_rir_samples {
         trimmed.truncate(max_rir_samples);
     }
@@ -2261,6 +2344,96 @@ fn read_wav_rir_mono(path: &Path, target_sample_rate: u32) -> Option<Vec<f32>> {
         *v = ((*v as f64) / norm) as f32;
     }
     Some(trimmed)
+}
+
+/// Load a real mono or stereo RIR WAV file with direct-path peak alignment at sample 0,
+/// positive direct-path polarity, tail capped at `max_rir_secs`, and L2 normalization.
+/// Preserves true stereo L/R impulse responses for 2-channel hall RIRs (e.g. `rirs_stereo/train`).
+fn read_wav_rir_stereo_with_max_secs(
+    path: &Path,
+    target_sample_rate: u32,
+    max_rir_secs: f64,
+) -> Option<(Vec<f32>, Vec<f32>)> {
+    let max_secs = max_rir_secs.clamp(0.1, 6.0);
+    let clip = read_plain_wav(path, target_sample_rate).ok()?;
+    let (raw_l, raw_r) = match clip {
+        ClipAudio::Mono(m) => (m.clone(), m),
+        ClipAudio::Stereo(l, r) => (l, r),
+    };
+    let n = raw_l.len().min(raw_r.len());
+    if n == 0 {
+        return None;
+    }
+
+    // Align both channels to the earliest direct arrival (>= 25% of channel peak) using a shared
+    // offset so louder early reflections never erase direct taps and stereo ITD stays intact.
+    let mut peak_l_val = 0.0f32;
+    let mut peak_r_val = 0.0f32;
+    for i in 0..n {
+        peak_l_val = peak_l_val.max(raw_l[i].abs());
+        peak_r_val = peak_r_val.max(raw_r[i].abs());
+    }
+    let peak_val = peak_l_val.max(peak_r_val);
+    if peak_val <= 1e-12 {
+        return None;
+    }
+    let l_active = peak_l_val >= 0.1 * peak_val;
+    let r_active = peak_r_val >= 0.1 * peak_val;
+    let l_thresh = 0.25 * peak_l_val;
+    let r_thresh = 0.25 * peak_r_val;
+    let onset_l_idx = if l_active {
+        raw_l[..n].iter().position(|&v| v.abs() >= l_thresh).unwrap_or(0)
+    } else {
+        0
+    };
+    let onset_r_idx = if r_active {
+        raw_r[..n].iter().position(|&v| v.abs() >= r_thresh).unwrap_or(0)
+    } else {
+        0
+    };
+    let shared_start = match (l_active, r_active) {
+        (true, true) => onset_l_idx.min(onset_r_idx),
+        (true, false) => onset_l_idx,
+        (false, true) => onset_r_idx,
+        (false, false) => 0,
+    };
+
+    let max_rir_samples = ((target_sample_rate as f64) * max_secs).ceil() as usize;
+    let max_rir_samples = max_rir_samples.max(16);
+    let end = (shared_start + max_rir_samples).min(n);
+    let mut rir_l = raw_l[shared_start..end].to_vec();
+    let mut rir_r = raw_r[shared_start..end].to_vec();
+
+    // Ensure positive direct-path polarity at each active channel's direct arrival tap.
+    let mut direct_sum = 0.0f32;
+    if l_active && onset_l_idx >= shared_start && (onset_l_idx - shared_start) < rir_l.len() {
+        direct_sum += rir_l[onset_l_idx - shared_start];
+    }
+    if r_active && onset_r_idx >= shared_start && (onset_r_idx - shared_start) < rir_r.len() {
+        direct_sum += rir_r[onset_r_idx - shared_start];
+    }
+    if direct_sum < 0.0 {
+        for v in &mut rir_l {
+            *v = -*v;
+        }
+        for v in &mut rir_r {
+            *v = -*v;
+        }
+    }
+
+    let norm_l = rir_l.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+    let norm_r = rir_r.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+    let shared_norm = (0.5 * (norm_l * norm_l + norm_r * norm_r)).sqrt();
+    if shared_norm <= 1e-12 {
+        return None;
+    }
+    for v in &mut rir_l {
+        *v = ((*v as f64) / shared_norm) as f32;
+    }
+    for v in &mut rir_r {
+        *v = ((*v as f64) / shared_norm) as f32;
+    }
+    Some((rir_l, rir_r))
 }
 
 fn collect_wav_files_recursive(
@@ -2282,6 +2455,11 @@ fn collect_wav_files_recursive(
             continue;
         }
         if ft.is_dir() {
+            if let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) {
+                if dir_name.eq_ignore_ascii_case("val") || dir_name.eq_ignore_ascii_case("test") {
+                    continue;
+                }
+            }
             if let Ok(canon_dir) = std::fs::canonicalize(&path) {
                 if canon_dir.starts_with(allowed_root) {
                     subdirs.push(path);
@@ -2887,6 +3065,308 @@ fn phone_mic_sample<R: Rng>(
     true
 }
 
+/// Generate a synthetic large-hall RIR (RT60 in [1.2, 3.5] s, up to 4.0 s tail) with
+/// direct-path impulse at sample 0, 6-10 early reflections at 8..80 ms, and a damped
+/// diffuse reverberation tail, L2-normalized.
+fn generate_synthetic_farfield_rir(sample_rate: u32, rt60_secs: f64, rng: &mut impl Rng) -> Vec<f32> {
+    let sr = (sample_rate.max(1)) as f64;
+    let rir_len = ((rt60_secs * sr).ceil() as usize)
+        .clamp(16, (sample_rate as usize).saturating_mul(4).max(16));
+    let tau = (rt60_secs / (3.0 * 10.0f64.ln())).max(1e-3);
+
+    let mut rir = vec![0.0f64; rir_len];
+    rir[0] = 1.0;
+
+    let num_early = rng.gen_range(6..=10);
+    let min_early = ((0.008 * sr).round() as usize).max(1).min(rir_len.saturating_sub(1));
+    let max_early = ((0.080 * sr).round() as usize).max(min_early).min(rir_len.saturating_sub(1));
+    for _ in 0..num_early {
+        let pos = if min_early == max_early {
+            min_early
+        } else {
+            rng.gen_range(min_early..=max_early)
+        };
+        let t = (pos as f64) / sr;
+        let sign = if rng.gen::<bool>() { 1.0 } else { -1.0 };
+        let amp = rng.gen_range(0.15..0.55) * (-t / tau).exp();
+        rir[pos] += sign * amp;
+    }
+
+    let tail_start = ((0.020 * sr).round() as usize).max(1).min(rir_len);
+    let noise_dist = Normal::new(0.0f64, 1.0f64).unwrap();
+    let damping_alpha = rng.gen_range(0.12..0.42);
+    let mut lp_state = 0.0f64;
+    let decay_step = (-1.0 / (sr * tau)).exp();
+    let mut env = 0.35 * (-(tail_start as f64) / (sr * tau)).exp();
+    for i in tail_start..rir_len {
+        let raw = noise_dist.sample(rng);
+        lp_state = damping_alpha * raw + (1.0 - damping_alpha) * lp_state;
+        rir[i] += env * lp_state;
+        env *= decay_step;
+    }
+
+    let norm = rir.iter().map(|&v| v * v).sum::<f64>().sqrt();
+    if norm > 1e-12 {
+        rir.iter().map(|&v| (v / norm) as f32).collect()
+    } else {
+        let mut delta = vec![0.0f32; rir_len];
+        delta[0] = 1.0;
+        delta
+    }
+}
+
+/// Synthesize a realistic stereo public-space ambient roar with 80-95% of energy below 500 Hz
+/// (cascaded 2-stage low-pass roar + faint broadband air floor + mild stereo decorrelation).
+fn generate_synthetic_farfield_ambient_bed(
+    window_len: usize,
+    sample_rate: u32,
+    rng: &mut impl Rng,
+) -> (Vec<f32>, Vec<f32>) {
+    if window_len == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let sr = (sample_rate.max(400)) as f64;
+    let nyq_cap = 0.45 * sr;
+    let cutoff = log_uniform(
+        180.0f64.min(nyq_cap * 0.5),
+        420.0f64.min(nyq_cap * 0.85),
+        rng,
+    );
+    let q_butter = std::f64::consts::FRAC_1_SQRT_2;
+    let lpf1 = BiquadCoeffs::lowpass(sr, cutoff, q_butter);
+    let lpf2 = BiquadCoeffs::lowpass(sr, (cutoff * 1.15).min(nyq_cap), q_butter);
+    let air_rel_gain = 10.0f64.powf(rng.gen_range(-20.0f64..=-13.0f64) / 20.0) as f32;
+    let side_weight = rng.gen_range(0.15f32..=0.40f32);
+
+    // Warm up filters with 256 samples to eliminate start-of-window transient dip.
+    let warmup = 256usize;
+    let total = window_len + warmup;
+    let noise_dist = Normal::new(0.0f64, 1.0f64).unwrap();
+    let mut left_raw = Vec::with_capacity(total);
+    let mut right_raw = Vec::with_capacity(total);
+    let mut air_l = Vec::with_capacity(window_len);
+    let mut air_r = Vec::with_capacity(window_len);
+    let mut pink_l = 0.0f64;
+    let mut pink_r = 0.0f64;
+
+    for i in 0..total {
+        let common = noise_dist.sample(rng) as f32;
+        let diff_l = noise_dist.sample(rng) as f32;
+        let diff_r = noise_dist.sample(rng) as f32;
+        left_raw.push(common + side_weight * diff_l);
+        right_raw.push(common + side_weight * diff_r);
+        if i >= warmup {
+            let w_l = noise_dist.sample(rng);
+            let w_r = noise_dist.sample(rng);
+            pink_l = 0.25 * w_l + 0.75 * pink_l;
+            pink_r = 0.25 * w_r + 0.75 * pink_r;
+            air_l.push(pink_l as f32);
+            air_r.push(pink_r as f32);
+        }
+    }
+
+    lpf1.apply_in_place(&mut left_raw);
+    lpf2.apply_in_place(&mut left_raw);
+    lpf1.apply_in_place(&mut right_raw);
+    lpf2.apply_in_place(&mut right_raw);
+
+    let mut out_l = left_raw[warmup..].to_vec();
+    let mut out_r = right_raw[warmup..].to_vec();
+    let roar_rms = stereo_rms(&out_l, &out_r);
+    let air_rms = stereo_rms(&air_l, &air_r);
+    if roar_rms > 1e-8 && air_rms > 1e-8 {
+        let air_scale = ((roar_rms / air_rms) as f32) * air_rel_gain;
+        for i in 0..window_len {
+            out_l[i] += air_l[i] * air_scale;
+            out_r[i] += air_r[i] * air_scale;
+        }
+    }
+    (out_l, out_r)
+}
+
+/// Apply far-field public-space acoustic chain to a positive piano window:
+///   1. Large-hall RIR convolution (RT60 in [1.2, 3.5] s, wet in [0.55, 0.90])
+///   2. Optional distance air-absorption low-pass filter (50% chance, 2.5-6 kHz)
+///   3. Continuous ambient bed mixing (real `farfield_dir` bank if provided, else synthetic
+///      <500 Hz-dominant terminal roar) at SNR in [-4, +10] dB
+///   4. Shared stereo level scaling to final mixture RMS in [-40, -6] dBFS (no post-mix unit norm).
+fn farfield_positive_sample<R: Rng>(
+    sample: &mut (Vec<f32>, Vec<f32>),
+    sample_rate: u32,
+    hall_rir_files: &[std::path::PathBuf],
+    ambient_bank: Option<&DistractorBank>,
+    rng: &mut R,
+) -> Result<(), String> {
+    let n = sample.0.len().min(sample.1.len());
+    if n == 0 || sample_rate < 400 {
+        return Ok(());
+    }
+
+    let orig_rms = stereo_rms(&sample.0, &sample.1);
+    let orig_peak = stereo_peak(&sample.0, &sample.1);
+
+    // 1. Large-hall direct-aligned RIR convolution (preserves true stereo L/R hall RIRs)
+    let (rir_l, rir_r) = if !hall_rir_files.is_empty() && rng.gen::<f64>() < 0.75 {
+        let pick = rng.gen_range(0..hall_rir_files.len());
+        if let Some(stereo_rir) =
+            read_wav_rir_stereo_with_max_secs(&hall_rir_files[pick], sample_rate, 4.0)
+        {
+            stereo_rir
+        } else {
+            let rt60 = rng.gen_range(1.2f64..=3.5f64);
+            (
+                generate_synthetic_farfield_rir(sample_rate, rt60, rng),
+                generate_synthetic_farfield_rir(sample_rate, rt60, rng),
+            )
+        }
+    } else {
+        let rt60 = rng.gen_range(1.2f64..=3.5f64);
+        (
+            generate_synthetic_farfield_rir(sample_rate, rt60, rng),
+            generate_synthetic_farfield_rir(sample_rate, rt60, rng),
+        )
+    };
+    let wet = rng.gen_range(0.55f32..=0.90f32);
+    let dry = 1.0f32 - wet;
+    fft_convolve_stereo_blend_in_place(&mut sample.0, &mut sample.1, &rir_l, &rir_r, dry, wet);
+    match_rms_and_guard_peak(&mut sample.0, &mut sample.1, orig_rms, orig_peak.max(1.0));
+
+    // 2. Optional distance air-absorption low-pass filter (2.5 - 6.0 kHz)
+    if rng.gen::<f64>() < 0.50 {
+        let sr = sample_rate as f64;
+        let nyq_cap = 0.46 * sr;
+        let lo = 2500.0f64.min(nyq_cap * 0.7);
+        let hi = 6000.0f64.min(nyq_cap).max(lo * 1.01);
+        let cutoff = log_uniform(lo, hi, rng);
+        let lpf = BiquadCoeffs::lowpass(sr, cutoff, std::f64::consts::FRAC_1_SQRT_2);
+        let pre_eq_rms = stereo_rms(&sample.0, &sample.1);
+        let pre_eq_peak = stereo_peak(&sample.0, &sample.1);
+        lpf.apply_in_place(&mut sample.0);
+        lpf.apply_in_place(&mut sample.1);
+        match_rms_and_guard_peak(
+            &mut sample.0,
+            &mut sample.1,
+            pre_eq_rms,
+            pre_eq_peak.max(1.0),
+        );
+    }
+
+    // 3. Draw ambient bed (real far-field corpus crop or synthetic <500 Hz roar)
+    let (bed_l, bed_r) = match ambient_bank {
+        Some(bank) => match sample_continuous_ambient_crop(bank, n, sample_rate, rng)? {
+            Some(bed) => bed,
+            None => generate_synthetic_farfield_ambient_bed(n, sample_rate, rng),
+        },
+        None => generate_synthetic_farfield_ambient_bed(n, sample_rate, rng),
+    };
+
+    // 4. Mix piano + ambient bed at SNR in [-4, +10] dB
+    let piano_rms = stereo_rms(&sample.0, &sample.1);
+    let bed_rms = stereo_rms(&bed_l, &bed_r);
+    if bed_rms.is_finite() && bed_rms >= 1e-7 {
+        if piano_rms.is_finite() && piano_rms >= 1e-5 {
+            let snr_db = rng.gen_range(-4.0f64..=10.0f64);
+            let n_scale = ((piano_rms / bed_rms) * 10.0f64.powf(-snr_db / 20.0)) as f32;
+            if n_scale.is_finite() && n_scale > 0.0 {
+                for i in 0..n {
+                    let nl = sample.0[i] + bed_l[i] * n_scale;
+                    let nr = sample.1[i] + bed_r[i] * n_scale;
+                    if nl.is_finite() {
+                        sample.0[i] = nl;
+                    }
+                    if nr.is_finite() {
+                        sample.1[i] = nr;
+                    }
+                }
+            }
+        } else {
+            // Silent piano window: fill with ambient bed without exploding SNR scale
+            sample.0[..n].copy_from_slice(&bed_l[..n]);
+            sample.1[..n].copy_from_slice(&bed_r[..n]);
+        }
+    }
+
+    // 5. Set final mixture stereo RMS to U(-40, -6) dBFS using one shared stereo gain
+    let target_db = rng.gen_range(-40.0f64..=-6.0f64);
+    let target_rms = 10.0f64.powf(target_db / 20.0);
+    let mix_rms = stereo_rms(&sample.0, &sample.1);
+    if mix_rms.is_finite() && mix_rms >= 1e-8 {
+        let mut scale = (target_rms / mix_rms) as f32;
+        let peak = stereo_peak(&sample.0, &sample.1);
+        let max_peak = 1.5f32;
+        if peak * scale > max_peak && peak > 0.0 {
+            scale = max_peak / peak;
+        }
+        if scale.is_finite() && scale > 0.0 {
+            for i in 0..n {
+                let l = sample.0[i] * scale;
+                let r = sample.1[i] * scale;
+                sample.0[i] = if l.is_finite() { l } else { 0.0 };
+                sample.1[i] = if r.is_finite() { r } else { 0.0 };
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Replace a window with a pure far-field ambient bed scaled to [-40, 0] dBFS and hard-zero
+/// all piano/pedal event targets (`pedal_mask = 1.0`, bypassing label smoothing).
+fn farfield_negative_sample<R: Rng>(
+    sample: &mut (Vec<f32>, Vec<f32>),
+    events: &mut [Vec<f32>],
+    sample_rate: u32,
+    ambient_bank: Option<&DistractorBank>,
+    rng: &mut R,
+) -> Result<(), String> {
+    let n = sample.0.len().min(sample.1.len());
+    if n == 0 {
+        return Ok(());
+    }
+
+    let (mut bed_l, mut bed_r) = match ambient_bank {
+        Some(bank) => match sample_continuous_ambient_crop(bank, n, sample_rate, rng)? {
+            Some(bed) => bed,
+            None => generate_synthetic_farfield_ambient_bed(n, sample_rate, rng),
+        },
+        None => generate_synthetic_farfield_ambient_bed(n, sample_rate, rng),
+    };
+
+    let target_db = rng.gen_range(-40.0f64..=0.0f64);
+    let target_rms = 10.0f64.powf(target_db / 20.0);
+    let cur_rms = stereo_rms(&bed_l, &bed_r);
+    if cur_rms.is_finite() && cur_rms >= 1e-8 {
+        let mut scale = (target_rms / cur_rms) as f32;
+        let peak = stereo_peak(&bed_l, &bed_r);
+        let max_peak = 6.0f32;
+        if peak * scale > max_peak && peak > 0.0 {
+            scale = max_peak / peak;
+        }
+        if scale.is_finite() && scale > 0.0 {
+            for i in 0..n {
+                let l = bed_l[i] * scale;
+                let r = bed_r[i] * scale;
+                bed_l[i] = if l.is_finite() { l } else { 0.0 };
+                bed_r[i] = if r.is_finite() { r } else { 0.0 };
+            }
+        }
+    }
+
+    sample.0 = bed_l;
+    sample.1 = bed_r;
+    for frame in events.iter_mut() {
+        frame.fill(0.0);
+        frame[PEDAL_MASK_INDEX] = 1.0;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum FarFieldRole {
+    None,
+    Positive,
+    Negative,
+}
+
 fn label_smoothing_sample(events: &mut [Vec<f32>], alpha: f32) {
     if alpha <= 0.0 {
         return;
@@ -2895,7 +3375,8 @@ fn label_smoothing_sample(events: &mut [Vec<f32>], alpha: f32) {
     for frame in events.iter_mut() {
         for (event_idx, val) in frame.iter_mut().enumerate() {
             // Never apply binary label smoothing to continuous velocity, pedal_mask, or velocity_mask
-            if (VELOCITY_OFFSET..PEDAL_OFFSET).contains(&event_idx) || event_idx >= PEDAL_MASK_INDEX
+            if (VELOCITY_OFFSET..PEDAL_OFFSET).contains(&event_idx)
+                || (PEDAL_MASK_INDEX..PACKED_TARGET_DIM).contains(&event_idx)
             {
                 continue;
             }
@@ -2975,6 +3456,21 @@ struct DatasetTransfromSettings {
 
     #[pyo3(get)]
     mono_fold_probability: f64,
+
+    #[pyo3(get)]
+    farfield_probability: f64,
+
+    #[pyo3(get)]
+    farfield_negative_probability: f64,
+
+    #[pyo3(get)]
+    farfield_dir: Option<String>,
+
+    #[pyo3(get)]
+    farfield_rir_dir: Option<String>,
+
+    #[pyo3(get)]
+    farfield_split: String,
 }
 
 fn validate_transform_ranges(
@@ -3109,6 +3605,119 @@ fn load_distractor_bank_if_enabled(
     Ok(Some(bank))
 }
 
+fn has_heldout_split_component(path: &Path) -> bool {
+    path.components().any(|comp| {
+        matches!(
+            comp,
+            std::path::Component::Normal(name)
+                if name.eq_ignore_ascii_case("val") || name.eq_ignore_ascii_case("test")
+        )
+    })
+}
+
+fn validate_farfield_settings(
+    farfield_dir: &Option<String>,
+    farfield_rir_dir: &Option<String>,
+    farfield_probability: f64,
+    farfield_negative_probability: f64,
+    farfield_split: &str,
+) -> Result<(), String> {
+    validate_unit_probability("farfield_probability", farfield_probability)?;
+    validate_unit_probability("farfield_negative_probability", farfield_negative_probability)?;
+    if farfield_probability + farfield_negative_probability > 1.0 {
+        return Err(format!(
+            "farfield_probability ({}) + farfield_negative_probability ({}) must be <= 1.0",
+            farfield_probability, farfield_negative_probability
+        ));
+    }
+    if farfield_split != "train" {
+        return Err(format!(
+            "farfield_split for training transforms must be 'train', got '{}'",
+            farfield_split
+        ));
+    }
+    if let Some(rir_dir) = farfield_rir_dir.as_deref().filter(|s| !s.trim().is_empty()) {
+        if has_heldout_split_component(Path::new(rir_dir)) {
+            return Err(format!(
+                "farfield_rir_dir '{}' must not reference a held-out val/test split directory",
+                rir_dir
+            ));
+        }
+    }
+    if let Some(dir) = farfield_dir.as_deref().filter(|s| !s.trim().is_empty()) {
+        if has_heldout_split_component(Path::new(dir)) {
+            return Err(format!(
+                "farfield_dir '{}' must not reference a held-out val/test split directory",
+                dir
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_farfield_ambient_dir(dir: &str) -> String {
+    let base = Path::new(dir);
+    let nested = base.join("ambient");
+    if nested.join("manifest.json").is_file() {
+        return nested.to_string_lossy().into_owned();
+    }
+    dir.to_owned()
+}
+
+fn resolve_farfield_rir_dir(
+    farfield_rir_dir: &Option<String>,
+    farfield_dir: &Option<String>,
+) -> Option<String> {
+    if let Some(explicit) = farfield_rir_dir.as_deref().filter(|s| !s.trim().is_empty()) {
+        let p = Path::new(explicit);
+        if let Ok(canon) = std::fs::canonicalize(p) {
+            if has_heldout_split_component(&canon) {
+                return None;
+            }
+        }
+        return Some(explicit.to_owned());
+    }
+    let root = farfield_dir.as_deref().filter(|s| !s.trim().is_empty())?;
+    let base = Path::new(root);
+    let Ok(canon_base) = std::fs::canonicalize(base) else {
+        return None;
+    };
+    if has_heldout_split_component(&canon_base) {
+        return None;
+    }
+    for candidate in ["rirs_stereo", "rirs_mono"] {
+        let sub = base.join(candidate);
+        let Ok(meta) = std::fs::symlink_metadata(&sub) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let Ok(canon_sub) = std::fs::canonicalize(&sub) else {
+            continue;
+        };
+        if canon_sub.starts_with(&canon_base) && !has_heldout_split_component(&canon_sub) {
+            return Some(sub.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+fn load_farfield_bank_if_enabled(
+    settings: &DatasetTransfromSettings,
+    sample_rate: u32,
+) -> Result<Option<std::sync::Arc<DistractorBank>>, String> {
+    if settings.farfield_probability <= 0.0 && settings.farfield_negative_probability <= 0.0 {
+        return Ok(None);
+    }
+    let Some(dir) = settings.farfield_dir.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let resolved_dir = resolve_farfield_ambient_dir(dir);
+    let bank = DistractorBank::load_cached(&resolved_dir, &settings.farfield_split, sample_rate)?;
+    Ok(Some(bank))
+}
+
 impl DatasetTransfromSettings {
     #[allow(clippy::too_many_arguments)]
     fn try_new(
@@ -3135,6 +3744,11 @@ impl DatasetTransfromSettings {
         distractor_split: String,
         phone_mic_probability: f64,
         mono_fold_probability: f64,
+        farfield_probability: f64,
+        farfield_negative_probability: f64,
+        farfield_dir: Option<String>,
+        farfield_rir_dir: Option<String>,
+        farfield_split: String,
     ) -> Result<Self, String> {
         validate_transform_ranges(
             gain_max_db,
@@ -3151,6 +3765,13 @@ impl DatasetTransfromSettings {
             distractor_probability,
             distractor_negative_probability,
             &distractor_split,
+        )?;
+        validate_farfield_settings(
+            &farfield_dir,
+            &farfield_rir_dir,
+            farfield_probability,
+            farfield_negative_probability,
+            &farfield_split,
         )?;
         Ok(DatasetTransfromSettings {
             pan_probability,
@@ -3176,6 +3797,11 @@ impl DatasetTransfromSettings {
             distractor_split,
             phone_mic_probability,
             mono_fold_probability,
+            farfield_probability,
+            farfield_negative_probability,
+            farfield_dir,
+            farfield_rir_dir,
+            farfield_split,
         })
     }
 
@@ -3199,6 +3825,14 @@ impl DatasetTransfromSettings {
             self.distractor_probability,
             self.distractor_negative_probability,
             &self.distractor_split,
+        )
+        .map_err(PyValueError::new_err)?;
+        validate_farfield_settings(
+            &self.farfield_dir,
+            &self.farfield_rir_dir,
+            self.farfield_probability,
+            self.farfield_negative_probability,
+            &self.farfield_split,
         )
         .map_err(PyValueError::new_err)
     }
@@ -3231,6 +3865,11 @@ impl DatasetTransfromSettings {
         distractor_split = String::from("train"),
         phone_mic_probability = 0.0,
         mono_fold_probability = 0.0,
+        farfield_probability = 0.0,
+        farfield_negative_probability = 0.0,
+        farfield_dir = None,
+        farfield_rir_dir = None,
+        farfield_split = String::from("train"),
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -3257,6 +3896,11 @@ impl DatasetTransfromSettings {
         distractor_split: String,
         #[pyo3(from_py_with = "extract_f64_no_bool_arg")] phone_mic_probability: f64,
         #[pyo3(from_py_with = "extract_f64_no_bool_arg")] mono_fold_probability: f64,
+        #[pyo3(from_py_with = "extract_f64_no_bool_arg")] farfield_probability: f64,
+        #[pyo3(from_py_with = "extract_f64_no_bool_arg")] farfield_negative_probability: f64,
+        farfield_dir: Option<String>,
+        farfield_rir_dir: Option<String>,
+        farfield_split: String,
     ) -> PyResult<Self> {
         Self::try_new(
             pan_probability,
@@ -3282,6 +3926,11 @@ impl DatasetTransfromSettings {
             distractor_split,
             phone_mic_probability,
             mono_fold_probability,
+            farfield_probability,
+            farfield_negative_probability,
+            farfield_dir,
+            farfield_rir_dir,
+            farfield_split,
         )
         .map_err(PyValueError::new_err)
     }
@@ -3310,6 +3959,78 @@ impl DatasetTransfromSettings {
         Ok(())
     }
 
+    #[setter]
+    fn set_farfield_probability(&mut self, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let v = extract_f64_no_bool(value, "farfield_probability")?;
+        validate_farfield_settings(
+            &self.farfield_dir,
+            &self.farfield_rir_dir,
+            v,
+            self.farfield_negative_probability,
+            &self.farfield_split,
+        )
+        .map_err(PyValueError::new_err)?;
+        self.farfield_probability = v;
+        Ok(())
+    }
+
+    #[setter]
+    fn set_farfield_negative_probability(&mut self, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let v = extract_f64_no_bool(value, "farfield_negative_probability")?;
+        validate_farfield_settings(
+            &self.farfield_dir,
+            &self.farfield_rir_dir,
+            self.farfield_probability,
+            v,
+            &self.farfield_split,
+        )
+        .map_err(PyValueError::new_err)?;
+        self.farfield_negative_probability = v;
+        Ok(())
+    }
+
+    #[setter]
+    fn set_farfield_dir(&mut self, value: Option<String>) -> PyResult<()> {
+        validate_farfield_settings(
+            &value,
+            &self.farfield_rir_dir,
+            self.farfield_probability,
+            self.farfield_negative_probability,
+            &self.farfield_split,
+        )
+        .map_err(PyValueError::new_err)?;
+        self.farfield_dir = value;
+        Ok(())
+    }
+
+    #[setter]
+    fn set_farfield_rir_dir(&mut self, value: Option<String>) -> PyResult<()> {
+        validate_farfield_settings(
+            &self.farfield_dir,
+            &value,
+            self.farfield_probability,
+            self.farfield_negative_probability,
+            &self.farfield_split,
+        )
+        .map_err(PyValueError::new_err)?;
+        self.farfield_rir_dir = value;
+        Ok(())
+    }
+
+    #[setter]
+    fn set_farfield_split(&mut self, value: String) -> PyResult<()> {
+        validate_farfield_settings(
+            &self.farfield_dir,
+            &self.farfield_rir_dir,
+            self.farfield_probability,
+            self.farfield_negative_probability,
+            &value,
+        )
+        .map_err(PyValueError::new_err)?;
+        self.farfield_split = value;
+        Ok(())
+    }
+
     fn __repr__(&self) -> String {
         format!(
             r#"DatasetTransfromSettings(
@@ -3335,7 +4056,12 @@ impl DatasetTransfromSettings {
                 distractor_negative_probability={},
                 distractor_split={:?},
                 phone_mic_probability={},
-                mono_fold_probability={}
+                mono_fold_probability={},
+                farfield_probability={},
+                farfield_negative_probability={},
+                farfield_dir={:?},
+                farfield_rir_dir={:?},
+                farfield_split={:?}
             )"#,
             self.pan_probability,
             self.channel_switch_probability,
@@ -3359,7 +4085,12 @@ impl DatasetTransfromSettings {
             self.distractor_negative_probability,
             self.distractor_split,
             self.phone_mic_probability,
-            self.mono_fold_probability
+            self.mono_fold_probability,
+            self.farfield_probability,
+            self.farfield_negative_probability,
+            self.farfield_dir,
+            self.farfield_rir_dir,
+            self.farfield_split
         )
     }
 }
@@ -3373,6 +4104,7 @@ fn try_transform_for_training_with_rng(
     rng: &mut impl Rng,
 ) -> Result<(), String> {
     let distractor_bank = load_distractor_bank_if_enabled(settings, sample_rate)?;
+    let farfield_bank = load_farfield_bank_if_enabled(settings, sample_rate)?;
     let size = events_and_audio.samples.len();
     if size == 0 {
         return Ok(());
@@ -3380,8 +4112,37 @@ fn try_transform_for_training_with_rng(
 
     // Phase 1: pre-mixup per-sample augmentations in parallel with deterministically pre-drawn seeds.
     let pre_seeds: Vec<u64> = (0..size).map(|_| rng.gen::<u64>()).collect();
+    let p_ff_pos = settings.farfield_probability;
+    let p_ff_neg = settings.farfield_negative_probability;
+    let farfield_active = p_ff_pos > 0.0 || p_ff_neg > 0.0;
+    let farfield_roles: Vec<FarFieldRole> = if farfield_active {
+        pre_seeds
+            .iter()
+            .map(|&seed| {
+                let mut ff_rng = derive_farfield_rng(seed);
+                let u = ff_rng.gen::<f64>();
+                if u < p_ff_neg {
+                    FarFieldRole::Negative
+                } else if u < p_ff_neg + p_ff_pos {
+                    FarFieldRole::Positive
+                } else {
+                    FarFieldRole::None
+                }
+            })
+            .collect()
+    } else {
+        vec![FarFieldRole::None; size]
+    };
+
     let real_rir_files = if settings.reverb_probability > 0.0 || settings.phone_mic_probability > 0.0 {
         discover_rir_files(&settings.rir_dir)
+    } else {
+        Vec::new()
+    };
+    let farfield_rir_files = if p_ff_pos > 0.0 {
+        let resolved_ff_rir =
+            resolve_farfield_rir_dir(&settings.farfield_rir_dir, &settings.farfield_dir);
+        discover_rir_files(&resolved_ff_rir)
     } else {
         Vec::new()
     };
@@ -3392,11 +4153,18 @@ fn try_transform_for_training_with_rng(
         .zip(events_and_audio.events.par_iter_mut())
         .enumerate()
         .for_each(|(idx, (sample, events))| {
+            let role = farfield_roles[idx];
+            if role == FarFieldRole::Negative {
+                return;
+            }
             let mut sample_rng = StdRng::seed_from_u64(pre_seeds[idx]);
             let stereo_eligible = is_stereo_eligible(idx, is_mono, allow_stereo_augment_on_mono);
             pan_sample(sample, settings.pan_probability, stereo_eligible, &mut sample_rng);
             channel_switch_sample(sample, settings.channel_switch_probability, stereo_eligible, &mut sample_rng);
             tuning_jitter_sample(idx, sample, events, settings.tuning_jitter_probability, 30.0, &mut sample_rng);
+            if role == FarFieldRole::Positive {
+                return;
+            }
             let applied_phone_mic = phone_mic_sample(
                 sample,
                 settings.phone_mic_probability,
@@ -3422,7 +4190,7 @@ fn try_transform_for_training_with_rng(
         });
 
     // Phase 2: cross-sample MixUp (pre-draws pairing & lambdas sequentially, blends in parallel).
-    mixup_transformation(events_and_audio, settings.mixup_probability, rng);
+    mixup_transformation(events_and_audio, settings.mixup_probability, &farfield_roles, rng);
 
     // Phase 3: post-mixup per-sample augmentations in parallel with deterministically pre-drawn seeds.
     let post_seeds: Vec<u64> = (0..size).map(|_| rng.gen::<u64>()).collect();
@@ -3434,6 +4202,34 @@ fn try_transform_for_training_with_rng(
         .zip(events_and_audio.events.par_iter_mut())
         .enumerate()
         .try_for_each(|(idx, (sample, events))| -> Result<(), String> {
+            let role = farfield_roles[idx];
+            if role != FarFieldRole::None {
+                let mut ff_rng = derive_farfield_rng(post_seeds[idx]);
+                match role {
+                    FarFieldRole::Negative => {
+                        farfield_negative_sample(
+                            sample,
+                            events,
+                            sample_rate,
+                            farfield_bank.as_deref(),
+                            &mut ff_rng,
+                        )?;
+                        return Ok(());
+                    }
+                    FarFieldRole::Positive => {
+                        farfield_positive_sample(
+                            sample,
+                            sample_rate,
+                            &farfield_rir_files,
+                            farfield_bank.as_deref(),
+                            &mut ff_rng,
+                        )?;
+                        label_smoothing_sample(events, settings.label_smoothing_alpha);
+                        return Ok(());
+                    }
+                    FarFieldRole::None => {}
+                }
+            }
             let mut sample_rng = StdRng::seed_from_u64(post_seeds[idx]);
             if let Some(ref bank) = distractor_bank {
                 let mut d_rng = derive_distractor_rng(post_seeds[idx]);
@@ -3572,9 +4368,10 @@ fn transform_events_and_audio(
     let num_samples = audio_shape[2];
     let num_frames = events_shape[1];
     let vocab_size = events_shape[2];
-    if vocab_size != PACKED_TARGET_DIM {
+    if vocab_size != PACKED_TARGET_DIM && vocab_size != PACKED_TARGET_WITH_KEY_RELEASE_DIM {
         return Err(PyValueError::new_err(format!(
-            "Expected {} target columns, got {}", PACKED_TARGET_DIM, vocab_size
+            "Expected {} or {} target columns, got {}",
+            PACKED_TARGET_DIM, PACKED_TARGET_WITH_KEY_RELEASE_DIM, vocab_size
         )));
     }
 
@@ -3755,7 +4552,8 @@ fn extract_preloaded_audio_list(
 }
 
 #[pyfunction]
-#[pyo3(signature = (dataset_dir, sample_names, preloaded_audio, sample_rate, model_duration, num_model_outputs, apply_sustain=true))]
+#[pyo3(signature = (dataset_dir, sample_names, preloaded_audio, sample_rate, model_duration, num_model_outputs, apply_sustain=true, include_finger_release=false))]
+#[allow(clippy::too_many_arguments)]
 fn load_events_and_preloaded_audio(
     py: Python<'_>,
     dataset_dir: String,
@@ -3765,6 +4563,7 @@ fn load_events_and_preloaded_audio(
     model_duration: f64,
     num_model_outputs: i32,
     apply_sustain: bool,
+    include_finger_release: bool,
 ) -> PyResult<(Py<PyArray3<f32>>, Py<PyArray3<f32>>, Py<PyList>)> {
     if sample_names.len() != preloaded_audio.len() {
         return Err(PyValueError::new_err(format!(
@@ -3777,6 +4576,11 @@ fn load_events_and_preloaded_audio(
     let raw_audio = extract_preloaded_audio_list(py, preloaded_audio)?;
     let samples_per_window = (sample_rate as f64 * model_duration) as usize;
     let num_frames = num_model_outputs.max(0) as usize;
+    let vocab_size = if include_finger_release {
+        PACKED_TARGET_WITH_KEY_RELEASE_DIM
+    } else {
+        PACKED_TARGET_DIM
+    };
 
     let (audio_out, events_out, out_names) = py
         .allow_threads(move || -> Result<(Array3<f32>, Array3<f32>, Vec<String>), String> {
@@ -3787,12 +4591,13 @@ fn load_events_and_preloaded_audio(
                 model_duration,
                 num_model_outputs,
                 apply_sustain,
+                include_finger_release,
             )?;
             let (audio_arr, events_arr) = pack_events_and_audio_arrays(
                 &events_and_audio,
                 samples_per_window,
                 num_frames,
-                PACKED_TARGET_DIM,
+                vocab_size,
             );
             Ok((audio_arr, events_arr, events_and_audio.sample_names))
         })
@@ -3806,7 +4611,7 @@ fn load_events_and_preloaded_audio(
 }
 
 #[pyfunction]
-#[pyo3(signature = (dataset_dir, sample_names, preloaded_audio, sample_rate, model_duration, num_model_outputs, settings, apply_sustain=true))]
+#[pyo3(signature = (dataset_dir, sample_names, preloaded_audio, sample_rate, model_duration, num_model_outputs, settings, apply_sustain=true, include_finger_release=false))]
 #[allow(clippy::too_many_arguments)]
 fn load_events_and_preloaded_audio_with_transformations(
     py: Python<'_>,
@@ -3818,6 +4623,7 @@ fn load_events_and_preloaded_audio_with_transformations(
     num_model_outputs: i32,
     settings: DatasetTransfromSettings,
     apply_sustain: bool,
+    include_finger_release: bool,
 ) -> PyResult<(Py<PyArray3<f32>>, Py<PyArray3<f32>>, Py<PyList>)> {
     settings.validate()?;
     if sample_names.len() != preloaded_audio.len() {
@@ -3831,6 +4637,11 @@ fn load_events_and_preloaded_audio_with_transformations(
     let raw_audio = extract_preloaded_audio_list(py, preloaded_audio)?;
     let samples_per_window = (sample_rate as f64 * model_duration) as usize;
     let num_frames = num_model_outputs.max(0) as usize;
+    let vocab_size = if include_finger_release {
+        PACKED_TARGET_WITH_KEY_RELEASE_DIM
+    } else {
+        PACKED_TARGET_DIM
+    };
 
     let (audio_out, events_out, out_names) = py
         .allow_threads(move || -> Result<(Array3<f32>, Array3<f32>, Vec<String>), String> {
@@ -3841,6 +4652,7 @@ fn load_events_and_preloaded_audio_with_transformations(
                 model_duration,
                 num_model_outputs,
                 apply_sustain,
+                include_finger_release,
             )?;
             try_transform_for_training_with_options(
                 &mut events_and_audio,
@@ -3853,7 +4665,7 @@ fn load_events_and_preloaded_audio_with_transformations(
                 &events_and_audio,
                 samples_per_window,
                 num_frames,
-                PACKED_TARGET_DIM,
+                vocab_size,
             );
             Ok((audio_arr, events_arr, events_and_audio.sample_names))
         })
@@ -3867,7 +4679,8 @@ fn load_events_and_preloaded_audio_with_transformations(
 }
 
 #[pyfunction]
-#[pyo3(signature = (dataset_dir, sample_names, sample_rate, model_duration, num_model_outputs, settings, skip_cache, apply_sustain=true))]
+#[pyo3(signature = (dataset_dir, sample_names, sample_rate, model_duration, num_model_outputs, settings, skip_cache, apply_sustain=true, include_finger_release=false))]
+#[allow(clippy::too_many_arguments)]
 fn load_events_and_audio_with_transformations(
     py: Python,
     dataset_dir: String,
@@ -3878,6 +4691,7 @@ fn load_events_and_audio_with_transformations(
     settings: DatasetTransfromSettings,
     skip_cache: bool,
     apply_sustain: bool,
+    include_finger_release: bool,
 ) -> PyResult<(Py<PyList>, Py<PyList>, Py<PyList>)> {
     settings.validate()?;
     let sample_files = get_sample_files(py, dataset_dir, sample_names)?;
@@ -3891,6 +4705,7 @@ fn load_events_and_audio_with_transformations(
                 num_model_outputs,
                 skip_cache,
                 apply_sustain,
+                include_finger_release,
             )
             .await;
             try_transform_for_training_with_options(&mut events_and_audio, sample_rate, &settings, None, true)?;
@@ -3919,6 +4734,7 @@ fn apply_augmentations(
     let mut events = Vec::with_capacity(events_list.len());
     let mut sample_names = Vec::with_capacity(audio_list.len());
 
+    let mut expected_cols: Option<usize> = None;
     for (idx, (audio_item, event_item)) in audio_list.iter().zip(events_list.iter()).enumerate() {
         let audio_arr: PyReadonlyArray2<'_, f32> = audio_item.extract()?;
         let audio_view = audio_arr.as_array();
@@ -3931,10 +4747,22 @@ fn apply_augmentations(
 
         let ev_arr: PyReadonlyArray2<'_, f32> = event_item.extract()?;
         let ev_view = ev_arr.as_array();
-        if ev_view.ncols() != PACKED_TARGET_DIM {
+        let ncols = ev_view.ncols();
+        if ncols != PACKED_TARGET_DIM && ncols != PACKED_TARGET_WITH_KEY_RELEASE_DIM {
             return Err(PyValueError::new_err(format!(
-                "Expected {} target columns, got {}", PACKED_TARGET_DIM, ev_view.ncols()
+                "Expected {} or {} target columns, got {}",
+                PACKED_TARGET_DIM, PACKED_TARGET_WITH_KEY_RELEASE_DIM, ncols
             )));
+        }
+        if let Some(prev) = expected_cols {
+            if prev != ncols {
+                return Err(PyValueError::new_err(format!(
+                    "Inconsistent target columns across batch: {} vs {}",
+                    prev, ncols
+                )));
+            }
+        } else {
+            expected_cols = Some(ncols);
         }
         let ev_vec: Vec<Vec<f32>> = ev_view.outer_iter().map(|row| row.iter().copied().collect()).collect();
         events.push(ev_vec);
@@ -3952,7 +4780,8 @@ fn apply_augmentations(
 }
 
 #[pyfunction]
-#[pyo3(signature = (dataset_dir, sample_names, sample_rate, model_duration, num_model_outputs, skip_cache, apply_sustain=true))]
+#[pyo3(signature = (dataset_dir, sample_names, sample_rate, model_duration, num_model_outputs, skip_cache, apply_sustain=true, include_finger_release=false))]
+#[allow(clippy::too_many_arguments)]
 fn load_events_and_audio(
     py: Python,
     dataset_dir: String,
@@ -3962,6 +4791,7 @@ fn load_events_and_audio(
     num_model_outputs: i32,
     skip_cache: bool,
     apply_sustain: bool,
+    include_finger_release: bool,
 ) -> PyResult<(Py<PyList>, Py<PyList>, Py<PyList>)> {
     let sample_files = get_sample_files(py, dataset_dir, sample_names)?;
 
@@ -3974,6 +4804,7 @@ fn load_events_and_audio(
                 num_model_outputs,
                 skip_cache,
                 apply_sustain,
+                include_finger_release,
             )
             .await
         })
@@ -4513,6 +5344,11 @@ mod tests {
             None, 0.0, 0.0, String::from("train"),
             0.0,
             0.0,
+            0.0,
+            0.0,
+            None,
+            None,
+            String::from("train"),
         )
         .unwrap()
     }
@@ -4887,6 +5723,11 @@ mod tests {
             String::from("train"),
             0.3, // phone_mic
             0.25, // mono_fold
+            0.10, // farfield_positive
+            0.05, // farfield_negative
+            None,
+            None,
+            String::from("train"),
         )
         .unwrap();
         let is_mono: Vec<bool> = (0..16).map(|i| i % 3 == 0).collect();
@@ -6067,6 +6908,7 @@ mod tests {
                 3.0, 3.0, 0.10, 0.35, 0.60, None, 0.0, 0.0, String::from("train"),
                 bad_p,
                 0.0,
+                0.0, 0.0, None, None, String::from("train"),
             );
             assert!(res.is_err(), "expected error for phone_mic_probability={bad_p}");
             let res_mf = DatasetTransfromSettings::try_new(
@@ -6074,9 +6916,24 @@ mod tests {
                 3.0, 3.0, 0.10, 0.35, 0.60, None, 0.0, 0.0, String::from("train"),
                 0.0,
                 bad_p,
+                0.0, 0.0, None, None, String::from("train"),
             );
             assert!(res_mf.is_err(), "expected error for mono_fold_probability={bad_p}");
+            let res_ff = DatasetTransfromSettings::try_new(
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None, None,
+                3.0, 3.0, 0.10, 0.35, 0.60, None, 0.0, 0.0, String::from("train"),
+                0.0,
+                0.0,
+                bad_p, 0.0, None, None, String::from("train"),
+            );
+            assert!(res_ff.is_err(), "expected error for farfield_probability={bad_p}");
         }
+        let res_sum = DatasetTransfromSettings::try_new(
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None, None,
+            3.0, 3.0, 0.10, 0.35, 0.60, None, 0.0, 0.0, String::from("train"),
+            0.0, 0.0, 0.6, 0.5, None, None, String::from("train"),
+        );
+        assert!(res_sum.is_err(), "expected error when farfield pos + neg > 1.0");
     }
 
     #[test]
@@ -6123,5 +6980,262 @@ mod tests {
         transform_for_training(&mut b1, 16000, &s_phone_only);
         transform_for_training(&mut b2, 16000, &s_phone_and_fold);
         assert_eq!(b1.samples, b2.samples, "mono_fold must be skipped when phone_mic fires");
+    }
+
+    #[test]
+    fn farfield_synthetic_roar_is_low_freq_dominant_and_profiles_are_exclusive() {
+        let sr = 16000u32;
+        let n = 16384usize;
+        let mut rng = StdRng::seed_from_u64(1337);
+        let (bed_l, bed_r) = generate_synthetic_farfield_ambient_bed(n, sr, &mut rng);
+        assert_eq!(bed_l.len(), n);
+        assert_eq!(bed_r.len(), n);
+        assert!(bed_l != bed_r, "synthetic ambient bed should be gently stereo-decorrelated");
+
+        // Verify >=80% of synthetic ambient roar power sits below 500 Hz via FFT
+        let mut re = bed_l.clone();
+        let mut im = vec![0.0f32; n];
+        with_fft_plan_f32(n, |plan| fft_forward_f32(&mut re, &mut im, plan));
+        let mut low_pow = 0.0f64;
+        let mut total_pow = 0.0f64;
+        for k in 1..=(n / 2) {
+            let p = (re[k] as f64).powi(2) + (im[k] as f64).powi(2);
+            let freq = (k as f64) * (sr as f64) / (n as f64);
+            total_pow += p;
+            if freq <= 500.0 {
+                low_pow += p;
+            }
+        }
+        let low_frac = low_pow / total_pow.max(1e-12);
+        assert!(
+            low_frac >= 0.80,
+            "expected >=80% of synthetic far-field ambient power below 500 Hz, got {:.3}",
+            low_frac
+        );
+
+        // Positive far-field sample preserves labels, applies hall reverb + roar, and scales to [-40, -6] dBFS
+        let win_len = 80000usize;
+        let piano_l: Vec<f32> = (0..win_len)
+            .map(|i| 0.8 * (2.0 * PI * 440.0 * (i as f64) / (sr as f64)).sin() as f32)
+            .collect();
+        let piano_r = piano_l.clone();
+        let mut ev = vec![vec![0.0f32; PACKED_TARGET_DIM]; 250];
+        ev[10][ONSET_OFFSET + 48] = 1.0;
+        ev[10][FRAME_OFFSET + 48] = 1.0;
+        ev[10][PEDAL_MASK_INDEX] = 1.0;
+
+        let mut pos_batch = EventsAndAudio {
+            samples: vec![(piano_l.clone(), piano_r.clone())],
+            events: vec![ev.clone()],
+            sample_names: vec![String::from("ff_pos")],
+        };
+        let mut pos_settings = zero_settings(Some(99));
+        pos_settings.farfield_probability = 1.0;
+        pos_settings.phone_mic_probability = 1.0; // must be bypassed by farfield!
+        pos_settings.gain_probability = 1.0;
+        pos_settings.gain_max_db = 12.0;
+        transform_for_training(&mut pos_batch, sr, &pos_settings);
+        assert_finite_and_bounded(&pos_batch, 2.0);
+        assert_eq!(pos_batch.events[0], ev, "farfield positive must preserve exact MIDI targets");
+        let pos_rms = stereo_rms(&pos_batch.samples[0].0, &pos_batch.samples[0].1);
+        let pos_db = 20.0 * pos_rms.max(1e-9).log10();
+        assert!(
+            (-41.0..=-5.5).contains(&pos_db),
+            "expected farfield positive RMS in [-40, -6] dBFS, got {:.2} dBFS",
+            pos_db
+        );
+
+        // Negative far-field sample hard-zeros all note targets, sets pedal_mask=1, bypasses label smoothing
+        let mut neg_batch = EventsAndAudio {
+            samples: vec![(piano_l, piano_r)],
+            events: vec![ev],
+            sample_names: vec![String::from("ff_neg")],
+        };
+        let mut neg_settings = zero_settings(Some(100));
+        neg_settings.farfield_negative_probability = 1.0;
+        neg_settings.label_smoothing_alpha = 0.05;
+        transform_for_training(&mut neg_batch, sr, &neg_settings);
+        assert_finite_and_bounded(&neg_batch, 6.5);
+        for frame in &neg_batch.events[0] {
+            for (idx, &v) in frame.iter().enumerate() {
+                if idx == PEDAL_MASK_INDEX {
+                    assert_eq!(v, 1.0);
+                } else {
+                    assert_eq!(v, 0.0, "farfield negative must hard-zero target idx={idx}");
+                }
+            }
+        }
+        let neg_rms = stereo_rms(&neg_batch.samples[0].0, &neg_batch.samples[0].1);
+        let neg_db = 20.0 * neg_rms.max(1e-9).log10();
+        assert!(
+            (-41.0..=0.5).contains(&neg_db),
+            "expected farfield negative RMS in [-40, 0] dBFS, got {:.2} dBFS",
+            neg_db
+        );
+
+        // Stereo RIR alignment preserves earliest direct arrival + exact inter-channel delay (ITD)
+        let rir_tmp = std::env::temp_dir().join(format!("test_stereo_rir_itd_{}.wav", std::process::id()));
+        let sr_rir = 16000u32;
+        let mut stereo_pcm = Vec::new();
+        for i in 0..64usize {
+            // Direct arrivals at R=10 (0.50), L=11 (0.55) followed by louder reflections at R=20 (0.95), L=21 (1.0)
+            let l: f32 = if i == 11 { 0.55 } else if i == 21 { 1.0 } else { 0.0 };
+            let r: f32 = if i == 10 { 0.50 } else if i == 20 { 0.95 } else { 0.0 };
+            stereo_pcm.extend_from_slice(&l.to_le_bytes());
+            stereo_pcm.extend_from_slice(&r.to_le_bytes());
+        }
+        let data_bytes = stereo_pcm.len() as u32;
+        let mut wav = Vec::with_capacity(44 + stereo_pcm.len());
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&3u16.to_le_bytes()); // IEEE float32
+        wav.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        wav.extend_from_slice(&sr_rir.to_le_bytes());
+        wav.extend_from_slice(&(sr_rir * 8).to_le_bytes());
+        wav.extend_from_slice(&8u16.to_le_bytes());
+        wav.extend_from_slice(&32u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        wav.extend_from_slice(&stereo_pcm);
+        std::fs::write(&rir_tmp, &wav).unwrap();
+
+        let (aligned_l, aligned_r) =
+            read_wav_rir_stereo_with_max_secs(&rir_tmp, sr_rir, 4.0).expect("stereo RIR load failed");
+        let _ = std::fs::remove_file(&rir_tmp);
+        // R's direct arrival stays at sample 0, L's direct arrival stays at sample 1 (louder reflections don't erase them!)
+        assert!(aligned_r[0] > 0.3, "earlier direct arrival on R must stay at sample 0, got {}", aligned_r[0]);
+        assert!(aligned_l[0].abs() < 1e-6, "L must still be 0 at sample 0, got {}", aligned_l[0]);
+        assert!(aligned_l[1] > 0.3, "later direct arrival on L must stay at sample 1, got {}", aligned_l[1]);
+        assert!(aligned_r[10] > aligned_r[0], "louder reflection on R must remain at relative offset 10");
+        assert!(aligned_l[11] > aligned_l[1], "louder reflection on L must remain at relative offset 11");
+    }
+
+    #[test]
+    fn finger_release_targets_sustain_mixup_jitter_and_negatives() {
+        let sr = 16_000u32;
+        let n = 80_000usize;
+        let num_frames = 250i32;
+        // Key 39 (C4) held by finger 0.2s..0.6s, sustain pedal held 0.1s..2.0s
+        let parsed_with_pedal = ParsedTrackEvents {
+            notes: vec![NoteEvent {
+                onset_sec: 0.2,
+                offset_sec: 0.6,
+                key: 39,
+                velocity: 0.75,
+            }],
+            pedals: vec![crate::common::PedalEvent {
+                onset_sec: 0.1,
+                offset_sec: 2.0,
+                value: 1.0,
+            }],
+            has_pedal: true,
+        };
+        let parsed_no_pedal = ParsedTrackEvents {
+            notes: vec![NoteEvent {
+                onset_sec: 1.0,
+                offset_sec: 1.5,
+                key: 43,
+                velocity: 0.6,
+            }],
+            pedals: vec![],
+            has_pedal: false,
+        };
+        let audio = vec![
+            (vec![0.1f32; n], vec![0.1f32; n]),
+            (vec![0.1f32; n], vec![0.1f32; n]),
+        ];
+        let names = vec![String::from("with_ped"), String::from("no_ped")];
+        let mut batch = build_windowed_events_and_audio(
+            &names,
+            &audio,
+            &[parsed_with_pedal, parsed_no_pedal],
+            sr,
+            5.0,
+            num_frames,
+            true,
+            true,
+        );
+        assert_eq!(batch.events.len(), 2);
+        assert_eq!(batch.events[0][0].len(), PACKED_TARGET_WITH_KEY_RELEASE_DIM);
+        assert_eq!(batch.events[1][0].len(), PACKED_TARGET_WITH_KEY_RELEASE_DIM);
+
+        // Clip 0 (with pedal): frame 50 (1.0s) is active in sustain-extended `frame`,
+        // but 0 in raw `key_frame` (finger released at 0.6s = frame 30).
+        assert_eq!(batch.events[0][20][FRAME_OFFSET + 39], 1.0);
+        assert_eq!(batch.events[0][20][KEY_FRAME_OFFSET + 39], 1.0);
+        assert_eq!(batch.events[0][50][FRAME_OFFSET + 39], 1.0);
+        assert_eq!(batch.events[0][50][KEY_FRAME_OFFSET + 39], 0.0);
+        // Raw key_offset peaks at frame 30 (0.6s), sustain-extended offset peaks at frame 100 (2.0s)
+        assert!(batch.events[0][30][KEY_OFFSET_OFFSET + 39] > 0.9);
+        assert_eq!(batch.events[0][30][OFFSET_OFFSET + 39], 0.0);
+        assert!(batch.events[0][100][OFFSET_OFFSET + 39] > 0.9);
+        assert_eq!(batch.events[0][100][KEY_OFFSET_OFFSET + 39], 0.0);
+
+        // Clip 1 (no pedal): raw key_frame == frame and key_offset == offset everywhere
+        for f in 0..250 {
+            assert_eq!(
+                batch.events[1][f][KEY_OFFSET_OFFSET..KEY_FRAME_OFFSET],
+                batch.events[1][f][OFFSET_OFFSET..FRAME_OFFSET]
+            );
+            assert_eq!(
+                batch.events[1][f][KEY_FRAME_OFFSET..PACKED_TARGET_WITH_KEY_RELEASE_DIM],
+                batch.events[1][f][FRAME_OFFSET..VELOCITY_OFFSET]
+            );
+        }
+
+        // MixUp max-blends key_frame & key_offset identically to frame & offset
+        let mut mix_batch = EventsAndAudio {
+            samples: batch.samples.clone(),
+            events: batch.events.clone(),
+            sample_names: batch.sample_names.clone(),
+        };
+        let mut mix_settings = zero_settings(Some(77));
+        mix_settings.mixup_probability = 1.0;
+        mix_settings.tuning_jitter_probability = 1.0;
+        transform_for_training(&mut mix_batch, sr, &mix_settings);
+        assert_eq!(mix_batch.events[0][0].len(), PACKED_TARGET_WITH_KEY_RELEASE_DIM);
+        assert!(mix_batch.events[0].iter().any(|r| r[KEY_FRAME_OFFSET + 39] > 0.5));
+        assert!(mix_batch.events[0].iter().any(|r| r[KEY_FRAME_OFFSET + 43] > 0.5));
+
+        // Pure far-field negative hard-zeros key_frame & key_offset too
+        let mut neg_settings = zero_settings(Some(99));
+        neg_settings.farfield_negative_probability = 1.0;
+        transform_for_training(&mut batch, sr, &neg_settings);
+        for item in &batch.events {
+            for frame in item {
+                for col in KEY_OFFSET_OFFSET..PACKED_TARGET_WITH_KEY_RELEASE_DIM {
+                    assert_eq!(frame[col], 0.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn resolve_farfield_rir_dir_rejects_symlink_to_heldout_split() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "a2m_ff_rir_symlink_test_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        let ff_dir = root.join("farfield");
+        let val_dir = root.join("val");
+        std::fs::create_dir_all(&ff_dir).unwrap();
+        std::fs::create_dir_all(&val_dir).unwrap();
+        write_test_f32_mono_wav(&val_dir.join("leak.wav"), 16_000, &[1.0, 0.2]);
+        std::os::unix::fs::symlink(&val_dir, ff_dir.join("rirs_stereo")).unwrap();
+
+        let resolved = resolve_farfield_rir_dir(
+            &None,
+            &Some(ff_dir.to_string_lossy().into_owned()),
+        );
+        assert!(resolved.is_none(), "symlinked rirs_stereo -> val/ must be rejected");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

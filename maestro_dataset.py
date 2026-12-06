@@ -51,15 +51,18 @@ from audio_to_midi_dataset import (
     MODEL_AUDIO_LENGTH,
 )
 from eval_metrics import NoteList, NUM_PIANO_KEYS, PIANO_MAX_MIDI, PIANO_MIN_MIDI
-from grain_loader import TransformSettings, create_dataset_loader, rebatch_chunks
+from grain_loader import TransformSettings, create_dataset_loader, derive_deterministic_seed, rebatch_chunks
 from labels import (
     FRAME_OFFSET,
     FRAME_SLICE,
+    KEY_FRAME_SLICE,
+    KEY_OFFSET_SLICE,
     OFFSET_SLICE,
     ONSET_OFFSET,
     ONSET_SLICE,
     PACKED_HEAD_DIM,
     PACKED_TARGET_DIM,
+    PACKED_TARGET_WITH_KEY_RELEASE_DIM,
     PEDAL_MASK_INDEX,
     PEDAL_OFFSET,
     PEDAL_SLICE,
@@ -315,9 +318,16 @@ class ParsedMidi:
         self._pedal_index_source = pedals_tuple
         return idx
 
-    def prepare_indexes(self, *, apply_sustain: bool = True) -> None:
+    def prepare_indexes(
+        self,
+        *,
+        apply_sustain: bool = True,
+        include_finger_release: bool = False,
+    ) -> None:
         """Eagerly build sorted interval indexes for fast exact window slicing."""
         self._get_note_index(apply_sustain=apply_sustain)
+        if include_finger_release and apply_sustain:
+            self._get_note_index(apply_sustain=False)
         self._get_pedal_index()
 
     def sustain_extended_label_notes(self) -> List[LabelNoteEvent]:
@@ -386,8 +396,11 @@ class ParsedMidi:
         *,
         num_frames_with_backing_samples: Optional[int] = None,
         apply_sustain: bool = False,
+        include_finger_release: bool = False,
     ) -> np.ndarray:
-        """Convert parsed notes and sustain pedal into packed ``(num_frames, 444)`` factored targets.
+        """Convert parsed notes and sustain pedal into packed ``(num_frames, 444)`` factored targets
+        (or ``(num_frames, 620)`` when ``include_finger_release=True``, appending raw un-extended
+        ``[key_offset(88), key_frame(88)]``).
 
         Delegates to ``labels.build_factored_targets`` after interval-indexed window slicing
         (via ``labels.EventIntervalIndex``) so MAESTRO windows produce the exact same bit-for-bit
@@ -398,13 +411,16 @@ class ParsedMidi:
         if duration_per_frame <= 0:
             raise ValueError(f"duration_per_frame must be positive, got {duration_per_frame}")
 
+        target_dim = (
+            PACKED_TARGET_WITH_KEY_RELEASE_DIM if include_finger_release else PACKED_TARGET_DIM
+        )
         valid_frames = (
             num_frames
             if num_frames_with_backing_samples is None
             else max(0, min(int(num_frames_with_backing_samples), int(num_frames)))
         )
         if valid_frames <= 0:
-            return np.zeros((num_frames, PACKED_TARGET_DIM), dtype=np.float32)
+            return np.zeros((num_frames, target_dim), dtype=np.float32)
 
         window_start_sec = float(start_frame) * float(duration_per_frame)
         (note_lo, note_hi), (pedal_lo, pedal_hi) = window_event_query_bounds(
@@ -415,7 +431,7 @@ class ParsedMidi:
         window_notes = self._get_note_index(apply_sustain=apply_sustain).query(note_lo, note_hi)
         window_pedals = self._get_pedal_index().query(pedal_lo, pedal_hi)
 
-        return build_factored_targets(
+        primary = build_factored_targets(
             window_notes,
             num_frames=num_frames,
             duration_per_frame=duration_per_frame,
@@ -425,6 +441,27 @@ class ParsedMidi:
             valid_frames=valid_frames,
             pre_sorted=True,
         )
+        if not include_finger_release:
+            return primary
+
+        if apply_sustain and self.pedal_intervals:
+            raw_notes = self._get_note_index(apply_sustain=False).query(note_lo, note_hi)
+            raw = build_factored_targets(
+                raw_notes,
+                num_frames=num_frames,
+                duration_per_frame=duration_per_frame,
+                pedals=window_pedals,
+                has_pedal=self.has_pedal,
+                window_start_sec=window_start_sec,
+                valid_frames=valid_frames,
+                pre_sorted=True,
+            )
+            key_offset = raw[:, OFFSET_SLICE]
+            key_frame = raw[:, FRAME_SLICE]
+        else:
+            key_offset = primary[:, OFFSET_SLICE]
+            key_frame = primary[:, FRAME_SLICE]
+        return np.concatenate([primary, key_offset, key_frame], axis=-1)
 
     def to_pedal_frames(
         self,
@@ -1335,6 +1372,7 @@ def load_maestro_window(
     apply_sustain: bool = True,
     include_pedal: bool = False,
     mono_downmix_before_resample: bool = False,
+    include_finger_release: bool = False,
 ) -> Tuple[np.ndarray, ...]:
     """Decode and slice a single fixed-duration training window from a MAESTRO performance.
 
@@ -1413,6 +1451,7 @@ def load_maestro_window(
         dpf,
         num_frames_with_backing_samples=backing_frames,
         apply_sustain=apply_sustain,
+        include_finger_release=include_finger_release,
     )
 
     if include_pedal:
@@ -1434,6 +1473,7 @@ def load_maestro_entry_windows(
     *,
     apply_sustain: bool = True,
     include_pedal: bool = False,
+    include_finger_release: bool = False,
 ) -> Tuple[np.ndarray, ...]:
     """Load one MAESTRO performance in full and slice it into fixed-duration training windows.
 
@@ -1457,8 +1497,9 @@ def load_maestro_entry_windows(
     num_samples = stereo.shape[1]
     dpf = float(audio_duration) / float(output_divisions)
 
+    target_dim = PACKED_TARGET_WITH_KEY_RELEASE_DIM if include_finger_release else MIDI_EVENT_VOCCAB_SIZE
     if num_samples == 0:
-        empty_events = np.zeros((0, output_divisions, MIDI_EVENT_VOCCAB_SIZE), dtype=np.float32)
+        empty_events = np.zeros((0, output_divisions, target_dim), dtype=np.float32)
         empty_audio = np.zeros((0, 2, samples_per_window), dtype=np.float32)
         if include_pedal:
             return empty_events, empty_audio, np.zeros((0, output_divisions), dtype=np.float32)
@@ -1487,6 +1528,7 @@ def load_maestro_entry_windows(
             dpf,
             num_frames_with_backing_samples=backing_frames,
             apply_sustain=apply_sustain,
+            include_finger_release=include_finger_release,
         )
 
         audio_windows.append(window_audio)
@@ -1502,7 +1544,7 @@ def load_maestro_entry_windows(
             )
 
     if not audio_windows:
-        empty_events = np.zeros((0, output_divisions, MIDI_EVENT_VOCCAB_SIZE), dtype=np.float32)
+        empty_events = np.zeros((0, output_divisions, target_dim), dtype=np.float32)
         empty_audio = np.zeros((0, 2, samples_per_window), dtype=np.float32)
         if include_pedal:
             return empty_events, empty_audio, np.zeros((0, output_divisions), dtype=np.float32)
@@ -1537,6 +1579,12 @@ def _apply_transformations_numpy(
         raise RuntimeError(
             "iPhone microphone augmentation (phone_mic_probability) requires the compiled Rust "
             "modelutil extension and is not supported on the NumPy augmentation fallback path."
+        )
+    if settings.farfield_probability > 0.0 or settings.farfield_negative_probability > 0.0:
+        raise RuntimeError(
+            "Far-field public-space augmentation (farfield_probability / "
+            "farfield_negative_probability) requires the compiled Rust modelutil extension "
+            "and is not supported on the NumPy augmentation fallback path."
         )
     if rng is None:
         rng = np.random.default_rng(settings.seed) if settings.seed is not None else np.random.default_rng()
@@ -1694,7 +1742,10 @@ def _apply_transformations_numpy(
     alpha = float(settings.label_smoothing_alpha)
     if alpha > 0.0:
         if is_factored:
-            for sl in (ONSET_SLICE, OFFSET_SLICE, FRAME_SLICE, PEDAL_SLICE):
+            slices = (ONSET_SLICE, OFFSET_SLICE, FRAME_SLICE, PEDAL_SLICE)
+            if num_channels == PACKED_TARGET_WITH_KEY_RELEASE_DIM:
+                slices = (*slices, KEY_OFFSET_SLICE, KEY_FRAME_SLICE)
+            for sl in slices:
                 aug_events[:, :, sl] = np.clip(aug_events[:, :, sl], alpha, 1.0 - alpha)
         else:
             aug_events = np.clip(aug_events, alpha, 1.0 - alpha)
@@ -1711,6 +1762,7 @@ def apply_maestro_augmentations(
     allow_stereo_augment_on_mono: bool = False,
     sample_rate: int = AudioToMidiDatasetLoader.SAMPLE_RATE,
     rng: Optional[np.random.Generator] = None,
+    batch_index: Optional[int] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Apply the repository's training augmentation pipeline to a batch of MAESTRO windows.
 
@@ -1742,14 +1794,19 @@ def apply_maestro_augmentations(
     if rng is None and transform_settings.seed is not None:
         # The Rust pipeline derives its seeded stream from ``seed ^ hash(sample_names)``, and
         # MAESTRO batches always carry the same placeholder names, so a fixed seed would replay
-        # identical augmentation draws on every batch. Fold a digest of the batch contents into
-        # the seed: still reproducible for a given batch, but distinct across batches.
-        digest = hashlib.blake2b(digest_size=8)
-        digest.update(audio_f32)
-        digest.update(events_f32)
-        batch_seed = (int(transform_settings.seed) ^ int.from_bytes(digest.digest(), "little")) & (
-            (1 << 64) - 1
-        )
+        # identical augmentation draws on every batch. When a deterministic global batch index is
+        # supplied by Grain (`map_with_index`), derive the seed strictly from `(seed, batch_index)`
+        # so enabling auxiliary target heads (444 vs 620 columns) never alters augmentation draws.
+        # For unindexed direct calls, hash audio + core 444 target columns only.
+        if batch_index is not None:
+            batch_seed = derive_deterministic_seed(int(transform_settings.seed), int(batch_index))
+        else:
+            digest = hashlib.blake2b(digest_size=8)
+            digest.update(audio_f32)
+            digest.update(np.ascontiguousarray(events_f32[..., :PACKED_TARGET_DIM]))
+            batch_seed = (
+                int(transform_settings.seed) ^ int.from_bytes(digest.digest(), "little")
+            ) & ((1 << 64) - 1)
         transform_settings = replace(transform_settings, seed=batch_seed)
 
     if rng is None and hasattr(modelutil, "transform_events_and_audio"):
@@ -1782,9 +1839,13 @@ class _MaestroBatchTransform:
     allow_stereo_augment_on_mono: bool = False
     sample_rate: int = AudioToMidiDatasetLoader.SAMPLE_RATE
 
-    def __call__(
-        self, batch: Tuple[np.ndarray, np.ndarray, np.ndarray]
-    ) -> Tuple[np.ndarray, np.ndarray]:
+    def __call__(self, *args) -> Tuple[np.ndarray, np.ndarray]:
+        if len(args) == 2:
+            batch_index, batch = int(args[0]), args[1]
+        elif len(args) == 1:
+            batch_index, batch = None, args[0]
+        else:
+            raise TypeError(f"Expected (batch,) or (batch_index, batch), got {len(args)} args")
         events_batch, audio_batch, is_mono_batch = batch
         return apply_maestro_augmentations(
             events_batch,
@@ -1793,6 +1854,7 @@ class _MaestroBatchTransform:
             is_mono=list(np.asarray(is_mono_batch, dtype=bool)),
             allow_stereo_augment_on_mono=self.allow_stereo_augment_on_mono,
             sample_rate=self.sample_rate,
+            batch_index=batch_index,
         )
 
 
@@ -1825,6 +1887,7 @@ class MaestroSource(grain.RandomAccessDataSource):
         midi_cache_path: Optional[Path] = None,
         precompute_midi: bool = False,
         mono_downmix_before_resample: bool = False,
+        include_finger_release: bool = False,
     ):
         self.maestro_dir = Path(maestro_dir)
         self.output_divisions = output_divisions
@@ -1838,6 +1901,7 @@ class MaestroSource(grain.RandomAccessDataSource):
         self.rms_cache_path = Path(rms_cache_path) if rms_cache_path is not None else None
         self.midi_cache_path = Path(midi_cache_path) if midi_cache_path is not None else None
         self.mono_downmix_before_resample = bool(mono_downmix_before_resample)
+        self.include_finger_release = bool(include_finger_release)
 
         self.entries = load_maestro_metadata(
             self.maestro_dir, split=split, metadata_file=metadata_file
@@ -1919,6 +1983,8 @@ class MaestroSource(grain.RandomAccessDataSource):
             self.midi_cache_path = None
         if "mono_downmix_before_resample" not in self.__dict__:
             self.mono_downmix_before_resample = False
+        if "include_finger_release" not in self.__dict__:
+            self.include_finger_release = False
         self._midi_cache_lock = threading.Lock()
         self._midi_disk_load_lock = threading.Lock()
         self._rms_cache_lock = threading.Lock()
@@ -2264,7 +2330,10 @@ class MaestroSource(grain.RandomAccessDataSource):
             entry_idx: int,
         ) -> Tuple[int, Optional[Tuple[str, int, int]], ParsedMidi]:
             fp, parsed = _parse_midi_with_fingerprint(self.entries[entry_idx].midi_path)
-            parsed.prepare_indexes(apply_sustain=self.apply_sustain)
+            parsed.prepare_indexes(
+                apply_sustain=self.apply_sustain,
+                include_finger_release=getattr(self, "include_finger_release", False),
+            )
             return entry_idx, fp, parsed
 
         if missing:
@@ -2315,7 +2384,10 @@ class MaestroSource(grain.RandomAccessDataSource):
             disk_fp, rec = disk_entry
             parsed = _parsed_midi_from_cache_record(rec)
             if parsed is not None:
-                parsed.prepare_indexes(apply_sustain=self.apply_sustain)
+                parsed.prepare_indexes(
+                    apply_sustain=self.apply_sustain,
+                    include_finger_release=getattr(self, "include_finger_release", False),
+                )
                 with self._midi_cache_lock:
                     existing = self._midi_cache.get(entry_idx)
                     if existing is not None:
@@ -2328,7 +2400,10 @@ class MaestroSource(grain.RandomAccessDataSource):
                 return parsed
 
         fp, parsed = _parse_midi_with_fingerprint(self.entries[entry_idx].midi_path)
-        parsed.prepare_indexes(apply_sustain=self.apply_sustain)
+        parsed.prepare_indexes(
+            apply_sustain=self.apply_sustain,
+            include_finger_release=getattr(self, "include_finger_release", False),
+        )
         with self._midi_cache_lock:
             existing = self._midi_cache.get(entry_idx)
             if existing is not None:
@@ -2389,6 +2464,7 @@ class MaestroSource(grain.RandomAccessDataSource):
             apply_sustain=self.apply_sustain,
             include_pedal=self.include_pedal,
             mono_downmix_before_resample=getattr(self, "mono_downmix_before_resample", False),
+            include_finger_release=getattr(self, "include_finger_release", False),
         )
         if self.include_pedal:
             events, audio, pedal = result
@@ -2503,6 +2579,7 @@ def create_maestro_dataset_loader(
     midi_cache_path: Optional[Path] = None,
     precompute_midi: bool = False,
     mono_downmix_before_resample: bool = False,
+    include_finger_release: bool = False,
 ) -> Iterator[Tuple[np.ndarray, np.ndarray]]:
     """Create a Grain-backed streaming iterator of window-shuffled ``(events, audio)`` MAESTRO batches."""
     if batch_size <= 0:
@@ -2522,6 +2599,7 @@ def create_maestro_dataset_loader(
         midi_cache_path=midi_cache_path,
         precompute_midi=precompute_midi,
         mono_downmix_before_resample=mono_downmix_before_resample,
+        include_finger_release=include_finger_release,
     )
     if len(source) == 0:
         raise ValueError(f"No MAESTRO windows found in {maestro_dir} for split={split!r}")
@@ -2534,7 +2612,7 @@ def create_maestro_dataset_loader(
         .batch(batch_size, drop_remainder=drop_remainder)
     )
     if transform_settings is not None:
-        dataset = dataset.map(
+        dataset = dataset.map_with_index(
             _MaestroBatchTransform(
                 transform_settings=transform_settings,
                 allow_stereo_augment_on_mono=allow_stereo_augment_on_mono,
@@ -2720,6 +2798,7 @@ def create_mixed_dataset_loader(
     midi_cache_path: Optional[Path] = None,
     precompute_midi: bool = False,
     mono_downmix_before_resample: bool = False,
+    include_finger_release: bool = False,
 ) -> Iterator[Tuple[np.ndarray, np.ndarray]]:
     """Create a training data loader mixing SwiftMidiBouncer and MAESTRO v3.0.0.
 
@@ -2750,6 +2829,7 @@ def create_mixed_dataset_loader(
             seed=seed,
             mini_batch_size=mini_batch_size,
             apply_sustain=apply_sustain,
+            include_finger_release=include_finger_release,
         )
 
     if bouncer_dir is None or maestro_ratio == 1.0:
@@ -2771,6 +2851,7 @@ def create_mixed_dataset_loader(
             midi_cache_path=midi_cache_path,
             precompute_midi=precompute_midi,
             mono_downmix_before_resample=mono_downmix_before_resample,
+            include_finger_release=include_finger_release,
         )
 
     maestro_native_sr = _probe_maestro_is_native_sr(
@@ -2795,6 +2876,7 @@ def create_mixed_dataset_loader(
         mini_batch_size=mini_batch_size,
         drop_remainder=False,
         apply_sustain=apply_sustain,
+        include_finger_release=include_finger_release,
     )
     maestro_loader = create_maestro_dataset_loader(
         maestro_dir=maestro_dir,
@@ -2815,6 +2897,7 @@ def create_mixed_dataset_loader(
         midi_cache_path=midi_cache_path,
         precompute_midi=precompute_midi,
         mono_downmix_before_resample=mono_downmix_before_resample,
+        include_finger_release=include_finger_release,
     )
     return mix_batch_iterators(
         bouncer_loader,
