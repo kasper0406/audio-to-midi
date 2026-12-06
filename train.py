@@ -825,8 +825,9 @@ def make_loss_fn(
         batch_size = audio.shape[0]
         batched_keys = jax.random.split(key, num=batch_size)
         model_forward = change_fp_precision(model_back_precision, dtype=FORWARD_DTYPE)
-        audio = audio.astype(dtype=FORWARD_DTYPE)
         if isinstance(model_forward, OutputSequenceGenerator):
+            # Promote audio directly to float32 for the FP32 STFT stem (avoids lossy f16->bf16->f32 truncation).
+            audio = audio.astype(dtype=jnp.float32)
             (logits, probs), state = jax.vmap(
                 lambda a, s, rf, k: model_forward(
                     a,
@@ -842,6 +843,7 @@ def make_loss_fn(
                 axis_name="batch",
             )(audio, state, rope_freqs, batched_keys)
         else:
+            audio = audio.astype(dtype=FORWARD_DTYPE)
             (logits, probs), state = jax.vmap(
                 model_forward, in_axes=(0, None, None, 0, None), out_axes=(0, None), axis_name="batch",
             )(audio, state, rope_freqs, batched_keys, True)
