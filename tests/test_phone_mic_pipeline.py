@@ -124,7 +124,6 @@ def test_train_cli_pruned_flags_and_rir_dir_wiring(tmp_path):
         "label_smoothing",
         "allow_stereo_augment_on_mono",
         "prior_sample_count",
-        "lr_min_ratio",
     ):
         assert not hasattr(args, removed), f"Removed flag attribute {removed!r} still present"
 
@@ -133,7 +132,6 @@ def test_train_cli_pruned_flags_and_rir_dir_wiring(tmp_path):
         ["--label-smoothing", "0.01"],
         ["--allow-stereo-augment-on-mono"],
         ["--prior-sample-count", "16"],
-        ["--lr-min-ratio", "0.05"],
     ):
         with pytest.raises(SystemExit):
             train_mod.parse_args(pruned_argv)

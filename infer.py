@@ -34,6 +34,7 @@ from model import (
 )
 from audio_to_midi_dataset import NUM_VELOCITY_CATEGORIES, MIDI_EVENT_VOCCAB_SIZE, plot_output_probs, AudioToMidiDatasetLoader, MODEL_AUDIO_LENGTH
 from labels import (
+    FINGER_RELEASE_DECODE_CONFIG,
     FRAME_SLICE,
     MIDI_KEY_MIN,
     NUM_PIANO_KEYS,
@@ -42,6 +43,8 @@ from labels import (
     NoteEvent,
     PedalEvent,
     build_factored_targets,
+    build_finger_release_packed_probs,
+    decode_finger_release_probs,
     decode_packed_probs,
 )
 from eval_metrics import (
@@ -336,7 +339,14 @@ DEFAULT_INFERENCE_BATCH_SIZE = 8
 
 
 @eqx.filter_jit
-def _predict_window_batch_jit(model, state, windows, rope_freqs, attention_implementation):
+def _predict_window_batch_jit(
+    model,
+    state,
+    windows,
+    rope_freqs,
+    attention_implementation,
+    include_finger_release: bool = False,
+):
     def _run_one(sample):
         if isinstance(model, OutputSequenceGenerator):
             logits, _probs = model.predict(
@@ -346,17 +356,55 @@ def _predict_window_batch_jit(model, state, windows, rope_freqs, attention_imple
                 attention_implementation=attention_implementation,
             )
             packed_probs = jax.nn.sigmoid(logits.to_packed().astype(jnp.float32))
-            return logits, TranscriptionHeads.from_packed(packed_probs)
+            probs = TranscriptionHeads.from_packed(packed_probs)
+            if include_finger_release and logits.key_frame is not None and logits.key_offset is not None:
+                probs = TranscriptionHeads(
+                    onset=probs.onset,
+                    offset=probs.offset,
+                    frame=probs.frame,
+                    velocity=probs.velocity,
+                    pedal=probs.pedal,
+                    key_frame=jax.nn.sigmoid(logits.key_frame.astype(jnp.float32)),
+                    key_offset=jax.nn.sigmoid(logits.key_offset.astype(jnp.float32)),
+                )
+            return logits, probs
         return model.predict(state, sample, rope_freqs)
 
     return jax.vmap(_run_one)(windows)
 
 
-def _predict_window_batch(model, state, windows, rope_freqs):
+def model_has_finger_release_head(model: Any) -> bool:
+    """Return True if ``model`` includes the auxiliary ``key_frame`` and ``key_offset`` heads."""
+    decoder = getattr(model, "decoder", None)
+    return (
+        getattr(decoder, "key_frame_head", None) is not None
+        and getattr(decoder, "key_offset_head", None) is not None
+    )
+
+
+def require_finger_release_head(model: Any) -> None:
+    """Raise a clear ValueError if a loaded ``OutputSequenceGenerator`` lacks finger-release heads."""
+    if isinstance(model, OutputSequenceGenerator) and not model_has_finger_release_head(model):
+        raise ValueError(
+            "--finger-release requires a checkpoint trained with --finger-release-head "
+            "(key_frame and key_offset heads), but the loaded checkpoint only has the 5 core acoustic heads."
+        )
+
+
+def _predict_window_batch(
+    model,
+    state,
+    windows,
+    rope_freqs,
+    *,
+    include_finger_release: bool = False,
+):
     attn_impl = resolve_model_eval_attention_impl(model)
     windows_f32 = jnp.asarray(windows, dtype=jnp.float32)
     try:
-        return _predict_window_batch_jit(model, state, windows_f32, rope_freqs, attn_impl)
+        return _predict_window_batch_jit(
+            model, state, windows_f32, rope_freqs, attn_impl, include_finger_release
+        )
     except Exception as exc:
         if attn_impl != "cudnn":
             raise
@@ -369,7 +417,9 @@ def _predict_window_batch(model, state, windows, rope_freqs):
             file=sys.stderr,
             flush=True,
         )
-        return _predict_window_batch_jit(model, state, windows_f32, rope_freqs, "xla")
+        return _predict_window_batch_jit(
+            model, state, windows_f32, rope_freqs, "xla", include_finger_release
+        )
 
 
 def get_model_sample_rate(model, default: int = AudioToMidiDatasetLoader.SAMPLE_RATE) -> int:
@@ -415,12 +465,15 @@ def predict_and_stitch(
     valid_samples: Optional[int] = None,
     sample_rate: Optional[int] = None,
     batch_size: int = DEFAULT_INFERENCE_BATCH_SIZE,
+    include_finger_release: bool = False,
 ):
     samples_arr = np.asarray(samples)
     if samples_arr.shape[0] == 0:
         raise ValueError("Expected at least one audio window")
     if int(batch_size) < 1:
         raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+    if include_finger_release:
+        require_finger_release_head(model)
 
     rope_len = get_model_rope_length(model, window_samples=int(samples_arr.shape[-1]))
     rope_freqs = get_cached_rope_freqs(get_model_attention_size(model), rope_len)
@@ -432,10 +485,31 @@ def predict_and_stitch(
         if num_valid < chunk_size:
             padding = np.zeros((chunk_size - num_valid, *chunk.shape[1:]), dtype=chunk.dtype)
             chunk = np.concatenate([chunk, padding], axis=0)
-        _logits, probs = _predict_window_batch(
-            model, state, jnp.asarray(chunk, dtype=jnp.float32), rope_freqs
-        )
-        chunk_packed = probs.to_packed()
+        if include_finger_release:
+            _logits, probs = _predict_window_batch(
+                model,
+                state,
+                jnp.asarray(chunk, dtype=jnp.float32),
+                rope_freqs,
+                include_finger_release=True,
+            )
+            if not hasattr(probs, "to_packed_with_key_release"):
+                raise ValueError(
+                    "--finger-release requires a checkpoint trained with --finger-release-head "
+                    "(key_frame and key_offset heads), but the loaded model did not produce finger-release outputs."
+                )
+            try:
+                chunk_packed = probs.to_packed_with_key_release()
+            except ValueError as exc:
+                raise ValueError(
+                    "--finger-release requires a checkpoint trained with --finger-release-head "
+                    "(key_frame and key_offset heads), but the loaded checkpoint only produced the 5 core heads."
+                ) from exc
+        else:
+            _logits, probs = _predict_window_batch(
+                model, state, jnp.asarray(chunk, dtype=jnp.float32), rope_freqs
+            )
+            chunk_packed = probs.to_packed()
         chunks.append(np.asarray(chunk_packed, dtype=np.float32)[:num_valid])
     packed_probs = np.concatenate(chunks, axis=0)  # Convert probs to f32 for stitching/decoding
     duration_per_frame = window_duration / packed_probs.shape[1]
@@ -998,8 +1072,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Also emit decoded sustain pedal (CC64) events in the output MIDI. "
-            "Disabled by default because decoded note durations already include sustain-pedal "
+            "Disabled by default because acoustic note durations already include sustain-pedal "
             "ringing, avoiding double-sustain overhang during DAW/synth playback."
+        ),
+    )
+    parser.add_argument(
+        "--finger-release",
+        action="store_true",
+        help=(
+            "Decode playable finger-release (raw key-up) note durations from the auxiliary "
+            "key_frame and key_offset heads instead of sustain-extended acoustic durations "
+            "(calibrated preset: onset=0.40, key_offset=0.15, key_frame=0.30, ocf=0, min_gap=1, "
+            "pedal_extend=None). Pair with --emit-pedal-cc to include CC64 sustain pedal events. "
+            "Requires a checkpoint trained with --finger-release-head."
         ),
     )
     parser.add_argument("--checkpoint", help="Path to the model checkpoints directory.", type=Path, default=default_checkpoint)
@@ -1010,11 +1095,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None):
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    if args.validation and args.finger_release:
+        parser.error("--finger-release is only supported for audio-to-MIDI inference (cannot be combined with --validation).")
 
     # Access the input file path from the parsed arguments
     input_file = args.input_file
 
     model, state = load_newest_checkpoint(args.checkpoint)
+    if args.finger_release:
+        require_finger_release_head(model)
 
     if args.validation:
         # Calculate and report the validation loss for the directory
@@ -1067,10 +1156,17 @@ def main(argv: Optional[Sequence[str]] = None):
         overlap=overlap,
         valid_samples=valid_samples,
         sample_rate=sample_rate,
+        include_finger_release=args.finger_release,
     )
 
     print(f"Frame count: {stitched_probs.shape[0]}")
-    decoded = decode_packed_probs(np.array(stitched_probs), duration_per_frame=duration_per_frame)
+    stitched_np = np.asarray(stitched_probs, dtype=np.float32)
+    if args.finger_release:
+        decoded = decode_finger_release_probs(stitched_np, duration_per_frame=duration_per_frame)
+        plot_probs = build_finger_release_packed_probs(stitched_np)
+    else:
+        decoded = decode_packed_probs(stitched_np, duration_per_frame=duration_per_frame)
+        plot_probs = stitched_np
     print(f"Decoded {len(decoded.notes)} notes, {len(decoded.pedals)} pedal events")
 
     if args.midi:
@@ -1081,8 +1177,8 @@ def main(argv: Optional[Sequence[str]] = None):
             pedal_events=decoded.pedals if args.emit_pedal_cc else None,
         )
 
-    if stitched_probs.shape[0] > 0:
-        plot_output_probs("Inferred probs", duration_per_frame, stitched_probs)
+    if plot_probs.shape[0] > 0:
+        plot_output_probs("Inferred probs", duration_per_frame, plot_probs)
         plt.show(block=True)
 
     return

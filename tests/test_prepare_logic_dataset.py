@@ -114,7 +114,7 @@ def test_boundary_timing_and_bouncer_round_trip(tmp_path, monkeypatch):
     report = tmp_path / "report.json"
     monkeypatch.setattr(evaluate, "load_newest_checkpoint", lambda *args, **kwargs: (None, None))
     monkeypatch.setattr(evaluate, "evaluate_sample", evaluate_reference)
-    evaluate.main([str(root), "--dataset-format", "bouncer", "--json-out", str(report)])
+    evaluate.main([str(root), "--dataset-format", "bouncer", "--eval-workers", "0", "--json-out", str(report)])
     report_data = json.loads(report.read_text())
     assert report_data["dataset_format"] == "bouncer"
     assert list(report_data["per_sample"]) == [name]

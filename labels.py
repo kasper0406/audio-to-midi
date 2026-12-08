@@ -57,6 +57,11 @@ KEY_OFFSET_SLICE = slice(KEY_OFFSET_OFFSET, KEY_FRAME_OFFSET)  # 444:532
 KEY_FRAME_SLICE = slice(KEY_FRAME_OFFSET, KEY_FRAME_OFFSET + NUM_PIANO_KEYS)  # 532:620
 
 PACKED_HEAD_DIM: int = PEDAL_MASK_INDEX  # 355 = 4 * 88 + 3 (unchanged model output width)
+PACKED_KEY_OFFSET_OFFSET: int = PACKED_HEAD_DIM  # 355 (packed model output auxiliary key_offset)
+PACKED_KEY_FRAME_OFFSET: int = PACKED_KEY_OFFSET_OFFSET + NUM_PIANO_KEYS  # 443 (packed model output auxiliary key_frame)
+PACKED_KEY_OFFSET_SLICE = slice(PACKED_KEY_OFFSET_OFFSET, PACKED_KEY_FRAME_OFFSET)  # 355:443
+PACKED_KEY_FRAME_SLICE = slice(PACKED_KEY_FRAME_OFFSET, PACKED_KEY_FRAME_OFFSET + NUM_PIANO_KEYS)  # 443:531
+PACKED_HEAD_WITH_KEY_RELEASE_DIM: int = PACKED_KEY_FRAME_OFFSET + NUM_PIANO_KEYS  # 531 = 355 + key_offset(88) + key_frame(88)
 PACKED_TARGET_DIM: int = VELOCITY_MASK_OFFSET + NUM_PIANO_KEYS  # 444 = 356 + velocity_mask(88)
 PACKED_TARGET_WITH_KEY_RELEASE_DIM: int = KEY_FRAME_OFFSET + NUM_PIANO_KEYS  # 620 = 444 + key_offset(88) + key_frame(88)
 
@@ -124,6 +129,19 @@ class DecodeConfig:
     pedal_extend_threshold: Optional[float] = 0.6
     offset_confirm_frame_threshold: Optional[float] = 0.4
     offset_confirm_frames: int = 3
+
+
+# Calibrated playable finger-release (raw key-up) decode preset for the auxiliary
+# `key_frame` + `key_offset` heads (selected on MAESTRO v3.0.0 val137, verified on test177).
+FINGER_RELEASE_DECODE_CONFIG: DecodeConfig = DecodeConfig(
+    onset_threshold=0.40,
+    offset_threshold=0.15,
+    frame_threshold=0.30,
+    min_gap_frames=1,
+    pedal_extend_threshold=None,
+    offset_confirm_frame_threshold=None,
+    offset_confirm_frames=0,
+)
 
 
 def validate_duration_per_frame(duration_per_frame: float) -> float:
@@ -977,6 +995,38 @@ def decode_packed_probs(
         duration_per_frame=duration_per_frame,
         config=config,
     )
+
+
+def build_finger_release_packed_probs(packed_with_key_release: np.ndarray) -> np.ndarray:
+    """Remap `(T, 531)` 7-head probabilities to `(T, 355)` using `key_offset` and `key_frame`.
+
+    Expects channel layout `[onset(88), offset(88), frame(88), velocity(88), pedal(3),
+    key_offset(88), key_frame(88)]` matching `TranscriptionHeads.to_packed_with_key_release()`.
+    """
+    arr = np.asarray(packed_with_key_release, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[1] != PACKED_HEAD_WITH_KEY_RELEASE_DIM:
+        raise ValueError(
+            f"Finger-release decoding requires {PACKED_HEAD_WITH_KEY_RELEASE_DIM} packed probability "
+            f"channels ([onset, offset, frame, velocity, pedal, key_offset, key_frame]), got shape {arr.shape}."
+        )
+    out = np.empty((arr.shape[0], PACKED_HEAD_DIM), dtype=np.float32)
+    out[:, ONSET_SLICE] = arr[:, ONSET_SLICE]
+    out[:, OFFSET_SLICE] = arr[:, PACKED_KEY_OFFSET_SLICE]
+    out[:, FRAME_SLICE] = arr[:, PACKED_KEY_FRAME_SLICE]
+    out[:, VELOCITY_SLICE] = arr[:, VELOCITY_SLICE]
+    out[:, PEDAL_SLICE] = arr[:, PEDAL_SLICE]
+    return out
+
+
+def decode_finger_release_probs(
+    packed_with_key_release: np.ndarray,
+    *,
+    duration_per_frame: float = 0.02,
+    config: DecodeConfig = FINGER_RELEASE_DECODE_CONFIG,
+) -> DecodedTranscription:
+    """Decode playable finger-release (key-up) note durations from `(T, 531)` 7-head probs."""
+    remapped = build_finger_release_packed_probs(packed_with_key_release)
+    return decode_packed_probs(remapped, duration_per_frame=duration_per_frame, config=config)
 
 
 def notes_to_frame_tuples(

@@ -6,6 +6,7 @@ from typing import Optional, Sequence
 import jax
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
+import numpy as np
 
 import modelutil
 from audio_to_midi_dataset import (
@@ -22,9 +23,14 @@ from infer import (
     get_model_sample_rate,
     load_newest_checkpoint,
     predict_and_stitch,
+    require_finger_release_head,
     write_midi_file,
 )
-from labels import decode_packed_probs
+from labels import (
+    build_finger_release_packed_probs,
+    decode_finger_release_probs,
+    decode_packed_probs,
+)
 from model import model_config
 from rope import precompute_frequencies
 from train import (
@@ -60,8 +66,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Also emit decoded sustain pedal (CC64) events in the output MIDI. "
-            "Disabled by default because decoded note durations already include sustain-pedal "
+            "Disabled by default because acoustic note durations already include sustain-pedal "
             "ringing, avoiding double-sustain overhang during DAW/synth playback."
+        ),
+    )
+    parser.add_argument(
+        "--finger-release",
+        action="store_true",
+        help=(
+            "Decode playable finger-release (raw key-up) note durations from the auxiliary "
+            "key_frame and key_offset heads instead of sustain-extended acoustic durations "
+            "(calibrated preset: onset=0.40, key_offset=0.15, key_frame=0.30, ocf=0, min_gap=1, "
+            "pedal_extend=None). Pair with --emit-pedal-cc to include CC64 sustain pedal events. "
+            "Requires a checkpoint trained with --finger-release-head."
         ),
     )
     return parser
@@ -70,6 +87,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> None:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    if args.validation and args.finger_release:
+        parser.error("--finger-release is only supported for audio-to-MIDI inference (cannot be combined with --validation).")
 
     key = jax.random.PRNGKey(1234)
     current_directory = Path(__file__).resolve().parent
@@ -78,6 +97,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     if not args.validation:
         audio_to_midi, state = load_newest_checkpoint(checkpoint_path)
+        if args.finger_release:
+            require_finger_release_head(audio_to_midi)
         audio_file = Path(args.path)
         if not audio_file.exists():
             raise FileNotFoundError(f"The specified audio file {audio_file} does not exist!")
@@ -112,10 +133,19 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             overlap=overlap,
             valid_samples=valid_samples,
             sample_rate=sample_rate,
+            include_finger_release=args.finger_release,
         )
 
         print(f"Stitched probs shape: {stitched_probs.shape}")
-        decoded = decode_packed_probs(stitched_probs, duration_per_frame=duration_per_frame)
+        stitched_np = np.asarray(stitched_probs, dtype=np.float32)
+        if args.finger_release:
+            decoded = decode_finger_release_probs(
+                stitched_np, duration_per_frame=duration_per_frame
+            )
+            plot_probs = build_finger_release_packed_probs(stitched_np)
+        else:
+            decoded = decode_packed_probs(stitched_np, duration_per_frame=duration_per_frame)
+            plot_probs = stitched_np
         if args.output:
             print(f"Writing MIDI file to {args.output}")
             write_midi_file(
@@ -125,14 +155,21 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 pedal_events=decoded.pedals if args.emit_pedal_cc else None,
             )
 
-        if args.visualize_audio and stitched_probs.shape[0] > 0:
+        if args.visualize_audio and plot_probs.shape[0] > 0:
             for i in range(individual_probs.shape[0]):
-                visualize_sample(args.path, sample_windows[i], individual_probs[i])
+                window_plot_probs = (
+                    build_finger_release_packed_probs(
+                        np.asarray(individual_probs[i], dtype=np.float32)
+                    )
+                    if args.finger_release
+                    else individual_probs[i]
+                )
+                visualize_sample(args.path, sample_windows[i], window_plot_probs)
                 plt.show(block=False)
                 plotted = True
 
-        if stitched_probs.shape[0] > 0:
-            plot_output_probs(args.path, duration_per_frame, stitched_probs)
+        if plot_probs.shape[0] > 0:
+            plot_output_probs(args.path, duration_per_frame, plot_probs)
             plt.show(block=False)
             plotted = True
 
