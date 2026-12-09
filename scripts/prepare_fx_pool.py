@@ -42,7 +42,7 @@ if str(_SCRIPT_DIR) not in sys.path:
 
 import offline_fx_chains as fx  # noqa: E402
 
-BUILDER_VERSION = "fx_pool_v2.0"
+BUILDER_VERSION = "fx_pool_v2.0.1"
 LEAD_IN_SEC = 1.0
 POST_ROLL_SEC = 2.5
 TICKS_PER_BEAT = 12_000  # @ 120 BPM (500_000 us/beat) -> 24,000 ticks/sec (0.0417 ms/tick)

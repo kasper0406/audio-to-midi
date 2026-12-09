@@ -844,7 +844,7 @@ def test_weighted_controlled_rounding_and_v2_default_pool_build(tmp_path):
         _write_clip(src / "preset_a" / f"clip_{i:02d}", audio, with_pedal=True)
 
     m1 = pool.build_fx_pool(src, dst, seed=7, workers=1)
-    assert m1["builder_version"] == "fx_pool_v2.0"
+    assert m1["builder_version"] == pool.BUILDER_VERSION
     assert m1["fx_implementation_revision"] == fx.IMPLEMENTATION_REVISION
     assert m1["wet_fraction_requested"] == pytest.approx(0.42)
     assert m1["wet_clips"] == 4
@@ -963,11 +963,39 @@ def test_vintage_one_lsb_activity_guard_and_content_slice_validation(tmp_path):
         )
     assert not (dst / "default" / "clip_00" / "performance.flac").exists()
 
-    # Pool builder must refuse a sub-activity 16 kHz square wave even if 48k upsampling overshoots >1e-4
+    # Pool builder must refuse a sub-activity 16 kHz square wave even if 48k upsampling overshoots >1e-4,
+    # and must invalidate any stale pre-fix `fx_pool_v2.0` cached provenance instead of reusing it.
     src_sq = tmp_path / "src_sq"
     dst_sq = tmp_path / "dst_sq"
     sq_1d = np.where((np.arange(5 * fx.SR_OUT) // 16) % 2 == 0, 9.5e-5, -9.5e-5).astype(np.float32)
-    _write_clip(src_sq / "default" / "clip_00", np.stack([sq_1d, sq_1d], axis=0), with_pedal=False)
+    sq_stereo = np.stack([sq_1d, sq_1d], axis=0)
+    _write_clip(src_sq / "default" / "clip_00", sq_stereo, with_pedal=False)
+    # Seed a stale pre-fix cache entry with older builder_version="fx_pool_v2.0"
+    stale_dir = dst_sq / "default" / "clip_00"
+    _write_clip(stale_dir, _make_piano_burst(5.0, sr=fx.SR_OUT, scale=0.30).astype(np.float32), with_pedal=False)
+    import json
+    (stale_dir / ".provenance.json").write_text(
+        json.dumps(
+            {
+                "builder_version": "fx_pool_v2.0",
+                "fx_recipe_version": "v2.0",
+                "fx_implementation_revision": fx.IMPLEMENTATION_REVISION,
+                "mode": "direct_fx",
+                "chain_id": "vintage_narrow_upright/v2.0",
+                "style": None,
+                "seed": pool.deterministic_clip_seed("vintage_narrow_upright/v2.0:None:default/clip_00", 77),
+                "src_rel": "default/clip_00",
+                "src_audio_sha256": pool.sha256_file(src_sq / "default" / "clip_00" / "performance.flac"),
+                "src_csv_sha256": pool.sha256_file(src_sq / "default" / "clip_00" / "performance.csv"),
+                "src_pedal_sha256": None,
+                "emu_bin_sha256": None,
+                "preset_sha256": None,
+                "orig_samples_16k": 5 * fx.SR_OUT,
+                "metrics_16k": {"peak": 0.25},
+            }
+        ),
+        encoding="utf-8",
+    )
     with pytest.raises(ValueError, match="activity floor"):
         pool.build_fx_pool(
             src_sq,
@@ -977,7 +1005,6 @@ def test_vintage_one_lsb_activity_guard_and_content_slice_validation(tmp_path):
             seed=77,
             workers=1,
         )
-    assert not (dst_sq / "default" / "clip_00" / "performance.flac").exists()
 
     dry = _make_piano_burst(0.5, sr=sr)
     for bad_slice in ((100, 100), (200, 100), (-1, 100), (0, dry.shape[1] + 1)):
