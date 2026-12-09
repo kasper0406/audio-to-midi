@@ -26,6 +26,8 @@ from labels import (  # noqa: E402
     MIDI_KEY_MAX,
     MIDI_KEY_MIN,
     NUM_PIANO_KEYS,
+    NoteEvent,
+    PedalEvent,
     SUSTAIN_PEDAL_CC,
     parse_events_csv,
     parse_midi_file,
@@ -110,6 +112,33 @@ def _assert_midi_csv_exact_parity(clip: pm.GeneratedClip, clip_dir: Path, cfg: p
         assert abs(mp.value - cp.value) < 1e-8
         assert abs(mp.value - gp.value) < 1e-8
 
+    # Sustain-extended labels computed from reloaded MIDI (minus lead-in) and reloaded CSVs
+    # MUST also agree to < 1 us on every note (guards against CSV rounding crossing a pedal tick).
+    mid_notes_rel = [
+        NoteEvent(
+            onset_sec=n.onset_sec - cfg.lead_in_sec,
+            offset_sec=n.offset_sec - cfg.lead_in_sec,
+            key=n.key,
+            velocity=n.velocity,
+        )
+        for n in mid_notes
+    ]
+    mid_peds_rel = [
+        PedalEvent(
+            onset_sec=p.onset_sec - cfg.lead_in_sec,
+            offset_sec=p.offset_sec - cfg.lead_in_sec,
+            value=p.value,
+        )
+        for p in mid_pedals
+    ]
+    ext_mid = sustain_extend_notes(mid_notes_rel, mid_peds_rel)
+    ext_csv = sustain_extend_notes(csv_notes, csv_pedals)
+    assert len(ext_mid) == len(ext_csv)
+    for em, ec in zip(ext_mid, ext_csv):
+        assert em.key == ec.key
+        assert abs(em.onset_sec - ec.onset_sec) < 1e-6
+        assert abs(em.offset_sec - ec.offset_sec) < 1e-6
+
 
 # ---------------------------------------------------------------------------
 # 1. Config Validation & Determinism
@@ -120,7 +149,9 @@ def test_config_and_argument_validation() -> None:
     with pytest.raises(ValueError):
         pm.ClipConfig(lead_in_sec=-0.1)
     with pytest.raises(ValueError):
-        pm.ClipConfig(active_end_sec=0.5)
+        pm.ClipConfig(active_end_sec=1.5)
+    with pytest.raises(ValueError):
+        pm.ClipConfig(lead_in_sec=0.00006, clip_dur_sec=2.0, active_end_sec=2.0, pedal_close_sec=2.0, post_roll_sec=0.0)
     with pytest.raises(ValueError):
         pm.ClipConfig(active_end_sec=29.5, pedal_close_sec=29.0)
     with pytest.raises(ValueError):
@@ -332,7 +363,12 @@ def test_120_clip_corpus_invariants_and_style_diversity(tmp_path: Path) -> None:
         elif style == "dry_staccato":
             assert len(clip.gt_pedals) == 0, f"dry_staccato clip {idx} must have zero sustain pedal!"
             assert clip.metadata["num_cc64_messages"] == 0
-            staccato_families.add(str(sp["staccato_family"]))
+            fam = str(sp["staccato_family"])
+            staccato_families.add(fam)
+            if fam == "boogie_ragtime":
+                assert sp["mode"] == "mixolydian"
+            else:
+                assert sp["mode"] in ("major", "minor")
         elif style == "repedaling_study":
             gcounts = sp["gesture_counts"]
             if all(gcounts.get(g, 0) >= 1 for g in (
@@ -342,6 +378,21 @@ def test_120_clip_corpus_invariants_and_style_diversity(tmp_path: Path) -> None:
                 "half_pedal_flutter",
             )):
                 repedal_all_gestures_clips += 1
+            # Verify finalized pedal lifts have genuine below-threshold dwell & zero decoder-guard hits
+            assert st["repedal_guard_hits"] == 0, (
+                f"repedaling_study clip {idx} had {st['repedal_guard_hits']} decoder-guard hits"
+            )
+            peds = clip.gt_pedals
+            lift_gaps = [p2.onset_sec - p1.offset_sec for p1, p2 in zip(peds, peds[1:])]
+            assert any(g >= 0.045 for g in lift_gaps), f"Expected clean below-threshold lifts in clip {idx}"
+            # Verify actual delayed-legato catches: note onset before pedal down, release >= 40 ms after pedal down
+            delayed_catches = 0
+            for n in clip.gt_notes:
+                for p in peds:
+                    if n.onset_sec < p.onset_sec and n.offset_sec >= p.onset_sec + 0.040 and n.offset_sec < p.offset_sec - 0.05:
+                        delayed_catches += 1
+                        break
+            assert delayed_catches >= 1, f"Expected finalized delayed-legato catches in repedaling_study clip {idx}"
 
     # Balanced 20 clips per style
     for s in pm.STYLES:
@@ -399,10 +450,99 @@ def test_120_clip_corpus_invariants_and_style_diversity(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_cli_batch_generation(tmp_path: Path) -> None:
+def test_shared_tick_csv_serialization_and_sustain_extension_parity(tmp_path: Path) -> None:
+    """P0 regression: note_off == pedal_on tick must NOT diverge between MIDI and CSV after rounding."""
+    cfg = pm.ClipConfig(lead_in_sec=1.0, clip_dur_sec=3.0, active_end_sec=2.0, pedal_close_sec=2.0, post_roll_sec=1.0)
+    # Exact repro from Astra Round 1: note 962..1951, pedal 1951..9600
+    raw_notes = [
+        pm.RawNote(962 / pm.TICKS_PER_SEC, 1951 / pm.TICKS_PER_SEC, 60, 80),
+        # Also test a minimum-duration note (48 ticks) ending on exact pedal-down tick
+        pm.RawNote((1951 - 48) / pm.TICKS_PER_SEC, 1951 / pm.TICKS_PER_SEC, 64, 75),
+    ]
+    raw_cc64 = [
+        pm.RawCC64(1951 / pm.TICKS_PER_SEC, 100),
+        pm.RawCC64(9600 / pm.TICKS_PER_SEC, 0),
+    ]
+    clip = pm.canonicalize_events_to_clip(raw_notes, raw_cc64, config=cfg)
+    _assert_midi_csv_exact_parity(clip, tmp_path / "shared_tick", cfg)
+    # Both notes ended at/before pedal-down (MIDI note_off prio 0 < cc64 prio 2), so neither extends to 1.0 s!
+    ext = sustain_extend_notes(clip.gt_notes, clip.gt_pedals)
+    for rn, en in zip(clip.gt_notes, ext):
+        assert abs(en.offset_sec - rn.offset_sec) < 1e-6
+
+
+def test_overlap_repair_enforces_both_min_duration_and_min_gap(tmp_path: Path) -> None:
+    """P2 regression: strikes at ticks 0 and 49 must never yield a 1-tick note."""
+    cfg = pm.ClipConfig(lead_in_sec=0.5, clip_dur_sec=3.0, active_end_sec=2.0, pedal_close_sec=2.0, post_roll_sec=0.5)
+    raw_notes = [
+        pm.RawNote(0 / pm.TICKS_PER_SEC, 500 / pm.TICKS_PER_SEC, 60, 70),
+        pm.RawNote(49 / pm.TICKS_PER_SEC, 600 / pm.TICKS_PER_SEC, 60, 90),  # too close (< 48+48): merges
+        pm.RawNote(96 / pm.TICKS_PER_SEC, 500 / pm.TICKS_PER_SEC, 62, 70),  # exact 48+48 apart from 0
+        pm.RawNote(0 / pm.TICKS_PER_SEC, 400 / pm.TICKS_PER_SEC, 62, 80),
+    ]
+    clip = pm.canonicalize_events_to_clip(raw_notes, [], config=cfg)
+    _assert_midi_csv_exact_parity(clip, tmp_path / "min_dur_gap", cfg)
+    min_dur_s = pm.DEFAULT_MIN_NOTE_DUR_TICKS / pm.TICKS_PER_SEC
+    min_gap_s = pm.DEFAULT_MIN_SAME_KEY_GAP_TICKS / pm.TICKS_PER_SEC
+    c4 = [n for n in clip.gt_notes if n.midi_key == 60]
+    d4 = [n for n in clip.gt_notes if n.midi_key == 62]
+    assert len(c4) == 1 and c4[0].duration_sec >= min_dur_s - 1e-9
+    assert len(d4) == 2
+    assert d4[0].duration_sec >= min_dur_s - 1e-9
+    assert d4[1].onset_sec - d4[0].offset_sec >= min_gap_s - 1e-9
+
+
+def test_voice_chord_smooth_strict_pitch_class_membership() -> None:
+    """P2 regression: fallback voicing must never introduce pitches outside the chord."""
+    for root in range(12):
+        for qual, ivs in pm.CHORD_INTERVALS.items():
+            allowed_pcs = {(root + iv) % 12 for iv in ivs}
+            for rootless in (False, True):
+                for drop2 in (False, True):
+                    v = pm._voice_chord_smooth(
+                        root, qual, lo=54, hi=68, prev_voicing=None, max_voices=4,
+                        rootless=rootless, drop2=drop2, max_span=12,
+                    )
+                    assert len(v) >= 1
+                    assert all((p % 12) in allowed_pcs for p in v), f"Out-of-chord pitch in root={root} {qual}: {v}"
+                    assert all(54 <= p <= 68 for p in v), f"Out-of-range pitch in root={root} {qual}: {v}"
+
+
+def test_multichannel_binarize_midi_cc64_preserves_independent_channels() -> None:
+    """P1 regression: binarize_midi_cc64 must track CC64 state independently per MIDI channel."""
+    mid = mido.MidiFile(type=0, ticks_per_beat=pm.TPB)
+    tr = mid.add_track()
+    # ch0 presses at 100, ch1 presses at 200, ch1 lifts at 300, ch0 lifts at 400
+    tr.append(mido.Message("control_change", channel=0, control=64, value=80, time=100))
+    tr.append(mido.Message("control_change", channel=1, control=64, value=90, time=100))
+    tr.append(mido.Message("control_change", channel=1, control=64, value=20, time=100))
+    tr.append(mido.Message("control_change", channel=0, control=64, value=10, time=100))
+    tr.append(mido.MetaMessage("end_of_track", time=100))
+
+    bmid = pm.binarize_midi_cc64(mid)
+    abs_cc: List[tuple[int, int, int]] = []
+    cur = 0
+    for msg in bmid.tracks[0]:
+        cur += msg.time
+        if msg.type == "control_change" and msg.control == 64:
+            abs_cc.append((cur, msg.channel, msg.value))
+    assert abs_cc == [(100, 0, 127), (200, 1, 127), (300, 1, 0), (400, 0, 0)]
+    assert cur == 500
+
+
+@pytest.mark.parametrize("style", pm.STYLES)
+def test_minimum_accepted_duration_produces_playable_clip(tmp_path: Path, style: str) -> None:
+    """P1 regression: minimum accepted active_end_sec (2.0 s) must never produce empty clips."""
+    cfg = pm.ClipConfig(lead_in_sec=0.0, clip_dur_sec=2.0, active_end_sec=2.0, pedal_close_sec=2.0, post_roll_sec=0.0)
+    clip = pm.generate_clip(seed=42, clip_index=0, style=style, config=cfg)  # type: ignore[arg-type]
+    assert len(clip.gt_notes) >= 2, f"{style} emitted too few notes ({len(clip.gt_notes)}) at minimum duration"
+    _assert_midi_csv_exact_parity(clip, tmp_path / f"min_dur_{style}", cfg)
+
+
+def test_cli_batch_generation_overwrite_and_stats_collision_guard(tmp_path: Path) -> None:
     out_dir = tmp_path / "cli_out"
     stats_json = tmp_path / "stats.json"
-    cmd = [
+    base_cmd = [
         sys.executable,
         str(SCRIPTS_DIR / "procedural_piano_midi.py"),
         "--style",
@@ -416,7 +556,7 @@ def test_cli_batch_generation(tmp_path: Path) -> None:
         "--stats-json",
         str(stats_json),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    res = subprocess.run(base_cmd, capture_output=True, text=True, check=False)
     assert res.returncode == 0, f"CLI failed: {res.stderr}"
     clip_dirs = sorted(p for p in out_dir.iterdir() if p.is_dir())
     assert len(clip_dirs) == 6
@@ -428,6 +568,45 @@ def test_cli_batch_generation(tmp_path: Path) -> None:
     stats = json.loads(stats_json.read_text(encoding="utf-8"))
     assert len(stats) == 6
     assert {row["style"] for row in stats} == set(pm.STYLES)
+
+    # Rerunning without --overwrite must fail cleanly without clobbering
+    res_dup = subprocess.run(base_cmd, capture_output=True, text=True, check=False)
+    assert res_dup.returncode != 0
+
+    # Rerunning with --overwrite succeeds atomically
+    res_ow = subprocess.run(base_cmd + ["--overwrite"], capture_output=True, text=True, check=False)
+    assert res_ow.returncode == 0, f"CLI --overwrite failed: {res_ow.stderr}"
+
+    # --stats-json colliding with a generated clip file must be rejected BEFORE writing
+    bad_stats = clip_dirs[0] / "performance.mid"
+    res_bad = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPTS_DIR / "procedural_piano_midi.py"),
+            "--style",
+            "mix",
+            "--seed",
+            "77",
+            "--count",
+            "6",
+            "--out",
+            str(out_dir),
+            "--overwrite",
+            "--stats-json",
+            str(bad_stats),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_bad.returncode != 0
+    # Verify the existing performance.mid was NOT overwritten by JSON
+    assert bad_stats.read_bytes().startswith(b"MThd")
+
+    # Direct write_clip_files(overwrite=False) refuses overwriting
+    c = pm.generate_clip(seed=77, clip_index=0, style="mix")
+    with pytest.raises(FileExistsError):
+        pm.write_clip_files(c, clip_dirs[0], overwrite=False)
 
 
 # ---------------------------------------------------------------------------

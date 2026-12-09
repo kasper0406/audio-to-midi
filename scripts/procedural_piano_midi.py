@@ -51,8 +51,11 @@ import hashlib
 import json
 import math
 import numbers
+import os
 from pathlib import Path
+import shutil
 import sys
+import tempfile
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 
 import mido
@@ -88,6 +91,7 @@ PEDAL_HEADER: Tuple[str, ...] = ("time", "duration", "value")
 # Structural defaults at 9600 ticks/sec
 DEFAULT_MIN_NOTE_DUR_TICKS: int = 48  # 5.0 ms
 DEFAULT_MIN_SAME_KEY_GAP_TICKS: int = 48  # 5.0 ms
+MIN_ACTIVE_END_SEC: float = 2.0
 
 STYLES: Tuple[str, ...] = (
     "pop_chords",
@@ -127,9 +131,25 @@ def _validate_real(name: str, value: Any) -> float:
     return val
 
 
+def _validate_tick_aligned(name: str, value: float) -> int:
+    ticks_f = value * TICKS_PER_SEC
+    ticks_i = int(round(ticks_f))
+    if abs(ticks_f - ticks_i) > 1e-6:
+        raise ValueError(
+            f"{name} ({value!r} s) must align to the {int(TICKS_PER_SEC)} ticks/sec grid "
+            f"(error {abs(ticks_f - ticks_i):.3g} ticks); use a multiple of 1/{int(TICKS_PER_SEC)} s "
+            "(e.g., 0.005 s or 0.1 s)."
+        )
+    return ticks_i
+
+
 @dataclass(frozen=True)
 class ClipConfig:
-    """Clip timing geometry and CC64 rendering mode."""
+    """Clip timing geometry and CC64 rendering mode.
+
+    All timing boundaries must align to the 9,600 ticks/sec integer grid so
+    MIDI track length, lead-in crop origin, and CSV labels agree exactly.
+    """
 
     lead_in_sec: float = 1.0
     clip_dur_sec: float = 30.0
@@ -152,17 +172,46 @@ class ClipConfig:
             raise ValueError(f"post_roll_sec must be >= 0, got {post_roll}")
         if clip_dur <= 0.0:
             raise ValueError(f"clip_dur_sec must be > 0, got {clip_dur}")
-        if active_end < 1.0:
-            raise ValueError(f"active_end_sec must be >= 1.0, got {active_end}")
+        if active_end < MIN_ACTIVE_END_SEC:
+            raise ValueError(f"active_end_sec must be >= {MIN_ACTIVE_END_SEC}, got {active_end}")
         if not (active_end <= pedal_close <= clip_dur):
             raise ValueError(
                 f"Expected active_end_sec ({active_end}) <= pedal_close_sec ({pedal_close}) "
                 f"<= clip_dur_sec ({clip_dur})"
             )
+        _validate_tick_aligned("lead_in_sec", lead_in)
+        _validate_tick_aligned("clip_dur_sec", clip_dur)
+        _validate_tick_aligned("active_end_sec", active_end)
+        _validate_tick_aligned("pedal_close_sec", pedal_close)
+        _validate_tick_aligned("post_roll_sec", post_roll)
+
+    @property
+    def lead_in_ticks(self) -> int:
+        return sec_to_tick(self.lead_in_sec)
+
+    @property
+    def clip_dur_ticks(self) -> int:
+        return sec_to_tick(self.clip_dur_sec)
+
+    @property
+    def active_end_ticks(self) -> int:
+        return sec_to_tick(self.active_end_sec)
+
+    @property
+    def pedal_close_ticks(self) -> int:
+        return sec_to_tick(self.pedal_close_sec)
+
+    @property
+    def post_roll_ticks(self) -> int:
+        return sec_to_tick(self.post_roll_sec)
+
+    @property
+    def render_total_ticks(self) -> int:
+        return self.lead_in_ticks + self.clip_dur_ticks + self.post_roll_ticks
 
     @property
     def render_total_sec(self) -> float:
-        return self.lead_in_sec + self.clip_dur_sec + self.post_roll_sec
+        return self.render_total_ticks / TICKS_PER_SEC
 
 
 @dataclass(frozen=True)
@@ -291,63 +340,14 @@ def canonicalize_events_to_clip(
             f"min_dur_ticks ({min_dur_ticks}) and min_gap_ticks ({min_gap_ticks}) must be >= 1"
         )
 
-    lead_ticks = sec_to_tick(config.lead_in_sec)
-    active_end_ticks = sec_to_tick(config.active_end_sec)
-    pedal_close_ticks = sec_to_tick(config.pedal_close_sec)
-    render_total_ticks = sec_to_tick(config.render_total_sec)
+    lead_ticks = config.lead_in_ticks
+    active_end_ticks = config.active_end_ticks
+    pedal_close_ticks = config.pedal_close_ticks
+    clip_dur_ticks = config.clip_dur_ticks
+    render_total_ticks = config.render_total_ticks
 
-    # 1. Quantize and group valid notes by MIDI key
-    notes_by_key: Dict[int, List[Tuple[int, int, int]]] = defaultdict(list)
-    for rn in raw_notes:
-        key = int(rn.midi_key)
-        if not (MIN_KEY <= key <= MAX_KEY):
-            continue
-        if not (math.isfinite(rn.onset_sec) and math.isfinite(rn.offset_sec)):
-            continue
-        on_tk = sec_to_tick(rn.onset_sec)
-        off_tk = sec_to_tick(rn.offset_sec)
-        if on_tk < 0 or on_tk > active_end_ticks - min_dur_ticks:
-            continue
-        vel = max(1, min(127, int(round(rn.velocity))))
-        off_tk = min(active_end_ticks, max(on_tk + min_dur_ticks, off_tk))
-        if off_tk <= on_tk:
-            continue
-        notes_by_key[key].append((on_tk, off_tk, vel))
-
-    # 2. De-overlap per key and collect finalized note events
-    midi_events: List[Tuple[int, int, str, int, int]] = []
-    gt_notes_list: List[NoteEvent] = []
-
-    for key in sorted(notes_by_key.keys()):
-        raw_list = sorted(notes_by_key[key], key=lambda item: (item[0], item[1]))
-        merged: List[Tuple[int, int, int]] = []
-        for on_tk, off_tk, vel in raw_list:
-            # Collapse accidental near-duplicate strikes from overlapping voices
-            if merged and on_tk <= merged[-1][0] + min_dur_ticks:
-                p_on, p_off, p_vel = merged[-1]
-                merged[-1] = (p_on, max(p_off, off_tk), max(p_vel, vel))
-            else:
-                merged.append((on_tk, off_tk, vel))
-
-        for idx, (on_tk, off_tk, vel) in enumerate(merged):
-            if idx + 1 < len(merged):
-                next_on = merged[idx + 1][0]
-                if off_tk > next_on - min_gap_ticks:
-                    off_tk = min(next_on - 1, max(on_tk + 1, next_on - min_gap_ticks))
-                if off_tk >= next_on or off_tk <= on_tk:
-                    continue
-            midi_events.append((on_tk + lead_ticks, 3, "note_on", key, vel))
-            midi_events.append((off_tk + lead_ticks, 0, "note_off", key, 0))
-            gt_notes_list.append(
-                NoteEvent(
-                    onset_sec=on_tk / TICKS_PER_SEC,
-                    offset_sec=off_tk / TICKS_PER_SEC,
-                    key=key - MIN_KEY,
-                    velocity=vel / 127.0,
-                )
-            )
-
-    # 3. Quantize, resolve same-tick collisions, deduplicate, and close CC64 stream
+    # 1. Quantize, resolve same-tick collisions, deduplicate, and close CC64 stream FIRST
+    # so note-off shared-tick resolution can guarantee unambiguous MIDI <-> CSV sustain boundaries.
     cc_quantized: List[Tuple[int, int, int]] = []
     for order_idx, rc in enumerate(raw_cc64):
         if not math.isfinite(rc.time_sec):
@@ -380,34 +380,145 @@ def canonicalize_events_to_clip(
 
     if last_emit_val != 0:
         close_tk = max(pedal_close_ticks, (final_cc64[-1][0] + 1) if final_cc64 else pedal_close_ticks)
-        if close_tk <= sec_to_tick(config.clip_dur_sec):
-            final_cc64.append((close_tk, 0))
-        else:
-            # Should not happen given active clamping, keep bounded to clip_dur_sec
-            final_cc64.append((sec_to_tick(config.clip_dur_sec), 0))
+        final_cc64.append((min(close_tk, clip_dur_ticks), 0))
         last_emit_val = 0
 
-    # Derive ground-truth pedal intervals with exact labels.parse_midi_file() semantics
-    gt_pedals_list: List[PedalEvent] = []
-    sustain_down: Optional[Tuple[int, float]] = None
-    for tk, emit_val in final_cc64:
-        prio = 2 if emit_val >= SUSTAIN_THRESHOLD else 1
-        midi_events.append((tk + lead_ticks, prio, "cc64", SUSTAIN_PEDAL_CC, emit_val))
-        if sustain_down is None and emit_val >= SUSTAIN_THRESHOLD:
-            sustain_down = (tk, emit_val / 127.0)
-        elif sustain_down is not None and emit_val < SUSTAIN_THRESHOLD:
-            p_on, p_val = sustain_down
-            if tk > p_on:
-                gt_pedals_list.append(
-                    PedalEvent(
-                        onset_sec=p_on / TICKS_PER_SEC,
-                        offset_sec=tk / TICKS_PER_SEC,
-                        value=p_val,
-                    )
-                )
-            sustain_down = None
+    def _extract_pedal_intervals_and_boundaries(
+        cc_stream: Sequence[Tuple[int, int]],
+    ) -> Tuple[List[Tuple[int, int, float]], set[int], set[int]]:
+        intervals: List[Tuple[int, int, float]] = []
+        open_ticks: set[int] = set()
+        close_ticks: set[int] = set()
+        s_down: Optional[Tuple[int, float]] = None
+        for tk_c, val_c in cc_stream:
+            if s_down is None and val_c >= SUSTAIN_THRESHOLD:
+                s_down = (tk_c, val_c / 127.0)
+            elif s_down is not None and val_c < SUSTAIN_THRESHOLD:
+                p_on, p_val = s_down
+                if tk_c > p_on:
+                    intervals.append((p_on, tk_c, p_val))
+                    open_ticks.add(p_on)
+                    close_ticks.add(tk_c)
+                s_down = None
+        assert s_down is None, "Pedal stream failed to close before clip end"
+        return intervals, open_ticks, close_ticks
 
-    assert sustain_down is None, "Pedal stream failed to close before clip end"
+    _, pedal_open_ticks, pedal_close_ticks_set = _extract_pedal_intervals_and_boundaries(final_cc64)
+    pedal_boundary_ticks = pedal_open_ticks | pedal_close_ticks_set
+
+    # 2. Quantize and group valid notes by MIDI key
+    notes_by_key: Dict[int, List[Tuple[int, int, int]]] = defaultdict(list)
+    for rn in raw_notes:
+        key = int(rn.midi_key)
+        if not (MIN_KEY <= key <= MAX_KEY):
+            continue
+        if not (math.isfinite(rn.onset_sec) and math.isfinite(rn.offset_sec)):
+            continue
+        on_tk = sec_to_tick(rn.onset_sec)
+        off_tk = sec_to_tick(rn.offset_sec)
+        if on_tk < 0 or on_tk > active_end_ticks - min_dur_ticks:
+            continue
+        vel = max(1, min(127, int(round(rn.velocity))))
+        off_tk = min(active_end_ticks, max(on_tk + min_dur_ticks, off_tk))
+        if off_tk <= on_tk:
+            continue
+        notes_by_key[key].append((on_tk, off_tk, vel))
+
+    # 3. De-overlap per key enforcing BOTH min_dur_ticks and min_gap_ticks, and resolve
+    # shared-tick note-off / pedal-crossing ties cleanly (matching MIDI priority note_off < cc64).
+    min_onset_sep = min_dur_ticks + min_gap_ticks
+    final_notes_by_key: Dict[int, List[Tuple[int, int, int]]] = {}
+    unavoidable_open_ties: set[int] = set()
+
+    for key in sorted(notes_by_key.keys()):
+        raw_list = sorted(notes_by_key[key], key=lambda item: (item[0], item[1]))
+        merged: List[Tuple[int, int, int]] = []
+        for on_tk, off_tk, vel in raw_list:
+            # Merge strikes too close to fit both min_dur_ticks and min_gap_ticks
+            if merged and on_tk < merged[-1][0] + min_onset_sep:
+                p_on, p_off, p_vel = merged[-1]
+                merged[-1] = (p_on, max(p_off, off_tk), max(p_vel, vel))
+            else:
+                merged.append((on_tk, off_tk, vel))
+
+        repaired: List[Tuple[int, int, int]] = []
+        for idx, (on_tk, off_tk, vel) in enumerate(merged):
+            if idx + 1 < len(merged):
+                next_on = merged[idx + 1][0]
+                off_tk = min(off_tk, next_on - min_gap_ticks)
+            # Separate exact note_off == pedal_crossing ties by >= 1 tick (104 us >> 1 ns CSV rounding)
+            # following MIDI priority order (note_off prio 0 precedes cc64 prio 1/2).
+            while off_tk in pedal_boundary_ticks and off_tk - 1 >= on_tk + min_dur_ticks:
+                off_tk -= 1
+            if off_tk in pedal_open_ticks:
+                unavoidable_open_ties.add(off_tk)
+            assert off_tk - on_tk >= min_dur_ticks, (
+                f"Repaired note on key {key} violated min_dur_ticks: {off_tk - on_tk} < {min_dur_ticks}"
+            )
+            repaired.append((on_tk, off_tk, vel))
+
+        for (on1, off1, _), (on2, _, _) in zip(repaired, repaired[1:]):
+            assert on2 - off1 >= min_gap_ticks, (
+                f"Repaired notes on key {key} violated min_gap_ticks: {on2 - off1} < {min_gap_ticks}"
+            )
+        final_notes_by_key[key] = repaired
+
+    # If a minimum-duration note ended exactly on a pedal opening tick and could not shrink,
+    # shift that CC64 opening crossing forward by +1 tick (preserving exact MIDI order note_off < cc64).
+    if unavoidable_open_ties:
+        shifted_cc: List[Tuple[int, int]] = []
+        for i_cc, (tk_c, val_c) in enumerate(final_cc64):
+            if tk_c in unavoidable_open_ties and val_c >= SUSTAIN_THRESHOLD:
+                next_tk = final_cc64[i_cc + 1][0] if i_cc + 1 < len(final_cc64) else clip_dur_ticks + 1
+                new_tk = tk_c + 1
+                if new_tk < next_tk and new_tk <= pedal_close_ticks:
+                    shifted_cc.append((new_tk, val_c))
+                # else: a 1-tick pedal blip swallowed by the tie is omitted cleanly
+            else:
+                shifted_cc.append((tk_c, val_c))
+        # Re-deduplicate and re-close after any tie shifts
+        dedup_cc: List[Tuple[int, int]] = []
+        last_v = 0
+        for tk_c, val_c in shifted_cc:
+            if dedup_cc and dedup_cc[-1][0] == tk_c:
+                dedup_cc[-1] = (tk_c, val_c)
+            elif val_c != last_v:
+                dedup_cc.append((tk_c, val_c))
+            last_v = dedup_cc[-1][1] if dedup_cc else 0
+        if dedup_cc and dedup_cc[-1][1] != 0:
+            dedup_cc.append((max(pedal_close_ticks, dedup_cc[-1][0] + 1), 0))
+        final_cc64 = dedup_cc
+
+    pedal_intervals, _, _ = _extract_pedal_intervals_and_boundaries(final_cc64)
+
+    # 4. Collect finalized MIDI events and ground-truth labels
+    midi_events: List[Tuple[int, int, str, int, int]] = []
+    gt_notes_list: List[NoteEvent] = []
+    for key, key_notes in final_notes_by_key.items():
+        for on_tk, off_tk, vel in key_notes:
+            midi_events.append((on_tk + lead_ticks, 3, "note_on", key, vel))
+            midi_events.append((off_tk + lead_ticks, 0, "note_off", key, 0))
+            gt_notes_list.append(
+                NoteEvent(
+                    onset_sec=on_tk / TICKS_PER_SEC,
+                    offset_sec=off_tk / TICKS_PER_SEC,
+                    key=key - MIN_KEY,
+                    velocity=vel / 127.0,
+                )
+            )
+
+    for tk_c, emit_val in final_cc64:
+        prio = 2 if emit_val >= SUSTAIN_THRESHOLD else 1
+        midi_events.append((tk_c + lead_ticks, prio, "cc64", SUSTAIN_PEDAL_CC, emit_val))
+
+    gt_pedals_list: List[PedalEvent] = [
+        PedalEvent(
+            onset_sec=p_on / TICKS_PER_SEC,
+            offset_sec=p_off / TICKS_PER_SEC,
+            value=p_val,
+        )
+        for p_on, p_off, p_val in pedal_intervals
+    ]
 
     # 4. Sort MIDI events and assert strict structural invariants
     midi_events.sort(key=lambda e: (e[0], e[1], e[3]))
@@ -477,21 +588,23 @@ def binarize_midi_cc64(
 ) -> mido.MidiFile:
     """Return a render-only copy of ``midi`` with CC64 binarized to ``0``/``127``.
 
-    Preserves exact threshold-crossing ticks and total track length while
-    dropping redundant intermediate continuous CC64 messages.
+    Tracks CC64 state independently per MIDI channel within each track so
+    multichannel MIDI files preserve exact threshold-crossing ticks on every
+    channel while dropping redundant intermediate continuous CC64 messages.
     """
     out = mido.MidiFile(type=midi.type, ticks_per_beat=midi.ticks_per_beat)
     for src_tr in midi.tracks:
         dst_tr = out.add_track()
-        last_cc64 = 0
+        last_cc64_by_ch: Dict[int, int] = {}
         pending_dt = 0
         for msg in src_tr:
             pending_dt += msg.time
             if msg.type == "control_change" and msg.control == SUSTAIN_PEDAL_CC:
+                ch = int(msg.channel)
                 bval = 127 if msg.value >= threshold else 0
-                if bval != last_cc64:
+                if bval != last_cc64_by_ch.get(ch, 0):
                     dst_tr.append(msg.copy(value=bval, time=pending_dt))
-                    last_cc64 = bval
+                    last_cc64_by_ch[ch] = bval
                     pending_dt = 0
             else:
                 dst_tr.append(msg.copy(time=pending_dt))
@@ -499,56 +612,107 @@ def binarize_midi_cc64(
     return out
 
 
+_CLIP_FILENAMES: Tuple[str, ...] = (
+    "performance.mid",
+    "performance.csv",
+    "performance.pedal.csv",
+    "metadata.json",
+)
+
+
 def write_clip_files(
     clip: GeneratedClip,
     out_dir: Path | str,
     *,
     write_metadata: bool = True,
+    overwrite: bool = True,
 ) -> Dict[str, Path]:
-    """Write ``performance.mid``, ``performance.csv``, ``performance.pedal.csv``, and ``metadata.json``."""
+    """Atomically stage and publish ``performance.mid``, ``performance.csv``,
+    ``performance.pedal.csv``, and optional ``metadata.json`` into ``out_dir``.
+    """
     dst = Path(out_dir)
-    dst.mkdir(parents=True, exist_ok=True)
+    if dst.exists() and not dst.is_dir():
+        raise FileExistsError(f"Destination exists and is not a directory: {dst}")
 
-    mid_path = dst / "performance.mid"
-    csv_path = dst / "performance.csv"
-    ped_path = dst / "performance.pedal.csv"
-    meta_path = dst / "metadata.json"
-
-    clip.midi.save(str(mid_path))
-
-    with csv_path.open("w", encoding="utf-8", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(NOTE_HEADER)
-        for note in clip.gt_notes:
-            w.writerow(
-                (
-                    f"{note.onset_sec:.9f}",
-                    f"{note.duration_sec:.9f}",
-                    str(note.midi_key),
-                    f"{note.velocity:.9f}",
-                    "note",
-                )
+    expected_names = _CLIP_FILENAMES if write_metadata else _CLIP_FILENAMES[:3]
+    if not overwrite and dst.exists():
+        existing = [name for name in expected_names if (dst / name).exists()]
+        if existing:
+            raise FileExistsError(
+                f"Refusing to overwrite existing clip files in {dst}: {existing} (pass overwrite=True)"
             )
 
-    with ped_path.open("w", encoding="utf-8", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(PEDAL_HEADER)
-        for ped in clip.gt_pedals:
-            w.writerow(
-                (
-                    f"{ped.onset_sec:.9f}",
-                    f"{ped.duration_sec:.9f}",
-                    f"{ped.value:.9f}",
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    stage_dir = Path(tempfile.mkdtemp(prefix=f".{dst.name}_stage_", dir=str(dst.parent)))
+    backup_dir: Optional[Path] = None
+    try:
+        clip.midi.save(str(stage_dir / "performance.mid"))
+
+        with (stage_dir / "performance.csv").open("w", encoding="utf-8", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(NOTE_HEADER)
+            for note in clip.gt_notes:
+                w.writerow(
+                    (
+                        f"{note.onset_sec:.9f}",
+                        f"{note.duration_sec:.9f}",
+                        str(note.midi_key),
+                        f"{note.velocity:.9f}",
+                        "note",
+                    )
                 )
+
+        with (stage_dir / "performance.pedal.csv").open("w", encoding="utf-8", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(PEDAL_HEADER)
+            for ped in clip.gt_pedals:
+                w.writerow(
+                    (
+                        f"{ped.onset_sec:.9f}",
+                        f"{ped.duration_sec:.9f}",
+                        f"{ped.value:.9f}",
+                    )
+                )
+
+        if write_metadata:
+            (stage_dir / "metadata.json").write_text(
+                json.dumps(clip.metadata, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
             )
 
-    paths = {"midi": mid_path, "csv": csv_path, "pedal_csv": ped_path}
+        if not dst.exists():
+            os.rename(stage_dir, dst)
+        else:
+            # If dst only holds known clip artifacts (or is empty), swap the whole directory atomically.
+            existing_entries = {p.name for p in dst.iterdir()}
+            if existing_entries.issubset(set(_CLIP_FILENAMES)):
+                backup_dir = dst.parent / f".{dst.name}_bak_{os.getpid()}_{id(clip)}"
+                os.rename(dst, backup_dir)
+                try:
+                    os.rename(stage_dir, dst)
+                except Exception:
+                    os.rename(backup_dir, dst)
+                    backup_dir = None
+                    raise
+                shutil.rmtree(backup_dir, ignore_errors=True)
+                backup_dir = None
+            else:
+                for name in expected_names:
+                    os.replace(stage_dir / name, dst / name)
+                shutil.rmtree(stage_dir, ignore_errors=True)
+    finally:
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
+        if backup_dir is not None and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+
+    paths = {
+        "midi": dst / "performance.mid",
+        "csv": dst / "performance.csv",
+        "pedal_csv": dst / "performance.pedal.csv",
+    }
     if write_metadata:
-        meta_path.write_text(
-            json.dumps(clip.metadata, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-        paths["metadata"] = meta_path
+        paths["metadata"] = dst / "metadata.json"
     return paths
 
 
@@ -838,6 +1002,7 @@ CHORD_INTERVALS: Dict[str, Tuple[int, ...]] = {
 MAJOR_SCALE: Tuple[int, ...] = (0, 2, 4, 5, 7, 9, 11)
 MINOR_SCALE: Tuple[int, ...] = (0, 2, 3, 5, 7, 8, 10)
 DORIAN_SCALE: Tuple[int, ...] = (0, 2, 3, 5, 7, 9, 10)
+MIXOLYDIAN_SCALE: Tuple[int, ...] = (0, 2, 4, 5, 7, 9, 10)
 BLUES_SCALE: Tuple[int, ...] = (0, 3, 5, 6, 7, 10)
 PENT_MAJOR: Tuple[int, ...] = (0, 2, 4, 7, 9)
 PENT_MINOR: Tuple[int, ...] = (0, 3, 5, 7, 10)
@@ -868,57 +1033,66 @@ def _voice_chord_smooth(
     for pc in pcs:
         if pc not in unique_pcs:
             unique_pcs.append(pc)
-    selected_pcs = unique_pcs[:max_voices]
+    chord_pc_set = set(unique_pcs)
 
     target_center = (
         float(np.mean(prev_voicing)) if prev_voicing else 0.5 * (lo + hi)
     )
 
-    best_voicing: Optional[List[int]] = None
-    best_cost = float("inf")
+    def _search_inversions(target_pcs: Sequence[int], use_drop2: bool) -> Optional[List[int]]:
+        best_v: Optional[List[int]] = None
+        best_c = float("inf")
+        for inv in range(len(target_pcs)):
+            ordered = list(target_pcs[inv:]) + list(target_pcs[:inv])
+            for base_oct in range(1, 8):
+                base_pitch = 12 * base_oct + ordered[0]
+                if base_pitch < lo - 4 or base_pitch > hi:
+                    continue
+                notes = [base_pitch]
+                for pc in ordered[1:]:
+                    p = notes[-1] + ((pc - notes[-1]) % 12)
+                    if p == notes[-1]:
+                        p += 12
+                    notes.append(p)
+                if use_drop2 and len(notes) >= 4:
+                    dropped = notes[-2] - 12
+                    notes = sorted([dropped] + notes[:-2] + [notes[-1]])
+                if notes[0] < lo or notes[-1] > hi:
+                    continue
+                if notes[-1] - notes[0] > max_span:
+                    continue
+                center = float(np.mean(notes))
+                cost = abs(center - target_center)
+                if prev_voicing:
+                    cost += 0.6 * abs(notes[-1] - prev_voicing[-1])
+                    cost += 0.4 * abs(notes[0] - prev_voicing[0])
+                if cost < best_c:
+                    best_c = cost
+                    best_v = notes
+        return best_v
 
-    # Search candidate inversions starting on each pitch class across feasible octaves
-    for inv in range(len(selected_pcs)):
-        ordered = selected_pcs[inv:] + selected_pcs[:inv]
-        for base_oct in range(1, 8):
-            base_pitch = 12 * base_oct + ordered[0]
-            if base_pitch < lo - 4 or base_pitch > hi:
-                continue
-            notes = [base_pitch]
-            for pc in ordered[1:]:
-                p = notes[-1] + ((pc - notes[-1]) % 12)
-                if p == notes[-1]:
-                    p += 12
-                notes.append(p)
-            if drop2 and len(notes) >= 4:
-                # Drop second-from-top voice down an octave
-                dropped = notes[-2] - 12
-                notes = sorted([dropped] + notes[:-2] + [notes[-1]])
-            if notes[0] < lo or notes[-1] > hi:
-                continue
-            if notes[-1] - notes[0] > max_span:
-                continue
-            center = float(np.mean(notes))
-            cost = abs(center - target_center)
-            if prev_voicing:
-                # Penalize outer-voice and total voice-leading motion
-                cost += 0.6 * abs(notes[-1] - prev_voicing[-1])
-                cost += 0.4 * abs(notes[0] - prev_voicing[0])
-            if cost < best_cost:
-                best_cost = cost
-                best_voicing = notes
+    # Try full requested voice count first; gracefully omit extensions before ever violating
+    # register bounds, hand span, or chord pitch-class membership.
+    for n_voices in range(min(max_voices, len(unique_pcs)), 0, -1):
+        cand_pcs = unique_pcs[:n_voices]
+        voicing = _search_inversions(cand_pcs, use_drop2=drop2)
+        if voicing is None and drop2:
+            voicing = _search_inversions(cand_pcs, use_drop2=False)
+        if voicing is not None:
+            return voicing
 
-    if best_voicing is None:
-        # Fallback: place tightly centered around (lo+hi)//2
-        mid = (lo + hi) // 2
-        base = mid - ((mid - selected_pcs[0]) % 12)
-        notes = [int(np.clip(base, lo, hi))]
-        for pc in selected_pcs[1:]:
-            p = notes[-1] + ((pc - notes[-1]) % 12)
-            if p <= hi:
-                notes.append(p)
-        best_voicing = sorted(set(notes))
-    return best_voicing
+    # Last-resort in-range chord tones strictly belonging to chord_pc_set (never clamp out-of-chord)
+    in_range = [p for p in range(max(MIN_KEY, lo), min(MAX_KEY, hi) + 1) if p % 12 in chord_pc_set]
+    if in_range:
+        in_range.sort(key=lambda p: abs(p - target_center))
+        chosen = sorted(in_range[: max(1, min(max_voices, len(in_range)))])
+        return chosen
+    # Only reachable if [lo, hi] is narrower than one chord interval (e.g., < 3 semitones)
+    nearest = min(
+        (p for p in range(MIN_KEY, MAX_KEY + 1) if p % 12 in chord_pc_set),
+        key=lambda p: abs(p - target_center),
+    )
+    return [nearest]
 
 
 def _choose_bass_note(root_pc: int, lo: int, hi: int, prev_bass: Optional[int]) -> int:
@@ -1043,7 +1217,7 @@ def _plan_pop_chords(
     bpm = float(plan_rng.uniform(78.0, 130.0))
     clock = PerformanceClock(
         base_bpm=bpm,
-        start_offset_sec=float(timing_rng.uniform(0.08, 0.35)),
+        start_offset_sec=min(float(timing_rng.uniform(0.08, 0.35)), config.active_end_sec * 0.08),
         rubato_depth=float(timing_rng.uniform(0.015, 0.035)),
         swing_ratio=0.5,
         beat_jitter_std_sec=float(timing_rng.uniform(0.005, 0.011)),
@@ -1089,7 +1263,7 @@ def _plan_pop_chords(
     prev_voicing: Optional[List[int]] = None
     prev_bass: Optional[int] = None
     bar_idx = 0
-    safe_stop = config.active_end_sec - 0.75
+    safe_stop = max(config.active_end_sec * 0.72, config.active_end_sec - 0.75)
     pedal_active = False
 
     while True:
@@ -1342,7 +1516,7 @@ def _plan_jazz_voicings(
 
     clock = PerformanceClock(
         base_bpm=bpm,
-        start_offset_sec=float(timing_rng.uniform(0.08, 0.32)),
+        start_offset_sec=min(float(timing_rng.uniform(0.08, 0.32)), config.active_end_sec * 0.08),
         rubato_depth=float(timing_rng.uniform(0.015, 0.040)),
         swing_ratio=swing_ratio,
         beat_jitter_std_sec=float(timing_rng.uniform(0.005, 0.012)),
@@ -1370,7 +1544,7 @@ def _plan_jazz_voicings(
     prev_voicing: Optional[List[int]] = None
     prev_bass: Optional[int] = None
     bar_idx = 0
-    safe_stop = config.active_end_sec - 0.75
+    safe_stop = max(config.active_end_sec * 0.72, config.active_end_sec - 0.75)
     grace_count = 0
     comp_offbeat_count = 0
     comp_total_count = 0
@@ -1644,7 +1818,7 @@ def _plan_ballad_arpeggio(
     bpm = float(plan_rng.uniform(56.0, 86.0)) if beats_per_bar <= 4 else float(plan_rng.uniform(96.0, 128.0))
     clock = PerformanceClock(
         base_bpm=bpm,
-        start_offset_sec=float(timing_rng.uniform(0.10, 0.35)),
+        start_offset_sec=min(float(timing_rng.uniform(0.10, 0.35)), config.active_end_sec * 0.08),
         rubato_depth=float(timing_rng.uniform(0.030, 0.055)),
         swing_ratio=0.5,
         beat_jitter_std_sec=float(timing_rng.uniform(0.006, 0.014)),
@@ -1668,7 +1842,7 @@ def _plan_ballad_arpeggio(
     notes: List[RawNote] = []
     prev_bass: Optional[int] = None
     bar_idx = 0
-    safe_stop = config.active_end_sec - 0.90
+    safe_stop = max(config.active_end_sec * 0.72, config.active_end_sec - 0.90)
     pedal_active = False
 
     while True:
@@ -1866,17 +2040,36 @@ def _plan_dry_staccato(
 ) -> Tuple[List[RawNote], List[RawCC64], Dict[str, Any]]:
     del pedal_rng  # Strictly unpedaled style!
     tonic = _sample_stratified_tonic(seed, clip_index, "dry_staccato")
-    is_minor = bool(plan_rng.random() < 0.35)
-    scale = MINOR_SCALE if is_minor else MAJOR_SCALE
 
     # Cycle families deterministically across clip_index so every corpus hits all families
     families = ("staccato_chords", "alberti_ornaments", "boogie_ragtime", "alternating_hocket")
     family = families[int(clip_index) % len(families)]
 
+    if family == "boogie_ragtime":
+        mode_name = "mixolydian"
+        scale = MIXOLYDIAN_SCALE
+        prog: Tuple[Tuple[int, str], ...] = (
+            (0, "dom7"), (0, "dom7"), (5, "dom7"), (7, "dom7"),
+        )
+    else:
+        is_minor = bool(plan_rng.random() < 0.35)
+        mode_name = "minor" if is_minor else "major"
+        scale = MINOR_SCALE if is_minor else MAJOR_SCALE
+        major_progs = (
+            ((0, "maj"), (5, "maj"), (7, "dom7"), (0, "maj")),
+            ((0, "maj"), (9, "min"), (2, "min"), (7, "maj")),
+        )
+        minor_progs = (
+            ((0, "min"), (5, "min"), (7, "dom7"), (0, "min")),
+            ((0, "min"), (8, "maj"), (5, "min"), (7, "maj")),
+        )
+        progs = minor_progs if is_minor else major_progs
+        prog = progs[int(plan_rng.integers(0, len(progs)))]
+
     bpm = float(plan_rng.uniform(102.0, 158.0))
     clock = PerformanceClock(
         base_bpm=bpm,
-        start_offset_sec=float(timing_rng.uniform(0.06, 0.28)),
+        start_offset_sec=min(float(timing_rng.uniform(0.06, 0.28)), config.active_end_sec * 0.08),
         rubato_depth=float(timing_rng.uniform(0.010, 0.025)),
         swing_ratio=0.5,
         beat_jitter_std_sec=float(timing_rng.uniform(0.004, 0.009)),
@@ -1892,19 +2085,11 @@ def _plan_dry_staccato(
         dynamics_rng=dynamics_rng,
     )
 
-    prog_choices = (
-        ((0, "maj"), (5, "maj"), (7, "dom7"), (0, "maj")),
-        ((0, "min"), (5, "min"), (7, "dom7"), (0, "min")),
-        ((0, "maj"), (9, "min"), (2, "min"), (7, "maj")),
-        ((0, "dom7"), (0, "dom7"), (5, "dom7"), (7, "dom7")),
-    )
-    prog = prog_choices[3] if family == "boogie_ragtime" else prog_choices[int(plan_rng.integers(0, 3))]
-
     notes: List[RawNote] = []
     rh_scale = _scale_pitches(tonic, scale, 60, 88)
     prev_voicing: Optional[List[int]] = None
     bar_idx = 0
-    safe_stop = config.active_end_sec - 0.65
+    safe_stop = max(config.active_end_sec * 0.72, config.active_end_sec - 0.65)
 
     while True:
         bar_beat = bar_idx * 4.0
@@ -2109,7 +2294,7 @@ def _plan_dry_staccato(
     meta = {
         "tonic": TONIC_NAMES[tonic],
         "tonic_pc": tonic,
-        "mode": "minor" if is_minor else "major",
+        "mode": mode_name,
         "bpm": round(bpm, 2),
         "staccato_family": family,
     }
@@ -2135,7 +2320,7 @@ def _plan_repedaling_study(
     bpm = float(plan_rng.uniform(66.0, 114.0))
     clock = PerformanceClock(
         base_bpm=bpm,
-        start_offset_sec=float(timing_rng.uniform(0.10, 0.30)),
+        start_offset_sec=min(float(timing_rng.uniform(0.10, 0.30)), config.active_end_sec * 0.08),
         rubato_depth=float(timing_rng.uniform(0.015, 0.035)),
         swing_ratio=0.5,
         beat_jitter_std_sec=float(timing_rng.uniform(0.004, 0.009)),
@@ -2175,7 +2360,8 @@ def _plan_repedaling_study(
 
     step_idx = 0
     beat_cur = 0.0
-    safe_stop = config.active_end_sec - 1.15
+    safe_stop = max(config.active_end_sec * 0.68, config.active_end_sec - 1.15)
+    min_span_sec = min(0.70, config.active_end_sec * 0.30)
 
     while True:
         t_start = clock.nominal_sec(beat_cur)
@@ -2198,13 +2384,19 @@ def _plan_repedaling_study(
         bass = _choose_bass_note(root_pc, 26, 48, prev_bass)
         prev_bass = bass
         beat_sec = clock.local_beat_sec(beat_cur)
-        span_beats = 2.0 if gtype in ("clean_chord_clear", "delayed_legato_catch") else 3.0
-        span_sec = min(safe_stop - t_start + 0.55, span_beats * beat_sec)
-        if span_sec < 0.70:
+        if config.active_end_sec < 4.0:
+            span_beats = 1.5
+        else:
+            span_beats = 2.0 if gtype in ("clean_chord_clear", "delayed_legato_catch") else 3.0
+        span_sec = min(config.active_end_sec - 0.15 - t_start, span_beats * beat_sec)
+        if span_sec < min_span_sec:
             break
 
         gesture_counts[gtype] += 1
         target_cc = int(pedal_rng.integers(96, 126))
+        # Upper bound keeping every note release safely away from the next gesture's pedal downstroke
+        next_t_nom = clock.nominal_sec(beat_cur + span_beats)
+        gesture_note_end_cap = min(config.active_end_sec - 0.08, next_t_nom - 0.12)
 
         if gtype == "clean_chord_clear":
             # Lift >= 65 ms below 64 before new chord, fingers release early under sustain!
@@ -2221,8 +2413,11 @@ def _plan_repedaling_study(
                 pedal.press(down_t, target_val=target_cc, continuous=True)
                 pedal_active = True
 
-            # Strike chord & bass, lift fingers 0.20-0.45 s later while pedal carries full span
-            key_hold = min(span_sec * 0.40, float(timing_rng.uniform(0.18, 0.42)))
+            # Strike chord & bass, hold fingers comfortably past down_t (+75..260 ms, well outside 20 ms guard)
+            # then lift early under sustain so key_offset diverges cleanly from sustained offset!
+            min_clear_hold = max(0.18, (down_t - t_start) + 0.075)
+            key_hold = min(max(min_clear_hold, span_sec * 0.40), float(timing_rng.uniform(0.20, 0.42)))
+            key_hold = max(min_clear_hold, min(key_hold, max(min_clear_hold, gesture_note_end_cap - t_start)))
             _emit_rolled_chord(
                 notes,
                 [bass] + voicing,
@@ -2239,11 +2434,12 @@ def _plan_repedaling_study(
                 top_boost=9.0,
                 timing_rng=timing_rng,
                 active_end_sec=config.active_end_sec,
+                max_note_end_sec=gesture_note_end_cap,
             )
 
         elif gtype == "delayed_legato_catch":
-            # New chord strikes FIRST; pedal lifts right at attack and re-presses 80-115 ms AFTER
-            # attack while fingers stay down >= 60 ms PAST the new pedal-down so new pedal catches it!
+            # New chord strikes FIRST; pedal lifts right at attack and re-presses 75-110 ms AFTER
+            # attack while fingers stay down >= 70 ms PAST the new pedal-down (well beyond 20 ms guard)!
             if pedal_active:
                 lift_t = max(0.02, t_start + 0.005)
                 dwell_ms = float(pedal_rng.uniform(75.0, 110.0))
@@ -2259,9 +2455,10 @@ def _plan_repedaling_study(
                 pedal.press(down_t, target_val=target_cc, continuous=True)
                 pedal_active = True
 
-            # Hold fingers comfortably past down_t (+80 to +220 ms) then lift under sustain!
-            catch_hold = max(0.24, (down_t - t_start) + float(timing_rng.uniform(0.08, 0.22)))
-            catch_hold = min(catch_hold, span_sec - 0.25)
+            # Hold fingers comfortably past down_t (+85 to +220 ms) then lift under sustain!
+            min_catch_hold = (down_t - t_start) + 0.085
+            catch_hold = max(min_catch_hold, (down_t - t_start) + float(timing_rng.uniform(0.09, 0.22)))
+            catch_hold = min(catch_hold, max(min_catch_hold, gesture_note_end_cap - t_start))
             _emit_rolled_chord(
                 notes,
                 [bass] + voicing,
@@ -2278,32 +2475,46 @@ def _plan_repedaling_study(
                 top_boost=8.0,
                 timing_rng=timing_rng,
                 active_end_sec=config.active_end_sec,
+                max_note_end_sec=gesture_note_end_cap,
             )
 
         elif gtype == "repeated_chord_through_lift":
             # Rapid repeated strikes of the exact same voicing:
             # Strike 0 & 1 under sustain (strike 0 capped by strike 1!), then pedal lift cleanly
-            # separates strike 1 from strike 2, and strike 2 releases inside/after the new hold!
+            # separates strike 1 from strike 2, and strike 2 releases cleanly under the new hold!
             rep_step = float(timing_rng.uniform(0.24, 0.36))
             if not pedal_active:
-                pedal.press(t_start + 0.02, target_val=target_cc, continuous=True)
+                down_t0 = t_start + 0.02
+                pedal.press(down_t0, target_val=target_cc, continuous=True)
                 pedal_active = True
+            else:
+                down_t0 = t_start
 
             n_reps = min(4, max(3, int(span_sec / rep_step)))
             lift_idx = 2  # lift pedal right before strike 2
+            lift_start_t = clock.nominal_sec(beat_cur + (lift_idx * rep_step) / beat_sec) - 0.065
+            lift_dwell = float(pedal_rng.uniform(70.0, 95.0))
             for r_i in range(n_reps):
                 r_beat = beat_cur + (r_i * rep_step) / beat_sec
                 r_t = clock.nominal_sec(r_beat)
                 if r_t >= safe_stop:
                     break
                 if r_i == lift_idx:
-                    pedal.repedal(
-                        max(0.02, r_t - 0.065),
-                        lift_dwell_ms=float(pedal_rng.uniform(70.0, 95.0)),
+                    _, down_t_lift = pedal.repedal(
+                        max(0.02, lift_start_t),
+                        lift_dwell_ms=lift_dwell,
                         target_val=int(pedal_rng.integers(90, 122)),
                         continuous=True,
                     )
-                r_dur = min(rep_step * 0.58, 0.17)
+                    r_dur = max(0.11, (down_t_lift - r_t) + 0.085)
+                    end_cap_i = gesture_note_end_cap
+                elif r_i == lift_idx - 1:
+                    # Release cleanly before the new pedal-downstroke (inside old hold or lift, never in guard!)
+                    r_dur = min(rep_step * 0.50, 0.14)
+                    end_cap_i = min(gesture_note_end_cap, lift_start_t + lift_dwell / 1000.0 - 0.030)
+                else:
+                    r_dur = min(rep_step * 0.58, 0.17)
+                    end_cap_i = gesture_note_end_cap
                 _emit_rolled_chord(
                     notes,
                     voicing,
@@ -2320,42 +2531,51 @@ def _plan_repedaling_study(
                     top_boost=6.0,
                     timing_rng=timing_rng,
                     active_end_sec=config.active_end_sec,
+                    max_note_end_sec=end_cap_i,
                 )
-            # Anchor bass on strike 0
+            # Anchor bass on strike 0 (releases well after down_t0 and well before lift)
             b_on, b_nom = clock.attack_sec(beat_cur, hand="lh")
             if b_on < safe_stop:
-                notes.append(
-                    RawNote(
-                        onset_sec=b_on,
-                        offset_sec=min(config.active_end_sec - 0.10, b_on + 0.22),
-                        midi_key=bass,
-                        velocity=dynamics.velocity(beat_cur, role_bias=3.0),
-                        hand="lh",
-                        voice="repedal_bass",
-                        intended_sec=b_nom,
+                b_off = min(gesture_note_end_cap, b_on + 0.22)
+                if b_off > b_on + 0.04:
+                    notes.append(
+                        RawNote(
+                            onset_sec=b_on,
+                            offset_sec=b_off,
+                            midi_key=bass,
+                            velocity=dynamics.velocity(beat_cur, role_bias=3.0),
+                            hand="lh",
+                            voice="repedal_bass",
+                            intended_sec=b_nom,
+                        )
                     )
-                )
 
         else:  # half_pedal_flutter
             # Continuous above-threshold half-pedal dip (stays >= 64) followed by a quick
-            # below-threshold flutter clear (45-70 ms below 64)
+            # below-threshold flutter clear (50-75 ms below 64)
             if not pedal_active:
-                pedal.press(t_start + 0.025, target_val=118, continuous=True)
+                down_t_h = t_start + 0.025
+                pedal.press(down_t_h, target_val=118, continuous=True)
                 pedal_active = True
             else:
-                pedal.repedal(
+                _, down_t_h = pedal.repedal(
                     max(0.02, t_start - 0.03),
                     lift_dwell_ms=float(pedal_rng.uniform(55.0, 80.0)),
                     target_val=118,
                     continuous=True,
                 )
 
-            # Chord + moving inner melody over half-pedal dip
+            # Chord + moving inner melody over half-pedal dip (release cleanly before flutter clear!)
+            flut_t = t_start + span_sec * 0.65
+            flut_dwell = float(pedal_rng.uniform(50.0, 75.0))
+            chord_cap = min(gesture_note_end_cap, flut_t - 0.03)
+            min_h_hold = max(0.16, (down_t_h - t_start) + 0.075)
+            h_dur = max(min_h_hold, min(0.32, span_sec * 0.30))
             _emit_rolled_chord(
                 notes,
                 [bass] + voicing,
                 beat=beat_cur,
-                dur_sec=min(0.32, span_sec * 0.30),
+                dur_sec=h_dur,
                 clock=clock,
                 dynamics=dynamics,
                 hand="rh",
@@ -2367,28 +2587,31 @@ def _plan_repedaling_study(
                 top_boost=10.0,
                 timing_rng=timing_rng,
                 active_end_sec=config.active_end_sec,
+                max_note_end_sec=chord_cap,
             )
             # Above-threshold half-pedal dip: 118 -> 70 -> 114
             dip_t = t_start + span_sec * 0.36
-            pedal.modulate_hold(t_start + 0.08, dip_t + 0.25, low_val=68, high_val=118, step_ms=70.0)
+            pedal.modulate_hold(down_t_h + 0.08, min(flut_t - 0.04, dip_t + 0.25), low_val=68, high_val=118, step_ms=70.0)
             # Fast below-threshold flutter clear at 65% through span
-            flut_t = t_start + span_sec * 0.65
+            down_t_flut = flut_t + flut_dwell / 1000.0
             if flut_t < config.pedal_close_sec - 0.25:
-                pedal.repedal(
+                _, down_t_flut = pedal.repedal(
                     flut_t,
-                    lift_dwell_ms=float(pedal_rng.uniform(50.0, 75.0)),
+                    lift_dwell_ms=flut_dwell,
                     target_val=int(pedal_rng.integers(88, 114)),
                     floor_val=int(pedal_rng.integers(12, 40)),
                     continuous=True,
                 )
-            # Soft echo note after flutter
+            # Soft echo note after flutter (releases cleanly >= 75 ms after down_t_flut!)
             echo_beat = beat_cur + span_beats * 0.68
-            if clock.nominal_sec(echo_beat) < safe_stop:
+            echo_t = clock.nominal_sec(echo_beat)
+            if echo_t < safe_stop:
+                echo_dur = max(0.18, (down_t_flut - echo_t) + 0.085)
                 _emit_rolled_chord(
                     notes,
                     voicing[-2:],
                     beat=echo_beat,
-                    dur_sec=0.22,
+                    dur_sec=echo_dur,
                     clock=clock,
                     dynamics=dynamics,
                     hand="rh",
@@ -2400,6 +2623,7 @@ def _plan_repedaling_study(
                     top_boost=5.0,
                     timing_rng=timing_rng,
                     active_end_sec=config.active_end_sec,
+                    max_note_end_sec=gesture_note_end_cap,
                 )
 
         beat_cur += span_beats
@@ -2814,6 +3038,27 @@ def generate_clip(
     return canonicalize_events_to_clip(raw_notes, raw_cc64, config=config, metadata=metadata)
 
 
+def count_repedal_guard_hits(
+    notes: Sequence[NoteEvent],
+    pedals: Sequence[PedalEvent],
+    *,
+    guard_sec: float = 0.020,
+) -> int:
+    """Count finalized notes that started before a pedal-down and released within ``guard_sec``
+    after that pedal-down (the 1-frame decoder repedal-guard zone where training sustain extension
+    and decoder repedal-guard suppression can disagree).
+    """
+    if not notes or not pedals:
+        return 0
+    hits = 0
+    for n in notes:
+        for p in pedals:
+            if n.onset_sec < p.onset_sec <= n.offset_sec <= p.onset_sec + guard_sec and p.offset_sec > n.offset_sec + 0.05:
+                hits += 1
+                break
+    return hits
+
+
 def compute_clip_stats(clip: GeneratedClip) -> Dict[str, Any]:
     """Compute quantitative musical & transcription-relevant statistics for a generated clip."""
     from labels import sustain_extend_notes
@@ -2822,7 +3067,12 @@ def compute_clip_stats(clip: GeneratedClip) -> Dict[str, Any]:
     pedals = clip.gt_pedals
     dur_clip = float(clip.metadata.get("clip_dur_sec", 30.0))
     if not notes:
-        return {"num_notes": 0}
+        return {
+            "style": clip.metadata.get("style"),
+            "num_notes": 0,
+            "pedal_intervals": len(pedals),
+            "repedal_guard_hits": 0,
+        }
 
     midi_keys = np.array([n.midi_key for n in notes], dtype=np.int32)
     vels = np.array([n.midi_velocity for n in notes], dtype=np.float64)
@@ -2921,6 +3171,7 @@ def compute_clip_stats(clip: GeneratedClip) -> Dict[str, Any]:
         "sustain_divergent_rate": sustain_divergent / max(1, len(notes)),
         "quiet_release_rate": quiet_release_under_sustain / max(1, len(notes)),
         "ioi_median": float(np.median(iois)),
+        "repedal_guard_hits": count_repedal_guard_hits(notes, pedals),
         "timing_residual_median_ms": clip.metadata.get("timing_residual_median_ms"),
         "within_beat_timing_corr": clip.metadata.get("within_beat_timing_corr"),
     }
@@ -2946,14 +3197,29 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--pedal-close-sec", type=float, default=29.2)
     p.add_argument("--post-roll-sec", type=float, default=2.0)
     p.add_argument("--binarize-cc64", action="store_true", help="Emit binary 0/127 CC64 in MIDI.")
+    p.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Allow atomically replacing existing clip directories and --stats-json.",
+    )
     p.add_argument("--stats-json", type=Path, default=None, help="Optional summary statistics JSON output.")
     return p
+
+
+def _path_is_within(child: Path, parent: Path) -> bool:
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = _build_arg_parser().parse_args(argv)
     if args.count <= 0:
         raise SystemExit("--count must be positive")
+    if args.start_index < 0:
+        raise SystemExit("--start-index must be >= 0")
     cfg = ClipConfig(
         lead_in_sec=args.lead_in_sec,
         clip_dur_sec=args.clip_dur_sec,
@@ -2964,19 +3230,55 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     out_root: Path = args.out
+    out_root_resolved = out_root.resolve()
+    planned: List[Tuple[int, str, Path]] = []
+    for i in range(args.count):
+        clip_idx = args.start_index + i
+        resolved_style = resolve_style(args.seed, clip_idx, args.style)
+        sub_dir = out_root / f"clip_{clip_idx:05d}_{resolved_style}"
+        planned.append((clip_idx, resolved_style, sub_dir))
+
+    # Preflight destination and --stats-json collisions BEFORE generating or writing any files
+    if args.stats_json is not None:
+        stats_resolved = args.stats_json.resolve()
+        if stats_resolved == out_root_resolved:
+            raise SystemExit(f"--stats-json ({args.stats_json}) must not equal --out ({out_root})")
+        for _, _, sub_dir in planned:
+            sub_resolved = sub_dir.resolve()
+            if stats_resolved == sub_resolved or _path_is_within(stats_resolved, sub_resolved):
+                raise SystemExit(
+                    f"--stats-json ({args.stats_json}) collides with planned clip output directory ({sub_dir})"
+                )
+        if not args.overwrite and args.stats_json.exists():
+            raise SystemExit(
+                f"Refusing to overwrite existing --stats-json {args.stats_json} (pass --overwrite)"
+            )
+
+    if not args.overwrite:
+        collisions = [str(sub_dir) for _, _, sub_dir in planned if sub_dir.exists()]
+        if collisions:
+            raise SystemExit(
+                f"Refusing to overwrite existing clip directories (pass --overwrite): {collisions[:3]}"
+            )
+
     out_root.mkdir(parents=True, exist_ok=True)
     all_stats: List[Dict[str, Any]] = []
 
-    for i in range(args.count):
-        clip_idx = args.start_index + i
+    for clip_idx, _resolved_style, sub_dir in planned:
         clip = generate_clip(seed=args.seed, clip_index=clip_idx, style=args.style, config=cfg)
-        sub_name = f"clip_{clip_idx:05d}_{clip.metadata['style']}"
-        write_clip_files(clip, out_root / sub_name)
+        write_clip_files(clip, sub_dir, overwrite=bool(args.overwrite))
         all_stats.append(compute_clip_stats(clip))
 
     if args.stats_json is not None:
         args.stats_json.parent.mkdir(parents=True, exist_ok=True)
-        args.stats_json.write_text(json.dumps(all_stats, indent=2) + "\n", encoding="utf-8")
+        fd, tmp_stats = tempfile.mkstemp(prefix=".stats_", suffix=".json", dir=str(args.stats_json.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json.dumps(all_stats, indent=2) + "\n")
+            os.replace(tmp_stats, args.stats_json)
+        finally:
+            if os.path.exists(tmp_stats):
+                os.unlink(tmp_stats)
 
     print(
         f"Generated {len(all_stats)} clips (style={args.style}, seed={args.seed}) -> {out_root}"
