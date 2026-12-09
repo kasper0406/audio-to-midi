@@ -909,6 +909,14 @@ def test_exact_quota_tie_breaking_overflow_safety_and_big_int_controlled_roundin
     assert pool._largest_remainder_quotas(1, [w_int_cli[c] for c in c2]) == [0, 1]
     w_int_prog = pool.validate_chain_weights(c2, {c2[0]: 9007199254740992, c2[1]: 9007199254740993})
     assert pool._largest_remainder_quotas(1, [w_int_prog[c] for c in c2]) == [0, 1]
+    # Finite CLI weights beyond float64 max (1e309) parse cleanly via Fraction
+    w_huge = pool.parse_chain_weights_arg(f"{c2[0]}=1e309,{c2[1]}=1", c2)
+    assert pool._largest_remainder_quotas(1, [w_huge[c] for c in c2]) == [1, 0]
+    # Lossless manifest weight round-trip preserves exact tie-breaking for 1 vs 1.0000000000000001
+    w_prec = pool.parse_chain_weights_arg(f"{c2[0]}=1,{c2[1]}=1.0000000000000001", c2)
+    serialized = {k: pool._serialize_exact_weight(v) for k, v in w_prec.items()}
+    replayed = pool.validate_chain_weights(c2, serialized)
+    assert pool._largest_remainder_quotas(1, [replayed[c] for c in c2]) == [0, 1]
     # Overflow-safe large float weights
     w_big = pool.validate_chain_weights(
         c2,
@@ -954,6 +962,22 @@ def test_vintage_one_lsb_activity_guard_and_content_slice_validation(tmp_path):
             workers=1,
         )
     assert not (dst / "default" / "clip_00" / "performance.flac").exists()
+
+    # Pool builder must refuse a sub-activity 16 kHz square wave even if 48k upsampling overshoots >1e-4
+    src_sq = tmp_path / "src_sq"
+    dst_sq = tmp_path / "dst_sq"
+    sq_1d = np.where((np.arange(5 * fx.SR_OUT) // 16) % 2 == 0, 9.5e-5, -9.5e-5).astype(np.float32)
+    _write_clip(src_sq / "default" / "clip_00", np.stack([sq_1d, sq_1d], axis=0), with_pedal=False)
+    with pytest.raises(ValueError, match="activity floor"):
+        pool.build_fx_pool(
+            src_sq,
+            dst_sq,
+            wet_fraction=1.0,
+            chains=("vintage_narrow_upright/v2.0",),
+            seed=77,
+            workers=1,
+        )
+    assert not (dst_sq / "default" / "clip_00" / "performance.flac").exists()
 
     dry = _make_piano_burst(0.5, sr=sr)
     for bad_slice in ((100, 100), (200, 100), (-1, 100), (0, dry.shape[1] + 1)):

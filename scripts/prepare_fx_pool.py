@@ -274,7 +274,7 @@ def deterministic_clip_seed(rel_path: str, global_seed: int) -> int:
     return int.from_bytes(digest[:4], "big")
 
 
-WeightLike = Union[int, float, Fraction]
+WeightLike = Union[int, float, Fraction, str]
 
 
 def _coerce_exact_weight(raw_w: Any, label: str) -> Fraction:
@@ -294,9 +294,7 @@ def _coerce_exact_weight(raw_w: Any, label: str) -> Fraction:
         if not s:
             raise ValueError(f"Empty weight for {label!r}")
         try:
-            # Reject NaN/Inf literals explicitly while preserving exact decimal/integer precision
-            if not math.isfinite(float(s)):
-                raise ValueError(f"Weight for {label!r} must be finite and >= 0, got {raw_w!r}")
+            # Parse directly with Fraction: rejects NaN/Inf literals while supporting exact decimals & >1e308
             frac = Fraction(s)
         except (ValueError, ZeroDivisionError) as exc:
             raise ValueError(f"Invalid numeric weight {raw_w!r} for {label!r}") from exc
@@ -305,6 +303,19 @@ def _coerce_exact_weight(raw_w: Any, label: str) -> Fraction:
     if frac < 0:
         raise ValueError(f"Weight for {label!r} must be finite and >= 0, got {raw_w!r}")
     return frac
+
+
+def _serialize_exact_weight(w: Fraction) -> Union[int, float, str]:
+    """Serialize a Fraction losslessly for JSON manifest replay."""
+    if w.denominator == 1:
+        return int(w.numerator)
+    try:
+        as_float = float(w)
+        if math.isfinite(as_float) and Fraction(as_float) == w:
+            return as_float
+    except OverflowError:
+        pass
+    return f"{w.numerator}/{w.denominator}"
 
 
 def validate_chain_weights(
@@ -986,6 +997,13 @@ def _process_one_clip(task: Dict[str, Any]) -> Dict[str, Any]:
                 dry_48k = fx.resample_to_sr(dry_48k, sr_read, fx.SR_WORK).astype(np.float64)
     else:
         stereo, sr_read = _read_stereo_float64(src_audio)
+        src_peak = float(np.max(np.abs(stereo))) if stereo.size > 0 else 0.0
+        src_act_rms = fx.active_rms(stereo, sr=sr_read)
+        if src_peak <= MIN_SOURCE_ACTIVITY_PEAK or src_act_rms <= MIN_SOURCE_ACTIVITY_RMS:
+            raise ValueError(
+                f"Wet clip '{src_rel}' ({chain_id}) native source audio below activity floor "
+                f"(peak={src_peak:.6e}, active_rms={src_act_rms:.6e}); refusing to publish silent/noise-floor clip."
+            )
         content_48k = fx.resample_to_sr(stereo, sr_read, fx.SR_WORK).astype(np.float64)
         n_lead = int(round(LEAD_IN_SEC * fx.SR_WORK))
         n_post = int(round(POST_ROLL_SEC * fx.SR_WORK))
@@ -1198,10 +1216,7 @@ def build_fx_pool(
         "wet_fraction_requested": float(resolved_wet_fraction),
         "chains_requested": list(resolved_chains),
         "chain_weights_requested": (
-            {
-                cid: (int(w) if w.denominator == 1 else float(w))
-                for cid, w in resolved_weights.items()
-            }
+            {cid: _serialize_exact_weight(w) for cid, w in resolved_weights.items()}
             if resolved_weights is not None
             else None
         ),
