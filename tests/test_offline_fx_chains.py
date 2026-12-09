@@ -63,10 +63,15 @@ def test_dsp_impulse_real_attack_and_ir_lpf_invariants():
         for label, delta in shifts.items():
             assert abs(delta) <= lim_atk, f"{cid} {label} attack shift {delta} (limit {lim_atk})"
 
-    mono_db = fx.verify_mono_attack_compatibility()
-    assert set(mono_db.keys()) == set(fx.VALID_CHAINS)
-    for cid, db in mono_db.items():
+    mono_db_5ms = fx.verify_mono_attack_compatibility(window_ms=5.0)
+    assert set(mono_db_5ms.keys()) == set(fx.VALID_CHAINS)
+    for cid, db in mono_db_5ms.items():
         assert db >= -3.0, f"{cid} mono-fold 5 ms attack cancellation: {db:+.3f} dB"
+
+    mono_db_150ms = fx.verify_mono_attack_compatibility(window_ms=150.0)
+    assert set(mono_db_150ms.keys()) == set(fx.VALID_CHAINS)
+    for cid, db in mono_db_150ms.items():
+        assert db >= -3.0, f"{cid} mono-fold 150 ms post-return cancellation: {db:+.3f} dB"
 
     lpf = fx.verify_ir_lpf_damping()
     for key, hf_pct in lpf.items():
@@ -606,8 +611,8 @@ def test_multiseed_multiphase_alignment_and_finalized_16k_contract(chain_id):
     final_16k, _gain, metrics = fx.finalize_16k_audio(out_16k)
     assert final_16k.shape == (2, int(round(orig_dur * fx.SR_OUT)))
     assert bool(np.all(np.isfinite(final_16k)))
-    assert pool.QUIET_PEAK_THRESHOLD < metrics["peak"] <= 0.941
-    if metrics["peak"] < 0.935:
+    assert pool.QUIET_PEAK_THRESHOLD < metrics["peak"] <= 0.94 + 1e-5
+    if metrics["peak"] < 0.9399:
         rms_db = 20.0 * np.log10(max(metrics["active_rms_stereo"], 1e-12))
         assert abs(rms_db - (-23.0)) <= 0.1, f"{chain_id} active RMS {rms_db:.3f} dBFS"
 
@@ -857,3 +862,95 @@ def test_weighted_controlled_rounding_and_v2_default_pool_build(tmp_path):
         assert m2["kind_counts"].get("wet_cached", 0) == 0
     finally:
         fx.IMPLEMENTATION_REVISION = orig_rev
+
+
+@pytest.mark.parametrize("chain_id", fx.VALID_CHAINS)
+def test_hard_panned_stereo_direct_onset_and_pre_ringing_bounds(chain_id):
+    lim48, lim16 = fx.impulse_alignment_limits(chain_id)
+    for amp_l, amp_r, dom_ch, quiet_ch in (
+        (0.5, 0.005, "L", "R"),
+        (0.005, 0.5, "R", "L"),
+    ):
+        res = fx.measure_impulse_shifts_for_chain(
+            chain_id, seed=123, nominal=True, amplitudes=(amp_l, amp_r)
+        )
+        # Global full-buffer peak stays aligned on dominant channel, mid, and stereo magnitude
+        for ch in (dom_ch, "mid", "mag"):
+            assert abs(res["shifts_48k"][ch]) <= lim48 and abs(res["shifts_48k"][ch]) <= 47, (
+                f"{chain_id} panned ({amp_l}/{amp_r}) global 48k {ch}={res['shifts_48k'][ch]}"
+            )
+            assert abs(res["shifts_16k"][ch]) <= lim16 and abs(res["shifts_16k"][ch]) <= 15, (
+                f"{chain_id} panned ({amp_l}/{amp_r}) global 16k {ch}={res['shifts_16k'][ch]}"
+            )
+        # Quiet channel's direct-arrival peak stays observable and aligned before wet returns
+        assert abs(res["direct_shifts_48k"][quiet_ch]) <= lim48, (
+            f"{chain_id} panned ({amp_l}/{amp_r}) direct 48k {quiet_ch}={res['direct_shifts_48k'][quiet_ch]}"
+        )
+        assert abs(res["direct_shifts_16k"][quiet_ch]) <= lim16, (
+            f"{chain_id} panned ({amp_l}/{amp_r}) direct 16k {quiet_ch}={res['direct_shifts_16k'][quiet_ch]}"
+        )
+        # Pre-onset oversampling ringing stays strictly < -26 dB (< 0.05 of direct peak)
+        for ch in (dom_ch, "mid", "mag"):
+            assert res["pre_onset_ratio_48k"][ch] < 0.05, (
+                f"{chain_id} pre-onset ringing on {ch}: {res['pre_onset_ratio_48k'][ch]:.4f}"
+            )
+
+
+def test_exact_quota_tie_breaking_overflow_safety_and_big_int_controlled_rounding():
+    # Exact rational tie-break: remainders are [1/7, 3/7, 3/7] -> index 1 beats index 2
+    assert pool._largest_remainder_quotas(2, [1, 3, 10]) == [0, 1, 1]
+    # Overflow-safe large float weights
+    w_big = pool.validate_chain_weights(
+        ("amp_cab_overdrive/v2.0", "modern_layered_mod/v2.0"),
+        {"amp_cab_overdrive/v2.0": 1e308, "modern_layered_mod/v2.0": 1e308},
+    )
+    assert pool._largest_remainder_quotas(10, list(w_big.values())) == [5, 5]
+    # Arbitrary-precision integer controlled rounding above float64 exact integer range (2^53)
+    big = (1 << 53) + 1
+    assert pool._controlled_rounding_matrix([big], [big]) == [[big]]
+    # Verify per-cell floor/ceiling bounds on uneven strata
+    rows = [4, 13, 25]
+    cols = [18, 9, 3, 4, 4, 2, 2]
+    mat = pool._controlled_rounding_matrix(rows, cols)
+    n = sum(rows)
+    assert [sum(r) for r in mat] == rows
+    assert [sum(mat[g][j] for g in range(len(rows))) for j in range(len(cols))] == cols
+    for g, r in enumerate(rows):
+        for j, c in enumerate(cols):
+            lo, rem = divmod(r * c, n)
+            hi = lo + (1 if rem > 0 else 0)
+            assert lo <= mat[g][j] <= hi
+
+
+def test_vintage_one_lsb_activity_guard_and_content_slice_validation():
+    sr = fx.SR_WORK
+    one_lsb = np.full((2, sr), 2.0 ** -23, dtype=np.float64)
+    out_lsb, p_lsb = fx.apply_chain(one_lsb, "vintage_narrow_upright/v2.0", seed=77, nominal=False)
+    assert p_lsb["noise_added"] is False
+
+    dry = _make_piano_burst(0.5, sr=sr)
+    for bad_slice in ((100, 100), (200, 100), (-1, 100), (0, dry.shape[1] + 1)):
+        with pytest.raises(ValueError, match="Invalid content_slice"):
+            fx.apply_chain(dry, "vintage_narrow_upright/v2.0", seed=1, content_slice=bad_slice)
+
+
+def test_post_flac_verification_rejects_swapped_channels_and_preserves_prior_clip(tmp_path, monkeypatch):
+    src = tmp_path / "src_clip"
+    dst = tmp_path / "dst_clip"
+    audio_orig = _make_piano_burst(1.0, sr=fx.SR_OUT, scale=0.30, f0=261.63).astype(np.float32)
+    audio_orig[1] *= 0.5  # distinct L/R channels
+    _write_clip(src, audio_orig, with_pedal=False)
+    pool._publish_clip_atomically(src, dst, audio_orig, {"ok": "orig"})
+    prior_flac = (dst / "performance.flac").read_bytes()
+
+    real_write = pool._atomic_write_flac
+
+    def _corrupt_swap_channels(path, audio_ch_first, sr):
+        swapped = np.stack([audio_ch_first[1], audio_ch_first[0]], axis=0)
+        return real_write(path, swapped, sr)
+
+    monkeypatch.setattr(pool, "_atomic_write_flac", _corrupt_swap_channels)
+    with pytest.raises(ValueError, match="waveform mismatch"):
+        pool._publish_clip_atomically(src, dst, audio_orig, {"ok": "bad"})
+
+    assert (dst / "performance.flac").read_bytes() == prior_flac

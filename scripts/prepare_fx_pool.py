@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import collections
 import csv
+from fractions import Fraction
 import hashlib
 import json
 import math
@@ -288,7 +289,7 @@ def validate_chain_weights(
             f"(missing={missing}, extra={extra})"
         )
     validated: Dict[str, float] = {}
-    total = 0.0
+    frac_total = Fraction(0)
     for cid in chains:
         raw_w = chain_weights[cid]
         if isinstance(raw_w, bool) or not isinstance(raw_w, (int, float)):
@@ -297,8 +298,8 @@ def validate_chain_weights(
         if not math.isfinite(w) or w < 0.0:
             raise ValueError(f"Weight for {cid!r} must be finite and >= 0, got {raw_w!r}")
         validated[cid] = w
-        total += w
-    if total <= 0.0:
+        frac_total += Fraction(w)
+    if frac_total <= 0:
         raise ValueError("Sum of chain_weights must be > 0")
     return validated
 
@@ -326,19 +327,36 @@ def parse_chain_weights_arg(raw: str, chains: Sequence[str]) -> Dict[str, float]
 
 
 def _largest_remainder_quotas(total: int, weights: Sequence[float]) -> List[int]:
-    """Apportion integer `total` across `weights` via deterministic largest-remainder rounding."""
+    """Apportion integer `total` across `weights` via exact rational largest-remainder rounding."""
     n = len(weights)
     if total <= 0 or n == 0:
         return [0] * n
-    w_sum = float(sum(weights))
-    if w_sum <= 0.0:
+    fracs: List[Fraction] = []
+    for w in weights:
+        if isinstance(w, bool) or not isinstance(w, (int, float)):
+            raise ValueError(f"Weight must be numeric, got {w!r}")
+        if isinstance(w, float) and not math.isfinite(w):
+            raise ValueError(f"Weight must be finite, got {w!r}")
+        if w < 0:
+            raise ValueError(f"Weight must be >= 0, got {w!r}")
+        fracs.append(Fraction(w))
+    w_sum = sum(fracs, Fraction(0))
+    if w_sum <= 0:
         raise ValueError("Weights must have positive sum")
-    exact = [(float(w) / w_sum) * float(total) for w in weights]
-    floors = [int(math.floor(v)) for v in exact]
+
+    floors: List[int] = []
+    remainders: List[Fraction] = []
+    for f in fracs:
+        exact = (f * total) / w_sum
+        fl = exact.numerator // exact.denominator
+        floors.append(fl)
+        remainders.append(exact - fl)
     rem = total - sum(floors)
-    order = sorted(range(n), key=lambda i: (-(exact[i] - floors[i]), i))
+    order = sorted(range(n), key=lambda i: (-remainders[i], i))
     for i in order[:rem]:
         floors[i] += 1
+    if sum(floors) != total:
+        raise RuntimeError(f"Largest-remainder quota sum {sum(floors)} != requested total {total}")
     return floors
 
 
@@ -346,37 +364,36 @@ def _controlled_rounding_matrix(
     row_totals: Sequence[int],
     col_totals: Sequence[int],
 ) -> List[List[int]]:
-    """Deterministic controlled rounding of E[g, j] = row[g] * col[j] / N with exact margins.
+    """Deterministic exact-integer controlled rounding of E[g, j] = row[g] * col[j] / N.
 
-    Uses exact min-cost max-flow (SPFA) on the bipartite network of fractional remainders
-    `F[g, j] = E[g, j] - floor(E[g, j]) > 0`, guaranteeing:
+    Uses exact integer `divmod(row[g] * col[j], total)` and min-cost max-flow (SPFA) with
+    arbitrary-precision integer costs over edges with positive remainder, guaranteeing:
       - `sum_j M[g, j] == row_totals[g]` for all rows `g`,
       - `sum_g M[g, j] == col_totals[j]` for all cols `j`,
       - `floor(E[g, j]) <= M[g, j] <= ceil(E[g, j])` for every cell `(g, j)`.
     """
     n_rows = len(row_totals)
     n_cols = len(col_totals)
-    total = int(sum(row_totals))
-    if total != int(sum(col_totals)):
-        raise ValueError(f"Row total ({total}) != col total ({sum(col_totals)})")
+    rows_int = [int(r) for r in row_totals]
+    cols_int = [int(c) for c in col_totals]
+    total = sum(rows_int)
+    if total != sum(cols_int):
+        raise ValueError(f"Row total ({total}) != col total ({sum(cols_int)})")
+    if any(r < 0 for r in rows_int) or any(c < 0 for c in cols_int):
+        raise ValueError("Row and column totals must be non-negative")
     if n_rows == 0 or n_cols == 0 or total == 0:
         return [[0] * n_cols for _ in range(n_rows)]
 
     mat = [[0] * n_cols for _ in range(n_rows)]
-    frac = [[0.0] * n_cols for _ in range(n_rows)]
+    rem_mat = [[0] * n_cols for _ in range(n_rows)]
     for g in range(n_rows):
         for j in range(n_cols):
-            e = (float(row_totals[g]) * float(col_totals[j])) / float(total)
-            fl = int(math.floor(e + 1e-12))
-            if fl > row_totals[g]:
-                fl = row_totals[g]
-            if fl > col_totals[j]:
-                fl = col_totals[j]
+            fl, rem = divmod(rows_int[g] * cols_int[j], total)
             mat[g][j] = fl
-            frac[g][j] = max(0.0, e - float(fl))
+            rem_mat[g][j] = rem
 
-    row_def = [int(row_totals[g]) - sum(mat[g]) for g in range(n_rows)]
-    col_def = [int(col_totals[j]) - sum(mat[g][j] for g in range(n_rows)) for j in range(n_cols)]
+    row_def = [rows_int[g] - sum(mat[g]) for g in range(n_rows)]
+    col_def = [cols_int[j] - sum(mat[g][j] for g in range(n_rows)) for j in range(n_cols)]
     deficit = sum(row_def)
     if deficit == 0:
         return mat
@@ -385,10 +402,11 @@ def _controlled_rounding_matrix(
     s_node = 0
     t_node = n_rows + n_cols + 1
     n_nodes = t_node + 1
-    # Edge representation: [to, rev_idx, cap, cost]
-    graph: List[List[List[Any]]] = [[] for _ in range(n_nodes)]
+    tie_scale = n_rows * n_cols + 1
+    # Edge representation: [to, rev_idx, cap, int_cost]
+    graph: List[List[List[int]]] = [[] for _ in range(n_nodes)]
 
-    def _add_edge(u: int, v: int, cap: int, cost: float) -> int:
+    def _add_edge(u: int, v: int, cap: int, cost: int) -> int:
         fwd_idx = len(graph[u])
         rev_idx = len(graph[v])
         graph[u].append([v, rev_idx, cap, cost])
@@ -397,10 +415,10 @@ def _controlled_rounding_matrix(
 
     for g, d in enumerate(row_def):
         if d > 0:
-            _add_edge(s_node, 1 + g, d, 0.0)
+            _add_edge(s_node, 1 + g, d, 0)
     for j, d in enumerate(col_def):
         if d > 0:
-            _add_edge(1 + n_rows + j, t_node, d, 0.0)
+            _add_edge(1 + n_rows + j, t_node, d, 0)
 
     cell_edges: List[Tuple[int, int, int]] = []
     for g in range(n_rows):
@@ -409,34 +427,38 @@ def _controlled_rounding_matrix(
         for j in range(n_cols):
             if col_def[j] <= 0:
                 continue
-            if frac[g][j] > 1e-12:
-                # Prefer larger fractional remainders; tiny deterministic tie-break on (g, j)
-                cost = (1.0 - frac[g][j]) + 1e-9 * (g * n_cols + j)
+            rem = rem_mat[g][j]
+            if rem > 0:
+                # Exact integer cost: prefer larger remainder `rem`, deterministic tie-break on (g, j)
+                cost = (total - rem) * tie_scale + (g * n_cols + j)
                 e_idx = _add_edge(1 + g, 1 + n_rows + j, 1, cost)
                 cell_edges.append((g, j, e_idx))
 
     flow = 0
-    eps = 1e-12
     while flow < deficit:
-        dist = [float("inf")] * n_nodes
+        dist: List[Optional[int]] = [None] * n_nodes
         in_queue = [False] * n_nodes
         parent_node = [-1] * n_nodes
         parent_edge = [-1] * n_nodes
-        dist[s_node] = 0.0
+        dist[s_node] = 0
         q: collections.deque[int] = collections.deque([s_node])
         in_queue[s_node] = True
         while q:
             u = q.popleft()
             in_queue[u] = False
             du = dist[u]
+            assert du is not None
             for ei, (v, _rev, cap, cost) in enumerate(graph[u]):
-                if cap > 0 and du + cost + eps < dist[v]:
-                    dist[v] = du + cost
-                    parent_node[v] = u
-                    parent_edge[v] = ei
-                    if not in_queue[v]:
-                        q.append(v)
-                        in_queue[v] = True
+                if cap > 0:
+                    cand = du + cost
+                    dv = dist[v]
+                    if dv is None or cand < dv:
+                        dist[v] = cand
+                        parent_node[v] = u
+                        parent_edge[v] = ei
+                        if not in_queue[v]:
+                            q.append(v)
+                            in_queue[v] = True
         if parent_node[t_node] == -1:
             raise RuntimeError("Controlled rounding network failed to route full deficit")
         v = t_node
@@ -651,20 +673,26 @@ def _publish_clip_atomically(
     try:
         staged_flac = stage_dir / "performance.flac"
         _atomic_write_flac(staged_flac, out_16k, fx.SR_OUT)
-        # Verify post-FLAC quantization integrity before publishing
+        # Verify post-FLAC quantization integrity (waveform match, bounds, finiteness) before publishing
         dec_audio, dec_sr = sf.read(str(staged_flac), dtype="float32", always_2d=True)
-        if dec_sr != fx.SR_OUT or dec_audio.shape != (out_16k.shape[1], 2):
+        expected_audio = np.asarray(out_16k, dtype=np.float32).T
+        if dec_sr != fx.SR_OUT or dec_audio.shape != expected_audio.shape:
             raise ValueError(
                 f"Post-FLAC verification shape/sr mismatch for {dst_dir}: "
-                f"got shape={dec_audio.shape}, sr={dec_sr}, expected {(out_16k.shape[1], 2)} @ {fx.SR_OUT}"
+                f"got shape={dec_audio.shape}, sr={dec_sr}, expected {expected_audio.shape} @ {fx.SR_OUT}"
             )
         if not bool(np.all(np.isfinite(dec_audio))):
             raise ValueError(f"Post-FLAC audio contains non-finite values for {dst_dir}")
+        max_err = float(np.max(np.abs(dec_audio - expected_audio))) if dec_audio.size > 0 else 0.0
+        if max_err > 1e-5:
+            raise ValueError(
+                f"Post-FLAC waveform mismatch for {dst_dir}: max_abs_err={max_err:.6e} (> 1e-5 PCM-24 tol)"
+            )
         dec_peak = float(np.max(np.abs(dec_audio))) if dec_audio.size > 0 else 0.0
-        if dec_peak <= QUIET_PEAK_THRESHOLD or dec_peak > 0.941:
+        if dec_peak <= QUIET_PEAK_THRESHOLD or dec_peak > 0.94 + 1e-5:
             raise ValueError(
                 f"Post-FLAC peak out of bounds ({dec_peak:.6f}) for {dst_dir}; "
-                f"expected ({QUIET_PEAK_THRESHOLD}, 0.941]"
+                f"expected ({QUIET_PEAK_THRESHOLD}, 0.94001]"
             )
         _atomic_copy_file(src_dir / "performance.csv", stage_dir / "performance.csv")
         src_ped = src_dir / PEDAL_CSV_NAME

@@ -22,8 +22,14 @@ Implements 12 versioned pure-CPU downstream FX chains applied offline to acousti
    12. vintage_narrow_upright/v2.0
 
 DSP invariants:
-  - Strict zero-latency / causal onset alignment (< 1.0 ms across every chain, L/R/mid, at both
-    48 kHz and resampled+trimmed 16 kHz; legacy v1.1 chains stay within <=2 @ 48k / <=1 @ 16k).
+  - Zero-latency offline onset alignment (< 1.0 ms across every chain at both 48 kHz and
+    resampled+trimmed 16 kHz; legacy v1.1 chains stay within <=2 @ 48k / <=1 @ 16k). All EQ,
+    speaker-cabinet, compressor, delay, and envelope stages are strictly causal; 4x polyphase
+    oversampling uses centered zero-phase `resample_poly` with bounded pre-onset ringing
+    (< -25 dB relative to impulse peak). On hard-panned stereo inputs, global peak alignment is
+    enforced on dominant channel, mid `(L+R)/2`, and stereo magnitude `sqrt(L^2 + R^2)`, while
+    direct-arrival onset timing is verified separately on the quiet channel before cross-fed
+    wet returns arrive.
   - Room early reflections are inserted BEFORE the wet LPF (properly damped, never raw impulses).
   - Reverb wet-bus RMS normalization uses a single shared dry-derived active frame mask for both
     dry and wet RMS measurement (with an additional +6 dB wet-gain cap on v2.0 chains).
@@ -846,6 +852,14 @@ def apply_chain(
             raise ValueError(
                 f"Unknown pop_stage_bus style {style!r}, expected one of {VALID_POP_STAGE_STYLES}"
             )
+    if content_slice is not None:
+        s0, s1 = int(content_slice[0]), int(content_slice[1])
+        if s0 < 0 or s1 > stereo_arr.shape[1] or s0 >= s1:
+            raise ValueError(
+                f"Invalid content_slice {content_slice!r} for buffer length {stereo_arr.shape[1]}; "
+                "expected 0 <= start < end <= N"
+            )
+        content_slice = (s0, s1)
 
     rng = np.random.default_rng(seed)
     x, in_gain = normalize_to_active_dbfs(stereo_arr, -23.0, sr=SR_WORK, ref_slice=content_slice)
@@ -1447,10 +1461,11 @@ def apply_chain(
         hum_dbfs = float(rng.uniform(-66.0, -58.0)) if hum_on else -120.0
         hum_phase = float(rng.uniform(0.0, 2.0 * math.pi)) if hum_on else 0.0
 
-        # Verify piano activity before adding noise so silent sources never become eligible clips
-        ref_in = x[:, content_slice[0] : content_slice[1]] if content_slice else x
+        # Verify piano activity on the ORIGINAL unnormalized input before adding noise so
+        # silent or 1-LSB noise-floor sources never become eligible clips after input gain.
+        orig_ref = stereo_arr[:, content_slice[0] : content_slice[1]] if content_slice else stereo_arr
         has_piano_activity = (
-            float(np.max(np.abs(ref_in))) > 1e-5 and active_rms(ref_in, sr=SR_WORK) > 1e-6
+            float(np.max(np.abs(orig_ref))) > 1e-4 and active_rms(orig_ref, sr=SR_WORK) > 1e-5
         )
 
         x = apply_sos(
@@ -1600,11 +1615,16 @@ def measure_impulse_shifts_for_chain(
     nominal: bool = True,
     phase_offset_48k: int = 0,
     asymmetric: bool = False,
+    amplitudes: Optional[Tuple[float, float]] = None,
 ) -> Dict[str, Any]:
-    """Measure global absolute impulse peak shift on L, R, and mid at 48 kHz and 16 kHz.
+    """Measure global impulse peak, direct-arrival peak, and pre-onset ringing at 48 kHz & 16 kHz.
 
-    Searches the FULL output buffer (including wet returns) relative to the identically
-    resampled dry reference, so any louder delayed tap or reflection is caught immediately.
+    - Global peak searches the FULL output buffer on L, R, mid `(L+R)/2`, and stereo magnitude
+      `sqrt(L^2 + R^2)` relative to the identically resampled dry reference.
+    - Direct-arrival peak searches `[ref - 16, ref + 47]` @ 48 kHz and `[ref - 5, ref + 15]` @ 16 kHz
+      (strictly < 1.0 ms) so direct-onset alignment in a quiet hard-panned channel can be audited
+      separately from physically louder stereo-crossfed wet returns.
+    - `pre_onset_ratio_48k` bounds zero-phase oversampling pre-ringing strictly before `imp_idx_48k`.
     """
     lead_in = 1.0
     orig_dur = 2.0
@@ -1612,12 +1632,17 @@ def measure_impulse_shifts_for_chain(
     n_48k = int(round((lead_in + orig_dur + post_roll) * SR_WORK))
     imp_idx_48k = int(round((lead_in + 0.5) * SR_WORK)) + int(phase_offset_48k)
     imp = np.zeros((2, n_48k), dtype=np.float64)
-    imp[0, imp_idx_48k] = 0.5
-    imp[1, imp_idx_48k] = 0.38 if asymmetric else 0.5
+    if amplitudes is not None:
+        amp_l, amp_r = float(amplitudes[0]), float(amplitudes[1])
+    else:
+        amp_l, amp_r = (0.5, 0.38 if asymmetric else 0.5)
+    imp[0, imp_idx_48k] = amp_l
+    imp[1, imp_idx_48k] = amp_r
     content_slice = (int(round(lead_in * SR_WORK)), int(round((lead_in + orig_dur) * SR_WORK)))
 
     dry_16k = resample_and_trim_to_16k(imp, lead_in, orig_dur)
     dry_views_16k = _channel_views(dry_16k)
+    dry_views_16k["mag"] = np.hypot(dry_16k[0].astype(np.float64), dry_16k[1].astype(np.float64))
     ref_idx_16k = {ch: int(np.argmax(np.abs(sig))) for ch, sig in dry_views_16k.items()}
 
     out_48k, params = apply_chain(
@@ -1625,23 +1650,55 @@ def measure_impulse_shifts_for_chain(
     )
     out_16k = resample_and_trim_to_16k(out_48k, lead_in, orig_dur)
 
+    views_48k = _channel_views(out_48k)
+    views_48k["mag"] = np.hypot(out_48k[0].astype(np.float64), out_48k[1].astype(np.float64))
+    views_16k = _channel_views(out_16k)
+    views_16k["mag"] = np.hypot(out_16k[0].astype(np.float64), out_16k[1].astype(np.float64))
+
     shifts_48k: Dict[str, int] = {}
-    for ch, sig in _channel_views(out_48k).items():
-        if float(np.max(np.abs(sig))) <= 1e-7:
+    direct_shifts_48k: Dict[str, int] = {}
+    pre_onset_ratio_48k: Dict[str, float] = {}
+    for ch, sig in views_48k.items():
+        glob_pk = float(np.max(np.abs(sig)))
+        if glob_pk <= 1e-7:
             raise AssertionError(f"{chain_id} produced near-silent 48k impulse on channel {ch}")
         shifts_48k[ch] = int(np.argmax(np.abs(sig))) - imp_idx_48k
 
+        d_lo = max(0, imp_idx_48k - 16)
+        d_hi = min(len(sig), imp_idx_48k + 48)
+        d_seg = np.abs(sig[d_lo:d_hi])
+        d_pk = float(np.max(d_seg))
+        if d_pk <= 1e-7:
+            raise AssertionError(f"{chain_id} produced unobservable direct 48k impulse on {ch}")
+        direct_shifts_48k[ch] = (d_lo + int(np.argmax(d_seg))) - imp_idx_48k
+
+        pre_pk = float(np.max(np.abs(sig[:imp_idx_48k]))) if imp_idx_48k > 0 else 0.0
+        pre_onset_ratio_48k[ch] = pre_pk / max(d_pk, 1e-12)
+
     shifts_16k: Dict[str, int] = {}
-    for ch, sig in _channel_views(out_16k).items():
+    direct_shifts_16k: Dict[str, int] = {}
+    for ch, sig in views_16k.items():
         if float(np.max(np.abs(sig))) <= 1e-7:
             raise AssertionError(f"{chain_id} produced near-silent 16k impulse on channel {ch}")
         shifts_16k[ch] = int(np.argmax(np.abs(sig))) - ref_idx_16k[ch]
 
+        d_lo = max(0, ref_idx_16k[ch] - 5)
+        d_hi = min(len(sig), ref_idx_16k[ch] + 16)
+        d_seg = np.abs(sig[d_lo:d_hi])
+        if float(np.max(d_seg)) <= 1e-7:
+            raise AssertionError(f"{chain_id} produced unobservable direct 16k impulse on {ch}")
+        direct_shifts_16k[ch] = (d_lo + int(np.argmax(d_seg))) - ref_idx_16k[ch]
+
+    lrm_48k = {k: shifts_48k[k] for k in ("L", "R", "mid")}
+    lrm_16k = {k: shifts_16k[k] for k in ("L", "R", "mid")}
     return {
         "shifts_48k": shifts_48k,
         "shifts_16k": shifts_16k,
-        "worst_48k": _worst_signed_shift(shifts_48k),
-        "worst_16k": _worst_signed_shift(shifts_16k),
+        "direct_shifts_48k": direct_shifts_48k,
+        "direct_shifts_16k": direct_shifts_16k,
+        "pre_onset_ratio_48k": pre_onset_ratio_48k,
+        "worst_48k": _worst_signed_shift(lrm_48k),
+        "worst_16k": _worst_signed_shift(lrm_16k),
         "params": params,
     }
 
@@ -1817,8 +1874,9 @@ def verify_mono_attack_compatibility(
     *,
     seed: int = 456,
     nominal: bool = True,
+    window_ms: float = 5.0,
 ) -> Dict[str, float]:
-    """Verify mono-input first-5 ms folded attack energy stays within 3 dB of mean L/R energy."""
+    """Verify mono-input folded energy over `[0, window_ms]` stays within 3 dB of mean L/R energy."""
     lead_in = 1.0
     orig_dur = 2.0
     post_roll = 1.0
@@ -1836,7 +1894,7 @@ def verify_mono_attack_compatibility(
     content_slice = (int(round(lead_in * SR_WORK)), int(round((lead_in + orig_dur) * SR_WORK)))
 
     w0 = int(round(t_rel * SR_OUT))
-    w1 = w0 + int(round(0.005 * SR_OUT))  # first 5 ms (80 samples @ 16 kHz)
+    w1 = w0 + max(1, int(round((window_ms / 1000.0) * SR_OUT)))
     ratios_db: Dict[str, float] = {}
     for cid in chains:
         out_48k, _ = apply_chain(
@@ -1849,7 +1907,9 @@ def verify_mono_attack_compatibility(
         e_mid = float(np.mean(m_seg * m_seg))
         e_lr_mean = 0.5 * (float(np.mean(l_seg * l_seg)) + float(np.mean(r_seg * r_seg)))
         if e_lr_mean <= 1e-12:
-            raise AssertionError(f"{cid}: silent 5 ms attack window in mono-compatibility test")
+            raise AssertionError(
+                f"{cid}: silent {window_ms} ms attack window in mono-compatibility test"
+            )
         ratios_db[cid] = 10.0 * math.log10(max(e_mid, 1e-18) / e_lr_mean)
     return ratios_db
 
