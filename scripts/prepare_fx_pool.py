@@ -21,6 +21,7 @@ import collections
 import csv
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -28,7 +29,7 @@ import sys
 import tempfile
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import mido
 import numpy as np
@@ -40,7 +41,7 @@ if str(_SCRIPT_DIR) not in sys.path:
 
 import offline_fx_chains as fx  # noqa: E402
 
-BUILDER_VERSION = "fx_pool_v1.1"
+BUILDER_VERSION = "fx_pool_v2.0"
 LEAD_IN_SEC = 1.0
 POST_ROLL_SEC = 2.5
 TICKS_PER_BEAT = 12_000  # @ 120 BPM (500_000 us/beat) -> 24,000 ticks/sec (0.0417 ms/tick)
@@ -270,18 +271,205 @@ def deterministic_clip_seed(rel_path: str, global_seed: int) -> int:
     return int.from_bytes(digest[:4], "big")
 
 
+def validate_chain_weights(
+    chains: Sequence[str],
+    chain_weights: Mapping[str, float],
+) -> Dict[str, float]:
+    """Validate wet-only relative weights against `chains` (exact key match, finite >= 0, sum > 0)."""
+    if len(set(chains)) != len(chains):
+        raise ValueError(f"Duplicate chain IDs in chains: {chains!r}")
+    chain_set = set(chains)
+    weight_keys = set(chain_weights.keys())
+    if weight_keys != chain_set:
+        missing = sorted(chain_set - weight_keys)
+        extra = sorted(weight_keys - chain_set)
+        raise ValueError(
+            f"chain_weights keys must exactly match selected chains "
+            f"(missing={missing}, extra={extra})"
+        )
+    validated: Dict[str, float] = {}
+    total = 0.0
+    for cid in chains:
+        raw_w = chain_weights[cid]
+        if isinstance(raw_w, bool) or not isinstance(raw_w, (int, float)):
+            raise ValueError(f"Weight for {cid!r} must be numeric, got {raw_w!r}")
+        w = float(raw_w)
+        if not math.isfinite(w) or w < 0.0:
+            raise ValueError(f"Weight for {cid!r} must be finite and >= 0, got {raw_w!r}")
+        validated[cid] = w
+        total += w
+    if total <= 0.0:
+        raise ValueError("Sum of chain_weights must be > 0")
+    return validated
+
+
+def parse_chain_weights_arg(raw: str, chains: Sequence[str]) -> Dict[str, float]:
+    """Parse `--chain-weights 'id=18,id=9,...'` into validated relative wet weights."""
+    parsed: Dict[str, float] = {}
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if not parts:
+        raise ValueError("--chain-weights must be non-empty")
+    for part in parts:
+        if "=" not in part:
+            raise ValueError(f"Invalid --chain-weights entry {part!r}; expected 'chain_id=weight'")
+        cid, raw_val = part.split("=", 1)
+        cid = cid.strip()
+        raw_val = raw_val.strip()
+        if cid in parsed:
+            raise ValueError(f"Duplicate chain ID {cid!r} in --chain-weights")
+        try:
+            val = float(raw_val)
+        except ValueError as exc:
+            raise ValueError(f"Invalid numeric weight {raw_val!r} for {cid!r}") from exc
+        parsed[cid] = val
+    return validate_chain_weights(chains, parsed)
+
+
+def _largest_remainder_quotas(total: int, weights: Sequence[float]) -> List[int]:
+    """Apportion integer `total` across `weights` via deterministic largest-remainder rounding."""
+    n = len(weights)
+    if total <= 0 or n == 0:
+        return [0] * n
+    w_sum = float(sum(weights))
+    if w_sum <= 0.0:
+        raise ValueError("Weights must have positive sum")
+    exact = [(float(w) / w_sum) * float(total) for w in weights]
+    floors = [int(math.floor(v)) for v in exact]
+    rem = total - sum(floors)
+    order = sorted(range(n), key=lambda i: (-(exact[i] - floors[i]), i))
+    for i in order[:rem]:
+        floors[i] += 1
+    return floors
+
+
+def _controlled_rounding_matrix(
+    row_totals: Sequence[int],
+    col_totals: Sequence[int],
+) -> List[List[int]]:
+    """Deterministic controlled rounding of E[g, j] = row[g] * col[j] / N with exact margins.
+
+    Uses exact min-cost max-flow (SPFA) on the bipartite network of fractional remainders
+    `F[g, j] = E[g, j] - floor(E[g, j]) > 0`, guaranteeing:
+      - `sum_j M[g, j] == row_totals[g]` for all rows `g`,
+      - `sum_g M[g, j] == col_totals[j]` for all cols `j`,
+      - `floor(E[g, j]) <= M[g, j] <= ceil(E[g, j])` for every cell `(g, j)`.
+    """
+    n_rows = len(row_totals)
+    n_cols = len(col_totals)
+    total = int(sum(row_totals))
+    if total != int(sum(col_totals)):
+        raise ValueError(f"Row total ({total}) != col total ({sum(col_totals)})")
+    if n_rows == 0 or n_cols == 0 or total == 0:
+        return [[0] * n_cols for _ in range(n_rows)]
+
+    mat = [[0] * n_cols for _ in range(n_rows)]
+    frac = [[0.0] * n_cols for _ in range(n_rows)]
+    for g in range(n_rows):
+        for j in range(n_cols):
+            e = (float(row_totals[g]) * float(col_totals[j])) / float(total)
+            fl = int(math.floor(e + 1e-12))
+            if fl > row_totals[g]:
+                fl = row_totals[g]
+            if fl > col_totals[j]:
+                fl = col_totals[j]
+            mat[g][j] = fl
+            frac[g][j] = max(0.0, e - float(fl))
+
+    row_def = [int(row_totals[g]) - sum(mat[g]) for g in range(n_rows)]
+    col_def = [int(col_totals[j]) - sum(mat[g][j] for g in range(n_rows)) for j in range(n_cols)]
+    deficit = sum(row_def)
+    if deficit == 0:
+        return mat
+
+    # Build min-cost max-flow graph: S=0, rows=1..R, cols=R+1..R+C, T=R+C+1
+    s_node = 0
+    t_node = n_rows + n_cols + 1
+    n_nodes = t_node + 1
+    # Edge representation: [to, rev_idx, cap, cost]
+    graph: List[List[List[Any]]] = [[] for _ in range(n_nodes)]
+
+    def _add_edge(u: int, v: int, cap: int, cost: float) -> int:
+        fwd_idx = len(graph[u])
+        rev_idx = len(graph[v])
+        graph[u].append([v, rev_idx, cap, cost])
+        graph[v].append([u, fwd_idx, 0, -cost])
+        return fwd_idx
+
+    for g, d in enumerate(row_def):
+        if d > 0:
+            _add_edge(s_node, 1 + g, d, 0.0)
+    for j, d in enumerate(col_def):
+        if d > 0:
+            _add_edge(1 + n_rows + j, t_node, d, 0.0)
+
+    cell_edges: List[Tuple[int, int, int]] = []
+    for g in range(n_rows):
+        if row_def[g] <= 0:
+            continue
+        for j in range(n_cols):
+            if col_def[j] <= 0:
+                continue
+            if frac[g][j] > 1e-12:
+                # Prefer larger fractional remainders; tiny deterministic tie-break on (g, j)
+                cost = (1.0 - frac[g][j]) + 1e-9 * (g * n_cols + j)
+                e_idx = _add_edge(1 + g, 1 + n_rows + j, 1, cost)
+                cell_edges.append((g, j, e_idx))
+
+    flow = 0
+    eps = 1e-12
+    while flow < deficit:
+        dist = [float("inf")] * n_nodes
+        in_queue = [False] * n_nodes
+        parent_node = [-1] * n_nodes
+        parent_edge = [-1] * n_nodes
+        dist[s_node] = 0.0
+        q: collections.deque[int] = collections.deque([s_node])
+        in_queue[s_node] = True
+        while q:
+            u = q.popleft()
+            in_queue[u] = False
+            du = dist[u]
+            for ei, (v, _rev, cap, cost) in enumerate(graph[u]):
+                if cap > 0 and du + cost + eps < dist[v]:
+                    dist[v] = du + cost
+                    parent_node[v] = u
+                    parent_edge[v] = ei
+                    if not in_queue[v]:
+                        q.append(v)
+                        in_queue[v] = True
+        if parent_node[t_node] == -1:
+            raise RuntimeError("Controlled rounding network failed to route full deficit")
+        v = t_node
+        while v != s_node:
+            u = parent_node[v]
+            ei = parent_edge[v]
+            rev = graph[u][ei][1]
+            graph[u][ei][2] -= 1
+            graph[v][rev][2] += 1
+            v = u
+        flow += 1
+
+    for g, j, e_idx in cell_edges:
+        if graph[1 + g][e_idx][2] == 0:
+            mat[g][j] += 1
+    return mat
+
+
 def assign_wet_chains(
     clip_rels: Sequence[Path],
     *,
     wet_fraction: float,
     chains: Sequence[str],
     seed: int = 42,
+    chain_weights: Optional[Mapping[str, float]] = None,
 ) -> Dict[str, Tuple[str, Optional[str], int]]:
     """Deterministically assign a stratified `wet_fraction` of clips to `(chain_id, style, seed)`.
 
-    Balances chain selection evenly across the selected wet clips and stratifies `pop_stage_bus`
-    styles (`bright_mono` / `squeeze`) per parent group (e.g., source preset directory) so style
-    is never confounded with source preset parity.
+    - When `chain_weights` is None, preserves the exact legacy unweighted assignment algorithm
+      (equal chain balance + per-group `pop_stage_bus/v1.1` style stratification).
+    - When `chain_weights` is provided, computes exact global per-chain integer quotas via largest
+      remainder and distributes them across source strata via controlled rounding with fixed row
+      and column totals so rare chains are never systematically rounded to zero in small strata.
     """
     if not (0.0 <= wet_fraction <= 1.0):
         raise ValueError(f"wet_fraction must be in [0, 1], got {wet_fraction}")
@@ -299,26 +487,70 @@ def assign_wet_chains(
         group = rel.parts[0] if len(rel.parts) > 1 else ""
         by_group[group].append(posix)
 
-    selected: List[Tuple[str, str]] = []
-    for group in sorted(by_group.keys()):
-        items = sorted(by_group[group], key=lambda p: deterministic_clip_seed(p, seed))
-        n_wet = int(round(len(items) * wet_fraction))
-        for posix in items[:n_wet]:
-            selected.append((group, posix))
+    if chain_weights is None:
+        selected: List[Tuple[str, str]] = []
+        for group in sorted(by_group.keys()):
+            items = sorted(by_group[group], key=lambda p: deterministic_clip_seed(p, seed))
+            n_wet = int(round(len(items) * wet_fraction))
+            for posix in items[:n_wet]:
+                selected.append((group, posix))
 
-    selected.sort(key=lambda pair: (deterministic_clip_seed(pair[1], seed + 1), pair[1]))
+        selected.sort(key=lambda pair: (deterministic_clip_seed(pair[1], seed + 1), pair[1]))
 
-    assignments: Dict[str, Tuple[str, Optional[str], int]] = {}
-    pop_style_counter: Dict[str, int] = collections.defaultdict(int)
-    for idx, (group, posix) in enumerate(selected):
-        chain_id = chains[idx % len(chains)]
-        style: Optional[str] = None
-        if chain_id == "pop_stage_bus/v1.1":
-            style_idx = pop_style_counter[group] % len(fx.VALID_POP_STAGE_STYLES)
-            style = fx.VALID_POP_STAGE_STYLES[style_idx]
-            pop_style_counter[group] += 1
-        clip_seed = deterministic_clip_seed(f"{chain_id}:{style}:{posix}", seed)
-        assignments[posix] = (chain_id, style, clip_seed)
+        assignments: Dict[str, Tuple[str, Optional[str], int]] = {}
+        pop_style_counter: Dict[str, int] = collections.defaultdict(int)
+        for idx, (group, posix) in enumerate(selected):
+            chain_id = chains[idx % len(chains)]
+            style: Optional[str] = None
+            if chain_id == "pop_stage_bus/v1.1":
+                style_idx = pop_style_counter[group] % len(fx.VALID_POP_STAGE_STYLES)
+                style = fx.VALID_POP_STAGE_STYLES[style_idx]
+                pop_style_counter[group] += 1
+            clip_seed = deterministic_clip_seed(f"{chain_id}:{style}:{posix}", seed)
+            assignments[posix] = (chain_id, style, clip_seed)
+        return assignments
+
+    validated_weights = validate_chain_weights(chains, chain_weights)
+    groups = sorted(by_group.keys())
+    group_sizes = [len(by_group[g]) for g in groups]
+    total_clips = sum(group_sizes)
+    total_wet = int(round(total_clips * wet_fraction))
+    if total_wet <= 0:
+        return {}
+
+    row_totals = _largest_remainder_quotas(total_wet, [float(s) for s in group_sizes])
+    col_totals = _largest_remainder_quotas(
+        total_wet, [validated_weights[cid] for cid in chains]
+    )
+    alloc_mat = _controlled_rounding_matrix(row_totals, col_totals)
+
+    assignments = {}
+    pop_style_counter = collections.defaultdict(int)
+    for g_idx, group in enumerate(groups):
+        n_wet_g = row_totals[g_idx]
+        if n_wet_g <= 0:
+            continue
+        shuffled_items = sorted(
+            by_group[group], key=lambda p: (deterministic_clip_seed(p, seed), p)
+        )
+        chosen_clips = shuffled_items[:n_wet_g]
+        group_chain_slots: List[str] = []
+        for c_idx, cid in enumerate(chains):
+            group_chain_slots.extend([cid] * alloc_mat[g_idx][c_idx])
+        # Deterministically interleave chain slots within the stratum before pairing with shuffled clips
+        slot_order = sorted(
+            range(len(group_chain_slots)),
+            key=lambda i: (deterministic_clip_seed(f"slot:{group}:{i}:{group_chain_slots[i]}", seed + 1), i),
+        )
+        for clip_posix, slot_i in zip(chosen_clips, slot_order):
+            chain_id = group_chain_slots[slot_i]
+            style = None
+            if chain_id == "pop_stage_bus/v1.1":
+                style_idx = pop_style_counter[group] % len(fx.VALID_POP_STAGE_STYLES)
+                style = fx.VALID_POP_STAGE_STYLES[style_idx]
+                pop_style_counter[group] += 1
+            clip_seed = deterministic_clip_seed(f"{chain_id}:{style}:{clip_posix}", seed)
+            assignments[clip_posix] = (chain_id, style, clip_seed)
     return assignments
 
 
@@ -341,6 +573,7 @@ def provenance_matches(out_dir: Path, expected: Dict[str, Any]) -> Optional[Dict
     check_keys = (
         "builder_version",
         "fx_recipe_version",
+        "fx_implementation_revision",
         "mode",
         "chain_id",
         "style",
@@ -416,7 +649,23 @@ def _publish_clip_atomically(
     stage_dir = Path(tempfile.mkdtemp(prefix=".stage_", dir=str(dst_dir.parent)))
     old_backup: Optional[Path] = None
     try:
-        _atomic_write_flac(stage_dir / "performance.flac", out_16k, fx.SR_OUT)
+        staged_flac = stage_dir / "performance.flac"
+        _atomic_write_flac(staged_flac, out_16k, fx.SR_OUT)
+        # Verify post-FLAC quantization integrity before publishing
+        dec_audio, dec_sr = sf.read(str(staged_flac), dtype="float32", always_2d=True)
+        if dec_sr != fx.SR_OUT or dec_audio.shape != (out_16k.shape[1], 2):
+            raise ValueError(
+                f"Post-FLAC verification shape/sr mismatch for {dst_dir}: "
+                f"got shape={dec_audio.shape}, sr={dec_sr}, expected {(out_16k.shape[1], 2)} @ {fx.SR_OUT}"
+            )
+        if not bool(np.all(np.isfinite(dec_audio))):
+            raise ValueError(f"Post-FLAC audio contains non-finite values for {dst_dir}")
+        dec_peak = float(np.max(np.abs(dec_audio))) if dec_audio.size > 0 else 0.0
+        if dec_peak <= QUIET_PEAK_THRESHOLD or dec_peak > 0.941:
+            raise ValueError(
+                f"Post-FLAC peak out of bounds ({dec_peak:.6f}) for {dst_dir}; "
+                f"expected ({QUIET_PEAK_THRESHOLD}, 0.941]"
+            )
         _atomic_copy_file(src_dir / "performance.csv", stage_dir / "performance.csv")
         src_ped = src_dir / PEDAL_CSV_NAME
         if src_ped.exists():
@@ -583,6 +832,7 @@ def _process_one_clip(task: Dict[str, Any]) -> Dict[str, Any]:
         expected_prov = {
             "builder_version": BUILDER_VERSION,
             "fx_recipe_version": fx.RECIPE_VERSION,
+            "fx_implementation_revision": fx.IMPLEMENTATION_REVISION,
             "mode": "dry_normalized",
             "chain_id": None,
             "style": None,
@@ -623,7 +873,8 @@ def _process_one_clip(task: Dict[str, Any]) -> Dict[str, Any]:
     mode = "rerender_48k_fx" if (emu_bin is not None and preset_path is not None) else "direct_fx"
     expected_prov = {
         "builder_version": BUILDER_VERSION,
-        "fx_recipe_version": fx.RECIPE_VERSION,
+        "fx_recipe_version": fx.chain_recipe_version(chain_id),
+        "fx_implementation_revision": fx.IMPLEMENTATION_REVISION,
         "mode": mode,
         "chain_id": chain_id,
         "style": style,
@@ -730,8 +981,9 @@ def build_fx_pool(
     source_dir: Path,
     output_dir: Path,
     *,
-    wet_fraction: float = 0.20,
-    chains: Sequence[str] = fx.VALID_CHAINS,
+    wet_fraction: Optional[float] = None,
+    chains: Optional[Sequence[str]] = None,
+    chain_weights: Optional[Mapping[str, float]] = None,
     seed: int = 42,
     workers: int = 4,
     piano_emulator_bin: Optional[Path] = None,
@@ -740,6 +992,25 @@ def build_fx_pool(
     """Build a paired dry + offline-FX pool under `output_dir` and write `fx_pool_manifest.json`."""
     if int(workers) < 1:
         raise ValueError(f"workers must be >= 1, got {workers}")
+    if chains is None:
+        resolved_chains: Tuple[str, ...] = fx.V2_DEFAULT_CHAINS
+        resolved_weights: Optional[Dict[str, float]] = (
+            validate_chain_weights(resolved_chains, chain_weights)
+            if chain_weights is not None
+            else dict(fx.V2_DEFAULT_WET_WEIGHTS)
+        )
+        resolved_wet_fraction = (
+            fx.V2_DEFAULT_WET_FRACTION if wet_fraction is None else float(wet_fraction)
+        )
+    else:
+        resolved_chains = tuple(chains)
+        resolved_weights = (
+            validate_chain_weights(resolved_chains, chain_weights)
+            if chain_weights is not None
+            else None
+        )
+        resolved_wet_fraction = 0.20 if wet_fraction is None else float(wet_fraction)
+
     source_root = source_dir.resolve()
     output_root = output_dir.resolve()
     if (
@@ -757,7 +1028,13 @@ def build_fx_pool(
     if not clip_rels:
         raise ValueError(f"No clips (performance.flac/wav + performance.csv) found under {source_root}")
 
-    wet_map = assign_wet_chains(clip_rels, wet_fraction=wet_fraction, chains=chains, seed=seed)
+    wet_map = assign_wet_chains(
+        clip_rels,
+        wet_fraction=resolved_wet_fraction,
+        chains=resolved_chains,
+        seed=seed,
+        chain_weights=resolved_weights,
+    )
 
     emu_bin_resolved: Optional[Path] = None
     emu_bin_sha: Optional[str] = None
@@ -840,15 +1117,25 @@ def build_fx_pool(
     style_counts = collections.Counter(r.get("style") for r in results if r.get("style"))
     total_windows = sum(int(r["windows_16k"]) for r in results)
     wet_windows = sum(int(r["windows_16k"]) for r in results if r.get("chain_id"))
+    chain_windows: Dict[str, int] = collections.defaultdict(int)
+    for r in results:
+        cid = r.get("chain_id")
+        if cid:
+            chain_windows[str(cid)] += int(r["windows_16k"])
     quiet_clips = sum(1 for r in results if float(r["peak"]) <= QUIET_PEAK_THRESHOLD)
 
     manifest = {
         "builder_version": BUILDER_VERSION,
         "fx_recipe_version": fx.RECIPE_VERSION,
+        "fx_implementation_revision": fx.IMPLEMENTATION_REVISION,
         "source_dir": str(source_root),
         "output_dir": str(output_root),
         "seed": int(seed),
-        "wet_fraction_requested": float(wet_fraction),
+        "wet_fraction_requested": float(resolved_wet_fraction),
+        "chains_requested": list(resolved_chains),
+        "chain_weights_requested": (
+            dict(resolved_weights) if resolved_weights is not None else None
+        ),
         "total_clips": len(results),
         "wet_clips": sum(chain_counts.values()),
         "stale_clips_removed": stale_removed,
@@ -858,28 +1145,43 @@ def build_fx_pool(
         "quiet_clips_le_0_05": quiet_clips,
         "kind_counts": dict(sorted(kind_counts.items())),
         "chain_counts": dict(sorted(chain_counts.items())),
+        "chain_windows_16k": dict(sorted(chain_windows.items())),
+        "chain_window_fractions": (
+            {cid: (w / total_windows) for cid, w in sorted(chain_windows.items())}
+            if total_windows > 0
+            else {}
+        ),
         "pop_stage_style_counts": dict(sorted(style_counts.items())),
     }
     _atomic_write_json(manifest_path, manifest)
     return manifest
 
 
-def _parse_chains_arg(raw: str) -> Tuple[str, ...]:
+def _parse_chains_arg(raw: str) -> Tuple[str, Tuple[str, ...]]:
+    """Return `(preset_tag, chains_tuple)` for `--chains`."""
+    if raw == "v2_default":
+        return "v2_default", fx.V2_DEFAULT_CHAINS
+    if raw == "all_v2":
+        return "all_v2", fx.V2_CHAINS
     if raw == "all5":
-        return fx.VALID_CHAINS
+        return "all5", fx.LEGACY_V11_CHAINS
     if raw == "thin_amp":
-        return ("upright_thin_room/v1.1", "amp_cab_tremolo/v1.1")
+        return "thin_amp", ("upright_thin_room/v1.1", "amp_cab_tremolo/v1.1")
     parts = tuple(p.strip() for p in raw.split(",") if p.strip())
     if not parts:
         raise argparse.ArgumentTypeError(
-            f"--chains must be non-empty; choose 'all5', 'thin_amp', or comma-separated from {fx.VALID_CHAINS}"
+            f"--chains must be non-empty; choose 'v2_default', 'all_v2', 'all5', 'thin_amp', "
+            f"or comma-separated from {fx.VALID_CHAINS}"
         )
+    if len(set(parts)) != len(parts):
+        raise argparse.ArgumentTypeError(f"Duplicate chain IDs in --chains: {parts!r}")
     for p in parts:
         if p not in fx.VALID_CHAINS:
             raise argparse.ArgumentTypeError(
-                f"Unknown chain {p!r}; choose 'all5', 'thin_amp', or comma-separated from {fx.VALID_CHAINS}"
+                f"Unknown chain {p!r}; choose 'v2_default', 'all_v2', 'all5', 'thin_amp', "
+                f"or comma-separated from {fx.VALID_CHAINS}"
             )
-    return parts
+    return "explicit", parts
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
@@ -891,14 +1193,29 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument(
         "--wet-fraction",
         type=float,
-        default=0.20,
-        help="Fraction of clips per preset group processed through FX chains (default: 0.20).",
+        default=None,
+        help=(
+            "Fraction of clips processed through FX chains "
+            "(default: 0.42 for --chains v2_default, 0.20 for legacy/explicit sets)."
+        ),
     )
     parser.add_argument(
         "--chains",
         type=_parse_chains_arg,
-        default=fx.VALID_CHAINS,
-        help="Chain set: 'all5' (default), 'thin_amp', or comma-separated v1.1 chain IDs.",
+        default=_parse_chains_arg("v2_default"),
+        help=(
+            "Chain set: 'v2_default' (default, 7 weighted v2+v1.0 chains), 'all_v2', "
+            "'all5' (pinned legacy v1.1), 'thin_amp', or comma-separated chain IDs."
+        ),
+    )
+    parser.add_argument(
+        "--chain-weights",
+        type=str,
+        default=None,
+        help=(
+            "Optional wet-only relative weights over selected chains as 'id=w,id=w,...' "
+            "(keys must match --chains exactly; defaults to v8 weights for v2_default)."
+        ),
     )
     parser.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed (default: 42).")
     parser.add_argument("--workers", type=int, default=4, help="Parallel worker processes (default: 4).")
@@ -915,16 +1232,32 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         help="Optional piano-emulator presets/*.toml directory (required with --piano-emulator-bin).",
     )
     args = parser.parse_args(argv)
-    if not (0.0 <= args.wet_fraction <= 1.0):
-        parser.error("--wet-fraction must be between 0.0 and 1.0.")
+    preset_tag, chains = args.chains
+    wet_fraction = (
+        fx.V2_DEFAULT_WET_FRACTION
+        if (args.wet_fraction is None and preset_tag == "v2_default")
+        else (0.20 if args.wet_fraction is None else float(args.wet_fraction))
+    )
+    if not math.isfinite(wet_fraction) or not (0.0 <= wet_fraction <= 1.0):
+        parser.error("--wet-fraction must be finite and between 0.0 and 1.0.")
     if args.workers < 1:
         parser.error("--workers must be >= 1.")
+
+    chain_weights: Optional[Dict[str, float]] = None
+    if args.chain_weights is not None:
+        try:
+            chain_weights = parse_chain_weights_arg(args.chain_weights, chains)
+        except ValueError as exc:
+            parser.error(str(exc))
+    elif preset_tag == "v2_default":
+        chain_weights = dict(fx.V2_DEFAULT_WET_WEIGHTS)
 
     manifest = build_fx_pool(
         args.source_dir,
         args.output_dir,
-        wet_fraction=args.wet_fraction,
-        chains=args.chains,
+        wet_fraction=wet_fraction,
+        chains=chains,
+        chain_weights=chain_weights,
         seed=args.seed,
         workers=args.workers,
         piano_emulator_bin=args.piano_emulator_bin,

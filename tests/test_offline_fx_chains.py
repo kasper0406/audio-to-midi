@@ -49,14 +49,24 @@ def test_dsp_impulse_real_attack_and_ir_lpf_invariants():
     imp = fx.verify_impulse_alignment()
     assert set(imp.keys()) == set(fx.VALID_CHAINS)
     for cid, (s48, s16) in imp.items():
-        assert abs(s48) <= 2, f"{cid} 48k impulse shift {s48}"
-        assert abs(s16) <= 1, f"{cid} 16k impulse shift {s16}"
+        lim48, lim16 = fx.impulse_alignment_limits(cid)
+        assert abs(s48) <= lim48 and abs(s48) <= 47, f"{cid} 48k impulse shift {s48} (limit {lim48})"
+        assert abs(s16) <= lim16 and abs(s16) <= 15, f"{cid} 16k impulse shift {s16} (limit {lim16})"
+        if cid in fx.LEGACY_V11_CHAINS:
+            assert abs(s48) <= 2, f"legacy {cid} 48k impulse shift {s48}"
+            assert abs(s16) <= 1, f"legacy {cid} 16k impulse shift {s16}"
 
     atk = fx.verify_real_attack_alignment()
     assert set(atk.keys()) == set(fx.VALID_CHAINS)
     for cid, shifts in atk.items():
+        lim_atk = 1 if cid in fx.LEGACY_V11_CHAINS else 2
         for label, delta in shifts.items():
-            assert abs(delta) <= 1, f"{cid} {label} attack shift {delta}"
+            assert abs(delta) <= lim_atk, f"{cid} {label} attack shift {delta} (limit {lim_atk})"
+
+    mono_db = fx.verify_mono_attack_compatibility()
+    assert set(mono_db.keys()) == set(fx.VALID_CHAINS)
+    for cid, db in mono_db.items():
+        assert db >= -3.0, f"{cid} mono-fold 5 ms attack cancellation: {db:+.3f} dB"
 
     lpf = fx.verify_ir_lpf_damping()
     for key, hf_pct in lpf.items():
@@ -511,3 +521,339 @@ def test_cli_argument_validation():
         pool.main(["--source-dir", "a", "--output-dir", "b", "--chains", ""])
     with pytest.raises(SystemExit):
         pool.main(["--source-dir", "a", "--output-dir", "b", "--wet-fraction", "1.5"])
+    with pytest.raises(SystemExit):
+        pool.main(["--source-dir", "a", "--output-dir", "b", "--chains", "v2_default", "--chain-weights", "bad_key=1"])
+
+
+def test_registry_constants_and_v8_default_weights():
+    assert len(fx.LEGACY_V11_CHAINS) == 5
+    assert set(fx.LEGACY_V10_CHAINS) == {"studio_comp_agc/v1.0", "subtle_sustain_damp/v1.0"}
+    assert len(fx.V2_CHAINS) == 5
+    assert fx.VALID_CHAINS == fx.LEGACY_V11_CHAINS + fx.LEGACY_V10_CHAINS + fx.V2_CHAINS
+    assert "clean_dry" not in fx.VALID_CHAINS
+    assert sum(fx.DEFAULT_POOL_V8_WEIGHTS.values()) == 100
+    assert fx.DEFAULT_POOL_V8_WEIGHTS["clean_dry"] == 58
+    assert abs(fx.V2_DEFAULT_WET_FRACTION - 0.42) < 1e-12
+    assert set(fx.V2_DEFAULT_CHAINS) == set(fx.V2_CHAINS) | set(fx.LEGACY_V10_CHAINS)
+    # Historical `all5` CLI preset must remain pinned strictly to the 5 legacy v1.1 chains
+    tag, parsed_all5 = pool._parse_chains_arg("all5")
+    assert tag == "all5"
+    assert parsed_all5 == fx.LEGACY_V11_CHAINS
+
+
+def test_peak_release_envelope_matches_scalar_recurrence():
+    rng = np.random.default_rng(2026)
+    p = np.abs(rng.standard_normal(12_000)) * (rng.random(12_000) < 0.05)
+    p[500] = 1.5
+    p[4095] = 0.9
+    p[4096] = 0.2
+    for rel_ms in (2.0, 25.0, 44.0, 2300.0):
+        vec = fx.peak_release_envelope(p, rel_ms, sr=fx.SR_WORK)
+        a = np.exp(-1000.0 / (fx.SR_WORK * rel_ms))
+        ref = np.empty_like(p)
+        prev = 0.0
+        for i, val in enumerate(p):
+            prev = val if val > a * prev else a * prev
+            ref[i] = prev
+        np.testing.assert_allclose(vec, ref, rtol=0.0, atol=1e-12)
+
+
+def test_attack_detector_fails_explicitly_on_silent_or_buried_signal():
+    silent = np.zeros(4000, dtype=np.float64)
+    with pytest.raises(AssertionError, match="unobservable attack"):
+        fx._detect_attack_onset_index(silent, 1000, label="test", chain_id="x", channel="mid")
+
+    rng = np.random.default_rng(7)
+    noise_only = 0.2 * rng.standard_normal(4000)
+    with pytest.raises(AssertionError, match="not distinguishable"):
+        fx._detect_attack_onset_index(noise_only, 1000, label="test", chain_id="x", channel="mid")
+
+
+@pytest.mark.parametrize("chain_id", fx.VALID_CHAINS)
+def test_multiseed_multiphase_alignment_and_finalized_16k_contract(chain_id):
+    lim48, lim16 = fx.impulse_alignment_limits(chain_id)
+    for idx, sd in enumerate((11, 29, 73, 137, 251)):
+        phase = idx % 3
+        imp = fx.measure_impulse_shifts_for_chain(
+            chain_id, seed=sd, nominal=False, phase_offset_48k=phase, asymmetric=(idx % 2 == 1)
+        )
+        assert abs(imp["worst_48k"]) <= lim48 and abs(imp["worst_48k"]) <= 47, (
+            f"{chain_id} seed={sd} phase={phase} 48k impulse={imp['shifts_48k']}"
+        )
+        assert abs(imp["worst_16k"]) <= lim16 and abs(imp["worst_16k"]) <= 15, (
+            f"{chain_id} seed={sd} phase={phase} 16k impulse={imp['shifts_16k']}"
+        )
+
+        atk = fx.measure_real_attack_shifts_for_chain(
+            chain_id, seed=sd, nominal=False, phase_offset_48k=phase
+        )
+        for pos, ch_map in atk.items():
+            for ch, delta in ch_map.items():
+                assert abs(delta) <= 2 and abs(delta) <= 15, (
+                    f"{chain_id} seed={sd} phase={phase} {pos}/{ch} attack shift={delta}"
+                )
+
+    # Verify finalized 16 kHz active RMS (-23 dBFS +/- 0.1 dB when unclipped) and peak ceiling
+    lead_in, orig_dur, post_roll = 1.0, 2.0, 1.0
+    n_48k = int(round((lead_in + orig_dur + post_roll) * fx.SR_WORK))
+    burst = _make_piano_burst(orig_dur, sr=fx.SR_WORK, scale=0.25)
+    dry_48k = np.zeros((2, n_48k), dtype=np.float64)
+    s0 = int(round(lead_in * fx.SR_WORK))
+    dry_48k[:, s0 : s0 + burst.shape[1]] = burst
+    out_48k, params = fx.apply_chain(dry_48k, chain_id, seed=909, content_slice=(s0, s0 + burst.shape[1]))
+    assert params["implementation_revision"] == fx.IMPLEMENTATION_REVISION
+    out_16k = fx.resample_and_trim_to_16k(out_48k, lead_in, orig_dur)
+    final_16k, _gain, metrics = fx.finalize_16k_audio(out_16k)
+    assert final_16k.shape == (2, int(round(orig_dur * fx.SR_OUT)))
+    assert bool(np.all(np.isfinite(final_16k)))
+    assert pool.QUIET_PEAK_THRESHOLD < metrics["peak"] <= 0.941
+    if metrics["peak"] < 0.935:
+        rms_db = 20.0 * np.log10(max(metrics["active_rms_stereo"], 1e-12))
+        assert abs(rms_db - (-23.0)) <= 0.1, f"{chain_id} active RMS {rms_db:.3f} dBFS"
+
+
+def test_reconstructed_v10_studio_comp_agc_and_subtle_sustain_damp():
+    sr = fx.SR_WORK
+    n_dr = int(2.0 * sr)
+    t_dr = np.arange(n_dr, dtype=np.float64) / sr
+    env_loud = np.where((t_dr >= 0.1) & (t_dr < 0.9), np.minimum(1.0, (t_dr - 0.1) / 0.01) * np.exp(-(t_dr - 0.1) / 0.6), 0.0)
+    env_soft = np.where((t_dr >= 1.1) & (t_dr < 1.9), np.minimum(1.0, (t_dr - 1.1) / 0.01) * np.exp(-(t_dr - 1.1) / 0.6), 0.0)
+    tone_dr = np.sin(2.0 * np.pi * 261.63 * t_dr) + 0.5 * np.sin(2.0 * np.pi * 523.25 * t_dr)
+    sig_dr = 0.40 * env_loud * tone_dr + 0.10 * env_soft * tone_dr
+    dry = np.stack([sig_dr, sig_dr * 0.95], axis=0)
+
+    def _loud_vs_soft_db(x: np.ndarray) -> float:
+        r1 = float(np.sqrt(np.mean(x[:, int(0.2 * sr) : int(0.8 * sr)] ** 2)))
+        r2 = float(np.sqrt(np.mean(x[:, int(1.2 * sr) : int(1.8 * sr)] ** 2)))
+        return 20.0 * np.log10((r1 + 1e-12) / (r2 + 1e-12))
+
+    dry_dr_db = _loud_vs_soft_db(dry)
+    # 1. studio_comp_agc/v1.0: exact 7 provenance parameter keys + strong AGC leveling + peak limit
+    comp_out, comp_params = fx.apply_chain(dry, "studio_comp_agc/v1.0", seed=17)
+    for k in ("attack_ms", "release_ms", "thresh_db", "ratio", "makeup_db", "shelf_db", "limiter_ceil"):
+        assert k in comp_params
+    assert float(np.max(np.abs(comp_out))) <= comp_params["limiter_ceil"] + 1e-3
+    assert _loud_vs_soft_db(comp_out) < dry_dr_db - 4.0
+
+    # 2. subtle_sustain_damp/v1.0: exact 4 parameter keys + tail damping + loud-to-soft restrike
+    n = int(2.0 * fx.SR_WORK)
+    t = np.arange(n, dtype=np.float64) / fx.SR_WORK
+    # Loud note at t=0.1s (amp 0.4), quiet restrike at t=0.6s (amp 0.08) while slow env still high
+    s1 = np.where(t >= 0.1, 0.40 * np.exp(-(t - 0.1) / 0.50) * np.sin(2 * np.pi * 261.63 * t), 0.0)
+    s2 = np.where(t >= 0.6, 0.08 * np.exp(-(t - 0.6) / 0.25) * np.sin(2 * np.pi * 523.25 * t), 0.0)
+    fixture = np.stack([s1 + s2, (s1 + s2) * 0.95], axis=0)
+    damp_out, damp_params = fx.apply_chain(fixture, "subtle_sustain_damp/v1.0", seed=23, nominal=True)
+    for k in ("fast_rel_ms", "slow_rel_ms", "exponent", "floor_db"):
+        assert k in damp_params
+    fixture_cal, _ = fx.normalize_to_active_dbfs(fixture, -23.0, sr=fx.SR_WORK)
+    # Initial loud attack peak preserved near unity; tail at t=0.5s attenuated below calibrated dry
+    i_atk = int(0.102 * fx.SR_WORK)
+    i_tail0, i_tail1 = int(0.45 * fx.SR_WORK), int(0.55 * fx.SR_WORK)
+    atk_ratio = float(np.max(np.abs(damp_out[:, i_atk - 200 : i_atk + 200]))) / float(
+        np.max(np.abs(fixture_cal[:, i_atk - 200 : i_atk + 200]))
+    )
+    tail_ratio = float(np.sqrt(np.mean(damp_out[:, i_tail0:i_tail1] ** 2))) / float(
+        np.sqrt(np.mean(fixture_cal[:, i_tail0:i_tail1] ** 2))
+    )
+    assert 0.92 <= atk_ratio <= 1.05
+    assert tail_ratio < 0.80
+    # Loud-to-soft restrike at t=0.6s remains finite and non-silent (attenuated by slow env, above floor)
+    i_re0, i_re1 = int(0.60 * fx.SR_WORK), int(0.65 * fx.SR_WORK)
+    re_ratio = float(np.sqrt(np.mean(damp_out[:, i_re0:i_re1] ** 2))) / float(
+        np.sqrt(np.mean(fixture_cal[:, i_re0:i_re1] ** 2))
+    )
+    assert 10.0 ** (damp_params["floor_db"] / 20.0) - 0.05 <= re_ratio <= 0.98
+
+
+def test_v2_chains_acoustic_thd_wetness_and_distinctness():
+    # Pure sine + piano burst fixtures to verify THD, cab rolloff, chorus width, plate tail, silence guard
+    sr = fx.SR_WORK
+    dur = 2.0
+    n = int(dur * sr)
+    t = np.arange(n, dtype=np.float64) / sr
+    sine = 0.20 * np.sin(2.0 * np.pi * 440.0 * t)
+    stereo_sine = np.stack([sine, sine], axis=0)
+
+    def _thd_ratio(sig_1d: np.ndarray, f0: float = 440.0) -> float:
+        seg = sig_1d[sr // 4 : (3 * sr) // 4] * np.hanning(sr // 2)
+        freqs = np.fft.rfftfreq(len(seg), d=1.0 / sr)
+        p = np.abs(np.fft.rfft(seg)) ** 2
+        fund = float(np.sum(p[(freqs >= f0 - 15.0) & (freqs <= f0 + 15.0)])) + 1e-18
+        harm = float(np.sum(p[(freqs >= 2 * f0 - 15.0) & (freqs <= 7000.0)]))
+        return float(np.sqrt(harm / fund))
+
+    # 1. amp_cab_overdrive/v2.0: ~90% exact 0% bypass, both cab modes exercised, strong THD > v1.1
+    bypasses = []
+    modes = set()
+    opt_flags = {"trem_on": False, "slap_on": False, "room_on": False}
+    for sd in range(1, 51):
+        _o, p = fx.apply_chain(stereo_sine[:, : sr // 2], "amp_cab_overdrive/v2.0", seed=sd)
+        bypasses.append(p["dry_bypass"])
+        modes.add(p["cab_mode"])
+        for fk in opt_flags:
+            opt_flags[fk] = opt_flags[fk] or bool(p[fk])
+    zero_bypass_frac = sum(1 for b in bypasses if b == 0.0) / len(bypasses)
+    assert zero_bypass_frac >= 0.75, f"Expected ~90% exact 0% bypass, got {zero_bypass_frac:.2f}"
+    assert max(bypasses) <= 0.15
+    assert modes == set(fx.VALID_AMP_CAB_MODES)
+    assert all(opt_flags.values()), f"Expected all optional amp branches active in 50 seeds: {opt_flags}"
+
+    amp_v2, _ = fx.apply_chain(stereo_sine, "amp_cab_overdrive/v2.0", seed=101, nominal=True)
+    amp_v1, _ = fx.apply_chain(stereo_sine, "amp_cab_tremolo/v1.1", seed=101, nominal=True)
+    thd_v2 = _thd_ratio(amp_v2[0])
+    thd_v1 = _thd_ratio(amp_v1[0])
+    assert thd_v2 > 0.05 and thd_v2 > thd_v1 * 5.0, f"Expected strong amp THD: v2={thd_v2:.3f}, v1={thd_v1:.3f}"
+
+    # Verify steep speaker cone rolloff above 6 kHz on broadband white-noise burst
+    rng_w = np.random.default_rng(12)
+    noise = 0.15 * rng_w.standard_normal((2, sr))
+    amp_n, _ = fx.apply_chain(noise, "amp_cab_overdrive/v2.0", seed=5, nominal=True)
+    f_w, psd_w = fx.signal.welch(amp_n[0], fs=sr, nperseg=4096)
+    e_mid = float(np.mean(psd_w[(f_w >= 800.0) & (f_w <= 3000.0)]))
+    e_hi = float(np.mean(psd_w[(f_w >= 8000.0) & (f_w <= 16000.0)]))
+    assert 10.0 * np.log10((e_hi + 1e-18) / (e_mid + 1e-18)) < -18.0
+
+    # 2. modern_layered_mod/v2.0: mono input gains stereo width from anchored chorus + plate
+    dry_mono = _make_piano_burst(1.5, sr=sr, scale=0.25)
+    dry_mono[1] = dry_mono[0]
+    mod_out, _ = fx.apply_chain(dry_mono, "modern_layered_mod/v2.0", seed=33, nominal=True)
+    mod_m = fx.measure_acoustic_metrics(mod_out, sr=sr)
+    assert mod_m["side_pct"] > 0.5, f"Expected stereo modulation side energy, got {mod_m['side_pct']:.3f}%"
+
+    # 3. pop_squeeze_comp/v2.0: levels loud-vs-soft dynamic range & boosts presence (>2 kHz)
+    t_dr = np.arange(n, dtype=np.float64) / sr
+    env_l = np.where((t_dr >= 0.1) & (t_dr < 0.9), np.minimum(1.0, (t_dr - 0.1) / 0.01) * np.exp(-(t_dr - 0.1) / 0.6), 0.0)
+    env_s = np.where((t_dr >= 1.1) & (t_dr < 1.9), np.minimum(1.0, (t_dr - 1.1) / 0.01) * np.exp(-(t_dr - 1.1) / 0.6), 0.0)
+    tone_p = np.sin(2.0 * np.pi * 261.63 * t_dr) + 0.5 * np.sin(2.0 * np.pi * 523.25 * t_dr) + 0.25 * np.sin(2.0 * np.pi * 2600.0 * t_dr)
+    dry_dyn = np.stack([0.40 * env_l * tone_p + 0.10 * env_s * tone_p, (0.40 * env_l * tone_p + 0.10 * env_s * tone_p) * 0.92], axis=0)
+    dry_burst = _make_piano_burst(1.5, sr=sr, scale=0.25)
+    dry_m = fx.measure_acoustic_metrics(dry_burst, sr=sr)
+    pop_dyn, _ = fx.apply_chain(dry_dyn, "pop_squeeze_comp/v2.0", seed=44, nominal=True)
+    r_l_dry = float(np.sqrt(np.mean(dry_dyn[:, int(0.2 * sr) : int(0.8 * sr)] ** 2)))
+    r_s_dry = float(np.sqrt(np.mean(dry_dyn[:, int(1.2 * sr) : int(1.8 * sr)] ** 2)))
+    r_l_pop = float(np.sqrt(np.mean(pop_dyn[:, int(0.2 * sr) : int(0.8 * sr)] ** 2)))
+    r_s_pop = float(np.sqrt(np.mean(pop_dyn[:, int(1.2 * sr) : int(1.8 * sr)] ** 2)))
+    assert 20.0 * np.log10(r_l_pop / r_s_pop) < 20.0 * np.log10(r_l_dry / r_s_dry) - 4.0
+    pop_out, _ = fx.apply_chain(dry_burst, "pop_squeeze_comp/v2.0", seed=44, nominal=True)
+    pop_m = fx.measure_acoustic_metrics(pop_out, sr=sr)
+    assert pop_m["gt2k_mid_pct"] > dry_m["gt2k_mid_pct"]
+
+    # 4. cinematic_long_plate/v2.0: long tail + second attack over preceding tail stays aligned <= 2 samp
+    lead_in, orig_dur, post_roll = 1.0, 3.0, 1.5
+    n_cin = int(round((lead_in + orig_dur + post_roll) * sr))
+    cin_dry = np.zeros((2, n_cin), dtype=np.float64)
+    for t_note, f0 in ((0.20, 261.63), (0.85, 523.25)):
+        i0 = int(round((lead_in + t_note) * sr))
+        dur_s = int(round(0.35 * sr))
+        tt = np.arange(dur_s, dtype=np.float64) / sr
+        env = (1.0 - np.exp(-tt / 0.0005)) * np.exp(-tt / 0.10)
+        tone = sum((1.0 / (h ** 1.15)) * np.sin(2.0 * np.pi * f0 * h * tt) for h in range(1, 8))
+        sig = 0.25 * (env * tone + 0.35 * np.exp(-tt / 0.0025) * np.sin(2.0 * np.pi * 1100.0 * tt))
+        cin_dry[0, i0 : i0 + dur_s] += sig
+        cin_dry[1, i0 : i0 + dur_s] += sig * 0.92
+    c_slice = (int(round(lead_in * sr)), int(round((lead_in + orig_dur) * sr)))
+    cin_wet, _ = fx.apply_chain(cin_dry, "cinematic_long_plate/v2.0", seed=55, nominal=True, content_slice=c_slice)
+    # Tail energy at t=2.2s (well after both dry notes decayed) must far exceed dry
+    t_tail0, t_tail1 = int((lead_in + 2.0) * sr), int((lead_in + 2.5) * sr)
+    dry_tail_rms = float(np.sqrt(np.mean(cin_dry[:, t_tail0:t_tail1] ** 2)))
+    wet_tail_rms = float(np.sqrt(np.mean(cin_wet[:, t_tail0:t_tail1] ** 2)))
+    assert wet_tail_rms > dry_tail_rms * 20.0 + 1e-4
+    # Second attack over preceding reverb tail stays aligned within <= 2 samples @ 16 kHz
+    cin_dry_16 = fx.finalize_16k_audio(fx.resample_and_trim_to_16k(cin_dry, lead_in, orig_dur))[0]
+    cin_wet_16 = fx.finalize_16k_audio(fx.resample_and_trim_to_16k(cin_wet, lead_in, orig_dur))[0]
+    exp2 = int(round(0.85 * fx.SR_OUT))
+    on_dry2 = fx._detect_attack_onset_index(0.5 * (cin_dry_16[0] + cin_dry_16[1]), exp2, label="note2", chain_id="dry", channel="mid")
+    on_wet2 = fx._detect_attack_onset_index(0.5 * (cin_wet_16[0] + cin_wet_16[1]), exp2, label="note2", chain_id="cin", channel="mid")
+    assert abs(on_wet2 - on_dry2) <= 2
+
+    # 5. vintage_narrow_upright/v2.0: narrow band + narrow side + strict silence guard
+    vin_out, vin_p = fx.apply_chain(dry_burst, "vintage_narrow_upright/v2.0", seed=66, nominal=True)
+    vin_m = fx.measure_acoustic_metrics(vin_out, sr=sr)
+    assert vin_p["noise_added"] is True
+    assert vin_m["side_pct"] < dry_m["side_pct"] * 0.5
+    # Pure silent input must NOT have hiss/hum added (so silent sources stay silent!)
+    silent = np.zeros((2, sr), dtype=np.float64)
+    vin_sil, vin_sil_p = fx.apply_chain(silent, "vintage_narrow_upright/v2.0", seed=66, nominal=False)
+    assert vin_sil_p["noise_added"] is False
+    assert float(np.max(np.abs(vin_sil))) == 0.0
+
+
+def test_weighted_controlled_rounding_and_v2_default_pool_build(tmp_path):
+    # Test controlled rounding across uneven small & large strata with v8 weights
+    rels = (
+        [Path(f"small_preset/clip_{i:03d}") for i in range(10)]
+        + [Path(f"med_preset/clip_{i:03d}") for i in range(30)]
+        + [Path(f"large_preset/clip_{i:03d}") for i in range(60)]
+    )
+    a1 = pool.assign_wet_chains(
+        rels,
+        wet_fraction=fx.V2_DEFAULT_WET_FRACTION,
+        chains=fx.V2_DEFAULT_CHAINS,
+        chain_weights=fx.V2_DEFAULT_WET_WEIGHTS,
+        seed=42,
+    )
+    a2 = pool.assign_wet_chains(
+        rels,
+        wet_fraction=fx.V2_DEFAULT_WET_FRACTION,
+        chains=fx.V2_DEFAULT_CHAINS,
+        chain_weights=fx.V2_DEFAULT_WET_WEIGHTS,
+        seed=42,
+    )
+    assert a1 == a2
+    assert len(a1) == 42  # exact 42% of 100 clips
+    counts = {}
+    for cid, _st, _sd in a1.values():
+        counts[cid] = counts.get(cid, 0) + 1
+    assert counts == {
+        "amp_cab_overdrive/v2.0": 18,
+        "modern_layered_mod/v2.0": 9,
+        "pop_squeeze_comp/v2.0": 3,
+        "cinematic_long_plate/v2.0": 4,
+        "vintage_narrow_upright/v2.0": 4,
+        "studio_comp_agc/v1.0": 2,
+        "subtle_sustain_damp/v1.0": 2,
+    }
+    # Small preset (10 clips -> 4 wet clips) must match exact largest-remainder stratum quota
+    small_wet = sum(1 for k in a1 if k.startswith("small_preset/"))
+    med_wet = sum(1 for k in a1 if k.startswith("med_preset/"))
+    large_wet = sum(1 for k in a1 if k.startswith("large_preset/"))
+    assert (small_wet, med_wet, large_wet) == (4, 13, 25)
+
+    # Validate --chain-weights error cases
+    with pytest.raises(ValueError, match="must exactly match"):
+        pool.parse_chain_weights_arg("amp_cab_overdrive/v2.0=1", fx.V2_CHAINS)
+    with pytest.raises(ValueError, match="Duplicate"):
+        pool.parse_chain_weights_arg(
+            "amp_cab_overdrive/v2.0=1,amp_cab_overdrive/v2.0=2", ("amp_cab_overdrive/v2.0",)
+        )
+    with pytest.raises(ValueError, match="finite and >= 0"):
+        pool.parse_chain_weights_arg("amp_cab_overdrive/v2.0=-1", ("amp_cab_overdrive/v2.0",))
+    with pytest.raises(ValueError, match="Sum of chain_weights must be > 0"):
+        pool.parse_chain_weights_arg("amp_cab_overdrive/v2.0=0", ("amp_cab_overdrive/v2.0",))
+
+    # End-to-end v2_default build + manifest window counts + implementation_revision cache invalidation
+    src = tmp_path / "src_v2"
+    dst = tmp_path / "dst_v2"
+    audio = _make_piano_burst(5.0, sr=fx.SR_OUT, scale=0.30).astype(np.float32)
+    for i in range(10):
+        _write_clip(src / "preset_a" / f"clip_{i:02d}", audio, with_pedal=True)
+
+    m1 = pool.build_fx_pool(src, dst, seed=7, workers=1)
+    assert m1["builder_version"] == "fx_pool_v2.0"
+    assert m1["fx_implementation_revision"] == fx.IMPLEMENTATION_REVISION
+    assert m1["wet_fraction_requested"] == pytest.approx(0.42)
+    assert m1["wet_clips"] == 4
+    assert m1["total_windows_16k"] == 10
+    assert m1["wet_windows_16k"] == 4
+    assert sum(m1["chain_windows_16k"].values()) == 4
+    assert abs(sum(m1["chain_window_fractions"].values()) - 0.4) < 1e-9
+
+    # Bump fx.IMPLEMENTATION_REVISION -> cache must invalidate and re-render all 4 wet clips
+    orig_rev = fx.IMPLEMENTATION_REVISION
+    try:
+        fx.IMPLEMENTATION_REVISION = "fx_v2.0.1-test"
+        m2 = pool.build_fx_pool(src, dst, seed=7, workers=1)
+        assert m2["kind_counts"].get("wet_rendered", 0) == 4
+        assert m2["kind_counts"].get("wet_cached", 0) == 0
+    finally:
+        fx.IMPLEMENTATION_REVISION = orig_rev
