@@ -465,7 +465,8 @@ def canonicalize_events_to_clip(
     for _ in range(max_fixpoint_iters):
         _, pedal_open_ticks, pedal_close_ticks_set = _extract_pedal_intervals_and_boundaries(final_cc64)
         pedal_boundary_ticks = pedal_open_ticks | pedal_close_ticks_set
-        unavoidable_open_ties = set()
+        unavoidable_open_ties: set[int] = set()
+        unavoidable_close_ties: set[int] = set()
         for key, key_notes in final_notes_by_key.items():
             updated_key_notes: List[Tuple[int, int, int]] = []
             for on_tk, off_tk, vel in key_notes:
@@ -473,20 +474,28 @@ def canonicalize_events_to_clip(
                     off_tk -= 1
                 if off_tk in pedal_open_ticks:
                     unavoidable_open_ties.add(off_tk)
+                elif off_tk in pedal_close_ticks_set and off_tk < clip_dur_ticks:
+                    unavoidable_close_ties.add(off_tk)
                 updated_key_notes.append((on_tk, off_tk, vel))
             final_notes_by_key[key] = updated_key_notes
 
-        if not unavoidable_open_ties:
+        if not unavoidable_open_ties and not unavoidable_close_ties:
             break
 
         shifted_cc: List[Tuple[int, int]] = []
         for i_cc, (tk_c, val_c) in enumerate(final_cc64):
+            next_tk = final_cc64[i_cc + 1][0] if i_cc + 1 < len(final_cc64) else clip_dur_ticks + 1
             if tk_c in unavoidable_open_ties and val_c >= SUSTAIN_THRESHOLD:
-                next_tk = final_cc64[i_cc + 1][0] if i_cc + 1 < len(final_cc64) else clip_dur_ticks + 1
                 new_tk = tk_c + 1
                 if new_tk < next_tk and new_tk <= pedal_close_ticks:
                     shifted_cc.append((new_tk, val_c))
                 # else: a 1-tick pedal blip swallowed by the tie is omitted cleanly
+            elif tk_c in unavoidable_close_ties and val_c < SUSTAIN_THRESHOLD:
+                new_tk = tk_c + 1
+                if new_tk < next_tk and new_tk <= clip_dur_ticks:
+                    shifted_cc.append((new_tk, val_c))
+                else:
+                    shifted_cc.append((tk_c, val_c))
             else:
                 shifted_cc.append((tk_c, val_c))
         dedup_cc: List[Tuple[int, int]] = []
@@ -498,16 +507,20 @@ def canonicalize_events_to_clip(
                 dedup_cc.append((tk_c, val_c))
             last_v = dedup_cc[-1][1] if dedup_cc else 0
         if dedup_cc and dedup_cc[-1][1] != 0:
-            dedup_cc.append((max(pedal_close_ticks, dedup_cc[-1][0] + 1), 0))
+            dedup_cc.append((min(clip_dur_ticks, max(pedal_close_ticks, dedup_cc[-1][0] + 1)), 0))
         final_cc64 = dedup_cc
 
-    pedal_intervals, final_open_ticks, _ = _extract_pedal_intervals_and_boundaries(final_cc64)
+    pedal_intervals, final_open_ticks, final_close_ticks = _extract_pedal_intervals_and_boundaries(final_cc64)
     for key, key_notes in final_notes_by_key.items():
         for on_tk, off_tk, _vel in key_notes:
             assert off_tk - on_tk >= min_dur_ticks
             assert off_tk not in final_open_ticks, (
                 f"Unresolved note_off == pedal_open tie on key {key} at tick {off_tk}"
             )
+            if off_tk < clip_dur_ticks:
+                assert off_tk not in final_close_ticks, (
+                    f"Unresolved note_off == pedal_close tie on key {key} at tick {off_tk}"
+                )
 
     # 4. Collect finalized MIDI events and ground-truth labels
     midi_events: List[Tuple[int, int, str, int, int]] = []
@@ -760,27 +773,32 @@ def write_clip_files(
             # Snapshot existing regular clip files so any failure restores the prior complete clip
             # without ever deleting unrelated files/directories or leaving dst absent.
             backup_dir = Path(tempfile.mkdtemp(prefix=f".{dst.name}_bak_", dir=str(dst.parent)))
-            backed_up: List[str] = []
-            created_new: List[str] = []
+            backed_up: set[str] = set()
             for name in expected_names:
                 src_existing = dst / name
                 if src_existing.exists():
                     shutil.copy2(src_existing, backup_dir / name)
-                    backed_up.append(name)
-                else:
-                    created_new.append(name)
+                    backed_up.add(name)
+            replaced: List[str] = []
             try:
                 for name in expected_names:
                     os.replace(stage_dir / name, dst / name)
+                    replaced.append(name)
             except Exception:
-                for name in backed_up:
-                    bak_file = backup_dir / name
-                    if bak_file.exists():
-                        os.replace(bak_file, dst / name)
-                for name in created_new:
-                    new_file = dst / name
-                    if new_file.is_file():
-                        new_file.unlink()
+                # Roll back ONLY entries that were actually replaced so an untouched failing target
+                # cannot block cleanup of previously replaced files.
+                for name in reversed(replaced):
+                    try:
+                        if name in backed_up:
+                            bak_file = backup_dir / name
+                            if bak_file.exists():
+                                os.replace(bak_file, dst / name)
+                        else:
+                            new_file = dst / name
+                            if new_file.is_file():
+                                new_file.unlink()
+                    except OSError:
+                        pass
                 raise
             shutil.rmtree(backup_dir, ignore_errors=True)
             backup_dir = None
@@ -3298,6 +3316,12 @@ def _path_is_within(child: Path, parent: Path) -> bool:
         return False
 
 
+def _check_existing_ancestors_are_dirs(path: Path, label: str) -> None:
+    for anc in path.parents:
+        if anc.exists() and not anc.is_dir():
+            raise SystemExit(f"{label} ancestor ({anc}) exists and is not a directory")
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = _build_arg_parser().parse_args(argv)
     if args.count <= 0:
@@ -3314,6 +3338,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     out_root: Path = args.out
+    _check_existing_ancestors_are_dirs(out_root, "--out")
     out_root_resolved = out_root.resolve()
     planned: List[Tuple[int, str, Path]] = []
     for i in range(args.count):
@@ -3329,8 +3354,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.stats_json is not None:
         if args.stats_json.is_symlink() or (args.stats_json.exists() and args.stats_json.is_dir()):
             raise SystemExit(f"--stats-json ({args.stats_json}) must be a file path, not a directory/symlink")
-        if args.stats_json.parent.exists() and not args.stats_json.parent.is_dir():
-            raise SystemExit(f"--stats-json parent ({args.stats_json.parent}) is not a directory")
+        _check_existing_ancestors_are_dirs(args.stats_json, "--stats-json")
         stats_resolved = args.stats_json.resolve()
         if stats_resolved == out_root_resolved:
             raise SystemExit(f"--stats-json ({args.stats_json}) must not equal --out ({out_root})")

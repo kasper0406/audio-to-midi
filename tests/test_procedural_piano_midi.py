@@ -485,6 +485,16 @@ def test_shared_tick_csv_serialization_and_sustain_extension_parity(tmp_path: Pa
     for rn, en in zip(chain_clip.gt_notes, chain_ext):
         assert abs(en.offset_sec - rn.offset_sec) < 1e-6
 
+    # Exact min-duration note ending on pedal-close tick repro from Astra Round 3:
+    # key 64 at 1902..1950, pedal at 100..1950 -> pedal close shifts to 1951 so boundary is strictly separated!
+    close_clip = pm.canonicalize_events_to_clip(
+        [pm.RawNote(1902 / pm.TICKS_PER_SEC, 1950 / pm.TICKS_PER_SEC, 64, 80)],
+        [pm.RawCC64(100 / pm.TICKS_PER_SEC, 100), pm.RawCC64(1950 / pm.TICKS_PER_SEC, 0)],
+        config=cfg,
+    )
+    _assert_midi_csv_exact_parity(close_clip, tmp_path / "shared_tick_close", cfg)
+    assert pm.sec_to_tick(close_clip.gt_notes[0].offset_sec) != pm.sec_to_tick(close_clip.gt_pedals[0].offset_sec)
+
 
 def test_overlap_repair_enforces_both_min_duration_and_min_gap(tmp_path: Path) -> None:
     """P2 regression: strikes at ticks 0 and 49 must never yield a 1-tick note."""
@@ -582,6 +592,33 @@ def test_write_clip_files_entry_type_safety(tmp_path: Path) -> None:
     with pytest.raises(IsADirectoryError):
         pm.write_clip_files(c, dst, overwrite=True)
     assert (dst / "performance.csv" / "retained.txt").read_text(encoding="utf-8") == "precious"
+
+
+def test_write_clip_files_rolls_back_only_replaced_files_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1 regression: failed replacement on untouched performance.csv must still roll back performance.mid."""
+    import os as _os
+
+    c = pm.generate_clip(seed=42, clip_index=0, style="pop_chords")
+    dst = tmp_path / "partial_rollback"
+    dst.mkdir()
+    (dst / "performance.csv").write_text("old_csv_contents\n", encoding="utf-8")
+
+    real_replace = _os.replace
+
+    def flaky_replace(src, target):
+        if Path(target) == dst / "performance.csv":
+            raise PermissionError("injected permission error on performance.csv")
+        return real_replace(src, target)
+
+    monkeypatch.setattr(pm.os, "replace", flaky_replace)
+    with pytest.raises(PermissionError):
+        pm.write_clip_files(c, dst, overwrite=True)
+
+    # performance.mid must be rolled back (deleted), and untouched performance.csv preserved verbatim
+    assert not (dst / "performance.mid").exists()
+    assert (dst / "performance.csv").read_text(encoding="utf-8") == "old_csv_contents\n"
 
 
 @pytest.mark.parametrize("style", pm.STYLES)
@@ -718,6 +755,33 @@ def test_cli_batch_generation_overwrite_and_stats_collision_guard(tmp_path: Path
     )
     assert res_bad_clip.returncode != 0
     assert (c0_dir / "performance.mid").read_bytes() == c0_orig
+
+    # Nested non-directory ancestor in --stats-json fails preflight BEFORE writing any clip
+    nested_out = tmp_path / "nested_stats_out"
+    blocker = tmp_path / "blocker_file"
+    blocker.write_text("file", encoding="utf-8")
+    res_nested = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPTS_DIR / "procedural_piano_midi.py"),
+            "--style",
+            "pop_chords",
+            "--seed",
+            "77",
+            "--count",
+            "1",
+            "--out",
+            str(nested_out),
+            "--overwrite",
+            "--stats-json",
+            str(blocker / "nested" / "stats.json"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_nested.returncode != 0
+    assert not nested_out.exists()
 
 
 # ---------------------------------------------------------------------------
