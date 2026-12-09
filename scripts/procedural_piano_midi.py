@@ -446,12 +446,6 @@ def canonicalize_events_to_clip(
             if idx + 1 < len(merged):
                 next_on = merged[idx + 1][0]
                 off_tk = min(off_tk, next_on - min_gap_ticks)
-            # Separate exact note_off == pedal_crossing ties by >= 1 tick (104 us >> 1 ns CSV rounding)
-            # following MIDI priority order (note_off prio 0 precedes cc64 prio 1/2).
-            while off_tk in pedal_boundary_ticks and off_tk - 1 >= on_tk + min_dur_ticks:
-                off_tk -= 1
-            if off_tk in pedal_open_ticks:
-                unavoidable_open_ties.add(off_tk)
             assert off_tk - on_tk >= min_dur_ticks, (
                 f"Repaired note on key {key} violated min_dur_ticks: {off_tk - on_tk} < {min_dur_ticks}"
             )
@@ -463,9 +457,28 @@ def canonicalize_events_to_clip(
             )
         final_notes_by_key[key] = repaired
 
-    # If a minimum-duration note ended exactly on a pedal opening tick and could not shrink,
-    # shift that CC64 opening crossing forward by +1 tick (preserving exact MIDI order note_off < cc64).
-    if unavoidable_open_ties:
+    # Fixed-point resolution of exact shared-tick ties between note_off and pedal crossings.
+    # Guarantees zero notes end on any finalized pedal open/close tick (matching MIDI priority
+    # note_off prio 0 < cc64 prio 1/2), even across multi-key chains where shifting one pedal
+    # opening by +1 tick lands on another note's offset.
+    max_fixpoint_iters = max(16, len(final_cc64) + sum(len(v) for v in final_notes_by_key.values()) + 8)
+    for _ in range(max_fixpoint_iters):
+        _, pedal_open_ticks, pedal_close_ticks_set = _extract_pedal_intervals_and_boundaries(final_cc64)
+        pedal_boundary_ticks = pedal_open_ticks | pedal_close_ticks_set
+        unavoidable_open_ties = set()
+        for key, key_notes in final_notes_by_key.items():
+            updated_key_notes: List[Tuple[int, int, int]] = []
+            for on_tk, off_tk, vel in key_notes:
+                while off_tk in pedal_boundary_ticks and off_tk - 1 >= on_tk + min_dur_ticks:
+                    off_tk -= 1
+                if off_tk in pedal_open_ticks:
+                    unavoidable_open_ties.add(off_tk)
+                updated_key_notes.append((on_tk, off_tk, vel))
+            final_notes_by_key[key] = updated_key_notes
+
+        if not unavoidable_open_ties:
+            break
+
         shifted_cc: List[Tuple[int, int]] = []
         for i_cc, (tk_c, val_c) in enumerate(final_cc64):
             if tk_c in unavoidable_open_ties and val_c >= SUSTAIN_THRESHOLD:
@@ -476,7 +489,6 @@ def canonicalize_events_to_clip(
                 # else: a 1-tick pedal blip swallowed by the tie is omitted cleanly
             else:
                 shifted_cc.append((tk_c, val_c))
-        # Re-deduplicate and re-close after any tie shifts
         dedup_cc: List[Tuple[int, int]] = []
         last_v = 0
         for tk_c, val_c in shifted_cc:
@@ -489,7 +501,13 @@ def canonicalize_events_to_clip(
             dedup_cc.append((max(pedal_close_ticks, dedup_cc[-1][0] + 1), 0))
         final_cc64 = dedup_cc
 
-    pedal_intervals, _, _ = _extract_pedal_intervals_and_boundaries(final_cc64)
+    pedal_intervals, final_open_ticks, _ = _extract_pedal_intervals_and_boundaries(final_cc64)
+    for key, key_notes in final_notes_by_key.items():
+        for on_tk, off_tk, _vel in key_notes:
+            assert off_tk - on_tk >= min_dur_ticks
+            assert off_tk not in final_open_ticks, (
+                f"Unresolved note_off == pedal_open tie on key {key} at tick {off_tk}"
+            )
 
     # 4. Collect finalized MIDI events and ground-truth labels
     midi_events: List[Tuple[int, int, str, int, int]] = []
@@ -588,11 +606,46 @@ def binarize_midi_cc64(
 ) -> mido.MidiFile:
     """Return a render-only copy of ``midi`` with CC64 binarized to ``0``/``127``.
 
-    Tracks CC64 state independently per MIDI channel within each track so
-    multichannel MIDI files preserve exact threshold-crossing ticks on every
-    channel while dropping redundant intermediate continuous CC64 messages.
+    Tracks CC64 state independently per MIDI channel. For Type-1 synchronous
+    multi-track MIDI files, crossings are evaluated in global playback tick
+    order across all tracks so cross-track channel press/release pairs are
+    never dropped.
     """
     out = mido.MidiFile(type=midi.type, ticks_per_beat=midi.ticks_per_beat)
+
+    if midi.type == 1 and len(midi.tracks) > 1:
+        # Evaluate channel CC64 state in merged global tick order across synchronous tracks
+        cc_stream: List[Tuple[int, int, int, int, int]] = []
+        for tr_idx, src_tr in enumerate(midi.tracks):
+            abs_tk = 0
+            for msg_idx, msg in enumerate(src_tr):
+                abs_tk += msg.time
+                if msg.type == "control_change" and msg.control == SUSTAIN_PEDAL_CC:
+                    bval = 127 if msg.value >= threshold else 0
+                    cc_stream.append((abs_tk, tr_idx, msg_idx, int(msg.channel), bval))
+        cc_stream.sort(key=lambda item: (item[0], item[1], item[2]))
+
+        keep_cc: Dict[Tuple[int, int], int] = {}
+        last_by_ch: Dict[int, int] = {}
+        for _abs_tk, tr_idx, msg_idx, ch, bval in cc_stream:
+            if bval != last_by_ch.get(ch, 0):
+                keep_cc[(tr_idx, msg_idx)] = bval
+                last_by_ch[ch] = bval
+
+        for tr_idx, src_tr in enumerate(midi.tracks):
+            dst_tr = out.add_track()
+            pending_dt = 0
+            for msg_idx, msg in enumerate(src_tr):
+                pending_dt += msg.time
+                if msg.type == "control_change" and msg.control == SUSTAIN_PEDAL_CC:
+                    if (tr_idx, msg_idx) in keep_cc:
+                        dst_tr.append(msg.copy(value=keep_cc[(tr_idx, msg_idx)], time=pending_dt))
+                        pending_dt = 0
+                else:
+                    dst_tr.append(msg.copy(time=pending_dt))
+                    pending_dt = 0
+        return out
+
     for src_tr in midi.tracks:
         dst_tr = out.add_track()
         last_cc64_by_ch: Dict[int, int] = {}
@@ -620,6 +673,31 @@ _CLIP_FILENAMES: Tuple[str, ...] = (
 )
 
 
+def _validate_clip_dir_entries(dst: Path, expected_names: Sequence[str], *, overwrite: bool) -> None:
+    """Validate destination directory and target file entry types before mutating disk."""
+    if dst.is_symlink():
+        raise FileExistsError(f"Refusing to write through symlink destination: {dst}")
+    if dst.exists() and not dst.is_dir():
+        raise FileExistsError(f"Destination exists and is not a directory: {dst}")
+    if not dst.exists():
+        return
+    existing_regular: List[str] = []
+    for name in expected_names:
+        target = dst / name
+        if target.is_symlink():
+            raise OSError(f"Refusing to overwrite symlink entry: {target}")
+        if target.exists():
+            if target.is_dir():
+                raise IsADirectoryError(f"Refusing to overwrite directory entry: {target}")
+            if not target.is_file():
+                raise OSError(f"Refusing to overwrite non-regular file entry: {target}")
+            existing_regular.append(name)
+    if not overwrite and existing_regular:
+        raise FileExistsError(
+            f"Refusing to overwrite existing clip files in {dst}: {existing_regular} (pass overwrite=True)"
+        )
+
+
 def write_clip_files(
     clip: GeneratedClip,
     out_dir: Path | str,
@@ -629,18 +707,14 @@ def write_clip_files(
 ) -> Dict[str, Path]:
     """Atomically stage and publish ``performance.mid``, ``performance.csv``,
     ``performance.pedal.csv``, and optional ``metadata.json`` into ``out_dir``.
+
+    Validates all target entry types before writing. When overwriting an existing
+    clip directory, preserves unrelated entries untouched and rolls back all clip
+    files to their previous state if any replacement step fails.
     """
     dst = Path(out_dir)
-    if dst.exists() and not dst.is_dir():
-        raise FileExistsError(f"Destination exists and is not a directory: {dst}")
-
     expected_names = _CLIP_FILENAMES if write_metadata else _CLIP_FILENAMES[:3]
-    if not overwrite and dst.exists():
-        existing = [name for name in expected_names if (dst / name).exists()]
-        if existing:
-            raise FileExistsError(
-                f"Refusing to overwrite existing clip files in {dst}: {existing} (pass overwrite=True)"
-            )
+    _validate_clip_dir_entries(dst, expected_names, overwrite=overwrite)
 
     dst.parent.mkdir(parents=True, exist_ok=True)
     stage_dir = Path(tempfile.mkdtemp(prefix=f".{dst.name}_stage_", dir=str(dst.parent)))
@@ -683,23 +757,33 @@ def write_clip_files(
         if not dst.exists():
             os.rename(stage_dir, dst)
         else:
-            # If dst only holds known clip artifacts (or is empty), swap the whole directory atomically.
-            existing_entries = {p.name for p in dst.iterdir()}
-            if existing_entries.issubset(set(_CLIP_FILENAMES)):
-                backup_dir = dst.parent / f".{dst.name}_bak_{os.getpid()}_{id(clip)}"
-                os.rename(dst, backup_dir)
-                try:
-                    os.rename(stage_dir, dst)
-                except Exception:
-                    os.rename(backup_dir, dst)
-                    backup_dir = None
-                    raise
-                shutil.rmtree(backup_dir, ignore_errors=True)
-                backup_dir = None
-            else:
+            # Snapshot existing regular clip files so any failure restores the prior complete clip
+            # without ever deleting unrelated files/directories or leaving dst absent.
+            backup_dir = Path(tempfile.mkdtemp(prefix=f".{dst.name}_bak_", dir=str(dst.parent)))
+            backed_up: List[str] = []
+            created_new: List[str] = []
+            for name in expected_names:
+                src_existing = dst / name
+                if src_existing.exists():
+                    shutil.copy2(src_existing, backup_dir / name)
+                    backed_up.append(name)
+                else:
+                    created_new.append(name)
+            try:
                 for name in expected_names:
                     os.replace(stage_dir / name, dst / name)
-                shutil.rmtree(stage_dir, ignore_errors=True)
+            except Exception:
+                for name in backed_up:
+                    bak_file = backup_dir / name
+                    if bak_file.exists():
+                        os.replace(bak_file, dst / name)
+                for name in created_new:
+                    new_file = dst / name
+                    if new_file.is_file():
+                        new_file.unlink()
+                raise
+            shutil.rmtree(backup_dir, ignore_errors=True)
+            backup_dir = None
     finally:
         if stage_dir.exists():
             shutil.rmtree(stage_dir, ignore_errors=True)
@@ -3238,8 +3322,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         sub_dir = out_root / f"clip_{clip_idx:05d}_{resolved_style}"
         planned.append((clip_idx, resolved_style, sub_dir))
 
-    # Preflight destination and --stats-json collisions BEFORE generating or writing any files
+    # Preflight destination types & --stats-json collisions BEFORE generating or writing any files
+    if out_root.is_symlink() or (out_root.exists() and not out_root.is_dir()):
+        raise SystemExit(f"--out ({out_root}) exists and is not a regular directory")
+
     if args.stats_json is not None:
+        if args.stats_json.is_symlink() or (args.stats_json.exists() and args.stats_json.is_dir()):
+            raise SystemExit(f"--stats-json ({args.stats_json}) must be a file path, not a directory/symlink")
+        if args.stats_json.parent.exists() and not args.stats_json.parent.is_dir():
+            raise SystemExit(f"--stats-json parent ({args.stats_json.parent}) is not a directory")
         stats_resolved = args.stats_json.resolve()
         if stats_resolved == out_root_resolved:
             raise SystemExit(f"--stats-json ({args.stats_json}) must not equal --out ({out_root})")
@@ -3254,12 +3345,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"Refusing to overwrite existing --stats-json {args.stats_json} (pass --overwrite)"
             )
 
-    if not args.overwrite:
-        collisions = [str(sub_dir) for _, _, sub_dir in planned if sub_dir.exists()]
-        if collisions:
-            raise SystemExit(
-                f"Refusing to overwrite existing clip directories (pass --overwrite): {collisions[:3]}"
-            )
+    for _, _, sub_dir in planned:
+        if sub_dir.is_symlink() or (sub_dir.exists() and not sub_dir.is_dir()):
+            raise SystemExit(f"Planned clip destination exists and is not a regular directory: {sub_dir}")
+        if sub_dir.exists():
+            if not args.overwrite:
+                raise SystemExit(
+                    f"Refusing to overwrite existing clip directory (pass --overwrite): {sub_dir}"
+                )
+            try:
+                _validate_clip_dir_entries(sub_dir, _CLIP_FILENAMES, overwrite=True)
+            except OSError as exc:
+                raise SystemExit(str(exc)) from exc
 
     out_root.mkdir(parents=True, exist_ok=True)
     all_stats: List[Dict[str, Any]] = []

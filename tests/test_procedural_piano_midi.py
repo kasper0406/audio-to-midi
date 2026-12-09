@@ -451,7 +451,7 @@ def test_120_clip_corpus_invariants_and_style_diversity(tmp_path: Path) -> None:
 
 
 def test_shared_tick_csv_serialization_and_sustain_extension_parity(tmp_path: Path) -> None:
-    """P0 regression: note_off == pedal_on tick must NOT diverge between MIDI and CSV after rounding."""
+    """P0/P1 regression: note_off == pedal_on tick (including multi-key shift chains) must NOT diverge."""
     cfg = pm.ClipConfig(lead_in_sec=1.0, clip_dur_sec=3.0, active_end_sec=2.0, pedal_close_sec=2.0, post_roll_sec=1.0)
     # Exact repro from Astra Round 1: note 962..1951, pedal 1951..9600
     raw_notes = [
@@ -465,9 +465,24 @@ def test_shared_tick_csv_serialization_and_sustain_extension_parity(tmp_path: Pa
     ]
     clip = pm.canonicalize_events_to_clip(raw_notes, raw_cc64, config=cfg)
     _assert_midi_csv_exact_parity(clip, tmp_path / "shared_tick", cfg)
-    # Both notes ended at/before pedal-down (MIDI note_off prio 0 < cc64 prio 2), so neither extends to 1.0 s!
     ext = sustain_extend_notes(clip.gt_notes, clip.gt_pedals)
     for rn, en in zip(clip.gt_notes, ext):
+        assert abs(en.offset_sec - rn.offset_sec) < 1e-6
+
+    # Exact two-key shift-chain repro from Astra Round 2:
+    # key 64 at 1902..1950 (min-dur forces pedal 1950 -> 1951), key 60 at 962..1951!
+    chain_notes = [
+        pm.RawNote(1902 / pm.TICKS_PER_SEC, 1950 / pm.TICKS_PER_SEC, 64, 80),
+        pm.RawNote(962 / pm.TICKS_PER_SEC, 1951 / pm.TICKS_PER_SEC, 60, 80),
+    ]
+    chain_cc64 = [
+        pm.RawCC64(1950 / pm.TICKS_PER_SEC, 100),
+        pm.RawCC64(9600 / pm.TICKS_PER_SEC, 0),
+    ]
+    chain_clip = pm.canonicalize_events_to_clip(chain_notes, chain_cc64, config=cfg)
+    _assert_midi_csv_exact_parity(chain_clip, tmp_path / "shared_tick_chain", cfg)
+    chain_ext = sustain_extend_notes(chain_clip.gt_notes, chain_clip.gt_pedals)
+    for rn, en in zip(chain_clip.gt_notes, chain_ext):
         assert abs(en.offset_sec - rn.offset_sec) < 1e-6
 
 
@@ -508,11 +523,11 @@ def test_voice_chord_smooth_strict_pitch_class_membership() -> None:
                     assert all(54 <= p <= 68 for p in v), f"Out-of-range pitch in root={root} {qual}: {v}"
 
 
-def test_multichannel_binarize_midi_cc64_preserves_independent_channels() -> None:
-    """P1 regression: binarize_midi_cc64 must track CC64 state independently per MIDI channel."""
+def test_multichannel_and_type1_binarize_midi_cc64() -> None:
+    """P1 regression: binarize_midi_cc64 tracks channels independently AND across Type-1 tracks."""
+    # Type-0 two-channel fixture
     mid = mido.MidiFile(type=0, ticks_per_beat=pm.TPB)
     tr = mid.add_track()
-    # ch0 presses at 100, ch1 presses at 200, ch1 lifts at 300, ch0 lifts at 400
     tr.append(mido.Message("control_change", channel=0, control=64, value=80, time=100))
     tr.append(mido.Message("control_change", channel=1, control=64, value=90, time=100))
     tr.append(mido.Message("control_change", channel=1, control=64, value=20, time=100))
@@ -528,6 +543,45 @@ def test_multichannel_binarize_midi_cc64_preserves_independent_channels() -> Non
             abs_cc.append((cur, msg.channel, msg.value))
     assert abs_cc == [(100, 0, 127), (200, 1, 127), (300, 1, 0), (400, 0, 0)]
     assert cur == 500
+
+    # Type-1 multi-track fixture: ch0 presses on track 0 at tick 100 and releases on track 1 at tick 200
+    t1 = mido.MidiFile(type=1, ticks_per_beat=pm.TPB)
+    for tick, val in ((100, 100), (200, 0)):
+        tr_i = t1.add_track()
+        tr_i.append(mido.Message("control_change", channel=0, control=64, value=val, time=tick))
+        tr_i.append(mido.MetaMessage("end_of_track", time=500 - tick))
+    bt1 = pm.binarize_midi_cc64(t1)
+    events_t1: List[tuple[int, int, int, int]] = []
+    for tr_idx, tr_i in enumerate(bt1.tracks):
+        t_acc = 0
+        for msg in tr_i:
+            t_acc += msg.time
+            if msg.type == "control_change" and msg.control == 64:
+                events_t1.append((tr_idx, t_acc, msg.channel, msg.value))
+        assert t_acc == 500
+    assert events_t1 == [(0, 100, 0, 127), (1, 200, 0, 0)]
+
+
+def test_write_clip_files_entry_type_safety(tmp_path: Path) -> None:
+    """P1 regression: non-regular target entries must fail before mutating or deleting anything."""
+    c = pm.generate_clip(seed=42, clip_index=0, style="pop_chords")
+    dst = tmp_path / "clip_bad"
+    dst.mkdir()
+    (dst / "extra.txt").write_text("keep", encoding="utf-8")
+    (dst / "performance.csv").mkdir()
+    (dst / "performance.csv" / "retained.txt").write_text("precious", encoding="utf-8")
+
+    with pytest.raises(IsADirectoryError):
+        pm.write_clip_files(c, dst, overwrite=True)
+    # Must NOT have published performance.mid or deleted retained.txt
+    assert not (dst / "performance.mid").exists()
+    assert (dst / "performance.csv" / "retained.txt").read_text(encoding="utf-8") == "precious"
+
+    # Even without extra.txt, a directory named performance.csv must never be deleted
+    (dst / "extra.txt").unlink()
+    with pytest.raises(IsADirectoryError):
+        pm.write_clip_files(c, dst, overwrite=True)
+    assert (dst / "performance.csv" / "retained.txt").read_text(encoding="utf-8") == "precious"
 
 
 @pytest.mark.parametrize("style", pm.STYLES)
@@ -607,6 +661,63 @@ def test_cli_batch_generation_overwrite_and_stats_collision_guard(tmp_path: Path
     c = pm.generate_clip(seed=77, clip_index=0, style="mix")
     with pytest.raises(FileExistsError):
         pm.write_clip_files(c, clip_dirs[0], overwrite=False)
+
+    # P2 regression: --overwrite must still preflight directory --stats-json & non-dir clip paths before writing
+    orig_mid0 = (clip_dirs[0] / "performance.mid").read_bytes()
+    stats_dir = tmp_path / "stats_is_dir"
+    stats_dir.mkdir()
+    res_dir_stats = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPTS_DIR / "procedural_piano_midi.py"),
+            "--style",
+            "mix",
+            "--seed",
+            "88",
+            "--count",
+            "6",
+            "--out",
+            str(out_dir),
+            "--overwrite",
+            "--stats-json",
+            str(stats_dir),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_dir_stats.returncode != 0
+    assert (clip_dirs[0] / "performance.mid").read_bytes() == orig_mid0
+
+    # Regular file at a later planned clip path blocks overwrite BEFORE mutating clip 0
+    bad_out = tmp_path / "bad_out"
+    bad_out.mkdir()
+    first_style = pm.resolve_style(77, 0, "mix")
+    second_style = pm.resolve_style(77, 1, "mix")
+    c0_dir = bad_out / f"clip_00000_{first_style}"
+    pm.write_clip_files(pm.generate_clip(seed=77, clip_index=0, style="mix"), c0_dir)
+    c0_orig = (c0_dir / "performance.mid").read_bytes()
+    (bad_out / f"clip_00001_{second_style}").write_text("not a dir", encoding="utf-8")
+    res_bad_clip = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPTS_DIR / "procedural_piano_midi.py"),
+            "--style",
+            "mix",
+            "--seed",
+            "77",
+            "--count",
+            "2",
+            "--out",
+            str(bad_out),
+            "--overwrite",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_bad_clip.returncode != 0
+    assert (c0_dir / "performance.mid").read_bytes() == c0_orig
 
 
 # ---------------------------------------------------------------------------
