@@ -899,10 +899,20 @@ def test_hard_panned_stereo_direct_onset_and_pre_ringing_bounds(chain_id):
 def test_exact_quota_tie_breaking_overflow_safety_and_big_int_controlled_rounding():
     # Exact rational tie-break: remainders are [1/7, 3/7, 3/7] -> index 1 beats index 2
     assert pool._largest_remainder_quotas(2, [1, 3, 10]) == [0, 1, 1]
+    # CLI decimal parsing must preserve exact rational precision (0.1, 0.3, 1 == 1, 3, 10)
+    c3 = ("amp_cab_overdrive/v2.0", "modern_layered_mod/v2.0", "pop_squeeze_comp/v2.0")
+    w_dec = pool.parse_chain_weights_arg(f"{c3[0]}=0.1,{c3[1]}=0.3,{c3[2]}=1", c3)
+    assert pool._largest_remainder_quotas(2, [w_dec[c] for c in c3]) == [0, 1, 1]
+    # CLI & programmatic large-integer weights above 2^53 preserve exact ordering
+    c2 = ("amp_cab_overdrive/v2.0", "modern_layered_mod/v2.0")
+    w_int_cli = pool.parse_chain_weights_arg(f"{c2[0]}=9007199254740992,{c2[1]}=9007199254740993", c2)
+    assert pool._largest_remainder_quotas(1, [w_int_cli[c] for c in c2]) == [0, 1]
+    w_int_prog = pool.validate_chain_weights(c2, {c2[0]: 9007199254740992, c2[1]: 9007199254740993})
+    assert pool._largest_remainder_quotas(1, [w_int_prog[c] for c in c2]) == [0, 1]
     # Overflow-safe large float weights
     w_big = pool.validate_chain_weights(
-        ("amp_cab_overdrive/v2.0", "modern_layered_mod/v2.0"),
-        {"amp_cab_overdrive/v2.0": 1e308, "modern_layered_mod/v2.0": 1e308},
+        c2,
+        {c2[0]: 1e308, c2[1]: 1e308},
     )
     assert pool._largest_remainder_quotas(10, list(w_big.values())) == [5, 5]
     # Arbitrary-precision integer controlled rounding above float64 exact integer range (2^53)
@@ -922,11 +932,28 @@ def test_exact_quota_tie_breaking_overflow_safety_and_big_int_controlled_roundin
             assert lo <= mat[g][j] <= hi
 
 
-def test_vintage_one_lsb_activity_guard_and_content_slice_validation():
+def test_vintage_one_lsb_activity_guard_and_content_slice_validation(tmp_path):
     sr = fx.SR_WORK
     one_lsb = np.full((2, sr), 2.0 ** -23, dtype=np.float64)
     out_lsb, p_lsb = fx.apply_chain(one_lsb, "vintage_narrow_upright/v2.0", seed=77, nominal=False)
     assert p_lsb["noise_added"] is False
+    assert float(np.max(np.abs(out_lsb))) <= 1e-4
+
+    # Pool builder must refuse to publish a 1-LSB PCM-24 source as an eligible vintage clip
+    src = tmp_path / "src_lsb"
+    dst = tmp_path / "dst_lsb"
+    lsb_16k = np.full((2, 5 * fx.SR_OUT), 2.0 ** -23, dtype=np.float32)
+    _write_clip(src / "default" / "clip_00", lsb_16k, with_pedal=False)
+    with pytest.raises(ValueError, match="activity floor"):
+        pool.build_fx_pool(
+            src,
+            dst,
+            wet_fraction=1.0,
+            chains=("vintage_narrow_upright/v2.0",),
+            seed=77,
+            workers=1,
+        )
+    assert not (dst / "default" / "clip_00" / "performance.flac").exists()
 
     dry = _make_piano_burst(0.5, sr=sr)
     for bad_slice in ((100, 100), (200, 100), (-1, 100), (0, dry.shape[1] + 1)):
@@ -934,7 +961,7 @@ def test_vintage_one_lsb_activity_guard_and_content_slice_validation():
             fx.apply_chain(dry, "vintage_narrow_upright/v2.0", seed=1, content_slice=bad_slice)
 
 
-def test_post_flac_verification_rejects_swapped_channels_and_preserves_prior_clip(tmp_path, monkeypatch):
+def test_post_flac_verification_rejects_swapped_channels_and_mono_and_preserves_prior_clip(tmp_path, monkeypatch):
     src = tmp_path / "src_clip"
     dst = tmp_path / "dst_clip"
     audio_orig = _make_piano_burst(1.0, sr=fx.SR_OUT, scale=0.30, f0=261.63).astype(np.float32)
@@ -942,6 +969,12 @@ def test_post_flac_verification_rejects_swapped_channels_and_preserves_prior_cli
     _write_clip(src, audio_orig, with_pedal=False)
     pool._publish_clip_atomically(src, dst, audio_orig, {"ok": "orig"})
     prior_flac = (dst / "performance.flac").read_bytes()
+
+    # Reject non-stereo (1, N) input directly
+    mono_buf = audio_orig[:1, :].copy()
+    with pytest.raises(ValueError, match="Expected non-empty stereo"):
+        pool._publish_clip_atomically(src, dst, mono_buf, {"ok": "mono"})
+    assert (dst / "performance.flac").read_bytes() == prior_flac
 
     real_write = pool._atomic_write_flac
 

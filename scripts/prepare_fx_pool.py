@@ -30,7 +30,7 @@ import sys
 import tempfile
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import mido
 import numpy as np
@@ -48,6 +48,8 @@ POST_ROLL_SEC = 2.5
 TICKS_PER_BEAT = 12_000  # @ 120 BPM (500_000 us/beat) -> 24,000 ticks/sec (0.0417 ms/tick)
 TICKS_PER_SEC = 24_000.0
 QUIET_PEAK_THRESHOLD = 0.05
+MIN_SOURCE_ACTIVITY_PEAK = 1e-4
+MIN_SOURCE_ACTIVITY_RMS = 1e-5
 AUDIO_FILENAMES = ("performance.flac", "performance.wav")
 PEDAL_CSV_NAME = "performance.pedal.csv"
 
@@ -272,11 +274,44 @@ def deterministic_clip_seed(rel_path: str, global_seed: int) -> int:
     return int.from_bytes(digest[:4], "big")
 
 
+WeightLike = Union[int, float, Fraction]
+
+
+def _coerce_exact_weight(raw_w: Any, label: str) -> Fraction:
+    """Convert an int, finite float, Fraction, or numeric string to exact non-negative Fraction."""
+    if isinstance(raw_w, bool):
+        raise ValueError(f"Weight for {label!r} must be numeric, got {raw_w!r}")
+    if isinstance(raw_w, Fraction):
+        frac = raw_w
+    elif isinstance(raw_w, int):
+        frac = Fraction(raw_w)
+    elif isinstance(raw_w, float):
+        if not math.isfinite(raw_w):
+            raise ValueError(f"Weight for {label!r} must be finite and >= 0, got {raw_w!r}")
+        frac = Fraction(raw_w)
+    elif isinstance(raw_w, str):
+        s = raw_w.strip()
+        if not s:
+            raise ValueError(f"Empty weight for {label!r}")
+        try:
+            # Reject NaN/Inf literals explicitly while preserving exact decimal/integer precision
+            if not math.isfinite(float(s)):
+                raise ValueError(f"Weight for {label!r} must be finite and >= 0, got {raw_w!r}")
+            frac = Fraction(s)
+        except (ValueError, ZeroDivisionError) as exc:
+            raise ValueError(f"Invalid numeric weight {raw_w!r} for {label!r}") from exc
+    else:
+        raise ValueError(f"Weight for {label!r} must be numeric, got {raw_w!r}")
+    if frac < 0:
+        raise ValueError(f"Weight for {label!r} must be finite and >= 0, got {raw_w!r}")
+    return frac
+
+
 def validate_chain_weights(
     chains: Sequence[str],
-    chain_weights: Mapping[str, float],
-) -> Dict[str, float]:
-    """Validate wet-only relative weights against `chains` (exact key match, finite >= 0, sum > 0)."""
+    chain_weights: Mapping[str, WeightLike],
+) -> Dict[str, Fraction]:
+    """Validate wet-only relative weights against `chains` preserving exact Fraction precision."""
     if len(set(chains)) != len(chains):
         raise ValueError(f"Duplicate chain IDs in chains: {chains!r}")
     chain_set = set(chains)
@@ -288,25 +323,20 @@ def validate_chain_weights(
             f"chain_weights keys must exactly match selected chains "
             f"(missing={missing}, extra={extra})"
         )
-    validated: Dict[str, float] = {}
+    validated: Dict[str, Fraction] = {}
     frac_total = Fraction(0)
     for cid in chains:
-        raw_w = chain_weights[cid]
-        if isinstance(raw_w, bool) or not isinstance(raw_w, (int, float)):
-            raise ValueError(f"Weight for {cid!r} must be numeric, got {raw_w!r}")
-        w = float(raw_w)
-        if not math.isfinite(w) or w < 0.0:
-            raise ValueError(f"Weight for {cid!r} must be finite and >= 0, got {raw_w!r}")
-        validated[cid] = w
-        frac_total += Fraction(w)
+        frac = _coerce_exact_weight(chain_weights[cid], cid)
+        validated[cid] = frac
+        frac_total += frac
     if frac_total <= 0:
         raise ValueError("Sum of chain_weights must be > 0")
     return validated
 
 
-def parse_chain_weights_arg(raw: str, chains: Sequence[str]) -> Dict[str, float]:
-    """Parse `--chain-weights 'id=18,id=9,...'` into validated relative wet weights."""
-    parsed: Dict[str, float] = {}
+def parse_chain_weights_arg(raw: str, chains: Sequence[str]) -> Dict[str, Fraction]:
+    """Parse `--chain-weights 'id=18,id=9,...'` into exact validated relative wet weights."""
+    parsed: Dict[str, Fraction] = {}
     parts = [p.strip() for p in raw.split(",") if p.strip()]
     if not parts:
         raise ValueError("--chain-weights must be non-empty")
@@ -318,28 +348,16 @@ def parse_chain_weights_arg(raw: str, chains: Sequence[str]) -> Dict[str, float]
         raw_val = raw_val.strip()
         if cid in parsed:
             raise ValueError(f"Duplicate chain ID {cid!r} in --chain-weights")
-        try:
-            val = float(raw_val)
-        except ValueError as exc:
-            raise ValueError(f"Invalid numeric weight {raw_val!r} for {cid!r}") from exc
-        parsed[cid] = val
+        parsed[cid] = _coerce_exact_weight(raw_val, cid)
     return validate_chain_weights(chains, parsed)
 
 
-def _largest_remainder_quotas(total: int, weights: Sequence[float]) -> List[int]:
+def _largest_remainder_quotas(total: int, weights: Sequence[WeightLike]) -> List[int]:
     """Apportion integer `total` across `weights` via exact rational largest-remainder rounding."""
     n = len(weights)
     if total <= 0 or n == 0:
         return [0] * n
-    fracs: List[Fraction] = []
-    for w in weights:
-        if isinstance(w, bool) or not isinstance(w, (int, float)):
-            raise ValueError(f"Weight must be numeric, got {w!r}")
-        if isinstance(w, float) and not math.isfinite(w):
-            raise ValueError(f"Weight must be finite, got {w!r}")
-        if w < 0:
-            raise ValueError(f"Weight must be >= 0, got {w!r}")
-        fracs.append(Fraction(w))
+    fracs = [_coerce_exact_weight(w, f"index_{i}") for i, w in enumerate(weights)]
     w_sum = sum(fracs, Fraction(0))
     if w_sum <= 0:
         raise ValueError("Weights must have positive sum")
@@ -483,7 +501,7 @@ def assign_wet_chains(
     wet_fraction: float,
     chains: Sequence[str],
     seed: int = 42,
-    chain_weights: Optional[Mapping[str, float]] = None,
+    chain_weights: Optional[Mapping[str, WeightLike]] = None,
 ) -> Dict[str, Tuple[str, Optional[str], int]]:
     """Deterministically assign a stratified `wet_fraction` of clips to `(chain_id, style, seed)`.
 
@@ -540,7 +558,7 @@ def assign_wet_chains(
     if total_wet <= 0:
         return {}
 
-    row_totals = _largest_remainder_quotas(total_wet, [float(s) for s in group_sizes])
+    row_totals = _largest_remainder_quotas(total_wet, group_sizes)
     col_totals = _largest_remainder_quotas(
         total_wet, [validated_weights[cid] for cid in chains]
     )
@@ -671,15 +689,20 @@ def _publish_clip_atomically(
     stage_dir = Path(tempfile.mkdtemp(prefix=".stage_", dir=str(dst_dir.parent)))
     old_backup: Optional[Path] = None
     try:
+        out_arr = np.asarray(out_16k, dtype=np.float32)
+        if out_arr.ndim != 2 or out_arr.shape[0] != 2 or out_arr.shape[1] == 0:
+            raise ValueError(
+                f"Expected non-empty stereo (2, N) audio for publication to {dst_dir}, got shape={out_arr.shape}"
+            )
         staged_flac = stage_dir / "performance.flac"
-        _atomic_write_flac(staged_flac, out_16k, fx.SR_OUT)
-        # Verify post-FLAC quantization integrity (waveform match, bounds, finiteness) before publishing
+        _atomic_write_flac(staged_flac, out_arr, fx.SR_OUT)
+        # Verify post-FLAC quantization integrity (independent stereo check, waveform match, bounds)
         dec_audio, dec_sr = sf.read(str(staged_flac), dtype="float32", always_2d=True)
-        expected_audio = np.asarray(out_16k, dtype=np.float32).T
-        if dec_sr != fx.SR_OUT or dec_audio.shape != expected_audio.shape:
+        expected_audio = out_arr.T
+        if dec_sr != fx.SR_OUT or dec_audio.ndim != 2 or dec_audio.shape != (out_arr.shape[1], 2):
             raise ValueError(
                 f"Post-FLAC verification shape/sr mismatch for {dst_dir}: "
-                f"got shape={dec_audio.shape}, sr={dec_sr}, expected {expected_audio.shape} @ {fx.SR_OUT}"
+                f"got shape={dec_audio.shape}, sr={dec_sr}, expected {(out_arr.shape[1], 2)} @ {fx.SR_OUT}"
             )
         if not bool(np.all(np.isfinite(dec_audio))):
             raise ValueError(f"Post-FLAC audio contains non-finite values for {dst_dir}")
@@ -882,6 +905,11 @@ def _process_one_clip(task: Dict[str, Any]) -> Dict[str, Any]:
                 "windows_16k": eligible_windows_16k(orig_samples_16k),
             }
         stereo_16k = fx.resample_to_sr(stereo, sr, fx.SR_OUT)
+        if peak <= MIN_SOURCE_ACTIVITY_PEAK or fx.active_rms(stereo, sr=sr) <= MIN_SOURCE_ACTIVITY_RMS:
+            raise ValueError(
+                f"Clip '{src_rel}' remained below quiet threshold ({QUIET_PEAK_THRESHOLD}) / "
+                f"activity floor (peak={peak:.6e}); refusing to publish silent/noise-floor clip."
+            )
         out_16k, out_gain, metrics_16k = fx.finalize_16k_audio(stereo_16k)
         if float(metrics_16k["peak"]) <= QUIET_PEAK_THRESHOLD:
             raise ValueError(
@@ -965,6 +993,14 @@ def _process_one_clip(task: Dict[str, Any]) -> Dict[str, Any]:
 
     s0 = int(round(LEAD_IN_SEC * fx.SR_WORK))
     s1 = min(dry_48k.shape[1], s0 + int(round(orig_dur_sec * fx.SR_WORK)))
+    dry_content = dry_48k[:, s0:s1]
+    dry_peak = float(np.max(np.abs(dry_content))) if dry_content.size > 0 else 0.0
+    dry_act_rms = fx.active_rms(dry_content, sr=fx.SR_WORK)
+    if dry_peak <= MIN_SOURCE_ACTIVITY_PEAK or dry_act_rms <= MIN_SOURCE_ACTIVITY_RMS:
+        raise ValueError(
+            f"Wet clip '{src_rel}' ({chain_id}) source audio below activity floor "
+            f"(peak={dry_peak:.6e}, active_rms={dry_act_rms:.6e}); refusing to publish silent/noise-floor clip."
+        )
     try:
         wet_48k, chain_params = fx.apply_chain(
             dry_48k,
@@ -1011,7 +1047,7 @@ def build_fx_pool(
     *,
     wet_fraction: Optional[float] = None,
     chains: Optional[Sequence[str]] = None,
-    chain_weights: Optional[Mapping[str, float]] = None,
+    chain_weights: Optional[Mapping[str, WeightLike]] = None,
     seed: int = 42,
     workers: int = 4,
     piano_emulator_bin: Optional[Path] = None,
@@ -1022,10 +1058,10 @@ def build_fx_pool(
         raise ValueError(f"workers must be >= 1, got {workers}")
     if chains is None:
         resolved_chains: Tuple[str, ...] = fx.V2_DEFAULT_CHAINS
-        resolved_weights: Optional[Dict[str, float]] = (
+        resolved_weights: Optional[Dict[str, Fraction]] = (
             validate_chain_weights(resolved_chains, chain_weights)
             if chain_weights is not None
-            else dict(fx.V2_DEFAULT_WET_WEIGHTS)
+            else validate_chain_weights(resolved_chains, fx.V2_DEFAULT_WET_WEIGHTS)
         )
         resolved_wet_fraction = (
             fx.V2_DEFAULT_WET_FRACTION if wet_fraction is None else float(wet_fraction)
@@ -1162,7 +1198,12 @@ def build_fx_pool(
         "wet_fraction_requested": float(resolved_wet_fraction),
         "chains_requested": list(resolved_chains),
         "chain_weights_requested": (
-            dict(resolved_weights) if resolved_weights is not None else None
+            {
+                cid: (int(w) if w.denominator == 1 else float(w))
+                for cid, w in resolved_weights.items()
+            }
+            if resolved_weights is not None
+            else None
         ),
         "total_clips": len(results),
         "wet_clips": sum(chain_counts.values()),
@@ -1271,14 +1312,14 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     if args.workers < 1:
         parser.error("--workers must be >= 1.")
 
-    chain_weights: Optional[Dict[str, float]] = None
+    chain_weights: Optional[Dict[str, Fraction]] = None
     if args.chain_weights is not None:
         try:
             chain_weights = parse_chain_weights_arg(args.chain_weights, chains)
         except ValueError as exc:
             parser.error(str(exc))
     elif preset_tag == "v2_default":
-        chain_weights = dict(fx.V2_DEFAULT_WET_WEIGHTS)
+        chain_weights = validate_chain_weights(chains, fx.V2_DEFAULT_WET_WEIGHTS)
 
     manifest = build_fx_pool(
         args.source_dir,

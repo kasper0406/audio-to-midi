@@ -56,7 +56,7 @@ from scipy import signal
 SR_WORK = 48_000
 SR_OUT = 16_000
 RECIPE_VERSION = "v2.0"
-IMPLEMENTATION_REVISION = "fx_v2.0.0"
+IMPLEMENTATION_REVISION = "fx_v2.0.1"
 
 LEGACY_V11_CHAINS: Tuple[str, ...] = (
     "upright_thin_room/v1.1",
@@ -1467,24 +1467,26 @@ def apply_chain(
         has_piano_activity = (
             float(np.max(np.abs(orig_ref))) > 1e-4 and active_rms(orig_ref, sr=SR_WORK) > 1e-5
         )
+        if not has_piano_activity:
+            # Keep sub-activity / 1-LSB sources unamplified so they cannot clear downstream gates
+            x = stereo_arr.copy()
+        else:
+            x = apply_sos(
+                x,
+                np.vstack(
+                    [
+                        _biquad_butter_hp(hpf),
+                        _biquad_shelf(250.0, ls_db, "low"),
+                        _biquad_peaking(woody_hz, woody_db, q=woody_q),
+                        _biquad_butter_lp(lpf, order=2),
+                    ]
+                ),
+            )
+            x = apply_asymmetric_tanh_saturation(
+                x, drive_db=sat_drive_db, bias=sat_bias, wet_mix=sat_wet
+            )
+            x = apply_ms_side_scale(x, side_scale)
 
-        x = apply_sos(
-            x,
-            np.vstack(
-                [
-                    _biquad_butter_hp(hpf),
-                    _biquad_shelf(250.0, ls_db, "low"),
-                    _biquad_peaking(woody_hz, woody_db, q=woody_q),
-                    _biquad_butter_lp(lpf, order=2),
-                ]
-            ),
-        )
-        x = apply_asymmetric_tanh_saturation(
-            x, drive_db=sat_drive_db, bias=sat_bias, wet_mix=sat_wet
-        )
-        x = apply_ms_side_scale(x, side_scale)
-
-        if has_piano_activity:
             # Measure post-EQ signal level so hiss/hum SNR matches dBFS relative to -23 dBFS piano
             ref_sig = x[:, content_slice[0] : content_slice[1]] if content_slice else x
             sig_rms = active_rms(ref_sig, sr=SR_WORK)
