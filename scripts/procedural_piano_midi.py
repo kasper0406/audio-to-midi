@@ -474,7 +474,7 @@ def canonicalize_events_to_clip(
                     off_tk -= 1
                 if off_tk in pedal_open_ticks:
                     unavoidable_open_ties.add(off_tk)
-                elif off_tk in pedal_close_ticks_set and off_tk < clip_dur_ticks:
+                elif off_tk in pedal_close_ticks_set and off_tk < pedal_close_ticks:
                     unavoidable_close_ties.add(off_tk)
                 updated_key_notes.append((on_tk, off_tk, vel))
             final_notes_by_key[key] = updated_key_notes
@@ -489,13 +489,12 @@ def canonicalize_events_to_clip(
                 new_tk = tk_c + 1
                 if new_tk < next_tk and new_tk <= pedal_close_ticks:
                     shifted_cc.append((new_tk, val_c))
-                # else: a 1-tick pedal blip swallowed by the tie is omitted cleanly
+                # else: a 1-tick pedal press blip swallowed by the tie is omitted cleanly
             elif tk_c in unavoidable_close_ties and val_c < SUSTAIN_THRESHOLD:
                 new_tk = tk_c + 1
-                if new_tk < next_tk and new_tk <= clip_dur_ticks:
+                if new_tk < next_tk and new_tk <= pedal_close_ticks:
                     shifted_cc.append((new_tk, val_c))
-                else:
-                    shifted_cc.append((tk_c, val_c))
+                # else: a 1-tick lift blip colliding with next_tk (e.g. reopen at tk_c+1) merges cleanly
             else:
                 shifted_cc.append((tk_c, val_c))
         dedup_cc: List[Tuple[int, int]] = []
@@ -507,7 +506,7 @@ def canonicalize_events_to_clip(
                 dedup_cc.append((tk_c, val_c))
             last_v = dedup_cc[-1][1] if dedup_cc else 0
         if dedup_cc and dedup_cc[-1][1] != 0:
-            dedup_cc.append((min(clip_dur_ticks, max(pedal_close_ticks, dedup_cc[-1][0] + 1)), 0))
+            dedup_cc.append((min(pedal_close_ticks, max(pedal_close_ticks, dedup_cc[-1][0] + 1)), 0))
         final_cc64 = dedup_cc
 
     pedal_intervals, final_open_ticks, final_close_ticks = _extract_pedal_intervals_and_boundaries(final_cc64)
@@ -517,7 +516,7 @@ def canonicalize_events_to_clip(
             assert off_tk not in final_open_ticks, (
                 f"Unresolved note_off == pedal_open tie on key {key} at tick {off_tk}"
             )
-            if off_tk < clip_dur_ticks:
+            if off_tk < pedal_close_ticks:
                 assert off_tk not in final_close_ticks, (
                     f"Unresolved note_off == pedal_close tie on key {key} at tick {off_tk}"
                 )
@@ -3318,6 +3317,8 @@ def _path_is_within(child: Path, parent: Path) -> bool:
 
 def _check_existing_ancestors_are_dirs(path: Path, label: str) -> None:
     for anc in path.parents:
+        if anc.is_symlink() and not anc.exists():
+            raise SystemExit(f"{label} ancestor ({anc}) is a dangling symlink")
         if anc.exists() and not anc.is_dir():
             raise SystemExit(f"{label} ancestor ({anc}) exists and is not a directory")
 

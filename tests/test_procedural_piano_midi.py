@@ -485,8 +485,8 @@ def test_shared_tick_csv_serialization_and_sustain_extension_parity(tmp_path: Pa
     for rn, en in zip(chain_clip.gt_notes, chain_ext):
         assert abs(en.offset_sec - rn.offset_sec) < 1e-6
 
-    # Exact min-duration note ending on pedal-close tick repro from Astra Round 3:
-    # key 64 at 1902..1950, pedal at 100..1950 -> pedal close shifts to 1951 so boundary is strictly separated!
+    # Exact min-duration note ending on pedal-close tick repros:
+    # (a) 1902..1950 with pedal 100..1950 -> pedal close shifts to 1951
     close_clip = pm.canonicalize_events_to_clip(
         [pm.RawNote(1902 / pm.TICKS_PER_SEC, 1950 / pm.TICKS_PER_SEC, 64, 80)],
         [pm.RawCC64(100 / pm.TICKS_PER_SEC, 100), pm.RawCC64(1950 / pm.TICKS_PER_SEC, 0)],
@@ -494,6 +494,31 @@ def test_shared_tick_csv_serialization_and_sustain_extension_parity(tmp_path: Pa
     )
     _assert_midi_csv_exact_parity(close_clip, tmp_path / "shared_tick_close", cfg)
     assert pm.sec_to_tick(close_clip.gt_notes[0].offset_sec) != pm.sec_to_tick(close_clip.gt_pedals[0].offset_sec)
+
+    # (b) 1-tick lift blip 1950..1951 with min-dur note ending at 1950 -> merges cleanly into 100..2050
+    blip_clip = pm.canonicalize_events_to_clip(
+        [pm.RawNote(1902 / pm.TICKS_PER_SEC, 1950 / pm.TICKS_PER_SEC, 64, 80)],
+        [
+            pm.RawCC64(100 / pm.TICKS_PER_SEC, 100),
+            pm.RawCC64(1950 / pm.TICKS_PER_SEC, 0),
+            pm.RawCC64(1951 / pm.TICKS_PER_SEC, 100),
+            pm.RawCC64(2050 / pm.TICKS_PER_SEC, 0),
+        ],
+        config=cfg,
+    )
+    _assert_midi_csv_exact_parity(blip_clip, tmp_path / "shared_tick_close_blip", cfg)
+
+    # (c) min-dur note ending right at configured pedal_close_sec deadline must never exceed pedal_close_ticks
+    deadline_cfg = pm.ClipConfig(
+        lead_in_sec=0.0, clip_dur_sec=3.0, active_end_sec=2.0, pedal_close_sec=2.0, post_roll_sec=0.0
+    )
+    deadline_clip = pm.canonicalize_events_to_clip(
+        [pm.RawNote((19200 - 48) / pm.TICKS_PER_SEC, 19200 / pm.TICKS_PER_SEC, 64, 80)],
+        [pm.RawCC64(100 / pm.TICKS_PER_SEC, 100), pm.RawCC64(19200 / pm.TICKS_PER_SEC, 0)],
+        config=deadline_cfg,
+    )
+    _assert_midi_csv_exact_parity(deadline_clip, tmp_path / "shared_tick_deadline", deadline_cfg)
+    assert pm.sec_to_tick(deadline_clip.gt_pedals[0].offset_sec) <= deadline_cfg.pedal_close_ticks
 
 
 def test_overlap_repair_enforces_both_min_duration_and_min_gap(tmp_path: Path) -> None:
@@ -782,6 +807,33 @@ def test_cli_batch_generation_overwrite_and_stats_collision_guard(tmp_path: Path
     )
     assert res_nested.returncode != 0
     assert not nested_out.exists()
+
+    # Dangling symlink ancestor in --stats-json also fails preflight BEFORE writing any clip
+    dangling_out = tmp_path / "dangling_stats_out"
+    dangling_link = tmp_path / "dangling_anc"
+    dangling_link.symlink_to(tmp_path / "does_not_exist", target_is_directory=True)
+    res_dangling = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPTS_DIR / "procedural_piano_midi.py"),
+            "--style",
+            "pop_chords",
+            "--seed",
+            "77",
+            "--count",
+            "1",
+            "--out",
+            str(dangling_out),
+            "--overwrite",
+            "--stats-json",
+            str(dangling_link / "nested" / "stats.json"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_dangling.returncode != 0
+    assert not dangling_out.exists()
 
 
 # ---------------------------------------------------------------------------
