@@ -1,15 +1,17 @@
 use crate::common::{
     build_factored_frame_targets_with_bounds, decode_packed_events, key_to_piano_index,
-    normalize_velocity, parse_events_csv_str, try_stitch_probs_with_starts, DecodeConfig,
-    NoteEvent, ParsedTrackEvents, VelocityReadout, FRAME_OFFSET, KEY_FRAME_OFFSET,
+    normalize_velocity, normalize_velocity_f64, parse_events_csv_str,
+    try_stitch_probs_with_starts, DecodeConfig, FactoredTargetIndex, NoteEvent,
+    ParsedTrackEvents, PedalEvent, VelocityReadout, FRAME_OFFSET, KEY_FRAME_OFFSET,
     KEY_OFFSET_OFFSET, NUM_PIANO_KEYS, OFFSET_OFFSET, ONSET_OFFSET, PACKED_HEAD_DIM,
     PACKED_TARGET_DIM, PACKED_TARGET_WITH_KEY_RELEASE_DIM, PEDAL_MASK_INDEX, PEDAL_OFFSET,
     VELOCITY_MASK_OFFSET, VELOCITY_OFFSET,
 };
 use crate::distractor::{
-    derive_distractor_rng, derive_farfield_rng, mix_positive_distractor_sample,
-    probe_audio_channels_ffprobe, read_plain_wav, replace_with_negative_distractor_sample,
-    resample_1d_rate, sample_continuous_ambient_crop, ClipAudio, DistractorBank,
+    decode_plain_wav_bytes, derive_distractor_rng, derive_farfield_rng,
+    mix_positive_distractor_sample, probe_audio_channels_ffprobe, read_plain_wav,
+    replace_with_negative_distractor_sample, resample_1d_rate, sample_continuous_ambient_crop,
+    ClipAudio, DistractorBank, MAX_CLIP_FILE_BYTES,
 };
 
 use std::cell::RefCell;
@@ -1982,6 +1984,110 @@ thread_local! {
     static REVERB_SCRATCH: RefCell<ReverbScratch> = RefCell::new(ReverbScratch::new());
 }
 
+/// Shared frequency-domain stereo unpack + multiply + repack + IFFT + wet/dry blend.
+#[inline]
+fn fft_stereo_multiply_ifft_blend(
+    left: &mut [f32],
+    right: &mut [f32],
+    sig_len: usize,
+    a_re: &mut [f32],
+    a_im: &mut [f32],
+    b_re: &[f32],
+    b_im: &[f32],
+    fft_len: usize,
+    plan: &FftPlanF32,
+    dry: f32,
+    wet: f32,
+) {
+    // Unpack Hermitian-symmetric spectra L, R and Hl, Hr, multiply, and repack Y = L*Hl + i*(R*Hr)
+    a_re[0] *= b_re[0];
+    a_im[0] *= b_im[0];
+
+    if fft_len >= 2 {
+        let half = fft_len >> 1;
+        a_re[half] *= b_re[half];
+        a_im[half] *= b_im[half];
+
+        for k in 1..half {
+            let kn = fft_len - k;
+            let zk_re = a_re[k];
+            let zk_im = a_im[k];
+            let zn_re = a_re[kn];
+            let zn_im = a_im[kn];
+
+            let l_re = 0.5 * (zk_re + zn_re);
+            let l_im = 0.5 * (zk_im - zn_im);
+            let r_re = 0.5 * (zk_im + zn_im);
+            let r_im = 0.5 * (zn_re - zk_re);
+
+            let hk_re = b_re[k];
+            let hk_im = b_im[k];
+            let hn_re = b_re[kn];
+            let hn_im = b_im[kn];
+
+            let hl_re = 0.5 * (hk_re + hn_re);
+            let hl_im = 0.5 * (hk_im - hn_im);
+            let hr_re = 0.5 * (hk_im + hn_im);
+            let hr_im = 0.5 * (hn_re - hk_re);
+
+            let yl_re = l_re * hl_re - l_im * hl_im;
+            let yl_im = l_re * hl_im + l_im * hl_re;
+            let yr_re = r_re * hr_re - r_im * hr_im;
+            let yr_im = r_re * hr_im + r_im * hr_re;
+
+            a_re[k] = yl_re - yr_im;
+            a_im[k] = yl_im + yr_re;
+            a_re[kn] = yl_re + yr_im;
+            a_im[kn] = -yl_im + yr_re;
+        }
+    }
+
+    fft_inverse_f32(a_re, a_im, plan);
+
+    for i in 0..sig_len {
+        left[i] = dry * left[i] + wet * a_re[i];
+        right[i] = dry * right[i] + wet * a_im[i];
+    }
+}
+
+/// Fast stereo causal linear convolution using a pre-FFT'd packed RIR spectrum `(b_re, b_im)`
+/// computed with the exact same `fft_forward_f32` kernel (100% bit-identical to uncached path).
+fn fft_convolve_stereo_blend_with_spectrum_in_place(
+    left: &mut [f32],
+    right: &mut [f32],
+    b_re: &[f32],
+    b_im: &[f32],
+    fft_len: usize,
+    dry: f32,
+    wet: f32,
+) {
+    let sig_len = left.len().min(right.len());
+    if sig_len == 0 || fft_len == 0 {
+        return;
+    }
+    REVERB_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.prepare(fft_len);
+        let ReverbScratch {
+            ref mut a_re,
+            ref mut a_im,
+            ..
+        } = *scratch;
+        let a_re = &mut a_re[..fft_len];
+        let a_im = &mut a_im[..fft_len];
+
+        a_re[..sig_len].copy_from_slice(&left[..sig_len]);
+        a_im[..sig_len].copy_from_slice(&right[..sig_len]);
+
+        with_fft_plan_f32(fft_len, |plan| {
+            fft_forward_f32(a_re, a_im, plan);
+            fft_stereo_multiply_ifft_blend(
+                left, right, sig_len, a_re, a_im, b_re, b_im, fft_len, plan, dry, wet,
+            );
+        });
+    });
+}
+
 /// Fast stereo causal linear convolution using 3 packed `f32` FFTs (instead of 6 `f64` FFTs)
 /// with thread-local scratch reuse, blending `dry * x + wet * (x * rir)` directly in-place.
 fn fft_convolve_stereo_blend_in_place(
@@ -2026,56 +2132,53 @@ fn fft_convolve_stereo_blend_in_place(
         with_fft_plan_f32(fft_len, |plan| {
             fft_forward_f32(a_re, a_im, plan);
             fft_forward_f32(b_re, b_im, plan);
+            fft_stereo_multiply_ifft_blend(
+                left, right, sig_len, a_re, a_im, b_re, b_im, fft_len, plan, dry, wet,
+            );
+        });
+    });
+}
 
-            // Unpack Hermitian-symmetric spectra L, R and Hl, Hr, multiply, and repack Y = L*Hl + i*(R*Hr)
-            a_re[0] *= b_re[0];
-            a_im[0] *= b_im[0];
+/// Fast causal mono linear convolution using a pre-FFT'd mono RIR spectrum `(b_re, b_im)`
+/// computed with the exact same `fft_forward_f32` kernel (100% bit-identical to uncached path).
+fn fft_convolve_mono_blend_with_spectrum_in_place(
+    signal: &mut [f32],
+    b_re: &[f32],
+    b_im: &[f32],
+    fft_len: usize,
+    dry: f32,
+    wet: f32,
+) {
+    let sig_len = signal.len();
+    if sig_len == 0 || fft_len == 0 {
+        return;
+    }
+    REVERB_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.prepare(fft_len);
+        let ReverbScratch {
+            ref mut a_re,
+            ref mut a_im,
+            ..
+        } = *scratch;
+        let a_re = &mut a_re[..fft_len];
+        let a_im = &mut a_im[..fft_len];
 
-            if fft_len >= 2 {
-                let half = fft_len >> 1;
-                a_re[half] *= b_re[half];
-                a_im[half] *= b_im[half];
+        a_re[..sig_len].copy_from_slice(signal);
 
-                for k in 1..half {
-                    let kn = fft_len - k;
-                    let zk_re = a_re[k];
-                    let zk_im = a_im[k];
-                    let zn_re = a_re[kn];
-                    let zn_im = a_im[kn];
-
-                    let l_re = 0.5 * (zk_re + zn_re);
-                    let l_im = 0.5 * (zk_im - zn_im);
-                    let r_re = 0.5 * (zk_im + zn_im);
-                    let r_im = 0.5 * (zn_re - zk_re);
-
-                    let hk_re = b_re[k];
-                    let hk_im = b_im[k];
-                    let hn_re = b_re[kn];
-                    let hn_im = b_im[kn];
-
-                    let hl_re = 0.5 * (hk_re + hn_re);
-                    let hl_im = 0.5 * (hk_im - hn_im);
-                    let hr_re = 0.5 * (hk_im + hn_im);
-                    let hr_im = 0.5 * (hn_re - hk_re);
-
-                    let yl_re = l_re * hl_re - l_im * hl_im;
-                    let yl_im = l_re * hl_im + l_im * hl_re;
-                    let yr_re = r_re * hr_re - r_im * hr_im;
-                    let yr_im = r_re * hr_im + r_im * hr_re;
-
-                    a_re[k] = yl_re - yr_im;
-                    a_im[k] = yl_im + yr_re;
-                    a_re[kn] = yl_re + yr_im;
-                    a_im[kn] = -yl_im + yr_re;
-                }
+        with_fft_plan_f32(fft_len, |plan| {
+            fft_forward_f32(a_re, a_im, plan);
+            for i in 0..fft_len {
+                let re = a_re[i] * b_re[i] - a_im[i] * b_im[i];
+                let im = a_re[i] * b_im[i] + a_im[i] * b_re[i];
+                a_re[i] = re;
+                a_im[i] = im;
             }
-
             fft_inverse_f32(a_re, a_im, plan);
         });
 
         for i in 0..sig_len {
-            left[i] = dry * left[i] + wet * a_re[i];
-            right[i] = dry * right[i] + wet * a_im[i];
+            signal[i] = dry * signal[i] + wet * a_re[i];
         }
     });
 }
@@ -2219,6 +2322,7 @@ fn generate_synthetic_rir(sample_rate: u32, rt60_secs: f64, rng: &mut impl Rng) 
 }
 
 /// Minimal RIFF/WAVE reader for loading optional real RIR WAV files (PCM 16/24/32-bit or IEEE float32).
+#[allow(dead_code)]
 fn read_wav_rir_mono(path: &Path, target_sample_rate: u32) -> Option<Vec<f32>> {
     read_wav_rir_mono_with_max_secs(path, target_sample_rate, 2.0)
 }
@@ -2228,8 +2332,16 @@ fn read_wav_rir_mono_with_max_secs(
     target_sample_rate: u32,
     max_rir_secs: f64,
 ) -> Option<Vec<f32>> {
-    let max_secs = max_rir_secs.clamp(0.1, 6.0);
     let bytes = std::fs::read(path).ok()?;
+    decode_wav_rir_mono_bytes(&bytes, target_sample_rate, max_rir_secs)
+}
+
+fn decode_wav_rir_mono_bytes(
+    bytes: &[u8],
+    target_sample_rate: u32,
+    max_rir_secs: f64,
+) -> Option<Vec<f32>> {
+    let max_secs = max_rir_secs.clamp(0.1, 6.0);
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return None;
     }
@@ -2335,6 +2447,7 @@ fn read_wav_rir_mono_with_max_secs(
     if trimmed.len() > max_rir_samples {
         trimmed.truncate(max_rir_samples);
     }
+    trimmed.shrink_to_fit();
 
     let norm = trimmed.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
     if norm <= 1e-12 {
@@ -2349,13 +2462,32 @@ fn read_wav_rir_mono_with_max_secs(
 /// Load a real mono or stereo RIR WAV file with direct-path peak alignment at sample 0,
 /// positive direct-path polarity, tail capped at `max_rir_secs`, and L2 normalization.
 /// Preserves true stereo L/R impulse responses for 2-channel hall RIRs (e.g. `rirs_stereo/train`).
+#[allow(dead_code)]
 fn read_wav_rir_stereo_with_max_secs(
     path: &Path,
     target_sample_rate: u32,
     max_rir_secs: f64,
 ) -> Option<(Vec<f32>, Vec<f32>)> {
-    let max_secs = max_rir_secs.clamp(0.1, 6.0);
     let clip = read_plain_wav(path, target_sample_rate).ok()?;
+    decode_wav_rir_stereo_clip(clip, target_sample_rate, max_rir_secs)
+}
+
+fn decode_wav_rir_stereo_bytes(
+    path: &Path,
+    bytes: &[u8],
+    target_sample_rate: u32,
+    max_rir_secs: f64,
+) -> Option<(Vec<f32>, Vec<f32>)> {
+    let clip = decode_plain_wav_bytes(path, bytes, target_sample_rate).ok()?;
+    decode_wav_rir_stereo_clip(clip, target_sample_rate, max_rir_secs)
+}
+
+fn decode_wav_rir_stereo_clip(
+    clip: ClipAudio,
+    target_sample_rate: u32,
+    max_rir_secs: f64,
+) -> Option<(Vec<f32>, Vec<f32>)> {
+    let max_secs = max_rir_secs.clamp(0.1, 6.0);
     let (raw_l, raw_r) = match clip {
         ClipAudio::Mono(m) => (m.clone(), m),
         ClipAudio::Stereo(l, r) => (l, r),
@@ -2436,11 +2568,616 @@ fn read_wav_rir_stereo_with_max_secs(
     Some((rir_l, rir_r))
 }
 
+// ---------------------------------------------------------------------------
+// Thread-safe, byte-bounded in-memory RIR discovery, waveform & spectrum caches
+// ---------------------------------------------------------------------------
+
+const MAX_CACHED_RIR_ROOTS: usize = 64;
+const MAX_RIR_DISCOVERY_CACHE_BYTES: usize = 4 * 1024 * 1024; // 4 MiB cap on cached path lists/stamps
+const MAX_RIR_WAVEFORM_CACHE_BYTES: usize = 128 * 1024 * 1024; // 128 MiB/worker (full corpus ~44 MiB)
+const MAX_RIR_SPECTRUM_CACHE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB/worker
+
+static RIR_WAVEFORM_CACHE_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+static RIR_SPECTRUM_CACHE_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+static RIR_GENERATION_COUNTER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct PathStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    #[cfg(unix)]
+    ctime_secs: i64,
+    #[cfg(unix)]
+    ctime_nanos: u32,
+}
+
+impl PathStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                len: meta.len(),
+                mtime_secs: meta.mtime(),
+                mtime_nanos: meta.mtime_nsec().clamp(0, u32::MAX as i64) as u32,
+                ctime_secs: meta.ctime(),
+                ctime_nanos: meta.ctime_nsec().clamp(0, u32::MAX as i64) as u32,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let (mtime_secs, mtime_nanos) = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
+                .unwrap_or((0, 0));
+            Self {
+                len: meta.len(),
+                mtime_secs,
+                mtime_nanos,
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedRirDiscovery {
+    allowed_root: std::path::PathBuf,
+    train_subdir_exists: bool,
+    train_subdir_stamp: Option<PathStamp>,
+    dir_stamps: Vec<(std::path::PathBuf, PathStamp)>,
+    files: std::sync::Arc<Vec<std::path::PathBuf>>,
+    approx_bytes: usize,
+}
+
+impl CachedRirDiscovery {
+    fn estimate_bytes(
+        allowed_root: &Path,
+        dir_stamps: &[(std::path::PathBuf, PathStamp)],
+        files: &[std::path::PathBuf],
+    ) -> usize {
+        let mut total = allowed_root.as_os_str().len() + std::mem::size_of::<Self>();
+        for (p, _) in dir_stamps {
+            total = total
+                .saturating_add(p.as_os_str().len())
+                .saturating_add(std::mem::size_of::<(std::path::PathBuf, PathStamp)>());
+        }
+        for p in files {
+            total = total
+                .saturating_add(p.as_os_str().len())
+                .saturating_add(std::mem::size_of::<std::path::PathBuf>());
+        }
+        total
+    }
+
+    fn is_fresh(&self, canonical_root: &Path) -> bool {
+        let train_subdir = canonical_root.join("train");
+        match std::fs::symlink_metadata(&train_subdir) {
+            Ok(meta) => {
+                if !self.train_subdir_exists {
+                    return false;
+                }
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return false;
+                }
+                let stamp = PathStamp::from_metadata(&meta);
+                if self.train_subdir_stamp != Some(stamp) {
+                    return false;
+                }
+            }
+            Err(_) => {
+                if self.train_subdir_exists {
+                    return false;
+                }
+            }
+        }
+        for (dir_path, expected_stamp) in &self.dir_stamps {
+            let Ok(meta) = std::fs::symlink_metadata(dir_path) else {
+                return false;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return false;
+            }
+            if PathStamp::from_metadata(&meta) != *expected_stamp {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RirWaveformKey {
+    canonical_path: std::path::PathBuf,
+    stamp: PathStamp,
+    sample_rate: u32,
+    max_secs_bits: u64,
+    is_stereo: bool,
+}
+
+#[derive(Clone)]
+enum CachedRirWaveform {
+    Mono {
+        samples: std::sync::Arc<Vec<f32>>,
+        eff_len: usize,
+        generation: u64,
+    },
+    Stereo {
+        left: std::sync::Arc<Vec<f32>>,
+        right: std::sync::Arc<Vec<f32>>,
+        eff_l: usize,
+        eff_r: usize,
+        generation: u64,
+    },
+}
+
+impl CachedRirWaveform {
+    fn approx_bytes(&self, key: &RirWaveformKey) -> usize {
+        // Key is shared via a single Arc<RirWaveformKey> between map and order queue.
+        let key_bytes = key
+            .canonical_path
+            .as_os_str()
+            .len()
+            .saturating_add(std::mem::size_of::<RirWaveformKey>())
+            .saturating_add(2 * std::mem::size_of::<usize>())
+            .saturating_add(2 * std::mem::size_of::<std::sync::Arc<RirWaveformKey>>());
+        let payload_bytes = match self {
+            CachedRirWaveform::Mono { samples, .. } => {
+                samples.capacity().saturating_mul(std::mem::size_of::<f32>())
+            }
+            CachedRirWaveform::Stereo { left, right, .. } => left
+                .capacity()
+                .saturating_add(right.capacity())
+                .saturating_mul(std::mem::size_of::<f32>()),
+        };
+        key_bytes.saturating_add(payload_bytes)
+    }
+}
+
+struct ByteBoundedLru<K, V> {
+    map: std::collections::HashMap<std::sync::Arc<K>, (V, usize)>,
+    order: std::collections::VecDeque<std::sync::Arc<K>>,
+    total_bytes: usize,
+    max_bytes: usize,
+}
+
+impl<K: Eq + std::hash::Hash, V: Clone> ByteBoundedLru<K, V> {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            map: std::collections::HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            total_bytes: 0,
+            max_bytes,
+        }
+    }
+
+    fn get(&mut self, key: &K) -> Option<V> {
+        let (arc_key, val) = self
+            .map
+            .get_key_value(key)
+            .map(|(k, (v, _))| (k.clone(), v.clone()))?;
+        if let Some(pos) = self
+            .order
+            .iter()
+            .position(|k| std::sync::Arc::ptr_eq(k, &arc_key) || k.as_ref() == key)
+        {
+            self.order.remove(pos);
+        }
+        self.order.push_back(arc_key);
+        Some(val)
+    }
+
+    fn insert(&mut self, key: K, val: V, bytes: usize) {
+        if bytes > self.max_bytes {
+            return;
+        }
+        if let Some((old_arc, (_, old_bytes))) = self.map.remove_entry(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+            if let Some(pos) = self
+                .order
+                .iter()
+                .position(|k| std::sync::Arc::ptr_eq(k, &old_arc) || k.as_ref() == &key)
+            {
+                self.order.remove(pos);
+            }
+        }
+        while self.total_bytes.saturating_add(bytes) > self.max_bytes {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some((_, ev_bytes)) = self.map.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(ev_bytes);
+            }
+        }
+        let arc_key = std::sync::Arc::new(key);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.order.push_back(arc_key.clone());
+        self.map.insert(arc_key, (val, bytes));
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+    }
+
+    #[cfg(test)]
+    fn contains_any<F: Fn(&K) -> bool>(&self, pred: F) -> bool {
+        self.map.keys().any(|k| pred(k.as_ref()))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RirSpectrumVariant {
+    StereoPacked,
+    StereoDuplicateMono,
+    MonoPositivePolarity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RirSpectrumKey {
+    generation: u64,
+    fft_len: usize,
+    variant: RirSpectrumVariant,
+}
+
+#[derive(Clone)]
+struct CachedRirSpectrum {
+    b_re: std::sync::Arc<Vec<f32>>,
+    b_im: std::sync::Arc<Vec<f32>>,
+}
+
+static RIR_DISCOVERY_CACHE: OnceLock<
+    std::sync::RwLock<std::collections::HashMap<std::path::PathBuf, CachedRirDiscovery>>,
+> = OnceLock::new();
+
+static RIR_WAVEFORM_CACHE: OnceLock<std::sync::Mutex<ByteBoundedLru<RirWaveformKey, CachedRirWaveform>>> =
+    OnceLock::new();
+
+static RIR_SPECTRUM_CACHE: OnceLock<std::sync::Mutex<ByteBoundedLru<RirSpectrumKey, CachedRirSpectrum>>> =
+    OnceLock::new();
+
+fn rir_discovery_cache(
+) -> &'static std::sync::RwLock<std::collections::HashMap<std::path::PathBuf, CachedRirDiscovery>> {
+    RIR_DISCOVERY_CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+fn rir_waveform_cache() -> &'static std::sync::Mutex<ByteBoundedLru<RirWaveformKey, CachedRirWaveform>> {
+    RIR_WAVEFORM_CACHE.get_or_init(|| {
+        std::sync::Mutex::new(ByteBoundedLru::new(MAX_RIR_WAVEFORM_CACHE_BYTES))
+    })
+}
+
+fn rir_spectrum_cache() -> &'static std::sync::Mutex<ByteBoundedLru<RirSpectrumKey, CachedRirSpectrum>> {
+    RIR_SPECTRUM_CACHE.get_or_init(|| {
+        std::sync::Mutex::new(ByteBoundedLru::new(MAX_RIR_SPECTRUM_CACHE_BYTES))
+    })
+}
+
+fn clear_rir_caches_internal() {
+    if let Ok(mut guard) = rir_discovery_cache().write() {
+        guard.clear();
+    }
+    if let Ok(mut guard) = rir_waveform_cache().lock() {
+        guard.clear();
+    }
+    if let Ok(mut guard) = rir_spectrum_cache().lock() {
+        guard.clear();
+    }
+}
+
+fn set_rir_cache_mode_internal(waveform_enabled: bool, spectrum_enabled: bool) {
+    RIR_WAVEFORM_CACHE_ENABLED.store(waveform_enabled, std::sync::atomic::Ordering::Relaxed);
+    RIR_SPECTRUM_CACHE_ENABLED.store(
+        waveform_enabled && spectrum_enabled,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+#[pyfunction]
+fn clear_rir_caches() {
+    clear_rir_caches_internal();
+}
+
+#[pyfunction]
+fn set_rir_cache_mode(waveform_enabled: bool, spectrum_enabled: bool) {
+    set_rir_cache_mode_internal(waveform_enabled, spectrum_enabled);
+}
+
+/// Verify that `path` is a non-symlink regular file residing strictly inside `allowed_root`
+/// (with no symlinked intermediate components between `allowed_root` and `path`), returning
+/// its canonical path and metadata stamp.
+fn validate_rir_file_within_root(
+    path: &Path,
+    allowed_root: Option<&Path>,
+) -> Option<(std::path::PathBuf, PathStamp)> {
+    let lmeta = std::fs::symlink_metadata(path).ok()?;
+    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+        return None;
+    }
+    let canonical_path = std::fs::canonicalize(path).ok()?;
+    if let Some(root) = allowed_root {
+        if !canonical_path.starts_with(root) {
+            return None;
+        }
+        // Walk ancestors from path up to root to reject any symlinked parent component.
+        let mut cur = path.parent();
+        while let Some(dir) = cur {
+            let dmeta = std::fs::symlink_metadata(dir).ok()?;
+            if dmeta.file_type().is_symlink() || !dmeta.file_type().is_dir() {
+                return None;
+            }
+            if dir == root {
+                break;
+            }
+            cur = dir.parent();
+        }
+    }
+    let stamp = PathStamp::from_metadata(&lmeta);
+    Some((canonical_path, stamp))
+}
+
+/// Open `canonical_path`, verify via `fstat` that the opened descriptor matches `stamp_before`,
+/// read up to `MAX_CLIP_FILE_BYTES`, and re-validate both the descriptor stamp and path containment
+/// within `allowed_root`. Returns `None` on any validation mismatch so swapped/out-of-root audio
+/// can never be returned in either cached or uncached mode.
+fn read_validated_rir_bytes_with_hook<F>(
+    path: &Path,
+    canonical_path: &Path,
+    stamp_before: PathStamp,
+    allowed_root: Option<&Path>,
+    after_read_hook: F,
+) -> Option<Vec<u8>>
+where
+    F: FnOnce(),
+{
+    use std::io::Read;
+
+    let file = std::fs::File::open(canonical_path).ok()?;
+    let fd_meta = file.metadata().ok()?;
+    if !fd_meta.is_file() || fd_meta.len() > MAX_CLIP_FILE_BYTES {
+        return None;
+    }
+    if PathStamp::from_metadata(&fd_meta) != stamp_before {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity((fd_meta.len() as usize).min(1024 * 1024));
+    let limit = MAX_CLIP_FILE_BYTES.saturating_add(1);
+    (&file).take(limit).read_to_end(&mut bytes).ok()?;
+    if (bytes.len() as u64) > MAX_CLIP_FILE_BYTES {
+        return None;
+    }
+    after_read_hook();
+    let fd_meta_after = file.metadata().ok()?;
+    if !fd_meta_after.is_file() || PathStamp::from_metadata(&fd_meta_after) != stamp_before {
+        return None;
+    }
+    let (canon_after, stamp_after) = validate_rir_file_within_root(path, allowed_root)?;
+    if canon_after != canonical_path || stamp_after != stamp_before {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn read_wav_rir_mono_cached(
+    path: &Path,
+    target_sample_rate: u32,
+    max_rir_secs: f64,
+    allowed_root: Option<&Path>,
+) -> Option<(std::sync::Arc<Vec<f32>>, usize, u64)> {
+    read_wav_rir_mono_cached_with_hook(path, target_sample_rate, max_rir_secs, allowed_root, || {})
+}
+
+fn read_wav_rir_mono_cached_with_hook<F>(
+    path: &Path,
+    target_sample_rate: u32,
+    max_rir_secs: f64,
+    allowed_root: Option<&Path>,
+    after_read_hook: F,
+) -> Option<(std::sync::Arc<Vec<f32>>, usize, u64)>
+where
+    F: FnOnce(),
+{
+    let max_secs = max_rir_secs.clamp(0.1, 6.0);
+    let (canonical_path, stamp_before) = validate_rir_file_within_root(path, allowed_root)?;
+    let cache_enabled = RIR_WAVEFORM_CACHE_ENABLED.load(std::sync::atomic::Ordering::Relaxed);
+    let key = RirWaveformKey {
+        canonical_path: canonical_path.clone(),
+        stamp: stamp_before,
+        sample_rate: target_sample_rate,
+        max_secs_bits: max_secs.to_bits(),
+        is_stereo: false,
+    };
+    if cache_enabled {
+        if let Ok(mut cache) = rir_waveform_cache().lock() {
+            if let Some(CachedRirWaveform::Mono {
+                samples,
+                eff_len,
+                generation,
+            }) = cache.get(&key)
+            {
+                return Some((samples, eff_len, generation));
+            }
+        }
+    }
+    // Validate opened file descriptor and post-read containment in BOTH cached and uncached modes.
+    let bytes = read_validated_rir_bytes_with_hook(
+        path,
+        &canonical_path,
+        stamp_before,
+        allowed_root,
+        after_read_hook,
+    )?;
+    // Decode outside the global lock.
+    let decoded = decode_wav_rir_mono_bytes(&bytes, target_sample_rate, max_secs)?;
+    let eff_len = effective_rir_len(&decoded);
+    let samples = std::sync::Arc::new(decoded);
+    if !cache_enabled {
+        return Some((samples, eff_len, 0));
+    }
+    let generation = RIR_GENERATION_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let entry = CachedRirWaveform::Mono {
+        samples: samples.clone(),
+        eff_len,
+        generation,
+    };
+    let bytes_est = entry.approx_bytes(&key);
+    if let Ok(mut cache) = rir_waveform_cache().lock() {
+        cache.insert(key, entry, bytes_est);
+    }
+    Some((samples, eff_len, generation))
+}
+
+fn read_wav_rir_stereo_cached(
+    path: &Path,
+    target_sample_rate: u32,
+    max_rir_secs: f64,
+    allowed_root: Option<&Path>,
+) -> Option<(std::sync::Arc<Vec<f32>>, std::sync::Arc<Vec<f32>>, usize, usize, u64)> {
+    read_wav_rir_stereo_cached_with_hook(
+        path,
+        target_sample_rate,
+        max_rir_secs,
+        allowed_root,
+        || {},
+    )
+}
+
+fn read_wav_rir_stereo_cached_with_hook<F>(
+    path: &Path,
+    target_sample_rate: u32,
+    max_rir_secs: f64,
+    allowed_root: Option<&Path>,
+    after_read_hook: F,
+) -> Option<(std::sync::Arc<Vec<f32>>, std::sync::Arc<Vec<f32>>, usize, usize, u64)>
+where
+    F: FnOnce(),
+{
+    let max_secs = max_rir_secs.clamp(0.1, 6.0);
+    let (canonical_path, stamp_before) = validate_rir_file_within_root(path, allowed_root)?;
+    let cache_enabled = RIR_WAVEFORM_CACHE_ENABLED.load(std::sync::atomic::Ordering::Relaxed);
+    let key = RirWaveformKey {
+        canonical_path: canonical_path.clone(),
+        stamp: stamp_before,
+        sample_rate: target_sample_rate,
+        max_secs_bits: max_secs.to_bits(),
+        is_stereo: true,
+    };
+    if cache_enabled {
+        if let Ok(mut cache) = rir_waveform_cache().lock() {
+            if let Some(CachedRirWaveform::Stereo {
+                left,
+                right,
+                eff_l,
+                eff_r,
+                generation,
+            }) = cache.get(&key)
+            {
+                return Some((left, right, eff_l, eff_r, generation));
+            }
+        }
+    }
+    // Validate opened file descriptor and post-read containment in BOTH cached and uncached modes.
+    let bytes = read_validated_rir_bytes_with_hook(
+        path,
+        &canonical_path,
+        stamp_before,
+        allowed_root,
+        after_read_hook,
+    )?;
+    let (mut l, mut r) = decode_wav_rir_stereo_bytes(&canonical_path, &bytes, target_sample_rate, max_secs)?;
+    l.shrink_to_fit();
+    r.shrink_to_fit();
+    let eff_l = effective_rir_len(&l);
+    let eff_r = effective_rir_len(&r);
+    let left = std::sync::Arc::new(l);
+    let right = std::sync::Arc::new(r);
+    if !cache_enabled {
+        return Some((left, right, eff_l, eff_r, 0));
+    }
+    let generation = RIR_GENERATION_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let entry = CachedRirWaveform::Stereo {
+        left: left.clone(),
+        right: right.clone(),
+        eff_l,
+        eff_r,
+        generation,
+    };
+    let bytes_est = entry.approx_bytes(&key);
+    if let Ok(mut cache) = rir_waveform_cache().lock() {
+        cache.insert(key, entry, bytes_est);
+    }
+    Some((left, right, eff_l, eff_r, generation))
+}
+
+fn get_or_compute_rir_spectrum<F>(
+    generation: u64,
+    fft_len: usize,
+    variant: RirSpectrumVariant,
+    compute_fn: F,
+) -> Option<CachedRirSpectrum>
+where
+    F: FnOnce(&mut [f32], &mut [f32]),
+{
+    if generation == 0 || !RIR_SPECTRUM_CACHE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let key = RirSpectrumKey {
+        generation,
+        fft_len,
+        variant,
+    };
+    if let Ok(mut cache) = rir_spectrum_cache().lock() {
+        if let Some(spec) = cache.get(&key) {
+            return Some(spec);
+        }
+    }
+    // Compute forward FFT outside global cache lock.
+    let mut b_re = vec![0.0f32; fft_len];
+    let mut b_im = vec![0.0f32; fft_len];
+    compute_fn(&mut b_re, &mut b_im);
+    with_fft_plan_f32(fft_len, |plan| {
+        fft_forward_f32(&mut b_re, &mut b_im, plan);
+    });
+    let bytes = b_re
+        .capacity()
+        .saturating_add(b_im.capacity())
+        .saturating_mul(std::mem::size_of::<f32>())
+        .saturating_add(std::mem::size_of::<RirSpectrumKey>())
+        .saturating_add(2 * std::mem::size_of::<usize>())
+        .saturating_add(2 * std::mem::size_of::<std::sync::Arc<RirSpectrumKey>>());
+    let spec = CachedRirSpectrum {
+        b_re: std::sync::Arc::new(b_re),
+        b_im: std::sync::Arc::new(b_im),
+    };
+    if let Ok(mut cache) = rir_spectrum_cache().lock() {
+        cache.insert(key, spec.clone(), bytes);
+    }
+    Some(spec)
+}
+
 fn collect_wav_files_recursive(
     dir: &Path,
     allowed_root: &Path,
     out: &mut Vec<std::path::PathBuf>,
+    dir_stamps: &mut Vec<(std::path::PathBuf, PathStamp)>,
 ) {
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if !meta.file_type().is_symlink() && meta.is_dir() {
+            dir_stamps.push((dir.to_path_buf(), PathStamp::from_metadata(&meta)));
+        }
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -2462,7 +3199,7 @@ fn collect_wav_files_recursive(
             }
             if let Ok(canon_dir) = std::fs::canonicalize(&path) {
                 if canon_dir.starts_with(allowed_root) {
-                    subdirs.push(path);
+                    subdirs.push(canon_dir);
                 }
             }
         } else if ft.is_file()
@@ -2474,73 +3211,155 @@ fn collect_wav_files_recursive(
         {
             if let Ok(canon_file) = std::fs::canonicalize(&path) {
                 if canon_file.starts_with(allowed_root) {
-                    out.push(path);
+                    out.push(canon_file);
                 }
             }
         }
     }
     subdirs.sort();
     for subdir in subdirs {
-        collect_wav_files_recursive(&subdir, allowed_root, out);
+        collect_wav_files_recursive(&subdir, allowed_root, out, dir_stamps);
     }
 }
 
-fn discover_rir_files(rir_dir: &Option<String>) -> Vec<std::path::PathBuf> {
+fn discover_rir_bank(rir_dir: &Option<String>) -> (Option<std::path::PathBuf>, Vec<std::path::PathBuf>) {
     let Some(dir_str) = rir_dir else {
-        return vec![];
+        return (None, vec![]);
     };
     let root = Path::new(dir_str);
     let Ok(canonical_root) = std::fs::canonicalize(root) else {
-        return vec![];
+        return (None, vec![]);
     };
-    let train_subdir = root.join("train");
-    let mut files = Vec::new();
-    if let Ok(meta) = std::fs::symlink_metadata(&train_subdir) {
-        // Strict train-only split discovery: reject symlinked train/ dirs (prevents val/test aliasing).
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return vec![];
-        }
-        let Ok(canonical_train) = std::fs::canonicalize(&train_subdir) else {
-            return vec![];
-        };
-        if !canonical_train.starts_with(&canonical_root) {
-            return vec![];
-        }
-        collect_wav_files_recursive(&train_subdir, &canonical_train, &mut files);
-    } else if let Ok(entries) = std::fs::read_dir(root) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() || !ft.is_file() {
-                continue;
-            }
-            if path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .map(|ext| ext.eq_ignore_ascii_case("wav"))
-                .unwrap_or(false)
-            {
-                if let Ok(canon_file) = std::fs::canonicalize(&path) {
-                    if canon_file.starts_with(&canonical_root) {
-                        files.push(path);
-                    }
+
+    let use_cache = RIR_WAVEFORM_CACHE_ENABLED.load(std::sync::atomic::Ordering::Relaxed);
+    if use_cache {
+        if let Ok(guard) = rir_discovery_cache().read() {
+            if let Some(cached) = guard.get(&canonical_root) {
+                if cached.is_fresh(&canonical_root) {
+                    return (Some(cached.allowed_root.clone()), (*cached.files).clone());
                 }
             }
         }
     }
+
+    let train_subdir = canonical_root.join("train");
+    let mut files = Vec::new();
+    let mut dir_stamps = Vec::new();
+    if let Ok(root_meta) = std::fs::symlink_metadata(&canonical_root) {
+        if !root_meta.file_type().is_symlink() && root_meta.is_dir() {
+            dir_stamps.push((canonical_root.clone(), PathStamp::from_metadata(&root_meta)));
+        }
+    }
+
+    let (allowed_root, train_subdir_exists, train_subdir_stamp) = match std::fs::symlink_metadata(&train_subdir) {
+        Ok(meta) => {
+            // Strict train-only split discovery: reject symlinked train/ dirs (prevents val/test aliasing).
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return (None, vec![]);
+            }
+            let Ok(canonical_train) = std::fs::canonicalize(&train_subdir) else {
+                return (None, vec![]);
+            };
+            if canonical_train != train_subdir {
+                return (None, vec![]);
+            }
+            collect_wav_files_recursive(&train_subdir, &train_subdir, &mut files, &mut dir_stamps);
+            (train_subdir, true, Some(PathStamp::from_metadata(&meta)))
+        }
+        Err(_) => {
+            if let Ok(entries) = std::fs::read_dir(&canonical_root) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    if ft.is_symlink() || !ft.is_file() {
+                        continue;
+                    }
+                    if path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .map(|ext| ext.eq_ignore_ascii_case("wav"))
+                        .unwrap_or(false)
+                    {
+                        if let Ok(canon_file) = std::fs::canonicalize(&path) {
+                            if canon_file.starts_with(&canonical_root) {
+                                files.push(canon_file);
+                            }
+                        }
+                    }
+                }
+            }
+            (canonical_root.clone(), false, None)
+        }
+    };
     files.sort();
-    files
+    if use_cache {
+        let approx_bytes = CachedRirDiscovery::estimate_bytes(&allowed_root, &dir_stamps, &files);
+        if approx_bytes <= MAX_RIR_DISCOVERY_CACHE_BYTES {
+            let entry = CachedRirDiscovery {
+                allowed_root: allowed_root.clone(),
+                train_subdir_exists,
+                train_subdir_stamp,
+                dir_stamps,
+                files: std::sync::Arc::new(files.clone()),
+                approx_bytes,
+            };
+            if let Ok(mut guard) = rir_discovery_cache().write() {
+                let current_bytes: usize = guard
+                    .iter()
+                    .filter(|(k, _)| *k != &canonical_root)
+                    .map(|(_, v)| v.approx_bytes)
+                    .sum();
+                if (guard.len() >= MAX_CACHED_RIR_ROOTS && !guard.contains_key(&canonical_root))
+                    || current_bytes.saturating_add(approx_bytes) > MAX_RIR_DISCOVERY_CACHE_BYTES
+                {
+                    guard.clear();
+                }
+                guard.insert(canonical_root, entry);
+            }
+        }
+    }
+    (Some(allowed_root), files)
+}
+
+#[allow(dead_code)]
+fn discover_rir_files(rir_dir: &Option<String>) -> Vec<std::path::PathBuf> {
+    discover_rir_bank(rir_dir).1
 }
 
 /// Room-impulse-response reverb augmentation for a single sample using synthetic exponential-decay
 /// RIRs or an optional directory of real `.wav` RIR files. Labels are unchanged.
+#[allow(dead_code)]
 fn reverb_sample<R: Rng>(
     sample: &mut (Vec<f32>, Vec<f32>),
     reverb_probability: f64,
     sample_rate: u32,
     real_rir_files: &[std::path::PathBuf],
+    reverb_min_wet: f32,
+    reverb_max_wet: f32,
+    reverb_max_rt60: f64,
+    rng: &mut R,
+) {
+    reverb_sample_with_root(
+        sample,
+        reverb_probability,
+        sample_rate,
+        real_rir_files,
+        None,
+        reverb_min_wet,
+        reverb_max_wet,
+        reverb_max_rt60,
+        rng,
+    );
+}
+
+fn reverb_sample_with_root<R: Rng>(
+    sample: &mut (Vec<f32>, Vec<f32>),
+    reverb_probability: f64,
+    sample_rate: u32,
+    real_rir_files: &[std::path::PathBuf],
+    allowed_root: Option<&Path>,
     reverb_min_wet: f32,
     reverb_max_wet: f32,
     reverb_max_rt60: f64,
@@ -2573,20 +3392,35 @@ fn reverb_sample<R: Rng>(
         }
     };
 
-    let (rir_l, rir_r) = if !real_rir_files.is_empty() {
+    enum ReverbRir {
+        CachedReal {
+            samples: std::sync::Arc<Vec<f32>>,
+            eff_len: usize,
+            generation: u64,
+        },
+        Synth(Vec<f32>, Vec<f32>),
+    }
+
+    let rir_choice = if !real_rir_files.is_empty() {
         let pick = rng.gen_range(0..real_rir_files.len());
-        if let Some(real_rir) = read_wav_rir_mono(&real_rir_files[pick], sample_rate) {
-            (real_rir.clone(), real_rir)
+        if let Some((samples, eff_len, generation)) =
+            read_wav_rir_mono_cached(&real_rir_files[pick], sample_rate, 2.0, allowed_root)
+        {
+            ReverbRir::CachedReal {
+                samples,
+                eff_len,
+                generation,
+            }
         } else {
             let rt60 = sample_rt60(rng);
-            (
+            ReverbRir::Synth(
                 generate_synthetic_rir(sample_rate, rt60, rng),
                 generate_synthetic_rir(sample_rate, rt60, rng),
             )
         }
     } else {
         let rt60 = sample_rt60(rng);
-        (
+        ReverbRir::Synth(
             generate_synthetic_rir(sample_rate, rt60, rng),
             generate_synthetic_rir(sample_rate, rt60, rng),
         )
@@ -2604,7 +3438,36 @@ fn reverb_sample<R: Rng>(
     let orig_peak = stereo_peak(&sample.0, &sample.1);
 
     let (ref mut left, ref mut right) = sample;
-    fft_convolve_stereo_blend_in_place(left, right, &rir_l, &rir_r, dry, wet);
+    match rir_choice {
+        ReverbRir::CachedReal {
+            samples,
+            eff_len,
+            generation,
+        } => {
+            let sig_len = left.len().min(right.len());
+            if sig_len > 0 && eff_len > 0 {
+                let fft_len = (sig_len + eff_len - 1).next_power_of_two();
+                if let Some(spec) = get_or_compute_rir_spectrum(
+                    generation,
+                    fft_len,
+                    RirSpectrumVariant::StereoDuplicateMono,
+                    |b_re, b_im| {
+                        b_re[..eff_len].copy_from_slice(&samples[..eff_len]);
+                        b_im[..eff_len].copy_from_slice(&samples[..eff_len]);
+                    },
+                ) {
+                    fft_convolve_stereo_blend_with_spectrum_in_place(
+                        left, right, &spec.b_re, &spec.b_im, fft_len, dry, wet,
+                    );
+                } else {
+                    fft_convolve_stereo_blend_in_place(left, right, &samples, &samples, dry, wet);
+                }
+            }
+        }
+        ReverbRir::Synth(rir_l, rir_r) => {
+            fft_convolve_stereo_blend_in_place(left, right, &rir_l, &rir_r, dry, wet);
+        }
+    }
     let max_peak = orig_peak.max(1.0);
     match_rms_and_guard_peak(left, right, orig_rms, max_peak);
 }
@@ -2897,11 +3760,23 @@ fn generate_synthetic_phone_rir(sample_rate: u32, rt60_secs: f64, rng: &mut impl
 ///   6. RMS-matched and peak-guarded output copied back to `(L, R)`.
 ///
 /// Returns `true` if applied so the caller can skip generic reverb + EQ on the same sample.
+#[allow(dead_code)]
 fn phone_mic_sample<R: Rng>(
     sample: &mut (Vec<f32>, Vec<f32>),
     phone_mic_probability: f64,
     sample_rate: u32,
     real_rir_files: &[std::path::PathBuf],
+    rng: &mut R,
+) -> bool {
+    phone_mic_sample_with_root(sample, phone_mic_probability, sample_rate, real_rir_files, None, rng)
+}
+
+fn phone_mic_sample_with_root<R: Rng>(
+    sample: &mut (Vec<f32>, Vec<f32>),
+    phone_mic_probability: f64,
+    sample_rate: u32,
+    real_rir_files: &[std::path::PathBuf],
+    allowed_root: Option<&Path>,
     rng: &mut R,
 ) -> bool {
     if phone_mic_probability <= 0.0
@@ -2927,27 +3802,75 @@ fn phone_mic_sample<R: Rng>(
     }
 
     // 2. Room / music-stand early reflections
-    let rir = if !real_rir_files.is_empty() && rng.gen::<f64>() < 0.75 {
+    enum PhoneRir {
+        CachedReal {
+            samples: std::sync::Arc<Vec<f32>>,
+            eff_len: usize,
+            generation: u64,
+        },
+        Synth(Vec<f32>),
+    }
+
+    let rir_choice = if !real_rir_files.is_empty() && rng.gen::<f64>() < 0.75 {
         let pick = rng.gen_range(0..real_rir_files.len());
-        if let Some(mut real_rir) = read_wav_rir_mono(&real_rir_files[pick], sample_rate) {
-            // Ensure positive direct-path polarity at sample 0 so dry+wet always reinforces onsets.
-            if !real_rir.is_empty() && real_rir[0] < 0.0 {
-                for v in &mut real_rir {
-                    *v = -*v;
-                }
+        if let Some((samples, eff_len, generation)) =
+            read_wav_rir_mono_cached(&real_rir_files[pick], sample_rate, 2.0, allowed_root)
+        {
+            PhoneRir::CachedReal {
+                samples,
+                eff_len,
+                generation,
             }
-            real_rir
         } else {
             let rt60 = rng.gen_range(0.15f64..=0.70f64);
-            generate_synthetic_phone_rir(sample_rate, rt60, rng)
+            PhoneRir::Synth(generate_synthetic_phone_rir(sample_rate, rt60, rng))
         }
     } else {
         let rt60 = rng.gen_range(0.15f64..=0.70f64);
-        generate_synthetic_phone_rir(sample_rate, rt60, rng)
+        PhoneRir::Synth(generate_synthetic_phone_rir(sample_rate, rt60, rng))
     };
     let wet = rng.gen_range(0.18f32..=0.55f32);
     let dry = 1.0f32 - wet;
-    fft_convolve_mono_blend_in_place(&mut mono, &rir, dry, wet);
+    match rir_choice {
+        PhoneRir::CachedReal {
+            samples,
+            eff_len,
+            generation,
+        } => {
+            if !mono.is_empty() && eff_len > 0 {
+                let negate = !samples.is_empty() && samples[0] < 0.0;
+                let fft_len = (mono.len() + eff_len - 1).next_power_of_two();
+                if let Some(spec) = get_or_compute_rir_spectrum(
+                    generation,
+                    fft_len,
+                    RirSpectrumVariant::MonoPositivePolarity,
+                    |b_re, _b_im| {
+                        // Ensure positive direct-path polarity at sample 0 BEFORE FFT so
+                        // dry+wet always reinforces onsets and matches uncached bits exactly.
+                        if negate {
+                            for i in 0..eff_len {
+                                b_re[i] = -samples[i];
+                            }
+                        } else {
+                            b_re[..eff_len].copy_from_slice(&samples[..eff_len]);
+                        }
+                    },
+                ) {
+                    fft_convolve_mono_blend_with_spectrum_in_place(
+                        &mut mono, &spec.b_re, &spec.b_im, fft_len, dry, wet,
+                    );
+                } else if negate {
+                    let flipped: Vec<f32> = samples.iter().map(|&v| -v).collect();
+                    fft_convolve_mono_blend_in_place(&mut mono, &flipped, dry, wet);
+                } else {
+                    fft_convolve_mono_blend_in_place(&mut mono, &samples, dry, wet);
+                }
+            }
+        }
+        PhoneRir::Synth(rir) => {
+            fft_convolve_mono_blend_in_place(&mut mono, &rir, dry, wet);
+        }
+    }
 
     // 3. iPhone MEMS 4-stage biquad EQ
     let sr = sample_rate as f64;
@@ -3190,10 +4113,22 @@ fn generate_synthetic_farfield_ambient_bed(
 ///   3. Continuous ambient bed mixing (real `farfield_dir` bank if provided, else synthetic
 ///      <500 Hz-dominant terminal roar) at SNR in [-4, +10] dB
 ///   4. Shared stereo level scaling to final mixture RMS in [-40, -6] dBFS (no post-mix unit norm).
+#[allow(dead_code)]
 fn farfield_positive_sample<R: Rng>(
     sample: &mut (Vec<f32>, Vec<f32>),
     sample_rate: u32,
     hall_rir_files: &[std::path::PathBuf],
+    ambient_bank: Option<&DistractorBank>,
+    rng: &mut R,
+) -> Result<(), String> {
+    farfield_positive_sample_with_root(sample, sample_rate, hall_rir_files, None, ambient_bank, rng)
+}
+
+fn farfield_positive_sample_with_root<R: Rng>(
+    sample: &mut (Vec<f32>, Vec<f32>),
+    sample_rate: u32,
+    hall_rir_files: &[std::path::PathBuf],
+    allowed_root: Option<&Path>,
     ambient_bank: Option<&DistractorBank>,
     rng: &mut R,
 ) -> Result<(), String> {
@@ -3206,29 +4141,98 @@ fn farfield_positive_sample<R: Rng>(
     let orig_peak = stereo_peak(&sample.0, &sample.1);
 
     // 1. Large-hall direct-aligned RIR convolution (preserves true stereo L/R hall RIRs)
-    let (rir_l, rir_r) = if !hall_rir_files.is_empty() && rng.gen::<f64>() < 0.75 {
+    enum FarfieldRir {
+        CachedReal {
+            left: std::sync::Arc<Vec<f32>>,
+            right: std::sync::Arc<Vec<f32>>,
+            eff_l: usize,
+            eff_r: usize,
+            generation: u64,
+        },
+        Synth(Vec<f32>, Vec<f32>),
+    }
+
+    let rir_choice = if !hall_rir_files.is_empty() && rng.gen::<f64>() < 0.75 {
         let pick = rng.gen_range(0..hall_rir_files.len());
-        if let Some(stereo_rir) =
-            read_wav_rir_stereo_with_max_secs(&hall_rir_files[pick], sample_rate, 4.0)
+        if let Some((left, right, eff_l, eff_r, generation)) =
+            read_wav_rir_stereo_cached(&hall_rir_files[pick], sample_rate, 4.0, allowed_root)
         {
-            stereo_rir
+            FarfieldRir::CachedReal {
+                left,
+                right,
+                eff_l,
+                eff_r,
+                generation,
+            }
         } else {
             let rt60 = rng.gen_range(1.2f64..=3.5f64);
-            (
+            FarfieldRir::Synth(
                 generate_synthetic_farfield_rir(sample_rate, rt60, rng),
                 generate_synthetic_farfield_rir(sample_rate, rt60, rng),
             )
         }
     } else {
         let rt60 = rng.gen_range(1.2f64..=3.5f64);
-        (
+        FarfieldRir::Synth(
             generate_synthetic_farfield_rir(sample_rate, rt60, rng),
             generate_synthetic_farfield_rir(sample_rate, rt60, rng),
         )
     };
     let wet = rng.gen_range(0.55f32..=0.90f32);
     let dry = 1.0f32 - wet;
-    fft_convolve_stereo_blend_in_place(&mut sample.0, &mut sample.1, &rir_l, &rir_r, dry, wet);
+    match rir_choice {
+        FarfieldRir::CachedReal {
+            left,
+            right,
+            eff_l,
+            eff_r,
+            generation,
+        } => {
+            let sig_len = sample.0.len().min(sample.1.len());
+            let max_ker = eff_l.max(eff_r);
+            if sig_len > 0 && max_ker > 0 {
+                let fft_len = (sig_len + max_ker - 1).next_power_of_two();
+                if let Some(spec) = get_or_compute_rir_spectrum(
+                    generation,
+                    fft_len,
+                    RirSpectrumVariant::StereoPacked,
+                    |b_re, b_im| {
+                        b_re[..eff_l].copy_from_slice(&left[..eff_l]);
+                        b_im[..eff_r].copy_from_slice(&right[..eff_r]);
+                    },
+                ) {
+                    fft_convolve_stereo_blend_with_spectrum_in_place(
+                        &mut sample.0,
+                        &mut sample.1,
+                        &spec.b_re,
+                        &spec.b_im,
+                        fft_len,
+                        dry,
+                        wet,
+                    );
+                } else {
+                    fft_convolve_stereo_blend_in_place(
+                        &mut sample.0,
+                        &mut sample.1,
+                        &left,
+                        &right,
+                        dry,
+                        wet,
+                    );
+                }
+            }
+        }
+        FarfieldRir::Synth(rir_l, rir_r) => {
+            fft_convolve_stereo_blend_in_place(
+                &mut sample.0,
+                &mut sample.1,
+                &rir_l,
+                &rir_r,
+                dry,
+                wet,
+            );
+        }
+    }
     match_rms_and_guard_peak(&mut sample.0, &mut sample.1, orig_rms, orig_peak.max(1.0));
 
     // 2. Optional distance air-absorption low-pass filter (2.5 - 6.0 kHz)
@@ -4134,17 +5138,18 @@ fn try_transform_for_training_with_rng(
         vec![FarFieldRole::None; size]
     };
 
-    let real_rir_files = if settings.reverb_probability > 0.0 || settings.phone_mic_probability > 0.0 {
-        discover_rir_files(&settings.rir_dir)
-    } else {
-        Vec::new()
-    };
-    let farfield_rir_files = if p_ff_pos > 0.0 {
+    let (real_rir_root, real_rir_files) =
+        if settings.reverb_probability > 0.0 || settings.phone_mic_probability > 0.0 {
+            discover_rir_bank(&settings.rir_dir)
+        } else {
+            (None, Vec::new())
+        };
+    let (farfield_rir_root, farfield_rir_files) = if p_ff_pos > 0.0 {
         let resolved_ff_rir =
             resolve_farfield_rir_dir(&settings.farfield_rir_dir, &settings.farfield_dir);
-        discover_rir_files(&resolved_ff_rir)
+        discover_rir_bank(&resolved_ff_rir)
     } else {
-        Vec::new()
+        (None, Vec::new())
     };
 
     events_and_audio
@@ -4165,19 +5170,21 @@ fn try_transform_for_training_with_rng(
             if role == FarFieldRole::Positive {
                 return;
             }
-            let applied_phone_mic = phone_mic_sample(
+            let applied_phone_mic = phone_mic_sample_with_root(
                 sample,
                 settings.phone_mic_probability,
                 sample_rate,
                 &real_rir_files,
+                real_rir_root.as_deref(),
                 &mut sample_rng,
             );
             if !applied_phone_mic {
-                reverb_sample(
+                reverb_sample_with_root(
                     sample,
                     settings.reverb_probability,
                     sample_rate,
                     &real_rir_files,
+                    real_rir_root.as_deref(),
                     settings.reverb_min_wet,
                     settings.reverb_max_wet,
                     settings.reverb_max_rt60,
@@ -4217,10 +5224,11 @@ fn try_transform_for_training_with_rng(
                         return Ok(());
                     }
                     FarFieldRole::Positive => {
-                        farfield_positive_sample(
+                        farfield_positive_sample_with_root(
                             sample,
                             sample_rate,
                             &farfield_rir_files,
+                            farfield_rir_root.as_deref(),
                             farfield_bank.as_deref(),
                             &mut ff_rng,
                         )?;
@@ -5227,11 +6235,142 @@ fn to_frame_events(py: Python, py_events: Py<PyList>, frame_count: usize) -> PyR
     Ok(PyList::new(py, &converted)?.unbind())
 }
 
+#[pyclass]
+struct MaestroTargetIndex {
+    inner: FactoredTargetIndex,
+}
+
+#[pymethods]
+impl MaestroTargetIndex {
+    #[new]
+    #[pyo3(signature = (notes, pedals, sustain_intervals, has_pedal))]
+    fn new(
+        notes: PyReadonlyArray2<'_, f64>,
+        pedals: PyReadonlyArray2<'_, f64>,
+        sustain_intervals: PyReadonlyArray2<'_, f64>,
+        has_pedal: bool,
+    ) -> PyResult<Self> {
+        let notes_v = notes.as_array();
+        if notes_v.ndim() != 2 || notes_v.shape()[1] != 4 {
+            return Err(PyValueError::new_err(format!(
+                "notes must have shape (N, 4), got {:?}",
+                notes_v.shape()
+            )));
+        }
+        let pedals_v = pedals.as_array();
+        if pedals_v.ndim() != 2 || pedals_v.shape()[1] != 3 {
+            return Err(PyValueError::new_err(format!(
+                "pedals must have shape (P, 3), got {:?}",
+                pedals_v.shape()
+            )));
+        }
+        let sustain_v = sustain_intervals.as_array();
+        if sustain_v.ndim() != 2 || sustain_v.shape()[1] != 2 {
+            return Err(PyValueError::new_err(format!(
+                "sustain_intervals must have shape (S, 2), got {:?}",
+                sustain_v.shape()
+            )));
+        }
+
+        let mut raw_notes = Vec::with_capacity(notes_v.shape()[0]);
+        for row in notes_v.rows() {
+            let onset_sec = row[0];
+            let offset_sec = row[1];
+            let key_f = row[2];
+            let vel_f = row[3];
+            if !onset_sec.is_finite() || !offset_sec.is_finite() || !key_f.is_finite() || !vel_f.is_finite() {
+                return Err(PyValueError::new_err("notes contains non-finite values"));
+            }
+            if key_f.fract() != 0.0 {
+                return Err(PyValueError::new_err(format!(
+                    "note key must be an integer, got {key_f}"
+                )));
+            }
+            let key_i = key_f as i64;
+            if key_i < 0 || key_i >= NUM_PIANO_KEYS as i64 {
+                continue;
+            }
+            raw_notes.push(NoteEvent {
+                onset_sec,
+                offset_sec,
+                key: key_i as u8,
+                velocity: normalize_velocity_f64(vel_f) as f32,
+            });
+        }
+
+        let mut label_pedals = Vec::with_capacity(pedals_v.shape()[0]);
+        for row in pedals_v.rows() {
+            let onset_sec = row[0];
+            let offset_sec = row[1];
+            let value = row[2];
+            if !onset_sec.is_finite() || !offset_sec.is_finite() || !value.is_finite() {
+                return Err(PyValueError::new_err("pedals contains non-finite values"));
+            }
+            label_pedals.push(PedalEvent {
+                onset_sec,
+                offset_sec,
+                value,
+            });
+        }
+
+        let mut intervals = Vec::with_capacity(sustain_v.shape()[0]);
+        for row in sustain_v.rows() {
+            let ps = row[0];
+            let pe = row[1];
+            if !ps.is_finite() || !pe.is_finite() {
+                return Err(PyValueError::new_err("sustain_intervals contains non-finite values"));
+            }
+            intervals.push((ps, pe));
+        }
+
+        Ok(Self {
+            inner: FactoredTargetIndex::new(raw_notes, label_pedals, intervals, has_pedal, true),
+        })
+    }
+
+    #[pyo3(signature = (num_frames, start_frame, duration_per_frame, num_frames_with_backing_samples=None, apply_sustain=false, include_finger_release=false))]
+    fn to_frame_events(
+        &self,
+        py: Python<'_>,
+        num_frames: i64,
+        start_frame: i64,
+        duration_per_frame: f64,
+        num_frames_with_backing_samples: Option<i64>,
+        apply_sustain: bool,
+        include_finger_release: bool,
+    ) -> PyResult<Py<PyArray2<f32>>> {
+        if !duration_per_frame.is_finite() || duration_per_frame <= 0.0 {
+            return Err(PyValueError::new_err(format!(
+                "duration_per_frame must be positive, got {duration_per_frame}"
+            )));
+        }
+        if num_frames < 0 {
+            return Err(PyValueError::new_err(format!(
+                "num_frames must be non-negative, got {num_frames}"
+            )));
+        }
+        let n_frames = num_frames as usize;
+        let (flat, target_dim) = self.inner.rasterize_window_flat(
+            n_frames,
+            start_frame,
+            duration_per_frame,
+            num_frames_with_backing_samples,
+            apply_sustain,
+            include_finger_release,
+        );
+        let arr = Array2::from_shape_vec((n_frames, target_dim), flat).map_err(|e| {
+            PyValueError::new_err(format!("Failed to shape factored target array: {e}"))
+        })?;
+        Ok(arr.into_pyarray(py).unbind())
+    }
+}
+
 #[pymodule]
 fn modelutil(m: &Bound<'_, PyModule>) -> PyResult<()> {
     env_logger::init();
 
     m.add_class::<DatasetTransfromSettings>()?;
+    m.add_class::<MaestroTargetIndex>()?;
 
     m.add_function(wrap_pyfunction!(load_full_audio, m)?)?;
     m.add_function(wrap_pyfunction!(load_events_and_audio, m)?)?;
@@ -5247,6 +6386,8 @@ fn modelutil(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(extract_factored_events, m)?)?;
     m.add_function(wrap_pyfunction!(decode_factored_events_rust, m)?)?;
     m.add_function(wrap_pyfunction!(to_frame_events, m)?)?;
+    m.add_function(wrap_pyfunction!(clear_rir_caches, m)?)?;
+    m.add_function(wrap_pyfunction!(set_rir_cache_mode, m)?)?;
     Ok(())
 }
 
@@ -7236,6 +8377,218 @@ mod tests {
             &Some(ff_dir.to_string_lossy().into_owned()),
         );
         assert!(resolved.is_none(), "symlinked rirs_stereo -> val/ must be rejected");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rir_caches_are_bit_exact_and_invalidate_on_nested_changes() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "a2m_rir_cache_parity_test_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        let train_dir = root.join("train");
+        let sub_dir = train_dir.join("room_sub");
+        let stereo_dir = root.join("stereo_rirs/train");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::create_dir_all(&stereo_dir).unwrap();
+
+        let sr = 16_000u32;
+        // One positive-impulse RIR and one negative-impulse RIR (exercises phone_mic polarity flip!)
+        let mut rir_pos = vec![0.0f32; 2048];
+        rir_pos[12] = 1.0;
+        rir_pos[60] = 0.35;
+        rir_pos[200] = -0.18;
+        let mut rir_neg = vec![0.0f32; 2048];
+        rir_neg[16] = -1.0;
+        rir_neg[80] = 0.42;
+        rir_neg[250] = -0.22;
+        write_test_f32_mono_wav(&train_dir.join("pos.wav"), sr, &rir_pos);
+        write_test_f32_mono_wav(&sub_dir.join("neg.wav"), sr, &rir_neg);
+
+        // Asymmetric stereo hall RIR (L != R)
+        let mut rir_l = vec![0.0f32; 2048];
+        let mut rir_r = vec![0.0f32; 2048];
+        rir_l[10] = 0.9;
+        rir_l[95] = 0.28;
+        rir_r[14] = -0.85;
+        rir_r[120] = 0.33;
+        {
+            let path = stereo_dir.join("hall.wav");
+            let data_bytes = (rir_l.len() * 2 * 4) as u32;
+            let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36u32 + data_bytes).to_le_bytes());
+            wav.extend_from_slice(b"WAVE");
+            wav.extend_from_slice(b"fmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&3u16.to_le_bytes()); // IEEE float32
+            wav.extend_from_slice(&2u16.to_le_bytes()); // stereo
+            wav.extend_from_slice(&sr.to_le_bytes());
+            wav.extend_from_slice(&(sr * 8).to_le_bytes());
+            wav.extend_from_slice(&8u16.to_le_bytes());
+            wav.extend_from_slice(&32u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_bytes.to_le_bytes());
+            for (&l, &r) in rir_l.iter().zip(rir_r.iter()) {
+                wav.extend_from_slice(&l.to_le_bytes());
+                wav.extend_from_slice(&r.to_le_bytes());
+            }
+            std::fs::write(&path, &wav).unwrap();
+        }
+
+        let rir_opt = Some(root.to_string_lossy().into_owned());
+        let stereo_opt = Some(root.join("stereo_rirs").to_string_lossy().into_owned());
+
+        // Base deterministic audio
+        let n = 4096usize;
+        let base_l: Vec<f32> = (0..n).map(|i| 0.25 * (i as f32 * 0.031).sin()).collect();
+        let base_r: Vec<f32> = (0..n).map(|i| 0.22 * (i as f32 * 0.047).cos()).collect();
+
+        let run_all = |wf_cache: bool, spec_cache: bool| -> Vec<(Vec<u32>, Vec<u32>)> {
+            set_rir_cache_mode_internal(wf_cache, spec_cache);
+            let mono_files = discover_rir_files(&rir_opt);
+            let stereo_files = discover_rir_files(&stereo_opt);
+            assert_eq!(mono_files.len(), 2);
+            assert_eq!(stereo_files.len(), 1);
+            let mut outputs = Vec::new();
+            for seed in 0..6u64 {
+                // 1. Reverb
+                let mut s1 = (base_l.clone(), base_r.clone());
+                let mut rng1 = StdRng::seed_from_u64(100 + seed);
+                reverb_sample(&mut s1, 1.0, sr, &mono_files, 0.25, 0.65, 1.5, &mut rng1);
+                outputs.push((
+                    s1.0.iter().map(|v| v.to_bits()).collect(),
+                    s1.1.iter().map(|v| v.to_bits()).collect(),
+                ));
+                // 2. Phone mic (with positive & negative polarity RIRs)
+                let mut s2 = (base_l.clone(), base_r.clone());
+                let mut rng2 = StdRng::seed_from_u64(200 + seed);
+                phone_mic_sample(&mut s2, 1.0, sr, &mono_files, &mut rng2);
+                outputs.push((
+                    s2.0.iter().map(|v| v.to_bits()).collect(),
+                    s2.1.iter().map(|v| v.to_bits()).collect(),
+                ));
+                // 3. Far-field positive (true stereo hall RIR)
+                let mut s3 = (base_l.clone(), base_r.clone());
+                let mut rng3 = StdRng::seed_from_u64(300 + seed);
+                farfield_positive_sample(&mut s3, sr, &stereo_files, None, &mut rng3).unwrap();
+                outputs.push((
+                    s3.0.iter().map(|v| v.to_bits()).collect(),
+                    s3.1.iter().map(|v| v.to_bits()).collect(),
+                ));
+            }
+            outputs
+        };
+
+        clear_rir_caches_internal();
+        let uncached = run_all(false, false);
+        clear_rir_caches_internal();
+        let decoded_cold = run_all(true, false);
+        let decoded_warm = run_all(true, false);
+        clear_rir_caches_internal();
+        let spectra_cold = run_all(true, true);
+        let spectra_warm = run_all(true, true);
+
+        assert_eq!(uncached, decoded_cold, "decoded cache (cold) must match uncached bit-for-bit");
+        assert_eq!(uncached, decoded_warm, "decoded cache (warm) must match uncached bit-for-bit");
+        assert_eq!(uncached, spectra_cold, "spectrum cache (cold) must match uncached bit-for-bit");
+        assert_eq!(uncached, spectra_warm, "spectrum cache (warm) must match uncached bit-for-bit");
+
+        // Discovery cache invalidation when a new WAV is added inside a nested subdir
+        set_rir_cache_mode_internal(true, true);
+        let before = discover_rir_files(&rir_opt);
+        assert_eq!(before.len(), 2);
+        write_test_f32_mono_wav(&sub_dir.join("added_nested.wav"), sr, &rir_pos);
+        let after = discover_rir_files(&rir_opt);
+        assert_eq!(after.len(), 3, "discovery cache must invalidate when a nested subdir file is added");
+
+        // Restore defaults and clean up
+        #[cfg(unix)]
+        {
+            // Verify symlink swap BEFORE decode and DURING/AFTER read is strictly rejected
+            // in BOTH cached and uncached modes for BOTH mono and stereo RIR readers!
+            let val_dir = root.join("val");
+            std::fs::create_dir_all(&val_dir).unwrap();
+            let val_wav = val_dir.join("heldout_leak.wav");
+            write_test_f32_mono_wav(&val_wav, sr, &rir_pos);
+            let swapped = sub_dir.join("added_nested.wav");
+            std::fs::remove_file(&swapped).unwrap();
+            std::os::unix::fs::symlink(&val_wav, &swapped).unwrap();
+            let canonical_train = std::fs::canonicalize(&train_dir).unwrap();
+            assert!(
+                read_wav_rir_mono_cached(&swapped, sr, 2.0, Some(&canonical_train)).is_none(),
+                "symlinked file escaping train/ root must be rejected at pre-decode check"
+            );
+
+            // Post-read swap regression: file is valid before open & during read, then swapped
+            // to an out-of-root symlink right before post-read validation!
+            for cache_enabled in [true, false] {
+                clear_rir_caches_internal();
+                set_rir_cache_mode_internal(cache_enabled, cache_enabled);
+
+                let mono_victim = sub_dir.join(format!("race_mono_{cache_enabled}.wav"));
+                write_test_f32_mono_wav(&mono_victim, sr, &rir_pos);
+                let mono_victim_canon = std::fs::canonicalize(&mono_victim).unwrap();
+                let mono_victim_hook = mono_victim.clone();
+                let val_wav_hook = val_wav.clone();
+                let res_mono = read_wav_rir_mono_cached_with_hook(
+                    &mono_victim,
+                    sr,
+                    2.0,
+                    Some(&canonical_train),
+                    || {
+                        std::fs::remove_file(&mono_victim_hook).unwrap();
+                        std::os::unix::fs::symlink(&val_wav_hook, &mono_victim_hook).unwrap();
+                    },
+                );
+                assert!(
+                    res_mono.is_none(),
+                    "mono reader must reject decoded samples on post-read validation failure (cache={cache_enabled})"
+                );
+                assert!(
+                    !rir_waveform_cache()
+                        .lock()
+                        .unwrap()
+                        .contains_any(|k| k.canonical_path == mono_victim_canon),
+                    "mono post-read rejection must not cache the rejected victim path"
+                );
+
+                let stereo_victim = sub_dir.join(format!("race_stereo_{cache_enabled}.wav"));
+                write_test_f32_mono_wav(&stereo_victim, sr, &rir_pos);
+                let stereo_victim_canon = std::fs::canonicalize(&stereo_victim).unwrap();
+                let stereo_victim_hook = stereo_victim.clone();
+                let val_wav_hook2 = val_wav.clone();
+                let res_stereo = read_wav_rir_stereo_cached_with_hook(
+                    &stereo_victim,
+                    sr,
+                    2.0,
+                    Some(&canonical_train),
+                    || {
+                        std::fs::remove_file(&stereo_victim_hook).unwrap();
+                        std::os::unix::fs::symlink(&val_wav_hook2, &stereo_victim_hook).unwrap();
+                    },
+                );
+                assert!(
+                    res_stereo.is_none(),
+                    "stereo reader must reject decoded samples on post-read validation failure (cache={cache_enabled})"
+                );
+                assert!(
+                    !rir_waveform_cache()
+                        .lock()
+                        .unwrap()
+                        .contains_any(|k| k.canonical_path == stereo_victim_canon),
+                    "stereo post-read rejection must not cache the rejected victim path"
+                );
+            }
+        }
+
+        set_rir_cache_mode_internal(true, true);
+        clear_rir_caches_internal();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

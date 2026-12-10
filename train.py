@@ -51,8 +51,11 @@ from model import (
     OutputSequenceGenerator,
     VALID_ATTENTION_IMPLEMENTATIONS,
     VALID_BACKBONES,
+    VALID_FREQ_ATTENTION_IMPLEMENTATIONS,
+    VALID_REMAT_MODES,
     get_model_metadata,
     model_config,
+    normalize_remat_mode,
     resolve_config_attention_size,
     resolve_training_attention_implementation,
     validate_model_config,
@@ -136,6 +139,7 @@ class StepAccumulators:
     clipped_step_count: Array         # (E,) int32
     muon_upd_ratio_sum: Array         # (E,) float32
     adam_upd_ratio_sum: Array         # (E,) float32
+    rms_ratio_counts: Array           # (E,) int32 (print-step gated valid updates)
 
 
 def create_training_shardings(device_mesh) -> tuple[Mesh, NamedSharding, NamedSharding]:
@@ -181,6 +185,7 @@ def init_step_accumulators(
         clipped_step_count=jnp.zeros((e,), dtype=jnp.int32),
         muon_upd_ratio_sum=jnp.zeros((e,), dtype=jnp.float32),
         adam_upd_ratio_sum=jnp.zeros((e,), dtype=jnp.float32),
+        rms_ratio_counts=jnp.zeros((e,), dtype=jnp.int32),
     )
     if sharding is not None:
         acc = _place_replicated(acc, sharding)
@@ -759,7 +764,10 @@ def compute_loss(model_back_precision, state, audio, rope_freqs, expected_output
     batch_size = audio.shape[0]
     batched_keys = jax.random.split(key, num=batch_size)
     model_forward = change_fp_precision(model_back_precision, dtype=FORWARD_DTYPE)
-    audio = audio.astype(dtype=FORWARD_DTYPE)
+    if isinstance(model_forward, OutputSequenceGenerator):
+        audio = audio.astype(dtype=jnp.float32)
+    else:
+        audio = audio.astype(dtype=FORWARD_DTYPE)
     (logits, probs), state = jax.vmap(
         model_forward, in_axes=(0, None, None, 0, None), out_axes=(0, None), axis_name="batch",
     )(audio, state, rope_freqs, batched_keys, True)
@@ -774,8 +782,9 @@ def make_loss_fn(
     loss_weights: Optional[Mapping[str, float]] = None,
     *,
     loss_options: Optional[LossOptions] = None,
-    remat_transformer: bool = False,
+    remat_transformer: bool | str = False,
     attention_implementation: Optional[str] = "auto",
+    freq_attention_implementation: Optional[str] = "auto",
 ):
     """Build a JIT-compiled `value_and_grad(has_aux=True)` training loss with static head weights.
 
@@ -784,7 +793,7 @@ def make_loss_fn(
     """
     resolved_weights = validate_loss_weights(loss_weights)
     resolved_loss_options = validate_loss_options(loss_options)
-    use_remat = bool(remat_transformer)
+    remat_mode = normalize_remat_mode(remat_transformer)
     if (
         attention_implementation is not None
         and attention_implementation not in VALID_ATTENTION_IMPLEMENTATIONS
@@ -793,7 +802,16 @@ def make_loss_fn(
             f"Unknown attention_implementation {attention_implementation!r}; "
             f"expected one of {VALID_ATTENTION_IMPLEMENTATIONS}"
         )
+    if (
+        freq_attention_implementation is not None
+        and freq_attention_implementation not in VALID_FREQ_ATTENTION_IMPLEMENTATIONS
+    ):
+        raise ValueError(
+            f"Unknown freq_attention_implementation {freq_attention_implementation!r}; "
+            f"expected one of {VALID_FREQ_ATTENTION_IMPLEMENTATIONS}"
+        )
     attn_impl = attention_implementation
+    freq_attn_impl = freq_attention_implementation
     # Keep weights as a static closure of Python floats so JAX JIT compiles without tracing them.
     static_weights = tuple((head, float(resolved_weights[head])) for head in LOSS_HEAD_NAMES)
     weights_dict = dict(static_weights)
@@ -835,8 +853,9 @@ def make_loss_fn(
                     rf,
                     k,
                     True,
-                    remat_transformer=use_remat,
+                    remat_transformer=remat_mode,
                     attention_implementation=attn_impl,
+                    freq_attention_implementation=freq_attn_impl,
                 ),
                 in_axes=(0, None, None, 0),
                 out_axes=(0, None),
@@ -1131,9 +1150,10 @@ def train(
     ema_params_ensemble=None,
     ema_step_ensemble=None,
     apply_sustain: bool = True,
-    remat_transformer: bool = False,
+    remat_transformer: bool | str = False,
     prefetch_size: int = 2,
     attention_implementation: str = "auto",
+    freq_attention_implementation: str = "auto",
     loss_options: Optional[LossOptions] = None,
     adam_learning_rate_schedule: Optional[Callable] = None,
 ):
@@ -1143,6 +1163,12 @@ def train(
     minibatch_size = int(minibatch_size)
     resolved_loss_weights = validate_loss_weights(loss_weights)
     resolved_loss_options = validate_loss_options(loss_options)
+    resolved_remat_mode = normalize_remat_mode(remat_transformer)
+    if freq_attention_implementation not in VALID_FREQ_ATTENTION_IMPLEMENTATIONS:
+        raise ValueError(
+            f"Unknown freq_attention_implementation {freq_attention_implementation!r}; "
+            f"expected one of {VALID_FREQ_ATTENTION_IMPLEMENTATIONS}"
+        )
     ema_decay = validate_ema_decay(ema_decay)
     use_ema = ema_decay > 0.0
     resolved_attn_impl = resolve_training_attention_implementation(
@@ -1153,8 +1179,9 @@ def train(
     step_compute_loss = make_loss_fn(
         resolved_loss_weights if loss_weights is not None else None,
         loss_options=resolved_loss_options,
-        remat_transformer=remat_transformer,
+        remat_transformer=resolved_remat_mode,
         attention_implementation=resolved_attn_impl,
+        freq_attention_implementation=freq_attention_implementation,
     )
 
     start_step = (
@@ -1268,6 +1295,7 @@ def train(
             None,
             None,
             None,
+            None,
         ),
         out_axes=(
             eqx.if_array(0),
@@ -1294,6 +1322,7 @@ def train(
         audio,
         expected_outputs,
         step_key,
+        compute_rms_ratios,
     ):
         model = jax.tree_util.tree_unflatten(treedef_model, flat_model_member)
         state = jax.tree_util.tree_unflatten(treedef_state, flat_state_member)
@@ -1386,7 +1415,12 @@ def train(
 
         def apply_step(_):
             updates, next_opt_state = tx.update(grads, opt_state, params)
-            muon_ratio, adam_ratio = _partition_update_weight_rms_ratios(updates, params)
+            muon_ratio, adam_ratio = jax.lax.cond(
+                compute_rms_ratios,
+                lambda _: _partition_update_weight_rms_ratios(updates, params),
+                lambda _: (jnp.float32(0.0), jnp.float32(0.0)),
+                operand=None,
+            )
             next_params = eqx.apply_updates(params, updates)
             if use_ema:
                 next_ema_params, next_ema_step = update_ema_params(
@@ -1457,6 +1491,7 @@ def train(
             ema_step_arg,
             acc: StepAccumulators,
             step_rng_key,
+            compute_rms_ratios,
         ):
             audio, expected_outputs = batch
             step_key, new_key = jax.random.split(step_rng_key)
@@ -1483,6 +1518,7 @@ def train(
                 audio,
                 expected_outputs,
                 step_key,
+                compute_rms_ratios,
             )
 
             # Device-side accumulation & skip tracking (zero per-step host syncs!)
@@ -1496,8 +1532,9 @@ def train(
             key_rel_loss = head_losses.get("key_rel", jnp.zeros_like(loss))
             safe_gnorm = jnp.where(valid_mask, grad_norm, jnp.zeros_like(grad_norm))
             safe_clipped = jnp.where(valid_mask, grad_clipped, jnp.zeros_like(grad_clipped))
-            safe_muon_r = jnp.where(valid_mask, muon_upd_ratio, jnp.zeros_like(muon_upd_ratio))
-            safe_adam_r = jnp.where(valid_mask, adam_upd_ratio, jnp.zeros_like(adam_upd_ratio))
+            rms_valid_mask = compute_rms_ratios & valid_mask
+            safe_muon_r = jnp.where(rms_valid_mask, muon_upd_ratio, jnp.zeros_like(muon_upd_ratio))
+            safe_adam_r = jnp.where(rms_valid_mask, adam_upd_ratio, jnp.zeros_like(adam_upd_ratio))
 
             next_acc = StepAccumulators(
                 loss_sum=acc.loss_sum + jnp.where(valid_mask, loss, jnp.zeros_like(loss)),
@@ -1519,6 +1556,7 @@ def train(
                 clipped_step_count=acc.clipped_step_count + safe_clipped,
                 muon_upd_ratio_sum=acc.muon_upd_ratio_sum + safe_muon_r,
                 adam_upd_ratio_sum=acc.adam_upd_ratio_sum + safe_adam_r,
+                rms_ratio_counts=acc.rms_ratio_counts + rms_valid_mask.astype(jnp.int32),
             )
 
             return (
@@ -1545,6 +1583,10 @@ def train(
     try:
         for step, batch in zip(range(start_step, num_steps + 1), prefetched_loader):
             events, audio = batch
+            should_save = checkpoint_manager.should_save(step)
+            should_print = step % print_every == 0 and step != 0
+            should_eval = step % testset_loss_every == 0
+            compute_rms_ratios = jnp.bool_(should_print)
             try:
                 (
                     flat_model,
@@ -1563,6 +1605,7 @@ def train(
                     ema_step_ensemble,
                     accumulators,
                     key,
+                    compute_rms_ratios,
                 )
             except Exception as exc:
                 if (
@@ -1578,8 +1621,9 @@ def train(
                     step_compute_loss = make_loss_fn(
                         resolved_loss_weights if loss_weights is not None else None,
                         loss_options=resolved_loss_options,
-                        remat_transformer=remat_transformer,
+                        remat_transformer=resolved_remat_mode,
                         attention_implementation="xla",
+                        freq_attention_implementation=freq_attention_implementation,
                     )
                     compute_training_step = _build_training_step(step_compute_loss)
                     (
@@ -1599,14 +1643,11 @@ def train(
                         ema_step_ensemble,
                         accumulators,
                         key,
+                        compute_rms_ratios,
                     )
                 else:
                     raise
             step_compiled = True
-
-            should_save = checkpoint_manager.should_save(step)
-            should_print = step % print_every == 0 and step != 0
-            should_eval = step % testset_loss_every == 0
 
             last_step_any_valid: Optional[bool] = None
             if should_save or should_eval:
@@ -1741,16 +1782,30 @@ def train(
                             best_member_idx
                         ]
                     )
-                    muon_upd_rms_ratio = float(
-                        (np.asarray(acc_host.muon_upd_ratio_sum, dtype=np.float32) / denom)[
-                            best_member_idx
-                        ]
-                    )
-                    adam_upd_rms_ratio = float(
-                        (np.asarray(acc_host.adam_upd_ratio_sum, dtype=np.float32) / denom)[
-                            best_member_idx
-                        ]
-                    )
+                    rms_counts_np = np.asarray(acc_host.rms_ratio_counts, dtype=np.int32)
+                    best_rms_count = int(rms_counts_np[best_member_idx])
+                    if best_rms_count > 0:
+                        rms_denom = float(best_rms_count)
+                        muon_upd_rms_ratio: Optional[float] = float(
+                            np.asarray(acc_host.muon_upd_ratio_sum, dtype=np.float32)[
+                                best_member_idx
+                            ]
+                            / rms_denom
+                        )
+                        adam_upd_rms_ratio: Optional[float] = float(
+                            np.asarray(acc_host.adam_upd_ratio_sum, dtype=np.float32)[
+                                best_member_idx
+                            ]
+                            / rms_denom
+                        )
+                        rms_desc = (
+                            f"u/w_rms: muon={muon_upd_rms_ratio:.2e}, "
+                            f"adam={adam_upd_rms_ratio:.2e} (print-step)"
+                        )
+                    else:
+                        muon_upd_rms_ratio = None
+                        adam_upd_rms_ratio = None
+                        rms_desc = "u/w_rms: unavailable (print-step skipped)"
                     total_skips = all_invalid_skips + partial_skips
 
                     lr_desc = (
@@ -1772,7 +1827,7 @@ def train(
                         f"pedal={averaged_head_losses['pedal']:.4f}{key_rel_desc} | "
                         f"gnorm={mean_grad_norm:.3f} (max={max_grad_norm:.3f}, "
                         f"clip={clip_frac:.1%}, skip={total_skips}) | "
-                        f"u/w_rms: muon={muon_upd_rms_ratio:.2e}, adam={adam_upd_rms_ratio:.2e}"
+                        f"{rms_desc}"
                     )
 
                     model_ensemble = jax.tree.unflatten(treedef_model, flat_model)
@@ -1812,8 +1867,14 @@ def train(
                     summary_writer.add_scalar("train/grad_norm_max", max_grad_norm, step)
                     summary_writer.add_scalar("train/grad_clip_frac", clip_frac, step)
                     summary_writer.add_scalar("train/skipped_steps", float(total_skips), step)
-                    summary_writer.add_scalar("train/update_weight_rms_muon", muon_upd_rms_ratio, step)
-                    summary_writer.add_scalar("train/update_weight_rms_adam", adam_upd_rms_ratio, step)
+                    if muon_upd_rms_ratio is not None and adam_upd_rms_ratio is not None:
+                        # Print-step sampled update/weight RMS ratios (gated via dynamic scalar lax.cond)
+                        summary_writer.add_scalar(
+                            "train/update_weight_rms_muon", muon_upd_rms_ratio, step
+                        )
+                        summary_writer.add_scalar(
+                            "train/update_weight_rms_adam", adam_upd_rms_ratio, step
+                        )
                     monitoring_state.train_loss_history.append(train_loss)
                     logger.flush()
 
@@ -2859,12 +2920,31 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         ),
     )
     parser.add_argument(
+        "--remat-mode",
+        choices=VALID_REMAT_MODES,
+        default=None,
+        help=(
+            "Fine-grained Transformer rematerialization mode: 'off', 'full' (equivalent to "
+            "--remat-transformer), or 'freq_only' (checkpoint only biased frequency attention "
+            "core to avoid saving 124 MB/layer score buffers). Overrides --remat-transformer when set."
+        ),
+    )
+    parser.add_argument(
         "--attention-impl",
         choices=VALID_ATTENTION_IMPLEMENTATIONS,
         default="auto",
         help=(
             "Attention backend for Transformer layers: 'auto' (probe cuDNN FlashAttention on GPU BF16 "
             "with automatic XLA fallback), 'xla', or 'cudnn' (default: auto)."
+        ),
+    )
+    parser.add_argument(
+        "--freq-attention-impl",
+        choices=VALID_FREQ_ATTENTION_IMPLEMENTATIONS,
+        default="auto",
+        help=(
+            "Attention backend for biased Dual-Axis frequency attention: 'auto' (currently 'xla'), "
+            "'xla', 'cudnn', or 'pallas' (fused SRAM Pallas-Triton kernel with non-atomic dBias)."
         ),
     )
     parser.add_argument(
@@ -3561,10 +3641,16 @@ def main():
         k: (str(v) if isinstance(v, (list, tuple)) or v is None else v)
         for k, v in active_config.items()
     }
+    resolved_remat_mode = (
+        normalize_remat_mode(args.remat_mode)
+        if getattr(args, "remat_mode", None) is not None
+        else normalize_remat_mode(bool(args.remat_transformer))
+    )
     h_params["train/batch_size"] = batch_size
     h_params["train/minibatch_size"] = minibatch_size
-    h_params["train/remat_transformer"] = bool(args.remat_transformer)
+    h_params["train/remat_transformer"] = resolved_remat_mode
     h_params["train/attention_impl"] = str(args.attention_impl)
+    h_params["train/freq_attention_impl"] = str(getattr(args, "freq_attention_impl", "auto"))
     h_params["train/total_steps"] = num_steps
     h_params["train/warmup_steps"] = warmup_steps
     h_params["train/lr_schedule"] = str(args.lr_schedule)
@@ -3838,8 +3924,9 @@ def main():
         f"optimizer={args.optimizer}, "
         f"ema_decay={args.ema_decay}, "
         f"apply_sustain={args.maestro_apply_sustain}, minibatch_size={minibatch_size}, "
-        f"remat_transformer={bool(args.remat_transformer)}, "
+        f"remat_transformer={resolved_remat_mode}, "
         f"attention_impl={args.attention_impl}, "
+        f"freq_attention_impl={getattr(args, 'freq_attention_impl', 'auto')}, "
         f"mono_downmix_before_resample={mono_downmix_before_resample}"
     )
     audio_to_midi_ensemble, model_states, opt_state = train(
@@ -3865,8 +3952,9 @@ def main():
         ema_params_ensemble=ema_params_ensemble,
         ema_step_ensemble=ema_step_ensemble,
         apply_sustain=args.maestro_apply_sustain,
-        remat_transformer=bool(args.remat_transformer),
+        remat_transformer=resolved_remat_mode,
         attention_implementation=str(args.attention_impl),
+        freq_attention_implementation=str(getattr(args, "freq_attention_impl", "auto")),
         loss_options=loss_options,
         adam_learning_rate_schedule=adam_learning_rate_schedule,
     )

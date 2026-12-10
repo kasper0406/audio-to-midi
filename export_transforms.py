@@ -148,9 +148,11 @@ class ExportSelfAttention(eqx.Module):
         key=None,
         enable_dropout: bool = False,
         attention_implementation: Optional[str] = None,
+        freq_attention_implementation: Optional[str] = "auto",
+        remat_attention: bool = False,
         unroll: bool = False,
     ) -> jax.Array:
-        del key, attention_implementation, unroll
+        del key, attention_implementation, freq_attention_implementation, remat_attention, unroll
         if enable_dropout:
             raise ValueError("ExportSelfAttention is inference-only")
         x = inputs if self.batched else inputs[None]
@@ -258,9 +260,12 @@ class ExportDualAxisLayer(eqx.Module):
         key=None,
         *,
         attention_implementation: Optional[str] = None,
+        freq_attention_implementation: Optional[str] = "auto",
+        remat_freq_attn: bool = False,
         unroll: bool = False,
         return_delta: bool = False,
     ) -> jax.Array:
+        del freq_attention_implementation, remat_freq_attn
         if inputs.shape[1] != self.num_keys:
             raise ValueError(
                 f"ExportDualAxisLayer expected key axis of size {self.num_keys}, got {inputs.shape[1]}"
@@ -335,10 +340,11 @@ class ExportDualAxisTransformerStack(eqx.Module):
         key=None,
         *,
         unroll: bool = False,
-        remat: bool = False,
+        remat: bool | str = False,
         attention_implementation: Optional[str] = None,
+        freq_attention_implementation: Optional[str] = "auto",
     ) -> jax.Array:
-        del remat
+        del remat, freq_attention_implementation
         if enable_dropout:
             raise ValueError("ExportDualAxisTransformerStack is inference-only")
         v0 = inputs + self.freq_pos_emb[None, :, :].astype(inputs.dtype)
@@ -366,6 +372,7 @@ class ExportDualAxisTransformerStack(eqx.Module):
                 enable_dropout=False,
                 key=layer_key,
                 attention_implementation=attention_implementation,
+                freq_attention_implementation="xla",
                 unroll=unroll,
                 return_delta=True,
             )

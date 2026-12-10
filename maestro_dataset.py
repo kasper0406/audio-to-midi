@@ -167,6 +167,89 @@ class ParsedMidi:
     _pedal_index_source: Optional[Tuple[LabelPedalEvent, ...]] = field(
         default=None, init=False, repr=False, compare=False
     )
+    _rust_target_index: Optional[object] = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _rust_target_index_source: Optional[Tuple[object, ...]] = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __getstate__(self) -> Dict[str, object]:
+        state = dict(self.__dict__)
+        state["_rust_target_index"] = None
+        state["_rust_target_index_source"] = None
+        return state
+
+    def _get_rust_target_index(self) -> Optional[object]:
+        idx_cls = getattr(modelutil, "MaestroTargetIndex", None)
+        if not callable(idx_cls):
+            return None
+
+        cached = getattr(self, "_rust_target_index", None)
+        src = getattr(self, "_rust_target_index_source", None)
+        has_pedal_b = bool(self.has_pedal)
+        if (
+            cached is not None
+            and src is not None
+            and isinstance(self.label_notes, tuple)
+            and isinstance(self.label_pedals, tuple)
+            and isinstance(self.pedal_intervals, tuple)
+            and src[0] is self.label_notes
+            and src[1] is self.label_pedals
+            and src[2] is self.pedal_intervals
+            and src[3] == has_pedal_b
+        ):
+            return cached
+
+        notes_tuple = (
+            self.label_notes if isinstance(self.label_notes, tuple) else tuple(self.label_notes)
+        )
+        pedals_tuple = (
+            self.label_pedals if isinstance(self.label_pedals, tuple) else tuple(self.label_pedals)
+        )
+        sustain_tuple = (
+            self.pedal_intervals
+            if isinstance(self.pedal_intervals, tuple)
+            else tuple((float(s), float(e)) for s, e in self.pedal_intervals)
+        )
+        if (
+            cached is not None
+            and src is not None
+            and src[3] == has_pedal_b
+            and src[0] == notes_tuple
+            and src[1] == pedals_tuple
+            and src[2] == sustain_tuple
+        ):
+            return cached
+
+        if notes_tuple:
+            notes_arr = np.array(
+                [[n.onset_sec, n.offset_sec, float(n.key), n.velocity] for n in notes_tuple],
+                dtype=np.float64,
+            )
+        else:
+            notes_arr = np.zeros((0, 4), dtype=np.float64)
+
+        if pedals_tuple:
+            pedals_arr = np.array(
+                [[p.onset_sec, p.offset_sec, p.value] for p in pedals_tuple],
+                dtype=np.float64,
+            )
+        else:
+            pedals_arr = np.zeros((0, 3), dtype=np.float64)
+
+        if sustain_tuple:
+            sustain_arr = np.array(
+                [[float(s), float(e)] for s, e in sustain_tuple],
+                dtype=np.float64,
+            )
+        else:
+            sustain_arr = np.zeros((0, 2), dtype=np.float64)
+
+        rust_idx = idx_cls(notes_arr, pedals_arr, sustain_arr, has_pedal_b)
+        self._rust_target_index = rust_idx
+        self._rust_target_index_source = (notes_tuple, pedals_tuple, sustain_tuple, has_pedal_b)
+        return rust_idx
 
     def __post_init__(self) -> None:
         if not self.label_notes and self.notes:
@@ -325,6 +408,8 @@ class ParsedMidi:
         include_finger_release: bool = False,
     ) -> None:
         """Eagerly build sorted interval indexes for fast exact window slicing."""
+        if self._get_rust_target_index() is not None:
+            return
         self._get_note_index(apply_sustain=apply_sustain)
         if include_finger_release and apply_sustain:
             self._get_note_index(apply_sustain=False)
@@ -388,7 +473,7 @@ class ParsedMidi:
             velocities=np.asarray(velocities, dtype=np.float64) if include_velocity else None,
         )
 
-    def to_frame_events(
+    def _to_frame_events_python(
         self,
         num_frames: int,
         start_frame: int,
@@ -398,16 +483,7 @@ class ParsedMidi:
         apply_sustain: bool = False,
         include_finger_release: bool = False,
     ) -> np.ndarray:
-        """Convert parsed notes and sustain pedal into packed ``(num_frames, 444)`` factored targets
-        (or ``(num_frames, 620)`` when ``include_finger_release=True``, appending raw un-extended
-        ``[key_offset(88), key_frame(88)]``).
-
-        Delegates to ``labels.build_factored_targets`` after interval-indexed window slicing
-        (via ``labels.EventIntervalIndex``) so MAESTRO windows produce the exact same bit-for-bit
-        packed layout as full-piece scanning and SwiftMidiBouncer:
-            ``[onset(88), offset(88), frame(88), velocity(88), pedal(3), pedal_mask(1), velocity_mask(88)]``
-        with ``has_pedal=self.has_pedal`` (``True`` for MAESTRO MIDI files).
-        """
+        """Pure-Python reference rasterizer via ``EventIntervalIndex`` + ``build_factored_targets``."""
         if duration_per_frame <= 0:
             raise ValueError(f"duration_per_frame must be positive, got {duration_per_frame}")
 
@@ -462,6 +538,50 @@ class ParsedMidi:
             key_offset = primary[:, OFFSET_SLICE]
             key_frame = primary[:, FRAME_SLICE]
         return np.concatenate([primary, key_offset, key_frame], axis=-1)
+
+    def to_frame_events(
+        self,
+        num_frames: int,
+        start_frame: int,
+        duration_per_frame: float,
+        *,
+        num_frames_with_backing_samples: Optional[int] = None,
+        apply_sustain: bool = False,
+        include_finger_release: bool = False,
+    ) -> np.ndarray:
+        """Convert parsed notes and sustain pedal into packed ``(num_frames, 444)`` factored targets
+        (or ``(num_frames, 620)`` when ``include_finger_release=True``, appending raw un-extended
+        ``[key_offset(88), key_frame(88)]``).
+
+        Uses the single-pass Rust ``modelutil.MaestroTargetIndex`` when available (falling back
+        transparently to ``_to_frame_events_python`` when ``modelutil`` is absent/stubbed) so
+        MAESTRO windows produce the exact same bit-for-bit packed layout as full-piece scanning
+        and SwiftMidiBouncer:
+            ``[onset(88), offset(88), frame(88), velocity(88), pedal(3), pedal_mask(1), velocity_mask(88)]``
+        with ``has_pedal=self.has_pedal`` (``True`` for MAESTRO MIDI files).
+        """
+        if duration_per_frame <= 0:
+            raise ValueError(f"duration_per_frame must be positive, got {duration_per_frame}")
+
+        rust_idx = self._get_rust_target_index()
+        if rust_idx is not None:
+            return rust_idx.to_frame_events(
+                int(num_frames),
+                int(start_frame),
+                float(duration_per_frame),
+                None if num_frames_with_backing_samples is None else int(num_frames_with_backing_samples),
+                bool(apply_sustain),
+                bool(include_finger_release),
+            )
+
+        return self._to_frame_events_python(
+            num_frames,
+            start_frame,
+            duration_per_frame,
+            num_frames_with_backing_samples=num_frames_with_backing_samples,
+            apply_sustain=apply_sustain,
+            include_finger_release=include_finger_release,
+        )
 
     def to_pedal_frames(
         self,

@@ -669,6 +669,46 @@ class FeedForwardBlock(eqx.Module):
 
 
 VALID_ATTENTION_IMPLEMENTATIONS: Tuple[str, ...] = ("auto", "xla", "cudnn")
+VALID_FREQ_ATTENTION_IMPLEMENTATIONS: Tuple[str, ...] = ("auto", "xla", "cudnn", "pallas")
+VALID_REMAT_MODES: Tuple[str, ...] = ("off", "full", "freq_only")
+
+
+def normalize_remat_mode(remat: bool | str | None) -> str:
+    """Normalize transformer rematerialization option to ``'off'``, ``'full'``, or ``'freq_only'``.
+
+    Preserves full backward compatibility with legacy boolean ``remat_transformer`` callers
+    (``False -> 'off'``, ``True -> 'full'``) while supporting selective frequency-attention
+    rematerialization (``'freq_only'``).
+    """
+    if remat is None or remat is False:
+        return "off"
+    if remat is True:
+        return "full"
+    if isinstance(remat, str):
+        norm = remat.strip().lower()
+        if norm in VALID_REMAT_MODES:
+            return norm
+    raise ValueError(
+        f"Unknown remat mode {remat!r}; expected bool or one of {VALID_REMAT_MODES}"
+    )
+
+
+def _is_cuda_backend(backend: Optional[str] = None) -> bool:
+    """Return True only when targeting an NVIDIA CUDA GPU backend (never CPU/TPU/ROCm)."""
+    if backend is not None:
+        return str(backend).lower() in ("gpu", "cuda")
+    if jax.default_backend() != "gpu":
+        return False
+    try:
+        devices = jax.devices()
+    except Exception:
+        return False
+    if not devices:
+        return False
+    kind = str(getattr(devices[0], "device_kind", "")).lower()
+    if any(tok in kind for tok in ("rocm", "amd", "radeon", "instinct", "metal", "apple")):
+        return False
+    return True
 
 
 def resolve_attention_implementation(
@@ -682,8 +722,8 @@ def resolve_attention_implementation(
     """Resolve ``jax.nn.dot_product_attention`` ``implementation`` safely across backends/export.
 
     - ``"xla"`` or ``None``: portable XLA lowering (always used for CPU, FP32, and CoreML export).
-    - ``"cudnn"``: explicitly requests cuDNN FlashAttention.
-    - ``"auto"``: selects ``"cudnn"`` only when NOT unrolling/exporting, running on a GPU backend,
+    - ``"cudnn"``: explicitly requests cuDNN FlashAttention (forced to ``"xla"`` when ``unroll=True``).
+    - ``"auto"``: selects ``"cudnn"`` only when NOT unrolling/exporting, running on a CUDA GPU backend,
       using ``bfloat16``/``float16``, and ``head_dim`` is a multiple of 8 in ``[8, 128]``; otherwise
       falls back cleanly to ``None`` (XLA).
     """
@@ -696,18 +736,71 @@ def resolve_attention_implementation(
         )
     if requested == "xla":
         return "xla"
-    if requested == "cudnn":
-        return "cudnn"
     if unroll:
-        return None
-    active_backend = jax.default_backend() if backend is None else backend
-    if active_backend != "gpu":
+        return "xla" if requested == "cudnn" else None
+    if requested == "cudnn":
+        return "cudnn" if _is_cuda_backend(backend) else "xla"
+    if not _is_cuda_backend(backend):
         return None
     if dtype not in (jnp.bfloat16, jnp.float16):
         return None
     if not (8 <= int(head_dim) <= 128 and int(head_dim) % 8 == 0):
         return None
     return "cudnn"
+
+
+def resolve_freq_attention_implementation(
+    requested: Optional[str],
+    dtype: jnp.dtype,
+    head_dim: int,
+    seq_len: int = NUM_PIANO_KEYS,
+    *,
+    unroll: bool = False,
+    attention_implementation: Optional[str] = "auto",
+    backend: Optional[str] = None,
+) -> str:
+    """Resolve biased frequency-attention implementation (``'xla'``, ``'cudnn'``, or ``'pallas'``).
+
+    - Always validates ``requested`` before applying export/backend safety overrides.
+    - Forces literal ``'xla'`` for export (``unroll=True``), explicit ``attention_implementation='xla'``,
+      non-CUDA backends, or ``float16`` (which uses FP32-promoted XLA attention).
+    - ``'auto'`` resolves to ``'xla'``, which Phase 2 RTX 5090 benchmarks confirmed is the fastest
+      default at ``minibatch_size=2`` (676.9 ms/step vs 706.6 ms Pallas / 707.5 ms cuDNN, keeping
+      ``88x88`` scores hot in L2 cache). Explicit ``'pallas'`` (fastest at ``mb=4/8``) and
+      ``'cudnn'`` (lowest VRAM) remain available via ``--freq-attention-impl``.
+    - On CUDA, ``'pallas'`` supports BF16 for ``seq_len <= 128`` and FP32 for ``seq_len <= 64``
+      (guarding against 128 KiB > 99 KiB SM 12.0 shared-memory overflow on consumer Blackwell).
+    """
+    eff_req = "auto" if requested is None else requested
+    if eff_req not in VALID_FREQ_ATTENTION_IMPLEMENTATIONS:
+        raise ValueError(
+            f"Unknown freq_attention_implementation {requested!r}; "
+            f"expected one of {VALID_FREQ_ATTENTION_IMPLEMENTATIONS}"
+        )
+    if eff_req == "xla" or unroll or attention_implementation == "xla":
+        return "xla"
+    if not _is_cuda_backend(backend):
+        return "xla"
+    if dtype == jnp.float16:
+        return "xla"
+    if eff_req == "auto":
+        return "xla"
+    if eff_req == "cudnn":
+        if (
+            dtype == jnp.bfloat16
+            and 8 <= int(head_dim) <= 128
+            and int(head_dim) % 8 == 0
+            and int(seq_len) % 2 == 0
+        ):
+            return "cudnn"
+        return "xla"
+    if eff_req == "pallas":
+        if dtype == jnp.bfloat16 and 1 <= int(seq_len) <= 128 and 1 <= int(head_dim) <= 128:
+            return "pallas"
+        if dtype == jnp.float32 and 1 <= int(seq_len) <= 64 and 1 <= int(head_dim) <= 64:
+            return "pallas"
+        return "xla"
+    return "xla"
 
 
 def probe_cudnn_attention_available(
@@ -1094,9 +1187,16 @@ class TransformerStack(eqx.Module):
         key: Optional[jax.random.PRNGKey] = None,
         *,
         unroll: bool = False,
-        remat: bool = False,
+        remat: bool | str = False,
         attention_implementation: Optional[str] = "auto",
+        freq_attention_implementation: Optional[str] = "auto",
     ) -> Float[Array, "seq_len attention_size"]:
+        remat_mode = normalize_remat_mode(remat)
+        if freq_attention_implementation is not None and freq_attention_implementation not in VALID_FREQ_ATTENTION_IMPLEMENTATIONS:
+            raise ValueError(
+                f"Unknown freq_attention_implementation {freq_attention_implementation!r}; "
+                f"expected one of {VALID_FREQ_ATTENTION_IMPLEMENTATIONS}"
+            )
         dynamic_layers, static_layer = eqx.partition(self.layers, eqx.is_inexact_array)
 
         if key is None:
@@ -1140,7 +1240,7 @@ class TransformerStack(eqx.Module):
                 _scan_body,
                 policy=jax.checkpoint_policies.dots_with_no_batch_dims_saveable,
             )
-            if remat
+            if remat_mode == "full"
             else _scan_body
         )
 
@@ -1218,6 +1318,8 @@ class BatchedSelfAttention(eqx.Module, strict=True):
         key: Optional[PRNGKeyArray] = None,
         enable_dropout: bool = False,
         attention_implementation: Optional[str] = "auto",
+        freq_attention_implementation: Optional[str] = "auto",
+        remat_attention: bool = False,
         unroll: bool = False,
     ) -> Float[Array, "batch seq o_size"]:
         batch_len, seq_len, _ = inputs.shape
@@ -1234,20 +1336,74 @@ class BatchedSelfAttention(eqx.Module, strict=True):
             self.head_dim,
             unroll=unroll,
         )
-        # Additive attention bias (e.g. 88-key relative-interval frequency bias) uses XLA
-        # attention directly to avoid cuDNN batch-1 dBias atomic contention while keeping
-        # unbiased long-sequence time attention on native cuDNN FlashAttention.
-        if attn_bias is not None and resolved_impl == "cudnn":
-            resolved_impl = "xla"
 
-        if query_heads.dtype == jnp.float16:
+        if attn_bias is not None:
+            biased_impl = resolve_freq_attention_implementation(
+                freq_attention_implementation,
+                query_heads.dtype,
+                self.head_dim,
+                seq_len,
+                unroll=unroll,
+                attention_implementation=attention_implementation,
+            )
+
+            if query_heads.dtype == jnp.float16:
+                fp32_impl = "xla" if unroll else (None if resolved_impl == "cudnn" else resolved_impl)
+                bias_fp32 = attn_bias.astype(jnp.float32)
+
+                def _fp16_biased_core(q, k, v, b):
+                    return jax.nn.dot_product_attention(
+                        q.astype(jnp.float32),
+                        k.astype(jnp.float32),
+                        v.astype(jnp.float32),
+                        bias=b,
+                        is_causal=False,
+                        implementation=fp32_impl,
+                    ).astype(inputs.dtype)
+
+                core_fn = (
+                    jax.checkpoint(_fp16_biased_core)
+                    if (remat_attention and not unroll)
+                    else _fp16_biased_core
+                )
+                attn = core_fn(query_heads, key_heads, value_heads, bias_fp32)
+            elif biased_impl == "pallas":
+                from freq_attention_pallas import pallas_biased_attention
+
+                bias_typed = attn_bias.astype(query_heads.dtype)
+                attn = pallas_biased_attention(
+                    query_heads,
+                    key_heads,
+                    value_heads,
+                    bias_typed,
+                )
+            else:
+                bias_typed = attn_bias.astype(query_heads.dtype)
+                dpa_impl = biased_impl  # "xla" or "cudnn"
+
+                def _biased_core(q, k, v, b):
+                    return jax.nn.dot_product_attention(
+                        q,
+                        k,
+                        v,
+                        bias=b,
+                        is_causal=False,
+                        implementation=dpa_impl,
+                    )
+
+                core_fn = (
+                    jax.checkpoint(_biased_core)
+                    if (remat_attention and not unroll)
+                    else _biased_core
+                )
+                attn = core_fn(query_heads, key_heads, value_heads, bias_typed)
+        elif query_heads.dtype == jnp.float16:
             fp32_impl = None if resolved_impl == "cudnn" else resolved_impl
-            bias_fp32 = None if attn_bias is None else attn_bias.astype(jnp.float32)
             attn = jax.nn.dot_product_attention(
                 query_heads.astype(jnp.float32),
                 key_heads.astype(jnp.float32),
                 value_heads.astype(jnp.float32),
-                bias=bias_fp32,
+                bias=None,
                 is_causal=False,
                 implementation=fp32_impl,
             ).astype(inputs.dtype)
@@ -1269,12 +1425,11 @@ class BatchedSelfAttention(eqx.Module, strict=True):
                     implementation=None,
                 )
         else:
-            bias_typed = None if attn_bias is None else attn_bias.astype(query_heads.dtype)
             attn = jax.nn.dot_product_attention(
                 query_heads,
                 key_heads,
                 value_heads,
-                bias=bias_typed,
+                bias=None,
                 is_causal=False,
                 implementation=resolved_impl,
             )
@@ -1441,6 +1596,8 @@ class DualAxisLayer(eqx.Module):
         key: Optional[PRNGKeyArray] = None,
         *,
         attention_implementation: Optional[str] = "auto",
+        freq_attention_implementation: Optional[str] = "auto",
+        remat_freq_attn: bool = False,
         unroll: bool = False,
         return_delta: bool = False,
     ) -> Float[Array, "frames keys hidden_dim"]:
@@ -1464,6 +1621,8 @@ class DualAxisLayer(eqx.Module):
             enable_dropout=enable_dropout,
             key=k_fa,
             attention_implementation=attention_implementation,
+            freq_attention_implementation=freq_attention_implementation,
+            remat_attention=remat_freq_attn,
             unroll=unroll,
         )
         h = inputs + d_fa
@@ -1578,9 +1737,19 @@ class DualAxisTransformerStack(eqx.Module):
         key: Optional[PRNGKeyArray] = None,
         *,
         unroll: bool = False,
-        remat: bool = False,
+        remat: bool | str = False,
         attention_implementation: Optional[str] = "auto",
+        freq_attention_implementation: Optional[str] = "auto",
     ) -> Float[Array, "frames keys hidden_dim"]:
+        remat_mode = "off" if unroll else normalize_remat_mode(remat)
+        if freq_attention_implementation is not None and freq_attention_implementation not in VALID_FREQ_ATTENTION_IMPLEMENTATIONS:
+            raise ValueError(
+                f"Unknown freq_attention_implementation {freq_attention_implementation!r}; "
+                f"expected one of {VALID_FREQ_ATTENTION_IMPLEMENTATIONS}"
+            )
+        use_full_remat = remat_mode == "full"
+        use_freq_remat = remat_mode == "freq_only"
+
         v0 = inputs + self.freq_pos_emb[None, :, :].astype(inputs.dtype)
         dynamic_layers, static_layer = eqx.partition(self.layers, eqx.is_inexact_array)
 
@@ -1603,6 +1772,8 @@ class DualAxisTransformerStack(eqx.Module):
                         enable_dropout=enable_dropout,
                         key=layer_key,
                         attention_implementation=attention_implementation,
+                        freq_attention_implementation=freq_attention_implementation,
+                        remat_freq_attn=False,
                         unroll=True,
                     )
                 return x
@@ -1617,6 +1788,8 @@ class DualAxisTransformerStack(eqx.Module):
                         enable_dropout=enable_dropout,
                         key=layer_key,
                         attention_implementation=attention_implementation,
+                        freq_attention_implementation=freq_attention_implementation,
+                        remat_freq_attn=use_freq_remat,
                         unroll=False,
                     ),
                     None,
@@ -1627,13 +1800,13 @@ class DualAxisTransformerStack(eqx.Module):
                     _scan_body,
                     policy=jax.checkpoint_policies.dots_with_no_batch_dims_saveable,
                 )
-                if remat
+                if use_full_remat
                 else _scan_body
             )
             output, _ = jax.lax.scan(f, v0, (dynamic_layers, layer_keys))
             return output
 
-        # Version 2: AttnRes depth mixing + per-layer checkpointing (incl. mixers when remat=True)
+        # Version 2: AttnRes depth mixing + per-layer checkpointing (incl. mixers when remat='full')
         def _run_layer(dynamic_layer, h_in, layer_key):
             layer = eqx.combine(dynamic_layer, static_layer)
             return layer(
@@ -1642,49 +1815,57 @@ class DualAxisTransformerStack(eqx.Module):
                 enable_dropout=enable_dropout,
                 key=layer_key,
                 attention_implementation=attention_implementation,
+                freq_attention_implementation=freq_attention_implementation,
+                remat_freq_attn=use_freq_remat,
                 unroll=unroll,
                 return_delta=True,
             )
 
-        use_remat = bool(remat and not unroll)
         layer_fn = (
             jax.checkpoint(
                 _run_layer,
                 policy=jax.checkpoint_policies.dots_with_no_batch_dims_saveable,
             )
-            if use_remat
+            if use_full_remat
             else _run_layer
         )
         logits_fn = (
             jax.checkpoint(_attn_res_precompute_logits)
-            if use_remat
+            if use_full_remat
             else _attn_res_precompute_logits
         )
         mix_fn = (
             jax.checkpoint(_attn_res_weighted_sum)
-            if use_remat
+            if use_full_remat
             else _attn_res_weighted_sum
         )
 
-        # Precompute RMSNorm-scaled depth logits once per depth representation across all L queries,
-        # avoiding O(L^2) repeated RMSNorm passes and 5D FP32 activation stacks.
+        # Precompute RMSNorm-scaled depth logits once per depth representation only for downstream
+        # queries (`query_matrix[i:]` for layer `i`'s delta), avoiding dead upper-triangle query dots
+        # while keeping exact bit-for-bit AttnRes math and zero 5D FP32 activation stacks.
         query_matrix = jnp.stack(self.depth_attn_queries, axis=0)  # (L, C)
         depth_values: list[Array] = [v0]
-        depth_logits: list[Array] = [logits_fn(v0, query_matrix)]
+        depth_logits: list[Tuple[int, Array]] = [(0, logits_fn(v0, query_matrix))]
         for i in range(self.num_layers):
             if i == 0:
                 h_in = depth_values[0]
             else:
-                logits_i = jnp.stack([dl[..., i - 1] for dl in depth_logits], axis=0)
+                q_idx = i - 1
+                logits_i = jnp.stack(
+                    [dl[..., q_idx - offset] for offset, dl in depth_logits],
+                    axis=0,
+                )
                 h_in = mix_fn(tuple(depth_values), logits_i)
             dynamic_layer = jax.tree_util.tree_map(lambda a: a[i], dynamic_layers)
             layer_key = None if layer_keys is None else layer_keys[i]
             delta = layer_fn(dynamic_layer, h_in, layer_key)
             depth_values.append(delta)
-            depth_logits.append(logits_fn(delta, query_matrix))
+            depth_logits.append((i, logits_fn(delta, query_matrix[i:])))
 
+        final_q_idx = self.num_layers - 1
         final_logits = jnp.stack(
-            [dl[..., self.num_layers - 1] for dl in depth_logits], axis=0
+            [dl[..., final_q_idx - offset] for offset, dl in depth_logits],
+            axis=0,
         )
         return mix_fn(tuple(depth_values), final_logits)
 
@@ -1840,9 +2021,10 @@ class OutputSequenceGenerator(eqx.Module):
         enable_dropout: bool = False,
         *,
         unroll_transformer: bool = False,
-        remat_transformer: bool = False,
+        remat_transformer: bool | str = False,
         use_fft_stft: Optional[bool] = None,
         attention_implementation: Optional[str] = "auto",
+        freq_attention_implementation: Optional[str] = "auto",
     ):
         dft_key, transformer_key = _split_key(key, 2)
         h = self.dft_stem(
@@ -1853,15 +2035,19 @@ class OutputSequenceGenerator(eqx.Module):
         )
 
         # Compute Transformer layers
-        h = self.transformer(
-            h,
-            rope_freqs=rope_freqs,
-            enable_dropout=enable_dropout,
-            key=transformer_key,
-            unroll=unroll_transformer,
-            remat=remat_transformer,
-            attention_implementation=attention_implementation,
-        )
+        transformer_kwargs = {
+            "rope_freqs": rope_freqs,
+            "enable_dropout": enable_dropout,
+            "key": transformer_key,
+            "unroll": unroll_transformer,
+            "remat": remat_transformer,
+            "attention_implementation": attention_implementation,
+        }
+        if isinstance(self.transformer, (DualAxisTransformerStack, TransformerStack)) or (
+            freq_attention_implementation != "auto"
+        ):
+            transformer_kwargs["freq_attention_implementation"] = freq_attention_implementation
+        h = self.transformer(h, **transformer_kwargs)
 
         # Decode the result
         logits, probs = self.decoder(h)
@@ -1876,6 +2062,7 @@ class OutputSequenceGenerator(eqx.Module):
         unroll_transformer: bool = False,
         use_fft_stft: Optional[bool] = None,
         attention_implementation: Optional[str] = "auto",
+        freq_attention_implementation: Optional[str] = "auto",
     ):
         (logits, probs), _state = self(
             samples,
@@ -1885,6 +2072,7 @@ class OutputSequenceGenerator(eqx.Module):
             unroll_transformer=unroll_transformer,
             use_fft_stft=use_fft_stft,
             attention_implementation=attention_implementation,
+            freq_attention_implementation=freq_attention_implementation,
         )
         return logits, probs
 
