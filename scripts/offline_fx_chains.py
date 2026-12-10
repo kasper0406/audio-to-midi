@@ -91,6 +91,19 @@ DEFAULT_POOL_V8_WEIGHTS: Dict[str, int] = {
     "studio_comp_agc/v1.0": 2,
     "subtle_sustain_damp/v1.0": 2,
 }
+# Whole-pool clip weights summing to 100 for multi_engine_pool_v8.1 (67% clean_dry / 33% FX):
+# halves amp_cab_overdrive/v2.0 (18 -> 9) and shifts those 9 points back to clean_dry (58 -> 67),
+# keeping all other chain weights identical to DEFAULT_POOL_V8_WEIGHTS.
+DEFAULT_POOL_V8_1_WEIGHTS: Dict[str, int] = {
+    "clean_dry": 67,
+    "amp_cab_overdrive/v2.0": 9,
+    "modern_layered_mod/v2.0": 9,
+    "pop_squeeze_comp/v2.0": 3,
+    "cinematic_long_plate/v2.0": 4,
+    "vintage_narrow_upright/v2.0": 4,
+    "studio_comp_agc/v1.0": 2,
+    "subtle_sustain_damp/v1.0": 2,
+}
 V2_DEFAULT_CHAINS: Tuple[str, ...] = tuple(
     cid for cid in DEFAULT_POOL_V8_WEIGHTS if cid != "clean_dry"
 )

@@ -538,8 +538,17 @@ def test_registry_constants_and_v8_default_weights():
     assert "clean_dry" not in fx.VALID_CHAINS
     assert sum(fx.DEFAULT_POOL_V8_WEIGHTS.values()) == 100
     assert fx.DEFAULT_POOL_V8_WEIGHTS["clean_dry"] == 58
+    assert fx.DEFAULT_POOL_V8_WEIGHTS["amp_cab_overdrive/v2.0"] == 18
     assert abs(fx.V2_DEFAULT_WET_FRACTION - 0.42) < 1e-12
     assert set(fx.V2_DEFAULT_CHAINS) == set(fx.V2_CHAINS) | set(fx.LEGACY_V10_CHAINS)
+    # Pool v8.1 weights: clean_dry 67 (+9), amp_cab_overdrive/v2.0 9 (-9), all other chains identical to v8
+    assert sum(fx.DEFAULT_POOL_V8_1_WEIGHTS.values()) == 100
+    assert set(fx.DEFAULT_POOL_V8_1_WEIGHTS.keys()) == set(fx.DEFAULT_POOL_V8_WEIGHTS.keys())
+    assert fx.DEFAULT_POOL_V8_1_WEIGHTS["clean_dry"] == 67
+    assert fx.DEFAULT_POOL_V8_1_WEIGHTS["amp_cab_overdrive/v2.0"] == 9
+    for cid, weight in fx.DEFAULT_POOL_V8_WEIGHTS.items():
+        if cid not in ("clean_dry", "amp_cab_overdrive/v2.0"):
+            assert fx.DEFAULT_POOL_V8_1_WEIGHTS[cid] == weight
     # Historical `all5` CLI preset must remain pinned strictly to the 5 legacy v1.1 chains
     tag, parsed_all5 = pool._parse_chains_arg("all5")
     assert tag == "all5"
