@@ -25,7 +25,7 @@ use std::time::UNIX_EPOCH;
 
 const MIN_SAMPLE_RATE_HZ: u32 = 1_000;
 const MAX_SAMPLE_RATE_HZ: u32 = 384_000;
-const MAX_CLIP_FILE_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB on-disk cap per clip
+pub(crate) const MAX_CLIP_FILE_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB on-disk cap per clip
 const MAX_DECODED_CLIP_BYTES: usize = 64 * 1024 * 1024; // 64 MiB decoded f32 cap per clip
 const DEFAULT_BANK_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024; // 256 MiB LRU per bank
 const MAX_CACHED_BANKS: usize = 8;
@@ -199,6 +199,16 @@ pub(crate) fn read_plain_wav(path: &Path, target_sample_rate: u32) -> Result<Cli
 
     let bytes = std::fs::read(path)
         .map_err(|e| format!("Failed to read WAV file '{}': {}", path.display(), e))?;
+    decode_plain_wav_bytes(path, &bytes, target_sample_rate)
+}
+
+/// Decode plain PCM/IEEE-float RIFF/WAVE bytes without peak trimming, truncation, or normalization.
+pub(crate) fn decode_plain_wav_bytes(
+    path: &Path,
+    bytes: &[u8],
+    target_sample_rate: u32,
+) -> Result<ClipAudio, String> {
+    validate_sample_rate(target_sample_rate, "target")?;
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err(format!("Invalid RIFF/WAVE header in '{}'", path.display()));
     }

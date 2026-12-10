@@ -92,6 +92,16 @@ impl ParsedTrackEvents {
 ///
 /// Matches `maestro_dataset.py::ParsedMidi.sustain_extended_label_notes()`:
 /// if a note ends while a sustain pedal interval (`value >= 64/127`) is depressed
+#[inline]
+fn cmp_f64_py(a: f64, b: f64) -> std::cmp::Ordering {
+    // Match Python float comparison where -0.0 == +0.0 so stable sorts preserve input order
+    // on signed-zero ties while remaining a total order for slice::sort_by.
+    let a = if a == 0.0 { 0.0 } else { a };
+    let b = if b == 0.0 { 0.0 } else { b };
+    a.total_cmp(&b)
+}
+
+/// Extend note offsets when sustain pedal is active at note release.
 /// (`ped_start <= note.offset_sec <= ped_end`), its offset is extended to `ped_end`,
 /// capped by the next onset of the same pitch (never shortened below the original offset).
 pub fn sustain_extend_notes(notes: &[NoteEvent], pedals: &[PedalEvent]) -> Vec<NoteEvent> {
@@ -113,15 +123,14 @@ pub fn sustain_extend_notes(notes: &[NoteEvent], pedals: &[PedalEvent]) -> Vec<N
     if pedal_intervals.is_empty() {
         let mut out = notes.to_vec();
         out.sort_by(|a, b| {
-            a.onset_sec
-                .total_cmp(&b.onset_sec)
+            cmp_f64_py(a.onset_sec, b.onset_sec)
                 .then_with(|| a.key.cmp(&b.key))
-                .then_with(|| a.offset_sec.total_cmp(&b.offset_sec))
+                .then_with(|| cmp_f64_py(a.offset_sec, b.offset_sec))
         });
         return out;
     }
 
-    pedal_intervals.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    pedal_intervals.sort_by(|a, b| cmp_f64_py(a.0, b.0).then_with(|| cmp_f64_py(a.1, b.1)));
 
     let mut notes_by_key: [Vec<&NoteEvent>; NUM_PIANO_KEYS] =
         std::array::from_fn(|_| Vec::new());
@@ -140,7 +149,7 @@ pub fn sustain_extend_notes(notes: &[NoteEvent], pedals: &[PedalEvent]) -> Vec<N
         if key_notes.is_empty() {
             continue;
         }
-        key_notes.sort_by(|a, b| a.onset_sec.total_cmp(&b.onset_sec));
+        key_notes.sort_by(|a, b| cmp_f64_py(a.onset_sec, b.onset_sec));
         for idx in 0..key_notes.len() {
             let note = key_notes[idx];
             let mut new_offset = note.offset_sec;
@@ -169,10 +178,9 @@ pub fn sustain_extend_notes(notes: &[NoteEvent], pedals: &[PedalEvent]) -> Vec<N
     extended.extend(out_of_range);
 
     extended.sort_by(|a, b| {
-        a.onset_sec
-            .total_cmp(&b.onset_sec)
+        cmp_f64_py(a.onset_sec, b.onset_sec)
             .then_with(|| a.key.cmp(&b.key))
-            .then_with(|| a.offset_sec.total_cmp(&b.offset_sec))
+            .then_with(|| cmp_f64_py(a.offset_sec, b.offset_sec))
     });
     extended
 }
@@ -483,15 +491,13 @@ pub fn parse_events_csv_str(csv_contents: &str, pedal_csv_contents: Option<&str>
     }
 
     notes.sort_by(|a, b| {
-        a.onset_sec
-            .total_cmp(&b.onset_sec)
+        cmp_f64_py(a.onset_sec, b.onset_sec)
             .then_with(|| a.key.cmp(&b.key))
-            .then_with(|| a.offset_sec.total_cmp(&b.offset_sec))
+            .then_with(|| cmp_f64_py(a.offset_sec, b.offset_sec))
     });
     pedals.sort_by(|a, b| {
-        a.onset_sec
-            .total_cmp(&b.onset_sec)
-            .then_with(|| a.offset_sec.total_cmp(&b.offset_sec))
+        cmp_f64_py(a.onset_sec, b.onset_sec)
+            .then_with(|| cmp_f64_py(a.offset_sec, b.offset_sec))
     });
 
     ParsedTrackEvents {
@@ -501,8 +507,38 @@ pub fn parse_events_csv_str(csv_contents: &str, pedal_csv_contents: Option<&str>
     }
 }
 
-fn write_triangular_target(
-    frames: &mut [Vec<f32>],
+#[inline]
+fn round_half_up_i64(x: f64) -> i64 {
+    (x + 0.5).floor() as i64
+}
+
+trait TargetRowsMut {
+    fn row_mut(&mut self, frame: usize) -> &mut [f32];
+}
+
+struct FlatTargetRows<'a> {
+    data: &'a mut [f32],
+    stride: usize,
+}
+
+impl TargetRowsMut for FlatTargetRows<'_> {
+    #[inline]
+    fn row_mut(&mut self, frame: usize) -> &mut [f32] {
+        let base = frame * self.stride;
+        &mut self.data[base..base + self.stride]
+    }
+}
+
+impl TargetRowsMut for [Vec<f32>] {
+    #[inline]
+    fn row_mut(&mut self, frame: usize) -> &mut [f32] {
+        &mut self[frame]
+    }
+}
+
+#[inline]
+fn write_triangular_rows<B: TargetRowsMut + ?Sized>(
+    buf: &mut B,
     col: usize,
     center_frame: f64,
     radius_frames: f64,
@@ -511,17 +547,476 @@ fn write_triangular_target(
     if valid_frames == 0 {
         return;
     }
-    let start = ((center_frame - radius_frames).ceil() as i32).max(0) as usize;
-    let end = ((center_frame + radius_frames).floor() as i32)
-        .min((valid_frames as i32) - 1);
-    if end < start as i32 {
+    let start_i = (center_frame - radius_frames).ceil() as i64;
+    let end_i = ((center_frame + radius_frames).floor() as i64).min((valid_frames as i64) - 1);
+    let start = start_i.max(0) as usize;
+    if end_i < start as i64 {
         return;
     }
-    for f in start..=(end as usize) {
+    for f in start..=(end_i as usize) {
         let val = (1.0 - ((f as f64) - center_frame).abs() / radius_frames) as f32;
-        if val > frames[f][col] {
-            frames[f][col] = val;
+        let row = buf.row_mut(f);
+        if val > row[col] {
+            row[col] = val;
         }
+    }
+}
+
+#[inline]
+fn rasterize_note_primary<B: TargetRowsMut + ?Sized>(
+    buf: &mut B,
+    note: &NoteEvent,
+    window_start_sec: f64,
+    window_end_sec: f64,
+    duration_per_frame: f64,
+    onset_radius_frames: f64,
+    offset_radius_frames: f64,
+    valid_frames: usize,
+) {
+    let k = note.key as usize;
+    if k >= NUM_PIANO_KEYS {
+        return;
+    }
+    let onset_pos = (note.onset_sec - window_start_sec) / duration_per_frame;
+    let raw_offset_pos = (note.offset_sec - window_start_sec) / duration_per_frame;
+    let offset_pos = raw_offset_pos.max(onset_pos + 1.0);
+
+    let frame_start = round_half_up_i64(onset_pos);
+    let frame_end = round_half_up_i64(offset_pos).max(frame_start + 1);
+
+    write_triangular_rows(buf, ONSET_OFFSET + k, onset_pos, onset_radius_frames, valid_frames);
+    write_triangular_rows(buf, OFFSET_OFFSET + k, offset_pos, offset_radius_frames, valid_frames);
+
+    let vel_norm = normalize_velocity(note.velocity);
+    let active_start = frame_start.max(0) as usize;
+    let active_end = (frame_end.max(0) as usize).min(valid_frames);
+    for f in active_start..active_end {
+        let row = buf.row_mut(f);
+        row[FRAME_OFFSET + k] = 1.0;
+        row[VELOCITY_OFFSET + k] = vel_norm;
+    }
+
+    if note.onset_sec >= window_start_sec && note.onset_sec < window_end_sec {
+        let onset_idx = frame_start.clamp(0, (valid_frames as i64) - 1) as usize;
+        let row = buf.row_mut(onset_idx);
+        row[VELOCITY_MASK_OFFSET + k] = 1.0;
+        row[VELOCITY_OFFSET + k] = vel_norm;
+    }
+}
+
+#[inline]
+fn rasterize_note_key_release<B: TargetRowsMut + ?Sized>(
+    buf: &mut B,
+    note: &NoteEvent,
+    window_start_sec: f64,
+    duration_per_frame: f64,
+    offset_radius_frames: f64,
+    valid_frames: usize,
+) {
+    let k = note.key as usize;
+    if k >= NUM_PIANO_KEYS {
+        return;
+    }
+    let onset_pos = (note.onset_sec - window_start_sec) / duration_per_frame;
+    let raw_offset_pos = (note.offset_sec - window_start_sec) / duration_per_frame;
+    let offset_pos = raw_offset_pos.max(onset_pos + 1.0);
+
+    let frame_start = round_half_up_i64(onset_pos);
+    let frame_end = round_half_up_i64(offset_pos).max(frame_start + 1);
+
+    write_triangular_rows(
+        buf,
+        KEY_OFFSET_OFFSET + k,
+        offset_pos,
+        offset_radius_frames,
+        valid_frames,
+    );
+
+    let active_start = frame_start.max(0) as usize;
+    let active_end = (frame_end.max(0) as usize).min(valid_frames);
+    for f in active_start..active_end {
+        buf.row_mut(f)[KEY_FRAME_OFFSET + k] = 1.0;
+    }
+}
+
+#[inline]
+fn rasterize_pedal<B: TargetRowsMut + ?Sized>(
+    buf: &mut B,
+    ped: &PedalEvent,
+    window_start_sec: f64,
+    duration_per_frame: f64,
+    pedal_radius_frames: f64,
+    valid_frames: usize,
+) {
+    if !pedal_value_is_sustained(ped.value) {
+        return;
+    }
+    let onset_pos = (ped.onset_sec - window_start_sec) / duration_per_frame;
+    let raw_offset_pos = (ped.offset_sec - window_start_sec) / duration_per_frame;
+    let offset_pos = raw_offset_pos.max(onset_pos + 1.0);
+
+    let frame_start = round_half_up_i64(onset_pos);
+    let frame_end = round_half_up_i64(offset_pos).max(frame_start + 1);
+
+    write_triangular_rows(buf, PEDAL_OFFSET, onset_pos, pedal_radius_frames, valid_frames);
+    write_triangular_rows(buf, PEDAL_OFFSET + 1, offset_pos, pedal_radius_frames, valid_frames);
+
+    let active_start = frame_start.max(0) as usize;
+    let active_end = (frame_end.max(0) as usize).min(valid_frames);
+    for f in active_start..active_end {
+        buf.row_mut(f)[PEDAL_OFFSET + 2] = 1.0;
+    }
+}
+
+/// Sorted interval index mirroring `labels.EventIntervalIndex` (prefix_max_end + 64-event block_max_end)
+/// for fast zero-allocation O(log N + K) window queries in deterministic sorted order.
+const INTERVAL_BLOCK_SIZE: usize = 64;
+
+#[derive(Debug, Clone)]
+struct IntervalIndex<T> {
+    events: Vec<T>,
+    starts: Vec<f64>,
+    ends: Vec<f64>,
+    prefix_max_end: Vec<f64>,
+    block_max_end: Vec<f64>,
+}
+
+impl<T> IntervalIndex<T> {
+    fn from_sorted<F>(events: Vec<T>, bounds_fn: F) -> Self
+    where
+        F: Fn(&T) -> (f64, f64),
+    {
+        let n = events.len();
+        let mut starts = Vec::with_capacity(n);
+        let mut ends = Vec::with_capacity(n);
+        let mut prefix_max_end = Vec::with_capacity(n);
+        let mut running_max = f64::NEG_INFINITY;
+        for ev in &events {
+            let (s, raw_e) = bounds_fn(ev);
+            let e = raw_e.max(s);
+            starts.push(s);
+            ends.push(e);
+            if e > running_max {
+                running_max = e;
+            }
+            prefix_max_end.push(running_max);
+        }
+        let num_blocks = (n + INTERVAL_BLOCK_SIZE - 1) / INTERVAL_BLOCK_SIZE;
+        let mut block_max_end = Vec::with_capacity(num_blocks);
+        for b in 0..num_blocks {
+            let b_start = b * INTERVAL_BLOCK_SIZE;
+            let b_end = (b_start + INTERVAL_BLOCK_SIZE).min(n);
+            let mut bmax = f64::NEG_INFINITY;
+            for &e in &ends[b_start..b_end] {
+                if e > bmax {
+                    bmax = e;
+                }
+            }
+            block_max_end.push(bmax);
+        }
+        Self {
+            events,
+            starts,
+            ends,
+            prefix_max_end,
+            block_max_end,
+        }
+    }
+
+    #[inline]
+    fn visit_overlapping<F>(&self, start_sec: f64, end_sec: f64, mut f: F)
+    where
+        F: FnMut(&T),
+    {
+        let n = self.events.len();
+        if n == 0 || end_sec < start_sec {
+            return;
+        }
+        // bisect_right(starts, end_sec)
+        let hi = self.starts.partition_point(|&s| s <= end_sec);
+        if hi == 0 {
+            return;
+        }
+        if self.prefix_max_end[hi - 1] < start_sec {
+            return;
+        }
+        // bisect_left(prefix_max_end[..hi], start_sec)
+        let lo = self.prefix_max_end[..hi].partition_point(|&m| m < start_sec);
+        // bisect_left(starts[lo..hi], start_sec) + lo
+        let mid = lo + self.starts[lo..hi].partition_point(|&s| s < start_sec);
+
+        if lo < mid {
+            let mut i = lo;
+            while i < mid {
+                let b = i / INTERVAL_BLOCK_SIZE;
+                let b_end = mid.min((b + 1) * INTERVAL_BLOCK_SIZE);
+                if self.block_max_end[b] >= start_sec {
+                    for j in i..b_end {
+                        if self.ends[j] >= start_sec {
+                            f(&self.events[j]);
+                        }
+                    }
+                }
+                i = b_end;
+            }
+        }
+        for ev in &self.events[mid..hi] {
+            f(ev);
+        }
+    }
+}
+
+/// Extend note offsets using explicit sustain pedal `(start, end)` intervals, matching
+/// `maestro_dataset.py::ParsedMidi._get_sustain_extended_label_notes()` bit-for-bit
+/// (including O(log P) strictly-sorted-disjoint fast path, linear first-match fallback for
+/// unsorted/overlapping intervals, and same-key retrigger cap).
+pub fn sustain_extend_notes_with_intervals(
+    raw_notes: &[NoteEvent],
+    sustain_intervals: &[(f64, f64)],
+) -> Vec<NoteEvent> {
+    if raw_notes.is_empty() || sustain_intervals.is_empty() {
+        let mut out = raw_notes.to_vec();
+        out.sort_by(|a, b| {
+            cmp_f64_py(a.onset_sec, b.onset_sec)
+                .then_with(|| a.key.cmp(&b.key))
+                .then_with(|| cmp_f64_py(a.offset_sec, b.offset_sec))
+        });
+        return out;
+    }
+
+    let mut is_strictly_sorted_disjoint = true;
+    let mut prev_end = f64::NEG_INFINITY;
+    let mut ped_starts = Vec::with_capacity(sustain_intervals.len());
+    for &(ps, pe) in sustain_intervals {
+        if ps <= prev_end || pe < ps {
+            is_strictly_sorted_disjoint = false;
+            break;
+        }
+        ped_starts.push(ps);
+        prev_end = pe;
+    }
+
+    let mut by_key: Vec<Vec<NoteEvent>> = vec![Vec::new(); NUM_PIANO_KEYS];
+    for n in raw_notes {
+        let k = n.key as usize;
+        if k < NUM_PIANO_KEYS {
+            by_key[k].push(n.clone());
+        }
+    }
+
+    let mut extended = Vec::with_capacity(raw_notes.len());
+    for mut key_notes in by_key {
+        if key_notes.is_empty() {
+            continue;
+        }
+        key_notes.sort_by(|a, b| cmp_f64_py(a.onset_sec, b.onset_sec));
+        let len = key_notes.len();
+        for idx in 0..len {
+            let note = &key_notes[idx];
+            let mut new_offset = note.offset_sec;
+            if is_strictly_sorted_disjoint {
+                let p_idx = ped_starts.partition_point(|&ps| ps <= note.offset_sec);
+                if p_idx > 0 {
+                    let (ped_start, ped_end) = sustain_intervals[p_idx - 1];
+                    if ped_start <= note.offset_sec && note.offset_sec <= ped_end && ped_end > new_offset {
+                        new_offset = ped_end;
+                    }
+                }
+            } else {
+                for &(ped_start, ped_end) in sustain_intervals {
+                    if ped_start <= note.offset_sec && note.offset_sec <= ped_end {
+                        if ped_end > new_offset {
+                            new_offset = ped_end;
+                        }
+                        break;
+                    }
+                }
+            }
+            if idx + 1 < len {
+                let next_onset = key_notes[idx + 1].onset_sec;
+                if new_offset > next_onset {
+                    new_offset = note.offset_sec.max(next_onset);
+                }
+            }
+            extended.push(NoteEvent {
+                onset_sec: note.onset_sec,
+                offset_sec: new_offset,
+                key: note.key,
+                velocity: note.velocity,
+            });
+        }
+    }
+
+    extended.sort_by(|a, b| {
+        cmp_f64_py(a.onset_sec, b.onset_sec)
+            .then_with(|| a.key.cmp(&b.key))
+            .then_with(|| cmp_f64_py(a.offset_sec, b.offset_sec))
+    });
+    extended
+}
+
+/// Immutable per-piece Rust interval index & single-pass factored target rasterizer.
+///
+/// Replaces per-window Python `EventIntervalIndex` slicing + double `build_factored_targets`
+/// calls in `maestro_dataset.py::ParsedMidi.to_frame_events()`, allocating one contiguous
+/// `(num_frames, 444 | 620)` buffer per window and matching Python output bit-for-bit.
+#[derive(Debug, Clone)]
+pub struct FactoredTargetIndex {
+    raw_notes: IntervalIndex<NoteEvent>,
+    sustain_notes: Option<IntervalIndex<NoteEvent>>,
+    pedals: IntervalIndex<PedalEvent>,
+    has_pedal: bool,
+    has_sustain_intervals: bool,
+}
+
+impl FactoredTargetIndex {
+    pub fn new(
+        mut raw_notes: Vec<NoteEvent>,
+        mut label_pedals: Vec<PedalEvent>,
+        sustain_intervals: Vec<(f64, f64)>,
+        has_pedal: bool,
+        build_sustain_index: bool,
+    ) -> Self {
+        let has_sustain_intervals = !sustain_intervals.is_empty();
+        raw_notes.retain(|n| (n.key as usize) < NUM_PIANO_KEYS);
+
+        // Compute sustain extension from the ORIGINAL raw_notes ordering BEFORE sorting raw_notes
+        // by offset_sec, preserving exact Python `ParsedMidi._get_sustain_extended_label_notes()`
+        // tie-breaking among equal onsets on the same key.
+        let sustain_notes = if build_sustain_index && has_sustain_intervals {
+            let ext = sustain_extend_notes_with_intervals(&raw_notes, &sustain_intervals);
+            Some(IntervalIndex::from_sorted(ext, |n| (n.onset_sec, n.offset_sec)))
+        } else {
+            None
+        };
+
+        raw_notes.sort_by(|a, b| {
+            cmp_f64_py(a.onset_sec, b.onset_sec)
+                .then_with(|| a.key.cmp(&b.key))
+                .then_with(|| cmp_f64_py(a.offset_sec, b.offset_sec))
+        });
+
+        label_pedals.sort_by(|a, b| {
+            cmp_f64_py(a.onset_sec, b.onset_sec)
+                .then_with(|| cmp_f64_py(a.offset_sec, b.offset_sec))
+        });
+
+        Self {
+            raw_notes: IntervalIndex::from_sorted(raw_notes, |n| (n.onset_sec, n.offset_sec)),
+            sustain_notes,
+            pedals: IntervalIndex::from_sorted(label_pedals, |p| (p.onset_sec, p.offset_sec)),
+            has_pedal,
+            has_sustain_intervals,
+        }
+    }
+
+    pub fn rasterize_window_flat(
+        &self,
+        num_frames: usize,
+        start_frame: i64,
+        duration_per_frame: f64,
+        num_frames_with_backing_samples: Option<i64>,
+        apply_sustain: bool,
+        include_finger_release: bool,
+    ) -> (Vec<f32>, usize) {
+        let target_dim = if include_finger_release {
+            PACKED_TARGET_WITH_KEY_RELEASE_DIM
+        } else {
+            PACKED_TARGET_DIM
+        };
+        let mut flat = vec![0.0f32; num_frames.saturating_mul(target_dim)];
+        let valid_frames = match num_frames_with_backing_samples {
+            None => num_frames,
+            Some(v) => v.max(0).min(num_frames as i64) as usize,
+        };
+        if valid_frames == 0 || duration_per_frame <= 0.0 {
+            return (flat, target_dim);
+        }
+
+        let window_start_sec = (start_frame as f64) * duration_per_frame;
+        let window_end_sec = window_start_sec + (valid_frames as f64) * duration_per_frame;
+
+        let onset_radius_frames = (DEFAULT_ONSET_RADIUS_SECS / duration_per_frame).max(1.0);
+        let offset_radius_frames = (DEFAULT_OFFSET_RADIUS_SECS / duration_per_frame).max(1.0);
+        let pedal_radius_frames = (DEFAULT_PEDAL_RADIUS_SECS / duration_per_frame).max(1.0);
+
+        let note_margin = (onset_radius_frames.max(offset_radius_frames) + 2.0) * duration_per_frame;
+        let pedal_margin = (pedal_radius_frames + 2.0) * duration_per_frame;
+        let note_lo = window_start_sec - note_margin;
+        let note_hi = window_end_sec + note_margin;
+        let pedal_lo = window_start_sec - pedal_margin;
+        let pedal_hi = window_end_sec + pedal_margin;
+
+        let use_sustain_index = apply_sustain && self.has_sustain_intervals;
+        let primary_notes = if use_sustain_index {
+            self.sustain_notes.as_ref().unwrap_or(&self.raw_notes)
+        } else {
+            &self.raw_notes
+        };
+
+        {
+            let mut rows = FlatTargetRows {
+                data: &mut flat,
+                stride: target_dim,
+            };
+            primary_notes.visit_overlapping(note_lo, note_hi, |note| {
+                rasterize_note_primary(
+                    &mut rows,
+                    note,
+                    window_start_sec,
+                    window_end_sec,
+                    duration_per_frame,
+                    onset_radius_frames,
+                    offset_radius_frames,
+                    valid_frames,
+                );
+            });
+
+            if self.has_pedal {
+                for f in 0..valid_frames {
+                    rows.row_mut(f)[PEDAL_MASK_INDEX] = 1.0;
+                }
+                self.pedals.visit_overlapping(pedal_lo, pedal_hi, |ped| {
+                    rasterize_pedal(
+                        &mut rows,
+                        ped,
+                        window_start_sec,
+                        duration_per_frame,
+                        pedal_radius_frames,
+                        valid_frames,
+                    );
+                });
+            }
+
+            if include_finger_release && use_sustain_index {
+                self.raw_notes.visit_overlapping(note_lo, note_hi, |note| {
+                    rasterize_note_key_release(
+                        &mut rows,
+                        note,
+                        window_start_sec,
+                        duration_per_frame,
+                        offset_radius_frames,
+                        valid_frames,
+                    );
+                });
+            }
+        }
+
+        if include_finger_release && !use_sustain_index {
+            for f in 0..valid_frames {
+                let base = f * target_dim;
+                flat.copy_within(
+                    (base + OFFSET_OFFSET)..(base + OFFSET_OFFSET + NUM_PIANO_KEYS),
+                    base + KEY_OFFSET_OFFSET,
+                );
+                flat.copy_within(
+                    (base + FRAME_OFFSET)..(base + FRAME_OFFSET + NUM_PIANO_KEYS),
+                    base + KEY_FRAME_OFFSET,
+                );
+            }
+        }
+
+        (flat, target_dim)
     }
 }
 
@@ -549,73 +1044,43 @@ pub fn build_factored_frame_targets_with_bounds(
 
     let mut sorted_notes = notes.to_vec();
     sorted_notes.sort_by(|a, b| {
-        a.onset_sec
-            .total_cmp(&b.onset_sec)
+        cmp_f64_py(a.onset_sec, b.onset_sec)
             .then_with(|| a.key.cmp(&b.key))
-            .then_with(|| a.offset_sec.total_cmp(&b.offset_sec))
+            .then_with(|| cmp_f64_py(a.offset_sec, b.offset_sec))
     });
 
+    let rows: &mut [Vec<f32>] = &mut frames;
     for note in &sorted_notes {
-        let k = note.key as usize;
-        if k >= NUM_PIANO_KEYS {
-            continue;
-        }
-        let note_onset_f64 = note.onset_sec;
-        let note_offset_f64 = note.offset_sec;
-        let onset_pos = (note_onset_f64 - window_start_sec) / duration_per_frame;
-        let raw_offset_pos = (note_offset_f64 - window_start_sec) / duration_per_frame;
-        let offset_pos = raw_offset_pos.max(onset_pos + 1.0);
-
-        let frame_start = round_half_up(onset_pos);
-        let frame_end = round_half_up(offset_pos).max(frame_start + 1);
-
-        write_triangular_target(&mut frames, ONSET_OFFSET + k, onset_pos, onset_radius_frames, valid_frames);
-        write_triangular_target(&mut frames, OFFSET_OFFSET + k, offset_pos, offset_radius_frames, valid_frames);
-
-        let vel_norm = normalize_velocity(note.velocity);
-        let active_start = frame_start.max(0) as usize;
-        let active_end = (frame_end.max(0) as usize).min(valid_frames);
-        for f in active_start..active_end {
-            frames[f][FRAME_OFFSET + k] = 1.0;
-            frames[f][VELOCITY_OFFSET + k] = vel_norm;
-        }
-
-        if note_onset_f64 >= window_start_sec && note_onset_f64 < window_end_sec {
-            let onset_idx = frame_start.clamp(0, (valid_frames as i32) - 1) as usize;
-            frames[onset_idx][VELOCITY_MASK_OFFSET + k] = 1.0;
-            frames[onset_idx][VELOCITY_OFFSET + k] = vel_norm;
-        }
+        rasterize_note_primary(
+            rows,
+            note,
+            window_start_sec,
+            window_end_sec,
+            duration_per_frame,
+            onset_radius_frames,
+            offset_radius_frames,
+            valid_frames,
+        );
     }
 
     if has_pedal {
         for f in 0..valid_frames {
-            frames[f][PEDAL_MASK_INDEX] = 1.0;
+            rows[f][PEDAL_MASK_INDEX] = 1.0;
         }
         let mut sorted_pedals = pedals.to_vec();
         sorted_pedals.sort_by(|a, b| {
-            a.onset_sec
-                .total_cmp(&b.onset_sec)
-                .then_with(|| a.offset_sec.total_cmp(&b.offset_sec))
+            cmp_f64_py(a.onset_sec, b.onset_sec)
+                .then_with(|| cmp_f64_py(a.offset_sec, b.offset_sec))
         });
         for ped in &sorted_pedals {
-            if !pedal_value_is_sustained(ped.value) {
-                continue;
-            }
-            let onset_pos = (ped.onset_sec - window_start_sec) / duration_per_frame;
-            let raw_offset_pos = (ped.offset_sec - window_start_sec) / duration_per_frame;
-            let offset_pos = raw_offset_pos.max(onset_pos + 1.0);
-
-            let frame_start = round_half_up(onset_pos);
-            let frame_end = round_half_up(offset_pos).max(frame_start + 1);
-
-            write_triangular_target(&mut frames, PEDAL_OFFSET, onset_pos, pedal_radius_frames, valid_frames);
-            write_triangular_target(&mut frames, PEDAL_OFFSET + 1, offset_pos, pedal_radius_frames, valid_frames);
-
-            let active_start = frame_start.max(0) as usize;
-            let active_end = (frame_end.max(0) as usize).min(valid_frames);
-            for f in active_start..active_end {
-                frames[f][PEDAL_OFFSET + 2] = 1.0;
-            }
+            rasterize_pedal(
+                rows,
+                ped,
+                window_start_sec,
+                duration_per_frame,
+                pedal_radius_frames,
+                valid_frames,
+            );
         }
     }
 
@@ -2263,5 +2728,113 @@ mod tests {
         assert_eq!(dec_inf.notes.len(), 1);
         assert!(dec_inf.notes[0].offset_time_frames.is_finite());
         assert!((dec_inf.notes[0].offset_time_frames - 8.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn factored_target_index_matches_bounds_builder_bit_for_bit() {
+        let raw_notes = vec![
+            NoteEvent { onset_sec: 0.10, offset_sec: 0.30, key: 39, velocity: 0.65 },
+            // Same-onset tie on same key (tests stable velocity ordering)
+            NoteEvent { onset_sec: 1.00, offset_sec: 1.20, key: 40, velocity: 0.40 },
+            NoteEvent { onset_sec: 1.00, offset_sec: 1.45, key: 40, velocity: 0.85 },
+            // Note ending inside sustain pedal, capped by retrigger at 2.30
+            NoteEvent { onset_sec: 1.80, offset_sec: 2.00, key: 44, velocity: 0.72 },
+            NoteEvent { onset_sec: 2.30, offset_sec: 2.50, key: 44, velocity: 0.91 },
+            // Note starting right on adjacent window boundary (5.00 s)
+            NoteEvent { onset_sec: 5.00, offset_sec: 5.60, key: 50, velocity: 0.55 },
+            // Note sustained across window boundary
+            NoteEvent { onset_sec: 4.50, offset_sec: 4.80, key: 52, velocity: 0.77 },
+        ];
+        let sustain_intervals = vec![(1.70, 2.80), (4.60, 5.40)];
+        let pedals: Vec<PedalEvent> = sustain_intervals
+            .iter()
+            .map(|&(s, e)| PedalEvent { onset_sec: s, offset_sec: e, value: 1.0 })
+            .collect();
+
+        let idx = FactoredTargetIndex::new(
+            raw_notes.clone(),
+            pedals.clone(),
+            sustain_intervals.clone(),
+            true,
+            true,
+        );
+        let sustain_notes = sustain_extend_notes_with_intervals(&raw_notes, &sustain_intervals);
+
+        let dpf = 0.02f64;
+        for (start_frame, backing) in [(0i64, None), (250i64, None), (250i64, Some(180i64)), (500i64, None)] {
+            let num_frames = 250usize;
+            let valid_frames = backing.map(|b| b.max(0).min(num_frames as i64) as usize).unwrap_or(num_frames);
+            let win_start = (start_frame as f64) * dpf;
+            let win_end = win_start + (valid_frames as f64) * dpf;
+
+            for apply_sustain in [true, false] {
+                let active_notes = if apply_sustain { &sustain_notes } else { &raw_notes };
+                let ref_primary = build_factored_frame_targets_with_bounds(
+                    active_notes, &pedals, true, num_frames, win_start, win_end, dpf, valid_frames,
+                );
+                let ref_raw = build_factored_frame_targets_with_bounds(
+                    &raw_notes, &pedals, true, num_frames, win_start, win_end, dpf, valid_frames,
+                );
+
+                // 444-ch bit-exact check
+                let (flat_444, dim_444) = idx.rasterize_window_flat(
+                    num_frames, start_frame, dpf, backing, apply_sustain, false,
+                );
+                assert_eq!(dim_444, PACKED_TARGET_DIM);
+                for f in 0..num_frames {
+                    for c in 0..PACKED_TARGET_DIM {
+                        assert_eq!(
+                            flat_444[f * dim_444 + c].to_bits(),
+                            ref_primary[f][c].to_bits(),
+                            "444-ch mismatch at start={start_frame} sustain={apply_sustain} f={f} c={c}"
+                        );
+                    }
+                }
+
+                // 620-ch bit-exact check
+                let (flat_620, dim_620) = idx.rasterize_window_flat(
+                    num_frames, start_frame, dpf, backing, apply_sustain, true,
+                );
+                assert_eq!(dim_620, PACKED_TARGET_WITH_KEY_RELEASE_DIM);
+                for f in 0..num_frames {
+                    for c in 0..PACKED_TARGET_DIM {
+                        assert_eq!(
+                            flat_620[f * dim_620 + c].to_bits(),
+                            ref_primary[f][c].to_bits(),
+                        );
+                    }
+                    for k in 0..NUM_PIANO_KEYS {
+                        let exp_ko = if apply_sustain { ref_raw[f][OFFSET_OFFSET + k] } else { ref_primary[f][OFFSET_OFFSET + k] };
+                        let exp_kf = if apply_sustain { ref_raw[f][FRAME_OFFSET + k] } else { ref_primary[f][FRAME_OFFSET + k] };
+                        assert_eq!(flat_620[f * dim_620 + KEY_OFFSET_OFFSET + k].to_bits(), exp_ko.to_bits());
+                        assert_eq!(flat_620[f * dim_620 + KEY_FRAME_OFFSET + k].to_bits(), exp_kf.to_bits());
+                    }
+                }
+            }
+        }
+
+        // Explicit same-key, same-onset tie ordering test (including signed-zero -0.0 vs +0.0):
+        // Sustain extension must preserve input order among equal onsets so retrigger cap matches Python!
+        for second_onset in [0.0f64, -0.0f64] {
+            let tie_notes = vec![
+                NoteEvent { onset_sec: 0.0, offset_sec: 0.4, key: 39, velocity: 0.9 },
+                NoteEvent { onset_sec: second_onset, offset_sec: 0.2, key: 39, velocity: 0.3 },
+            ];
+            let tie_sustain = vec![(0.0, 1.0)];
+            let tie_pedals = vec![PedalEvent { onset_sec: 0.0, offset_sec: 1.0, value: 1.0 }];
+            let tie_idx = FactoredTargetIndex::new(tie_notes, tie_pedals, tie_sustain, true, true);
+            let (tie_flat, tie_dim) = tie_idx.rasterize_window_flat(60, 0, 0.02, None, true, true);
+            assert_eq!(tie_dim, PACKED_TARGET_WITH_KEY_RELEASE_DIM);
+            // Note 0 (offset 0.4, vel 0.9) is capped by note 1's onset (0.0/-0.0) -> stays at 0.4 (frame 20);
+            // Note 1 (offset 0.2, vel 0.3) extends to pedal end 1.0 (frame 50) -> frames 0 and 30 must have vel 0.3!
+            assert_eq!(
+                tie_flat[0 * tie_dim + VELOCITY_OFFSET + 39].to_bits(),
+                normalize_velocity(0.3).to_bits()
+            );
+            assert_eq!(
+                tie_flat[30 * tie_dim + VELOCITY_OFFSET + 39].to_bits(),
+                normalize_velocity(0.3).to_bits()
+            );
+        }
     }
 }

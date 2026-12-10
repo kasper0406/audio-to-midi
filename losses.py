@@ -304,8 +304,9 @@ def compute_factored_loss_breakdown(
             logits.astype(jnp.float32)
         )
 
+    expected_f32 = expected_output.astype(jnp.float32)
     tgt_onset, tgt_offset, tgt_frame, tgt_velocity, tgt_pedal, pedal_mask, tgt_velocity_mask = (
-        unpack_packed_targets(expected_output.astype(jnp.float32))
+        unpack_packed_targets(expected_f32)
     )
     if tgt_onset.size == 0:
         raise ValueError(
@@ -343,6 +344,8 @@ def compute_factored_loss_breakdown(
         loss_onset = jnp.mean(onset_bce)
 
     offset_bce = optax.losses.sigmoid_binary_cross_entropy(pred_offset, tgt_offset)
+    offset_neg_thresh: Optional[Array] = None
+    onset_guard: Optional[Array] = None
     if opts.active_offset_neg_weight != 1.0:
         offset_neg_thresh = jnp.float32(max(0.055, float(opts.label_smoothing_alpha) + 0.005))
         offset_event = tgt_offset > 0.5
@@ -421,7 +424,6 @@ def compute_factored_loss_breakdown(
         and pred_key_offset is not None
         and expected_output.shape[-1] == PACKED_TARGET_WITH_KEY_RELEASE_DIM
     ):
-        expected_f32 = expected_output.astype(jnp.float32)
         tgt_key_offset = expected_f32[..., KEY_OFFSET_SLICE]
         tgt_key_frame = expected_f32[..., KEY_FRAME_SLICE]
         pred_key_frame_f32 = pred_key_frame.astype(jnp.float32)
@@ -434,16 +436,14 @@ def compute_factored_loss_breakdown(
             pred_key_offset_f32, tgt_key_offset
         )
         if opts.active_offset_neg_weight != 1.0:
-            offset_neg_thresh = jnp.float32(max(0.055, float(opts.label_smoothing_alpha) + 0.005))
+            assert offset_neg_thresh is not None and onset_guard is not None
             key_offset_event = tgt_key_offset > 0.5
-            key_onset_event = (tgt_onset > 0.5) | (tgt_velocity_mask > 0.5)
             key_offset_guard = _dilate_time_mask(key_offset_event, before=2, after=2)
-            key_onset_guard = _dilate_time_mask(key_onset_event, before=0, after=2)
             active_key_offset_neg_mask = (
                 (tgt_key_frame > 0.5)
                 & (tgt_key_offset <= offset_neg_thresh)
                 & (~key_offset_guard)
-                & (~key_onset_guard)
+                & (~onset_guard)
             )
             key_offset_weight = jnp.where(
                 active_key_offset_neg_mask,
