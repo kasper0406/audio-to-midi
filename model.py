@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from functools import lru_cache, partial
 from typing import Dict, List, Mapping, Tuple, Optional
+import numbers
 import types
 import json
 
@@ -95,11 +96,16 @@ model_config = {
     # Schema version 1 = legacy residual dual-axis without freq_rel_bias/AttnRes;
     # version 2 (default) = relative-interval frequency bias + depth-wise AttnRes.
     "dual_axis_version": 2,
+    "dual_axis_single_ffn": False,
 
     "sdd_rate": 0.1,
     "num_piano_keys": NUM_PIANO_KEYS,
     "num_pedal_channels": NUM_PEDAL_CHANNELS,
     "finger_release_head": False,
+    "decoder_feedback_kernel_size": 0,
+    "finger_release_refine": False,
+    "finger_release_refine_kernel_size": 7,
+    "finger_release_refine_dim": 16,
     "output_onset_prior": DEFAULT_ONSET_PRIOR,
     "output_offset_prior": DEFAULT_OFFSET_PRIOR,
     "output_frame_prior": DEFAULT_FRAME_PRIOR,
@@ -132,6 +138,64 @@ def validate_model_config(conf: Mapping[str, any]) -> None:
     finger_release_head = conf.get("finger_release_head", False)
     if not isinstance(finger_release_head, bool):
         raise ValueError(f"finger_release_head must be a bool, got {finger_release_head!r}")
+
+    raw_fb_k = conf.get("decoder_feedback_kernel_size", model_config["decoder_feedback_kernel_size"])
+    if isinstance(raw_fb_k, bool) or not isinstance(raw_fb_k, numbers.Integral):
+        raise ValueError(
+            f"decoder_feedback_kernel_size must be an int (0 or odd >= 5), got {raw_fb_k!r}"
+        )
+    fb_k = int(raw_fb_k)
+    if fb_k != 0 and (fb_k < 5 or fb_k % 2 == 0):
+        raise ValueError(
+            f"decoder_feedback_kernel_size must be 0 (disabled) or an odd integer >= 5, got {fb_k}"
+        )
+
+    finger_release_refine = conf.get("finger_release_refine", model_config["finger_release_refine"])
+    if not isinstance(finger_release_refine, bool):
+        raise ValueError(f"finger_release_refine must be a bool, got {finger_release_refine!r}")
+
+    raw_ref_k = conf.get(
+        "finger_release_refine_kernel_size", model_config["finger_release_refine_kernel_size"]
+    )
+    if isinstance(raw_ref_k, bool) or not isinstance(raw_ref_k, numbers.Integral):
+        raise ValueError(
+            f"finger_release_refine_kernel_size must be an odd int >= 3, got {raw_ref_k!r}"
+        )
+    ref_k = int(raw_ref_k)
+    if ref_k < 3 or ref_k % 2 == 0:
+        raise ValueError(
+            f"finger_release_refine_kernel_size must be an odd integer >= 3, got {ref_k}"
+        )
+
+    raw_ref_dim = conf.get("finger_release_refine_dim", model_config["finger_release_refine_dim"])
+    if isinstance(raw_ref_dim, bool) or not isinstance(raw_ref_dim, numbers.Integral):
+        raise ValueError(
+            f"finger_release_refine_dim must be an int >= 4, got {raw_ref_dim!r}"
+        )
+    ref_dim = int(raw_ref_dim)
+    if ref_dim < 4:
+        raise ValueError(f"finger_release_refine_dim must be an integer >= 4, got {ref_dim}")
+
+    if finger_release_refine and not finger_release_head:
+        raise ValueError("finger_release_refine=True requires finger_release_head=True")
+
+    dual_axis_single_ffn = conf.get("dual_axis_single_ffn", model_config["dual_axis_single_ffn"])
+    if not isinstance(dual_axis_single_ffn, bool):
+        raise ValueError(f"dual_axis_single_ffn must be a bool, got {dual_axis_single_ffn!r}")
+
+    if backbone != "dual-axis":
+        if dual_axis_single_ffn:
+            raise ValueError(
+                f"dual_axis_single_ffn=True is only valid with backbone='dual-axis', got {backbone!r}"
+            )
+        if fb_k != 0:
+            raise ValueError(
+                f"decoder_feedback_kernel_size > 0 is only valid with backbone='dual-axis', got {backbone!r}"
+            )
+        if finger_release_refine:
+            raise ValueError(
+                f"finger_release_refine=True is only valid with backbone='dual-axis', got {backbone!r}"
+            )
 
     if backbone == "dual-axis":
         resolve_config_attention_size(conf)
@@ -456,6 +520,11 @@ class DualAxisConditionedDecoder(eqx.Module):
     cond_gamma: Array
     key_frame_head: Optional[eqx.nn.Linear]
     key_offset_head: Optional[eqx.nn.Linear]
+    fb_conv: Optional[eqx.nn.Conv2d]
+    key_refine_h_proj: Optional[eqx.nn.Linear]
+    key_refine_fb_conv: Optional[eqx.nn.Conv2d]
+    key_refine_norm: Optional[eqx.nn.LayerNorm]
+    key_refine_head: Optional[eqx.nn.Linear]
 
     def __init__(
         self,
@@ -468,7 +537,50 @@ class DualAxisConditionedDecoder(eqx.Module):
         pedal_frame_prior: float = DEFAULT_PEDAL_FRAME_PRIOR,
         finger_release_head: bool = False,
         key: Optional[jax.random.PRNGKey] = None,
+        *,
+        decoder_feedback_kernel_size: int = 0,
+        finger_release_refine: bool = False,
+        finger_release_refine_kernel_size: int = 7,
+        finger_release_refine_dim: int = 16,
     ):
+        if isinstance(decoder_feedback_kernel_size, bool) or not isinstance(
+            decoder_feedback_kernel_size, numbers.Integral
+        ):
+            raise ValueError(
+                f"decoder_feedback_kernel_size must be an int (0 or odd >= 5), got {decoder_feedback_kernel_size!r}"
+            )
+        fb_k = int(decoder_feedback_kernel_size)
+        if fb_k != 0 and (fb_k < 5 or fb_k % 2 == 0):
+            raise ValueError(
+                f"decoder_feedback_kernel_size must be 0 (disabled) or an odd integer >= 5, got {fb_k}"
+            )
+        if not isinstance(finger_release_head, bool):
+            raise ValueError(f"finger_release_head must be a bool, got {finger_release_head!r}")
+        if not isinstance(finger_release_refine, bool):
+            raise ValueError(f"finger_release_refine must be a bool, got {finger_release_refine!r}")
+        if finger_release_refine and not finger_release_head:
+            raise ValueError("finger_release_refine=True requires finger_release_head=True")
+        if isinstance(finger_release_refine_kernel_size, bool) or not isinstance(
+            finger_release_refine_kernel_size, numbers.Integral
+        ):
+            raise ValueError(
+                f"finger_release_refine_kernel_size must be an odd int >= 3, got {finger_release_refine_kernel_size!r}"
+            )
+        ref_k = int(finger_release_refine_kernel_size)
+        if ref_k < 3 or ref_k % 2 == 0:
+            raise ValueError(
+                f"finger_release_refine_kernel_size must be an odd integer >= 3, got {ref_k}"
+            )
+        if isinstance(finger_release_refine_dim, bool) or not isinstance(
+            finger_release_refine_dim, numbers.Integral
+        ):
+            raise ValueError(
+                f"finger_release_refine_dim must be an int >= 4, got {finger_release_refine_dim!r}"
+            )
+        ref_dim = int(finger_release_refine_dim)
+        if ref_dim < 4:
+            raise ValueError(f"finger_release_refine_dim must be an integer >= 4, got {ref_dim}")
+
         if key is None:
             key = jax.random.PRNGKey(0)
         (
@@ -555,6 +667,61 @@ class DualAxisConditionedDecoder(eqx.Module):
             self.key_frame_head = None
             self.key_offset_head = None
 
+        if fb_k > 0:
+            # Use domain-separated fold_in tags outside the legacy 7-way split (0..6) and tag 1.
+            fb_conv_key = jax.random.fold_in(key, 102)
+            fb_conv = eqx.nn.Conv2d(
+                in_channels=1 + NUM_PEDAL_CHANNELS,
+                out_channels=dim,
+                kernel_size=(fb_k, 1),
+                stride=(1, 1),
+                padding=((fb_k // 2, fb_k // 2), (0, 0)),
+                use_bias=False,
+                key=fb_conv_key,
+            )
+            self.fb_conv = eqx.tree_at(
+                lambda layer: layer.weight,
+                fb_conv,
+                jnp.zeros_like(fb_conv.weight),
+            )
+        else:
+            self.fb_conv = None
+
+        if finger_release_refine:
+            ref_h_key, ref_fb_key, ref_head_key = _split_key(jax.random.fold_in(key, 103), 3)
+            self.key_refine_h_proj = eqx.nn.Linear(
+                in_features=dim,
+                out_features=ref_dim,
+                use_bias=False,
+                key=ref_h_key,
+            )
+            self.key_refine_fb_conv = eqx.nn.Conv2d(
+                in_channels=3 + NUM_PEDAL_CHANNELS,
+                out_channels=ref_dim,
+                kernel_size=(ref_k, 1),
+                stride=(1, 1),
+                padding=((ref_k // 2, ref_k // 2), (0, 0)),
+                use_bias=False,
+                key=ref_fb_key,
+            )
+            self.key_refine_norm = eqx.nn.LayerNorm(ref_dim)
+            refine_head = eqx.nn.Linear(
+                in_features=ref_dim,
+                out_features=2,
+                use_bias=True,
+                key=ref_head_key,
+            )
+            self.key_refine_head = eqx.tree_at(
+                lambda layer: (layer.weight, layer.bias),
+                refine_head,
+                (jnp.zeros_like(refine_head.weight), jnp.zeros_like(refine_head.bias)),
+            )
+        else:
+            self.key_refine_h_proj = None
+            self.key_refine_fb_conv = None
+            self.key_refine_norm = None
+            self.key_refine_head = None
+
     def __call__(
         self,
         x: Float[Array, "frames keys dim"],
@@ -578,29 +745,82 @@ class DualAxisConditionedDecoder(eqx.Module):
             jax.lax.stop_gradient(pedal_probs)[:, None, :],
             (num_frames, num_keys, NUM_PEDAL_CHANNELS),
         ).astype(h.dtype)
-        cond_in = jnp.concatenate(
-            [
-                h,
-                jax.lax.stop_gradient(onset_probs)[..., None].astype(h.dtype),
-                pedal_bcast,
-            ],
-            axis=-1,
-        )
+        onset_detached = jax.lax.stop_gradient(onset_probs)[..., None].astype(h.dtype)
+        fb_in = jnp.concatenate([onset_detached, pedal_bcast], axis=-1)
+        cond_in = jnp.concatenate([h, fb_in], axis=-1)
         # Per-key temporal Conv2d(k=(3, 1)): (C+4, T, K) -> (C, T, K) -> (T, K, C)
-        refined = jnp.transpose(self.cond_conv(jnp.transpose(cond_in, (2, 0, 1))), (1, 2, 0))
-        refined = _layer_norm_3d(self.cond_norm, refined)
+        cond_pre = self.cond_conv(jnp.transpose(cond_in, (2, 0, 1)))
+        if self.fb_conv is not None:
+            # Accumulate parallel branches in FP32 before FP32 LayerNorm to prevent FP16 sum overflow
+            cond_pre = cond_pre.astype(jnp.float32) + self.fb_conv(
+                jnp.transpose(fb_in, (2, 0, 1))
+            ).astype(jnp.float32)
+        refined = jnp.transpose(cond_pre, (1, 2, 0))
+        refined = _layer_norm_3d(self.cond_norm, refined).astype(h.dtype)
         refined = jax.nn.gelu(refined)
         h_cond = h + self.cond_gamma.astype(h.dtype) * refined
 
         offset_logits = _apply_head_linear(h_cond, self.offset_head)[..., 0]
         frame_logits = _apply_head_linear(h_cond, self.frame_head)[..., 0]
         velocity_logits = _apply_head_linear(h_cond, self.velocity_head)[..., 0]
+        offset_probs = jax.nn.sigmoid(offset_logits)
+        frame_probs = jax.nn.sigmoid(frame_logits)
+
+        has_refine = any(
+            m is not None
+            for m in (
+                self.key_refine_h_proj,
+                self.key_refine_fb_conv,
+                self.key_refine_norm,
+                self.key_refine_head,
+            )
+        )
         if self.key_frame_head is not None and self.key_offset_head is not None:
             key_frame_logits = _apply_head_linear(h_cond, self.key_frame_head)[..., 0]
             key_offset_logits = _apply_head_linear(h_cond, self.key_offset_head)[..., 0]
-            key_frame_probs = jax.nn.sigmoid(key_frame_logits)
-            key_offset_probs = jax.nn.sigmoid(key_offset_logits)
+            if has_refine:
+                if (
+                    self.key_refine_h_proj is None
+                    or self.key_refine_fb_conv is None
+                    or self.key_refine_norm is None
+                    or self.key_refine_head is None
+                ):
+                    raise ValueError(
+                        "DualAxisConditionedDecoder has partially populated key_refine_* modules"
+                    )
+                refine_fb_in = jnp.concatenate(
+                    [
+                        onset_detached,
+                        jax.lax.stop_gradient(frame_probs)[..., None].astype(h.dtype),
+                        jax.lax.stop_gradient(offset_probs)[..., None].astype(h.dtype),
+                        pedal_bcast,
+                    ],
+                    axis=-1,
+                )
+                refine_h = h @ jnp.transpose(self.key_refine_h_proj.weight)
+                refine_fb = jnp.transpose(
+                    self.key_refine_fb_conv(jnp.transpose(refine_fb_in, (2, 0, 1))),
+                    (1, 2, 0),
+                )
+                # Accumulate parallel streams in FP32 before FP32 LayerNorm to prevent FP16 sum overflow
+                refine_sum = refine_h.astype(jnp.float32) + refine_fb.astype(jnp.float32)
+                refine_stream = _layer_norm_3d(self.key_refine_norm, refine_sum).astype(h.dtype)
+                refine_stream = jax.nn.gelu(refine_stream)
+                refine_delta = _apply_head_linear(refine_stream, self.key_refine_head)
+                # Accumulate residual logits in FP32 so finite FP16/BF16 head + delta never overflow to inf
+                key_frame_logits = key_frame_logits.astype(jnp.float32) + refine_delta[
+                    ..., 0
+                ].astype(jnp.float32)
+                key_offset_logits = key_offset_logits.astype(jnp.float32) + refine_delta[
+                    ..., 1
+                ].astype(jnp.float32)
+            key_frame_probs = jax.nn.sigmoid(key_frame_logits).astype(h.dtype)
+            key_offset_probs = jax.nn.sigmoid(key_offset_logits).astype(h.dtype)
         else:
+            if has_refine:
+                raise ValueError(
+                    "DualAxisConditionedDecoder has key_refine_* modules without key_frame_head/key_offset_head"
+                )
             key_frame_logits = None
             key_offset_logits = None
             key_frame_probs = None
@@ -617,8 +837,8 @@ class DualAxisConditionedDecoder(eqx.Module):
         )
         probs = TranscriptionHeads(
             onset=onset_probs,
-            offset=jax.nn.sigmoid(offset_logits),
-            frame=jax.nn.sigmoid(frame_logits),
+            offset=offset_probs,
+            frame=frame_probs,
             velocity=jax.nn.sigmoid(velocity_logits),
             pedal=pedal_probs,
             key_frame=key_frame_probs,
@@ -1526,8 +1746,8 @@ class DualAxisLayer(eqx.Module):
     freq_attn_norm: eqx.nn.LayerNorm
     freq_attn: BatchedSelfAttention
     freq_rel_bias: Optional[Array]
-    freq_ffn_norm: eqx.nn.LayerNorm
-    freq_ffn: DualAxisFeedForward
+    freq_ffn_norm: Optional[eqx.nn.LayerNorm]
+    freq_ffn: Optional[DualAxisFeedForward]
     time_attn_norm: eqx.nn.LayerNorm
     time_attn: BatchedSelfAttention
     time_ffn_norm: eqx.nn.LayerNorm
@@ -1545,6 +1765,7 @@ class DualAxisLayer(eqx.Module):
         *,
         num_keys: int = NUM_PIANO_KEYS,
         use_freq_rel_bias: bool = True,
+        single_ffn: bool = False,
     ):
         if key is None:
             key = jax.random.PRNGKey(0)
@@ -1564,13 +1785,17 @@ class DualAxisLayer(eqx.Module):
             if use_freq_rel_bias
             else None
         )
-        self.freq_ffn_norm = eqx.nn.LayerNorm(hidden_dim)
-        self.freq_ffn = DualAxisFeedForward(
-            hidden_dim=hidden_dim,
-            intermediate_dim=intermediate_dim,
-            dropout_rate=dropout_rate,
-            key=k_ff,
-        )
+        if single_ffn:
+            self.freq_ffn_norm = None
+            self.freq_ffn = None
+        else:
+            self.freq_ffn_norm = eqx.nn.LayerNorm(hidden_dim)
+            self.freq_ffn = DualAxisFeedForward(
+                hidden_dim=hidden_dim,
+                intermediate_dim=intermediate_dim,
+                dropout_rate=dropout_rate,
+                key=k_ff,
+            )
         self.time_attn_norm = eqx.nn.LayerNorm(hidden_dim)
         self.time_attn = BatchedSelfAttention(
             input_size=hidden_dim,
@@ -1626,12 +1851,18 @@ class DualAxisLayer(eqx.Module):
             unroll=unroll,
         )
         h = inputs + d_fa
-        d_ff = self.freq_ffn(
-            _layer_norm_3d(self.freq_ffn_norm, h),
-            enable_dropout=enable_dropout,
-            key=k_ff,
-        )
-        h = h + d_ff
+        d_ff: Optional[Array] = None
+        if self.freq_ffn is not None:
+            if self.freq_ffn_norm is None:
+                raise ValueError("DualAxisLayer.freq_ffn is set without freq_ffn_norm")
+            d_ff = self.freq_ffn(
+                _layer_norm_3d(self.freq_ffn_norm, h),
+                enable_dropout=enable_dropout,
+                key=k_ff,
+            )
+            h = h + d_ff
+        elif self.freq_ffn_norm is not None:
+            raise ValueError("DualAxisLayer.freq_ffn_norm is set without freq_ffn")
 
         # 2. Time Attention (with RoPE) + FFN over (K, T, C)
         h_kt = jnp.transpose(h, (1, 0, 2))
@@ -1651,7 +1882,11 @@ class DualAxisLayer(eqx.Module):
         )
         if return_delta:
             # Accumulate branch deltas directly in FP32 to prevent BF16/FP16 cancellation on small updates
-            delta_freq = d_fa.astype(jnp.float32) + d_ff.astype(jnp.float32)
+            delta_freq = (
+                d_fa.astype(jnp.float32)
+                if d_ff is None
+                else d_fa.astype(jnp.float32) + d_ff.astype(jnp.float32)
+            )
             delta_time = jnp.transpose(
                 d_ta.astype(jnp.float32) + d_tf.astype(jnp.float32), (1, 0, 2)
             )
@@ -1689,6 +1924,7 @@ class DualAxisTransformerStack(eqx.Module):
         key: Optional[PRNGKeyArray] = None,
         *,
         dual_axis_version: int = 2,
+        single_ffn: bool = False,
     ):
         self.num_layers = int(num_layers)
         if self.num_layers < 1:
@@ -1698,6 +1934,8 @@ class DualAxisTransformerStack(eqx.Module):
         self.dual_axis_version = int(dual_axis_version)
         if self.dual_axis_version not in (1, 2):
             raise ValueError(f"dual_axis_version must be 1 or 2, got {self.dual_axis_version}")
+        if not isinstance(single_ffn, bool):
+            raise ValueError(f"single_ffn must be a bool, got {single_ffn!r}")
         use_v2 = self.dual_axis_version >= 2
 
         if key is None:
@@ -1718,6 +1956,7 @@ class DualAxisTransformerStack(eqx.Module):
                 key=layer_key,
                 num_keys=self.num_keys,
                 use_freq_rel_bias=use_v2,
+                single_ffn=single_ffn,
             )
 
         keys = _split_key(layers_key, num=self.num_layers)
@@ -1976,6 +2215,9 @@ class OutputSequenceGenerator(eqx.Module):
             dual_axis_version = int(
                 conf.get("dual_axis_version", model_config["dual_axis_version"])
             )
+            dual_axis_single_ffn = bool(
+                conf.get("dual_axis_single_ffn", model_config["dual_axis_single_ffn"])
+            )
             self.transformer = DualAxisTransformerStack(
                 hidden_dim=dual_axis_dim,
                 num_layers=dual_axis_layers,
@@ -1986,8 +2228,40 @@ class OutputSequenceGenerator(eqx.Module):
                 num_keys=num_piano_keys,
                 key=transformer_key,
                 dual_axis_version=dual_axis_version,
+                single_ffn=dual_axis_single_ffn,
             )
-            decoder_cls = DualAxisConditionedDecoder
+            self.decoder = DualAxisConditionedDecoder(
+                stem_out_dim,
+                onset_prior=conf.get("output_onset_prior", DEFAULT_ONSET_PRIOR),
+                offset_prior=conf.get("output_offset_prior", DEFAULT_OFFSET_PRIOR),
+                frame_prior=conf.get("output_frame_prior", DEFAULT_FRAME_PRIOR),
+                pedal_onset_prior=conf.get("output_pedal_onset_prior", DEFAULT_PEDAL_ONSET_PRIOR),
+                pedal_offset_prior=conf.get("output_pedal_offset_prior", DEFAULT_PEDAL_OFFSET_PRIOR),
+                pedal_frame_prior=conf.get("output_pedal_frame_prior", DEFAULT_PEDAL_FRAME_PRIOR),
+                finger_release_head=bool(conf.get("finger_release_head", False)),
+                decoder_feedback_kernel_size=int(
+                    conf.get(
+                        "decoder_feedback_kernel_size",
+                        model_config["decoder_feedback_kernel_size"],
+                    )
+                ),
+                finger_release_refine=bool(
+                    conf.get("finger_release_refine", model_config["finger_release_refine"])
+                ),
+                finger_release_refine_kernel_size=int(
+                    conf.get(
+                        "finger_release_refine_kernel_size",
+                        model_config["finger_release_refine_kernel_size"],
+                    )
+                ),
+                finger_release_refine_dim=int(
+                    conf.get(
+                        "finger_release_refine_dim",
+                        model_config["finger_release_refine_dim"],
+                    )
+                ),
+                key=decoder_key,
+            )
         else:
             self.transformer = TransformerStack(
                 input_size=stem_out_dim,
@@ -1998,19 +2272,17 @@ class OutputSequenceGenerator(eqx.Module):
                 dropout_rate=conf["transformer_dropout_rate"],
                 key=transformer_key,
             )
-            decoder_cls = ConditionedDecoder
-
-        self.decoder = decoder_cls(
-            stem_out_dim,
-            onset_prior=conf.get("output_onset_prior", DEFAULT_ONSET_PRIOR),
-            offset_prior=conf.get("output_offset_prior", DEFAULT_OFFSET_PRIOR),
-            frame_prior=conf.get("output_frame_prior", DEFAULT_FRAME_PRIOR),
-            pedal_onset_prior=conf.get("output_pedal_onset_prior", DEFAULT_PEDAL_ONSET_PRIOR),
-            pedal_offset_prior=conf.get("output_pedal_offset_prior", DEFAULT_PEDAL_OFFSET_PRIOR),
-            pedal_frame_prior=conf.get("output_pedal_frame_prior", DEFAULT_PEDAL_FRAME_PRIOR),
-            finger_release_head=bool(conf.get("finger_release_head", False)),
-            key=decoder_key,
-        )
+            self.decoder = ConditionedDecoder(
+                stem_out_dim,
+                onset_prior=conf.get("output_onset_prior", DEFAULT_ONSET_PRIOR),
+                offset_prior=conf.get("output_offset_prior", DEFAULT_OFFSET_PRIOR),
+                frame_prior=conf.get("output_frame_prior", DEFAULT_FRAME_PRIOR),
+                pedal_onset_prior=conf.get("output_pedal_onset_prior", DEFAULT_PEDAL_ONSET_PRIOR),
+                pedal_offset_prior=conf.get("output_pedal_offset_prior", DEFAULT_PEDAL_OFFSET_PRIOR),
+                pedal_frame_prior=conf.get("output_pedal_frame_prior", DEFAULT_PEDAL_FRAME_PRIOR),
+                finger_release_head=bool(conf.get("finger_release_head", False)),
+                key=decoder_key,
+            )
 
     def __call__(
         self,
@@ -2180,14 +2452,15 @@ def estimate_model_macs(
         c_dim = int(tr.hidden_dim)
         fa = tr.layers.freq_attn
         qkv_dim = int(fa.num_heads) * int(fa.head_dim)
-        inter_dim = int(tr.layers.freq_ffn.out_proj.in_features)
-        # Per DualAxisLayer: FreqAttn + FreqFFN + TimeAttn + TimeFFN
+        inter_dim = int(tr.layers.time_ffn.out_proj.in_features)
+        num_ffns_per_layer = 1 if tr.layers.freq_ffn is None else 2
+        # Per DualAxisLayer: FreqAttn + (optional FreqFFN) + TimeAttn + TimeFFN
         linear_per_attn = num_frames * n_keys * 4 * c_dim * qkv_dim
         ffn_per_sub = num_frames * n_keys * 3 * c_dim * inter_dim
         freq_sdpa = 2 * num_frames * n_keys * n_keys * qkv_dim
         time_sdpa = 2 * n_keys * num_frames * num_frames * qkv_dim
         macs["transformer"] += n_layers * (
-            2 * linear_per_attn + 2 * ffn_per_sub + freq_sdpa + time_sdpa
+            2 * linear_per_attn + num_ffns_per_layer * ffn_per_sub + freq_sdpa + time_sdpa
         )
     else:
         tr = model.transformer
@@ -2215,6 +2488,30 @@ def estimate_model_macs(
         macs["decoder"] += (
             num_frames * n_keys * 3 * int(dec.cond_conv.in_channels) * int(dec.cond_conv.out_channels)
         )
+        if getattr(dec, "fb_conv", None) is not None:
+            fb_kt, fb_kf = dec.fb_conv.kernel_size
+            macs["decoder"] += (
+                num_frames
+                * n_keys
+                * int(fb_kt)
+                * int(fb_kf)
+                * int(dec.fb_conv.in_channels)
+                * int(dec.fb_conv.out_channels)
+            )
+        if getattr(dec, "key_refine_head", None) is not None:
+            ref_kt, ref_kf = dec.key_refine_fb_conv.kernel_size
+            macs["decoder"] += (
+                num_frames
+                * n_keys
+                * (
+                    int(dec.key_refine_h_proj.in_features) * int(dec.key_refine_h_proj.out_features)
+                    + int(ref_kt)
+                    * int(ref_kf)
+                    * int(dec.key_refine_fb_conv.in_channels)
+                    * int(dec.key_refine_fb_conv.out_channels)
+                    + int(dec.key_refine_head.in_features) * int(dec.key_refine_head.out_features)
+                )
+            )
     else:
         c_dim = int(dec.onset_head.in_features)
         macs["decoder"] += num_frames * c_dim * (num_key_heads * NUM_PIANO_KEYS + NUM_PEDAL_CHANNELS)
