@@ -1,7 +1,8 @@
 import hashlib
+import json
 import math
 from pathlib import Path
-from typing import Iterator, Optional, Tuple
+from typing import Dict, Iterator, Optional, Sequence, Tuple
 
 import grain.python as grain
 import numpy as np
@@ -18,6 +19,121 @@ def derive_deterministic_seed(base_seed: int, index: int) -> int:
     h.update((int(base_seed) & ((1 << 64) - 1)).to_bytes(8, "little"))
     h.update((int(index) & ((1 << 64) - 1)).to_bytes(8, "little"))
     return int.from_bytes(h.digest(), "little")
+
+
+# Offline FX chains with heavy amp/cab distortion, long plate reverb, or dense modulation that
+# should NOT be double-processed through far-field positive large-hall RIR + ambient augmentation.
+HEAVY_OFFLINE_FX_PREFIXES: Tuple[str, ...] = (
+    # multi_engine_pool_v8 / v8.1 / v8_union part1 (v2.0 heavy chains)
+    "amp_cab_overdrive",
+    "cinematic_long_plate",
+    "modern_layered_mod",
+    # multi_engine_pool_v5 / v6 / v7 / v8_union part0 (legacy v1.1 heavy chains)
+    "amp_cab_tremolo",
+    "soft_wide_plate",
+)
+
+
+def is_heavy_offline_fx_chain(fx_chain: Optional[str]) -> bool:
+    """Return True if ``fx_chain`` is a heavy offline FX chain ineligible for far-field positives."""
+    if not isinstance(fx_chain, str):
+        return False
+    normalized = fx_chain.strip().lower()
+    if not normalized or normalized == "clean_dry":
+        return False
+    return any(
+        normalized == prefix
+        or normalized.startswith(f"{prefix}/")
+        or normalized.startswith(f"{prefix}_")
+        for prefix in HEAVY_OFFLINE_FX_PREFIXES
+    )
+
+
+def _read_provenance_fx_chain_file(path: Path) -> Tuple[bool, Optional[str]]:
+    """Read a ``.provenance.json`` file, returning ``(parsed_ok, fx_chain)``.
+
+    Supports both ``multi_engine_pool_*`` provenance (``fx_chain`` / ``fx_params.chain_id``) and
+    ``scripts/prepare_fx_pool.py`` provenance (``chain_id`` / ``chain_params.chain_id``).
+    ``parsed_ok=True`` means the file existed and decoded to a JSON object (with ``fx_chain=None``
+    indicating an explicit clean/unprocessed declaration). ``parsed_ok=False`` means the file could
+    not be read, parsed as a JSON object, or carried an invalid non-null chain field so callers can
+    fall back to directory provenance.
+    """
+    try:
+        payload = json.loads(path.read_bytes())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return False, None
+    if not isinstance(payload, dict):
+        return False, None
+
+    saw_explicit_null = False
+    saw_invalid = False
+    for key in ("fx_chain", "chain_id"):
+        if key in payload:
+            val = payload[key]
+            if isinstance(val, str) and val.strip():
+                return True, val
+            if val is None:
+                saw_explicit_null = True
+            else:
+                saw_invalid = True
+
+    for params_key in ("fx_params", "chain_params"):
+        if params_key in payload:
+            params = payload[params_key]
+            if isinstance(params, dict):
+                if "chain_id" in params:
+                    cid = params["chain_id"]
+                    if isinstance(cid, str) and cid.strip():
+                        return True, cid
+                    if cid is None:
+                        saw_explicit_null = True
+                    else:
+                        saw_invalid = True
+            elif params is not None:
+                saw_invalid = True
+
+    if saw_explicit_null and not saw_invalid:
+        return True, None
+    return False, None
+
+
+def compute_farfield_positive_mask(
+    dataset_dir: Path,
+    sample_names: Sequence[str],
+) -> np.ndarray:
+    """Compute a 1D bool eligibility mask for far-field positive augmentation across ``sample_names``.
+
+    Inspects per-clip ``.provenance.json`` sidecars (both ``<sample>.provenance.json`` and
+    ``<clip_dir>/.provenance.json`` used by ``multi_engine_pool_v5/v6/v7/v8/v8.1/v8_union``).
+    A valid per-sample sidecar takes precedence over the directory dotfile; if the sidecar is
+    absent, unreadable, or malformed, falls back to ``<clip_dir>/.provenance.json``.
+    Clips rendered with heavy offline FX (``HEAVY_OFFLINE_FX_PREFIXES``) are marked ``False``;
+    all ``clean_dry``, light FX, and non-provenance clips remain ``True``.
+    """
+    root = Path(dataset_dir)
+    mask = np.ones(len(sample_names), dtype=bool)
+    dir_fx_cache: Dict[Path, Optional[str]] = {}
+    for idx, sample_name in enumerate(sample_names):
+        sidecar = root / f"{sample_name}.provenance.json"
+        fx_chain: Optional[str] = None
+        sidecar_ok = False
+        if sidecar.is_file():
+            sidecar_ok, fx_chain = _read_provenance_fx_chain_file(sidecar)
+        if not sidecar_ok:
+            clip_dir = root / Path(sample_name).parent
+            if clip_dir in dir_fx_cache:
+                fx_chain = dir_fx_cache[clip_dir]
+            else:
+                dir_prov = clip_dir / ".provenance.json"
+                if dir_prov.is_file():
+                    _, fx_chain = _read_provenance_fx_chain_file(dir_prov)
+                else:
+                    fx_chain = None
+                dir_fx_cache[clip_dir] = fx_chain
+        if is_heavy_offline_fx_chain(fx_chain):
+            mask[idx] = False
+    return mask
 
 
 # Wrapper around modelutil.DatasetTransfromSettings to make it pickleable
@@ -236,6 +352,14 @@ class AudioToMidiSource(grain.RandomAccessDataSource):
         all_sample_names = np.array(AudioToMidiDatasetLoader.load_sample_names(dataset_dir), dtype=np.object_)
         sample_name_mapping = rng.permutation(len(all_sample_names))
         self.all_sample_names = list(all_sample_names[sample_name_mapping])
+        self.all_farfield_eligible: Optional[np.ndarray] = None
+        if (
+            self.transform_settings is not None
+            and self.transform_settings.farfield_probability > 0.0
+        ):
+            self.all_farfield_eligible = compute_farfield_positive_mask(
+                self.dataset_dir, self.all_sample_names
+            )
 
     def load_chunk(self, idx: int, *, seed_override: Optional[int] = None):
         mini_batch_start_idx = idx * self.mini_batch_size
@@ -249,6 +373,10 @@ class AudioToMidiSource(grain.RandomAccessDataSource):
                 if seed_override is not None
                 else self.transform_settings
             )
+            if self.all_farfield_eligible is not None:
+                chunk_mask = self.all_farfield_eligible[sample_names_slice]
+                if not bool(np.all(chunk_mask)):
+                    extra_kw["farfield_positive_mask"] = chunk_mask
             midi_events, audio, sample_names = AudioToMidiDatasetLoader.load_samples_with_transformations(
                 self.dataset_dir,
                 self.output_divisions,

@@ -1883,6 +1883,7 @@ def apply_maestro_augmentations(
     sample_rate: int = AudioToMidiDatasetLoader.SAMPLE_RATE,
     rng: Optional[np.random.Generator] = None,
     batch_index: Optional[int] = None,
+    farfield_positive_mask: Optional[Sequence[bool]] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Apply the repository's training augmentation pipeline to a batch of MAESTRO windows.
 
@@ -1900,6 +1901,9 @@ def apply_maestro_augmentations(
     audio_f32 = np.ascontiguousarray(audio, dtype=np.float32)
     events_f32 = np.ascontiguousarray(events, dtype=np.float32)
     batch_size = audio_f32.shape[0]
+    ff_mask_arr = AudioToMidiDatasetLoader._validate_optional_bool_mask(
+        farfield_positive_mask, batch_size, "farfield_positive_mask"
+    )
     if batch_size == 0:
         return events.copy(), audio.copy()
 
@@ -1930,6 +1934,9 @@ def apply_maestro_augmentations(
         transform_settings = replace(transform_settings, seed=batch_seed)
 
     if rng is None and hasattr(modelutil, "transform_events_and_audio"):
+        extra_kw = {}
+        if ff_mask_arr is not None:
+            extra_kw["farfield_positive_mask"] = ff_mask_arr
         aug_audio, aug_events = modelutil.transform_events_and_audio(
             audio_f32,
             events_f32,
@@ -1937,6 +1944,7 @@ def apply_maestro_augmentations(
             is_mono=mono_flags,
             allow_stereo_augment_on_mono=allow_stereo_augment_on_mono,
             sample_rate=int(sample_rate),
+            **extra_kw,
         )
     else:
         aug_events, aug_audio = _apply_transformations_numpy(

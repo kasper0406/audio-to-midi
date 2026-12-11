@@ -538,7 +538,7 @@ def test_rust_farfield_real_corpus_and_rir_integration(tmp_path: Path):
     np.testing.assert_array_equal(aug_events, events)
     rms = float(np.sqrt(np.mean(aug_audio.astype(np.float64) ** 2)))
     rms_db = 20.0 * np.log10(max(rms, 1e-9))
-    assert -41.0 <= rms_db <= -5.5
+    assert (-41.0 <= rms_db <= -5.5) or abs(rms - 1.0) < 1e-2
 
     # Run negative far-field transform
     neg_settings = TransformSettings(
@@ -554,6 +554,385 @@ def test_rust_farfield_real_corpus_and_rir_integration(tmp_path: Path):
     assert np.all(neg_events[:, :, :PEDAL_MASK_INDEX] == 0.0)
     assert np.all(neg_events[:, :, PEDAL_MASK_INDEX] == 1.0)
     assert np.all(neg_events[:, :, PEDAL_MASK_INDEX + 1 :] == 0.0)
+    neg_rms = float(np.sqrt(np.mean(neg_audio.astype(np.float64) ** 2)))
+    neg_rms_db = 20.0 * np.log10(max(neg_rms, 1e-9))
+    assert (-41.0 <= neg_rms_db <= -5.5) or abs(neg_rms - 1.0) < 1e-2
+
+
+def test_provenance_heavy_fx_detection_and_mask_helpers(tmp_path: Path):
+    from grain_loader import (
+        compute_farfield_positive_mask,
+        is_heavy_offline_fx_chain,
+    )
+
+    # Heavy FX chains (both pool_v8 v2.0 and pool_v6 v1.1) -> excluded
+    for heavy in (
+        "amp_cab_overdrive/v2.0",
+        "amp_cab_overdrive",
+        "cinematic_long_plate/v2.0",
+        "modern_layered_mod/v2.0",
+        "amp_cab_tremolo/v1.1",
+        "soft_wide_plate/v1.1",
+        "  AMP_CAB_OVERDRIVE/v2.0  ",
+    ):
+        assert is_heavy_offline_fx_chain(heavy) is True, f"Expected heavy FX: {heavy!r}"
+
+    # Clean dry & light FX chains -> eligible
+    for eligible in (
+        None,
+        "",
+        "clean_dry",
+        "pop_squeeze_comp/v2.0",
+        "studio_comp_agc/v1.0",
+        "subtle_sustain_damp/v1.0",
+        "vintage_narrow_upright/v2.0",
+        "pop_stage_bus/v1.1",
+        "upright_thin_room/v1.1",
+        "dark_early_room/v1.1",
+    ):
+        assert is_heavy_offline_fx_chain(eligible) is False, f"Expected eligible FX: {eligible!r}"
+
+    # Directory-level `.provenance.json` + sidecar `<stem>.provenance.json` + missing/corrupt fallback
+    cases = [
+        ("part1/c_dry/performance", {"fx_chain": None}, True, False),
+        ("part1/c_amp_v2/performance", {"fx_chain": "amp_cab_overdrive/v2.0"}, False, False),
+        ("part1/c_plate_v2/performance", {"fx_chain": "cinematic_long_plate/v2.0"}, False, False),
+        ("part1/c_mod_v2/performance", {"fx_chain": "modern_layered_mod/v2.0"}, False, False),
+        ("part1/c_pop_v2/performance", {"fx_chain": "pop_squeeze_comp/v2.0"}, True, False),
+        ("part1/c_comp_v1/performance", {"fx_chain": "studio_comp_agc/v1.0"}, True, False),
+        ("part1/c_damp_v1/performance", {"fx_chain": "subtle_sustain_damp/v1.0"}, True, False),
+        ("part1/c_vint_v2/performance", {"fx_chain": "vintage_narrow_upright/v2.0"}, True, False),
+        ("part0/c_amp_v11/performance", {"fx_chain": "amp_cab_tremolo/v1.1"}, False, False),
+        ("part0/c_plate_v11/performance", {"fx_chain": "soft_wide_plate/v1.1"}, False, False),
+        ("part0/c_params_only/performance", {"fx_params": {"chain_id": "amp_cab_overdrive/v2.0"}}, False, False),
+        # scripts/prepare_fx_pool.py builder format: top-level `chain_id` + `chain_params`
+        (
+            "fx_builder/c_amp_v11/performance",
+            {"chain_id": "amp_cab_tremolo/v1.1", "chain_params": {"chain_id": "amp_cab_tremolo/v1.1"}},
+            False,
+            False,
+        ),
+        (
+            "fx_builder/c_chain_params_only/performance",
+            {"chain_params": {"chain_id": "cinematic_long_plate/v2.0"}},
+            False,
+            False,
+        ),
+        ("fx_builder/c_dry/performance", {"chain_id": None}, True, False),
+        ("flat_sidecar_heavy", {"fx_chain": "modern_layered_mod/v2.0"}, False, True),
+        ("flat_no_prov", None, True, False),
+    ]
+    sample_names = []
+    expected = []
+    for name, payload, exp, use_sidecar in cases:
+        sample_names.append(name)
+        expected.append(exp)
+        if payload is not None:
+            if use_sidecar:
+                p = tmp_path / f"{name}.provenance.json"
+            else:
+                p = tmp_path / Path(name).parent / ".provenance.json"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(payload), encoding="utf-8")
+
+    # Add a corrupt provenance file -> fail-open (eligible=True)
+    corrupt_dir = tmp_path / "part0" / "c_corrupt"
+    corrupt_dir.mkdir(parents=True, exist_ok=True)
+    (corrupt_dir / ".provenance.json").write_text("{not-json", encoding="utf-8")
+    sample_names.append("part0/c_corrupt/performance")
+    expected.append(True)
+
+    # Corrupt per-sample sidecar MUST fall back to valid directory `.provenance.json`
+    fallback_dir = tmp_path / "part0" / "c_sidecar_corrupt_dir_heavy"
+    fallback_dir.mkdir(parents=True, exist_ok=True)
+    (fallback_dir / "performance.provenance.json").write_text("{not-json", encoding="utf-8")
+    (fallback_dir / ".provenance.json").write_text(
+        json.dumps({"fx_chain": "amp_cab_tremolo/v1.1"}), encoding="utf-8"
+    )
+    sample_names.append("part0/c_sidecar_corrupt_dir_heavy/performance")
+    expected.append(False)
+
+    # Sidecar with invalid non-null fx_chain value (e.g. int 42) MUST fall back to directory `.provenance.json`
+    invalid_val_dir = tmp_path / "part0" / "c_sidecar_invalid_val_dir_heavy"
+    invalid_val_dir.mkdir(parents=True, exist_ok=True)
+    (invalid_val_dir / "performance.provenance.json").write_text(
+        json.dumps({"fx_chain": 42}), encoding="utf-8"
+    )
+    (invalid_val_dir / ".provenance.json").write_text(
+        json.dumps({"fx_chain": "amp_cab_overdrive/v2.0"}), encoding="utf-8"
+    )
+    sample_names.append("part0/c_sidecar_invalid_val_dir_heavy/performance")
+    expected.append(False)
+
+    # Empty sidecar `{}` or malformed `{"chain_params": []}` with no chain declaration MUST fall back to directory `.provenance.json`
+    empty_sidecar_dir = tmp_path / "part0" / "c_sidecar_empty_dir_heavy"
+    empty_sidecar_dir.mkdir(parents=True, exist_ok=True)
+    (empty_sidecar_dir / "performance.provenance.json").write_text("{}", encoding="utf-8")
+    (empty_sidecar_dir / ".provenance.json").write_text(
+        json.dumps({"chain_id": "amp_cab_tremolo/v1.1"}), encoding="utf-8"
+    )
+    sample_names.append("part0/c_sidecar_empty_dir_heavy/performance")
+    expected.append(False)
+
+    bad_params_dir = tmp_path / "part0" / "c_sidecar_bad_params_dir_heavy"
+    bad_params_dir.mkdir(parents=True, exist_ok=True)
+    (bad_params_dir / "performance.provenance.json").write_text(
+        json.dumps({"chain_params": []}), encoding="utf-8"
+    )
+    (bad_params_dir / ".provenance.json").write_text(
+        json.dumps({"chain_id": "amp_cab_tremolo/v1.1"}), encoding="utf-8"
+    )
+    sample_names.append("part0/c_sidecar_bad_params_dir_heavy/performance")
+    expected.append(False)
+
+    # Valid per-sample clean sidecar MUST take precedence over heavy directory `.provenance.json`
+    override_dir = tmp_path / "part0" / "c_sidecar_clean_dir_heavy"
+    override_dir.mkdir(parents=True, exist_ok=True)
+    (override_dir / "performance.provenance.json").write_text(
+        json.dumps({"fx_chain": None}), encoding="utf-8"
+    )
+    (override_dir / ".provenance.json").write_text(
+        json.dumps({"fx_chain": "amp_cab_overdrive/v2.0"}), encoding="utf-8"
+    )
+    sample_names.append("part0/c_sidecar_clean_dir_heavy/performance")
+    expected.append(True)
+
+    mask = compute_farfield_positive_mask(tmp_path, sample_names)
+    assert mask.dtype == np.bool_
+    assert mask.shape == (len(sample_names),)
+    np.testing.assert_array_equal(mask, np.asarray(expected, dtype=bool))
+
+
+@pytest.mark.skipif(not HAS_RUST_FARFIELD, reason="Compiled Rust modelutil with far-field support required")
+def test_rust_farfield_parity_level_bed_free_and_positive_mask(tmp_path: Path):
+    import inspect
+    import soundfile as sf
+    from grain_loader import AudioToMidiSource
+    from maestro_dataset import apply_maestro_augmentations
+
+    if "farfield_positive_mask" not in str(inspect.signature(modelutil.transform_events_and_audio)):
+        pytest.skip("Rebuilt modelutil with farfield_positive_mask support required")
+
+    sr = 16_000
+    n = 8_192
+    t = np.arange(n, dtype=np.float32) / float(sr)
+
+    # Distinctive 4000 Hz ambient bed so we can verify ~25% bed-free positives at waveform level
+    ff_dir = tmp_path / "ff_tone4k"
+    tone4k = (0.4 * np.sin(2.0 * np.pi * 4000.0 * np.arange(sr * 2, dtype=np.float32) / float(sr))).astype(np.float32)
+    _write_pcm16_wav(ff_dir / "train" / "tone4k.wav", sr, tone4k)
+    (ff_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "entries": [
+                    {
+                        "path": "train/tone4k.wav",
+                        "category": "ambient",
+                        "split": "train",
+                        "mode": "continuous",
+                    }
+                ],
+            }
+        )
+    )
+
+    # High-crest piano-like 220 Hz burst (crest factor > 6.0)
+    env = np.exp(-((np.arange(n) % 1024) / 30.0)).astype(np.float32)
+    piano_1d = (env * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    B = 80
+    batch_audio = np.tile(piano_1d[None, None, :], (B, 2, 1))
+    batch_events = np.zeros((B, 16, PACKED_TARGET_DIM), dtype=np.float32)
+    batch_events[:, 2, 48] = 1.0
+    batch_events[:, :, PEDAL_MASK_INDEX] = 1.0
+
+    # 1. Positives: ~50% prod-norm (RMS≈1.0, peak > 2.5 proving no 1.5 cap), ~50% raw [-40, -6] dBFS,
+    #    ZERO in (-5.5, -0.1) dBFS dead zone, ~25% bed-free (zero 4kHz bed leakage)!
+    pos_ts = TransformSettings(farfield_probability=1.0, farfield_dir=str(ff_dir), seed=2026)
+    pos_audio, pos_events = modelutil.transform_events_and_audio(
+        batch_audio, batch_events, pos_ts.to_modelutils(), sample_rate=sr
+    )
+    assert np.all(np.isfinite(pos_audio))
+    np.testing.assert_array_equal(pos_events, batch_events)
+
+    pos_prod = 0
+    pos_raw = 0
+    pos_bed_free = 0
+    pos_prod_max_peak = 0.0
+    for b in range(B):
+        rms = float(np.sqrt(np.mean(pos_audio[b].astype(np.float64) ** 2)))
+        db = 20.0 * np.log10(max(rms, 1e-12))
+        pk = float(np.max(np.abs(pos_audio[b])))
+        assert not (-5.5 <= db <= -0.1), f"positive landed in dead zone: {db:.2f} dBFS"
+        if abs(rms - 1.0) < 1e-2:
+            pos_prod += 1
+            pos_prod_max_peak = max(pos_prod_max_peak, pk)
+        else:
+            pos_raw += 1
+            assert -40.5 <= db <= -5.8, f"raw positive out of range: {db:.2f} dBFS"
+            assert pk <= 6.01
+        spec = np.abs(np.fft.rfft(pos_audio[b, 0].astype(np.float64))) ** 2
+        frac_4k = float(spec[2048]) / max(float(np.sum(spec[1:])), 1e-12)
+        if frac_4k < 1e-4:
+            pos_bed_free += 1
+
+    assert 24 <= pos_prod <= 56, f"expected ~50% prod-norm positives, got {pos_prod}/{B}"
+    assert 24 <= pos_raw <= 56, f"expected ~50% raw positives, got {pos_raw}/{B}"
+    assert pos_prod_max_peak > 2.5, f"expected prod-norm peaks > 2.5 (no 1.5 cap), got {pos_prod_max_peak:.3f}"
+    assert 8 <= pos_bed_free <= 34, f"expected ~25% bed-free positives, got {pos_bed_free}/{B}"
+
+    # 2. Negatives: EXACT SAME 50/50 prod-norm (RMS≈1.0) vs raw [-40, -6] dBFS, ZERO dead zone!
+    neg_ts = TransformSettings(farfield_negative_probability=1.0, farfield_dir=str(ff_dir), seed=2027)
+    neg_audio, neg_events = modelutil.transform_events_and_audio(
+        batch_audio, batch_events, neg_ts.to_modelutils(), sample_rate=sr
+    )
+    assert np.all(np.isfinite(neg_audio))
+    assert np.all(neg_events[:, :, :PEDAL_MASK_INDEX] == 0.0)
+    assert np.all(neg_events[:, :, PEDAL_MASK_INDEX] == 1.0)
+    neg_prod = 0
+    neg_raw = 0
+    for b in range(B):
+        rms = float(np.sqrt(np.mean(neg_audio[b].astype(np.float64) ** 2)))
+        db = 20.0 * np.log10(max(rms, 1e-12))
+        assert not (-5.5 <= db <= -0.1), f"negative landed in dead zone: {db:.2f} dBFS"
+        if abs(rms - 1.0) < 1e-2:
+            neg_prod += 1
+        else:
+            neg_raw += 1
+            assert -40.5 <= db <= -5.8, f"raw negative out of range: {db:.2f} dBFS"
+    assert 24 <= neg_prod <= 56, f"expected ~50% prod-norm negatives, got {neg_prod}/{B}"
+    assert 24 <= neg_raw <= 56, f"expected ~50% raw negatives, got {neg_raw}/{B}"
+
+    # 3. `farfield_positive_mask` via transform_events_and_audio & apply_maestro_augmentations
+    small_a = batch_audio[:4]
+    small_e = batch_events[:4]
+    mask = np.array([True, False, True, False], dtype=bool)
+    ts_ff = TransformSettings(farfield_probability=1.0, gain_probability=1.0, gain_max_db=3.0, seed=77)
+    ts_no_ff = TransformSettings(farfield_probability=0.0, gain_probability=1.0, gain_max_db=3.0, seed=77)
+
+    out_masked, _ = modelutil.transform_events_and_audio(
+        small_a, small_e, ts_ff.to_modelutils(), sample_rate=sr, farfield_positive_mask=mask
+    )
+    out_list, _ = modelutil.transform_events_and_audio(
+        small_a, small_e, ts_ff.to_modelutils(), sample_rate=sr, farfield_positive_mask=mask.tolist()
+    )
+    # Reversed view of [False, True, False, True] equals [True, False, True, False]
+    out_rev, _ = modelutil.transform_events_and_audio(
+        small_a,
+        small_e,
+        ts_ff.to_modelutils(),
+        sample_rate=sr,
+        farfield_positive_mask=np.array([False, True, False, True], dtype=bool)[::-1],
+    )
+    # Non-canonical uint8-viewed NumPy bool bytes (0, 2, 255) must safely normalize without UB
+    noncanon_mask = np.array([2, 0, 255, 0], dtype=np.uint8).view(np.bool_)
+    out_noncanon, _ = modelutil.transform_events_and_audio(
+        small_a,
+        small_e,
+        ts_ff.to_modelutils(),
+        sample_rate=sr,
+        farfield_positive_mask=noncanon_mask,
+    )
+    out_noncanon_rev, _ = modelutil.transform_events_and_audio(
+        small_a,
+        small_e,
+        ts_ff.to_modelutils(),
+        sample_rate=sr,
+        farfield_positive_mask=np.array([0, 255, 0, 2], dtype=np.uint8).view(np.bool_)[::-1],
+    )
+    out_no_ff, _ = modelutil.transform_events_and_audio(
+        small_a, small_e, ts_no_ff.to_modelutils(), sample_rate=sr
+    )
+    out_unmasked, _ = modelutil.transform_events_and_audio(
+        small_a, small_e, ts_ff.to_modelutils(), sample_rate=sr
+    )
+    np.testing.assert_array_equal(out_masked, out_list)
+    np.testing.assert_array_equal(out_masked, out_rev)
+    np.testing.assert_array_equal(out_masked, out_noncanon)
+    np.testing.assert_array_equal(out_masked, out_noncanon_rev)
+    np.testing.assert_array_equal(out_masked[0], out_unmasked[0])
+    np.testing.assert_array_equal(out_masked[2], out_unmasked[2])
+    np.testing.assert_array_equal(out_masked[1], out_no_ff[1])
+    np.testing.assert_array_equal(out_masked[3], out_no_ff[3])
+
+    # Validation errors on bad dtype, 2D shape, wrong length
+    with pytest.raises(TypeError):
+        modelutil.transform_events_and_audio(
+            small_a, small_e, ts_ff.to_modelutils(), sample_rate=sr, farfield_positive_mask=np.array([1, 0, 1, 0])
+        )
+    with pytest.raises(ValueError):
+        modelutil.transform_events_and_audio(
+            small_a, small_e, ts_ff.to_modelutils(), sample_rate=sr, farfield_positive_mask=np.ones((2, 2), dtype=bool)
+        )
+    with pytest.raises(ValueError):
+        modelutil.transform_events_and_audio(
+            small_a, small_e, ts_ff.to_modelutils(), sample_rate=sr, farfield_positive_mask=np.array([True, False], dtype=bool)
+        )
+
+    # apply_maestro_augmentations forwards farfield_positive_mask cleanly
+    _, mae_masked = apply_maestro_augmentations(
+        small_e, small_a, ts_ff, sample_rate=sr, batch_index=5, farfield_positive_mask=mask
+    )
+    _, mae_no_ff = apply_maestro_augmentations(
+        small_e, small_a, ts_no_ff, sample_rate=sr, batch_index=5
+    )
+    np.testing.assert_array_equal(mae_masked[1], mae_no_ff[1])
+    np.testing.assert_array_equal(mae_masked[3], mae_no_ff[3])
+
+    # 4. End-to-end AudioToMidiSource with multi-window (10s -> 2 windows/clip) FLAC clips + .provenance.json
+    ds_root = tmp_path / "mini_pool"
+    clip_len = sr * 10  # 10s -> 2 windows of 5s each
+    t10 = np.arange(clip_len, dtype=np.float32) / float(sr)
+    sig10 = np.stack(
+        [0.4 * np.sin(2.0 * np.pi * 220.0 * t10), 0.35 * np.sin(2.0 * np.pi * 330.0 * t10)],
+        axis=1,
+    ).astype(np.float32)
+    csv_text = "note,velocity,start_time,end_time\n60,80,0.5,1.5\n64,80,6.0,7.0\n"
+    for clip_dir_name, fx_chain in (
+        ("clip_clean", None),
+        ("clip_heavy_v8", "amp_cab_overdrive/v2.0"),
+        ("clip_heavy_v6", "amp_cab_tremolo/v1.1"),
+    ):
+        cdir = ds_root / clip_dir_name
+        cdir.mkdir(parents=True, exist_ok=True)
+        sf.write(str(cdir / "performance.flac"), sig10, sr)
+        (cdir / "performance.csv").write_text(csv_text, encoding="utf-8")
+        (cdir / ".provenance.json").write_text(json.dumps({"fx_chain": fx_chain}), encoding="utf-8")
+
+    src_ff = AudioToMidiSource(
+        ds_root,
+        output_divisions=250,
+        sample_rate=sr,
+        audio_duration=5.0,
+        transform_settings=TransformSettings(farfield_probability=1.0, farfield_dir=str(ff_dir), seed=999),
+        mini_batch_size=8,
+    )
+    src_no_ff = AudioToMidiSource(
+        ds_root,
+        output_divisions=250,
+        sample_rate=sr,
+        audio_duration=5.0,
+        transform_settings=TransformSettings(farfield_probability=0.0, seed=999),
+        mini_batch_size=8,
+    )
+    assert src_ff.all_farfield_eligible is not None
+    assert int(np.sum(src_ff.all_farfield_eligible)) == 1  # only clip_clean is eligible
+
+    ev_ff, au_ff = src_ff.load_chunk(0, seed_override=12345)
+    ev_no, au_no = src_no_ff.load_chunk(0, seed_override=12345)
+    assert au_ff.shape == (6, 2, sr * 5)  # 3 clips * 2 windows each
+    np.testing.assert_array_equal(ev_ff, ev_no)
+
+    # Every window of heavy-FX clips matches farfield_probability=0.0 bit-for-bit;
+    # every window of clip_clean is far-field transformed!
+    for clip_i, eligible in enumerate(src_ff.all_farfield_eligible):
+        w0, w1 = 2 * clip_i, 2 * clip_i + 1
+        if not eligible:
+            np.testing.assert_array_equal(au_ff[w0], au_no[w0])
+            np.testing.assert_array_equal(au_ff[w1], au_no[w1])
+        else:
+            assert not np.array_equal(au_ff[w0], au_no[w0])
+            assert not np.array_equal(au_ff[w1], au_no[w1])
 
 
 @pytest.mark.skipif(not HAS_RUST_FARFIELD, reason="Compiled Rust modelutil with far-field support required")

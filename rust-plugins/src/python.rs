@@ -22,11 +22,11 @@ use std::sync::OnceLock;
 use std::env;
 
 use ndarray::{Array2, Array3};
-use numpy::{ PyArray, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray2, PyReadonlyArray3, PyUntypedArrayMethods };
+use numpy::{ PyArray, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray2, PyReadonlyArray3, PyUntypedArray, PyUntypedArrayMethods };
 use numpy::IntoPyArray;
 use pyo3::prelude::*;
 use pyo3::wrap_pyfunction;
-use pyo3::types::{PyBool, PyFloat, PyInt, PyList, PyModule};
+use pyo3::types::{PyBool, PyFloat, PyInt, PyList, PyModule, PyTuple};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 
 use tokio::fs::File;
@@ -571,7 +571,7 @@ fn get_events_from_file_sync(path: &str) -> Result<ParsedTrackEvents, std::io::E
     Ok(parse_events_csv_str(&contents, pedal_contents.as_deref()))
 }
 
-fn build_windowed_events_and_audio(
+fn build_windowed_events_and_audio_with_clip_counts(
     sample_files: &[String],
     audio_samples: &[(Vec<f32>, Vec<f32>)],
     events: &[ParsedTrackEvents],
@@ -580,7 +580,7 @@ fn build_windowed_events_and_audio(
     num_model_outputs: i32,
     apply_sustain: bool,
     include_finger_release: bool,
-) -> EventsAndAudio {
+) -> (EventsAndAudio, Vec<usize>) {
     let duration_per_frame = model_duration / num_model_outputs as f64;
     let samples_per_model_call = (sample_rate as f64 * model_duration) as usize;
     debug!(
@@ -686,17 +686,68 @@ fn build_windowed_events_and_audio(
     let mut all_samples = Vec::with_capacity(total_windows);
     let mut all_events = Vec::with_capacity(total_windows);
     let mut all_names = Vec::with_capacity(total_windows);
+    let mut clip_window_counts = Vec::with_capacity(per_clip.len());
     for (s, e, n) in per_clip {
+        clip_window_counts.push(s.len());
         all_samples.extend(s);
         all_events.extend(e);
         all_names.extend(n);
     }
 
-    EventsAndAudio {
-        samples: all_samples,
-        events: all_events,
-        sample_names: all_names,
+    (
+        EventsAndAudio {
+            samples: all_samples,
+            events: all_events,
+            sample_names: all_names,
+        },
+        clip_window_counts,
+    )
+}
+
+#[cfg(test)]
+fn build_windowed_events_and_audio(
+    sample_files: &[String],
+    audio_samples: &[(Vec<f32>, Vec<f32>)],
+    events: &[ParsedTrackEvents],
+    sample_rate: u32,
+    model_duration: f64,
+    num_model_outputs: i32,
+    apply_sustain: bool,
+    include_finger_release: bool,
+) -> EventsAndAudio {
+    build_windowed_events_and_audio_with_clip_counts(
+        sample_files,
+        audio_samples,
+        events,
+        sample_rate,
+        model_duration,
+        num_model_outputs,
+        apply_sustain,
+        include_finger_release,
+    )
+    .0
+}
+
+fn expand_clip_mask_to_windows(
+    clip_mask: Option<&[bool]>,
+    clip_window_counts: &[usize],
+) -> Result<Option<Vec<bool>>, String> {
+    let Some(mask) = clip_mask else {
+        return Ok(None);
+    };
+    if mask.len() != clip_window_counts.len() {
+        return Err(format!(
+            "farfield_positive_mask length {} does not match sample_names length {}",
+            mask.len(),
+            clip_window_counts.len()
+        ));
     }
+    let total: usize = clip_window_counts.iter().sum();
+    let mut expanded = Vec::with_capacity(total);
+    for (&eligible, &count) in mask.iter().zip(clip_window_counts.iter()) {
+        expanded.extend(std::iter::repeat(eligible).take(count));
+    }
+    Ok(Some(expanded))
 }
 
 async fn load_events_and_audio_rust(
@@ -707,7 +758,7 @@ async fn load_events_and_audio_rust(
     skip_cache: bool,
     apply_sustain: bool,
     include_finger_release: bool,
-) -> EventsAndAudio {
+) -> (EventsAndAudio, Vec<usize>) {
     let mut audio_futures = vec![];
     let mut event_futures = vec![];
 
@@ -736,7 +787,7 @@ async fn load_events_and_audio_rust(
         .map(|result| result.unwrap())
         .collect();
 
-    build_windowed_events_and_audio(
+    build_windowed_events_and_audio_with_clip_counts(
         sample_files,
         &audio_samples,
         &events,
@@ -756,7 +807,7 @@ fn load_events_and_preloaded_audio_rust(
     num_model_outputs: i32,
     apply_sustain: bool,
     include_finger_release: bool,
-) -> Result<EventsAndAudio, String> {
+) -> Result<(EventsAndAudio, Vec<usize>), String> {
     if sample_files.len() != raw_audio.len() {
         return Err(format!(
             "preloaded_audio length {} does not match sample_names length {}",
@@ -789,7 +840,7 @@ fn load_events_and_preloaded_audio_rust(
         events.push(ev);
     }
 
-    Ok(build_windowed_events_and_audio(
+    Ok(build_windowed_events_and_audio_with_clip_counts(
         sample_files,
         &audio_samples,
         &events,
@@ -4113,17 +4164,148 @@ fn generate_synthetic_farfield_ambient_bed(
 const FARFIELD_SNR_MIN_DB: f64 = -4.0;
 const FARFIELD_SNR_MAX_DB: f64 = 10.0;
 
+/// Fraction of far-field positives that skip the ambient bed (bed-free large-hall sub-tier).
+/// Half of bed-free positives (`12.5%` overall) use exact `wet = 1.0`, and half (`12.5%` overall)
+/// draw `wet ~ U(0.85, 1.0)`. The remaining `75%` noisy sub-tier uses `wet ~ U(0.55, 0.90)`.
+const FARFIELD_BED_FREE_PROB: f64 = 0.25;
+const FARFIELD_BED_FREE_FULL_WET_PROB: f64 = 0.50;
+const FARFIELD_BED_FREE_MIN_WET: f32 = 0.85;
+const FARFIELD_NOISY_MIN_WET: f32 = 0.55;
+const FARFIELD_NOISY_MAX_WET: f32 = 0.90;
+
+/// Shared symmetric far-field level stage constants (used identically by BOTH positives & negatives):
+/// - `50%` production-normalized mode: pre-scale non-silent audio to a realistic microphone level
+///   `U(-25.5, -6.0)` dBFS (RMS >= `0.0531 > 0.05`, guaranteeing `peak > 0.05` on 100% of
+///   non-silent waveforms including crest-factor-1 square waves) and apply the exact production
+///   `normalize_stereo_samples` gate (`peak > 0.05` -> shared stereo gain `sqrt(1 / variance)` to
+///   unit RMS `1.0`, NO artificial `1.5` peak cap).
+/// - `50%` raw unnormalized mode: scale stereo by one shared gain to `U(-40.0, -6.0)` dBFS with
+///   shared `max_peak = 6.0` (identical for positives and negatives -> ZERO negative-only dead zone).
+const FARFIELD_PROD_NORM_PROB: f64 = 0.50;
+const FARFIELD_PROD_PRE_MIN_DB: f64 = -25.5;
+const FARFIELD_PROD_PRE_MAX_DB: f64 = -6.0;
+const FARFIELD_PROD_NORM_PEAK_GATE: f32 = 0.05;
+const FARFIELD_RAW_MIN_DB: f64 = -40.0;
+const FARFIELD_RAW_MAX_DB: f64 = -6.0;
+const FARFIELD_RAW_MAX_PEAK: f32 = 6.0;
+
+#[derive(Debug, Copy, Clone, PartialEq)]
+struct FarFieldPositiveParams {
+    bed_free: bool,
+    wet: f32,
+}
+
+/// Sample positive far-field sub-tier (`25%` bed-free vs `75%` noisy) and reverb wet ratio.
+fn sample_farfield_positive_params<R: Rng>(rng: &mut R) -> FarFieldPositiveParams {
+    let bed_free = rng.gen::<f64>() < FARFIELD_BED_FREE_PROB;
+    let wet = if bed_free {
+        if rng.gen::<f64>() < FARFIELD_BED_FREE_FULL_WET_PROB {
+            1.0f32
+        } else {
+            rng.gen_range(FARFIELD_BED_FREE_MIN_WET..=1.0f32)
+        }
+    } else {
+        rng.gen_range(FARFIELD_NOISY_MIN_WET..=FARFIELD_NOISY_MAX_WET)
+    };
+    FarFieldPositiveParams { bed_free, wet }
+}
+
 /// Sample positive far-field piano-to-ambient SNR in dB uniformly from `[-4.0, +10.0]`.
 fn sample_farfield_snr_db<R: Rng>(rng: &mut R) -> f64 {
     rng.gen_range(FARFIELD_SNR_MIN_DB..=FARFIELD_SNR_MAX_DB)
 }
 
+/// Apply the shared symmetric far-field final level stage to stereo audio in-place:
+///   - `50%` production-normalized mode: pre-scale non-silent audio to `U(-25.5, -6)` dBFS and apply
+///     the exact production `normalize_stereo_samples` gate (`peak > 0.05` -> shared stereo gain
+///     `sqrt(1 / variance)` to unit RMS `1.0`, NO `1.5` peak cap).
+///   - `50%` raw unnormalized mode: scale stereo by one shared gain to `U(-40, -6)` dBFS with
+///     `max_peak = 6.0`.
+/// Used identically by both `farfield_positive_sample_with_root` and `farfield_negative_sample`
+/// so there is zero negative-only dead zone and symmetric level handling across both roles.
+fn apply_farfield_level_stage<R: Rng>(left: &mut [f32], right: &mut [f32], rng: &mut R) {
+    let n = left.len().min(right.len());
+    if n == 0 {
+        return;
+    }
+    let left = &mut left[..n];
+    let right = &mut right[..n];
+    for s in left.iter_mut().chain(right.iter_mut()) {
+        if !s.is_finite() {
+            *s = 0.0;
+        }
+    }
+
+    let use_prod_norm = rng.gen::<f64>() < FARFIELD_PROD_NORM_PROB;
+    let mix_rms = stereo_rms(left, right);
+
+    if use_prod_norm {
+        let pre_db = rng.gen_range(FARFIELD_PROD_PRE_MIN_DB..=FARFIELD_PROD_PRE_MAX_DB);
+        if mix_rms.is_finite() && mix_rms > 0.0 {
+            let pre_rms = 10.0f64.powf(pre_db / 20.0);
+            let pre_scale = pre_rms / mix_rms;
+            if pre_scale.is_finite() && pre_scale > 0.0 {
+                for i in 0..n {
+                    let l = ((left[i] as f64) * pre_scale) as f32;
+                    let r = ((right[i] as f64) * pre_scale) as f32;
+                    left[i] = if l.is_finite() { l } else { 0.0 };
+                    right[i] = if r.is_finite() { r } else { 0.0 };
+                }
+            }
+        }
+        let total_max = stereo_peak(left, right);
+        if total_max > FARFIELD_PROD_NORM_PEAK_GATE && total_max.is_finite() {
+            let total_elements = (n * 2) as f64;
+            let variance = left
+                .iter()
+                .zip(right.iter())
+                .fold(0.0f64, |acc, (&l, &r)| {
+                    acc + ((l as f64).powi(2) + (r as f64).powi(2)) / total_elements
+                });
+            if variance > 0.0 && variance.is_finite() {
+                let adjustment = (1.0 / variance).sqrt();
+                if adjustment.is_finite() && adjustment > 0.0 {
+                    for i in 0..n {
+                        let l = ((left[i] as f64) * adjustment) as f32;
+                        let r = ((right[i] as f64) * adjustment) as f32;
+                        left[i] = if l.is_finite() { l } else { 0.0 };
+                        right[i] = if r.is_finite() { r } else { 0.0 };
+                    }
+                }
+            }
+        }
+    } else {
+        let target_db = rng.gen_range(FARFIELD_RAW_MIN_DB..=FARFIELD_RAW_MAX_DB);
+        if mix_rms.is_finite() && mix_rms > 0.0 {
+            let target_rms = 10.0f64.powf(target_db / 20.0);
+            let mut scale = target_rms / mix_rms;
+            let peak = stereo_peak(left, right) as f64;
+            let max_peak = FARFIELD_RAW_MAX_PEAK as f64;
+            if peak * scale > max_peak && peak > 0.0 {
+                scale = max_peak / peak;
+            }
+            if scale.is_finite() && scale > 0.0 {
+                for i in 0..n {
+                    let l = ((left[i] as f64) * scale) as f32;
+                    let r = ((right[i] as f64) * scale) as f32;
+                    left[i] = if l.is_finite() { l } else { 0.0 };
+                    right[i] = if r.is_finite() { r } else { 0.0 };
+                }
+            }
+        }
+    }
+}
+
 /// Apply far-field public-space acoustic chain to a positive piano window:
-///   1. Large-hall RIR convolution (RT60 in [1.2, 3.5] s, wet in [0.55, 0.90])
-///   2. Optional distance air-absorption low-pass filter (50% chance, 2.5-6 kHz)
-///   3. Continuous ambient bed mixing (real `farfield_dir` bank if provided, else synthetic
-///      <500 Hz-dominant terminal roar) at uniform SNR in [-4, +10] dB
-///   4. Shared stereo level scaling to final mixture RMS in [-40, -6] dBFS (no post-mix unit norm).
+///   1. Large-hall RIR convolution (RT60 in [1.2, 3.5] s):
+///      - `25%` bed-free large-hall sub-tier (`12.5%` exact `wet = 1.0`, `12.5%` `wet ~ U(0.85, 1.0)`),
+///        skipping ambient bed mixing completely.
+///      - `75%` noisy large-hall sub-tier (`wet ~ U(0.55, 0.90)`).
+///   2. Optional distance air-absorption low-pass filter (50% chance, 2.5-6 kHz).
+///   3. Continuous ambient bed mixing (75% noisy sub-tier only; real `farfield_dir` bank if
+///      provided, else synthetic <500 Hz-dominant terminal roar) at uniform SNR in [-4, +10] dB.
+///   4. Shared symmetric level stage (`50%` production-normalized unit RMS `1.0` vs `50%` raw
+///      unnormalized `U(-40, -6)` dBFS with `max_peak = 6.0`).
 #[allow(dead_code)]
 fn farfield_positive_sample<R: Rng>(
     sample: &mut (Vec<f32>, Vec<f32>),
@@ -4150,6 +4332,7 @@ fn farfield_positive_sample_with_root<R: Rng>(
 
     let orig_rms = stereo_rms(&sample.0, &sample.1);
     let orig_peak = stereo_peak(&sample.0, &sample.1);
+    let ff_params = sample_farfield_positive_params(rng);
 
     // 1. Large-hall direct-aligned RIR convolution (preserves true stereo L/R hall RIRs)
     enum FarfieldRir {
@@ -4189,7 +4372,7 @@ fn farfield_positive_sample_with_root<R: Rng>(
             generate_synthetic_farfield_rir(sample_rate, rt60, rng),
         )
     };
-    let wet = rng.gen_range(0.55f32..=0.90f32);
+    let wet = ff_params.wet;
     let dry = 1.0f32 - wet;
     match rir_choice {
         FarfieldRir::CachedReal {
@@ -4266,66 +4449,52 @@ fn farfield_positive_sample_with_root<R: Rng>(
         );
     }
 
-    // 3. Draw ambient bed (real far-field corpus crop or synthetic <500 Hz roar)
-    let (bed_l, bed_r) = match ambient_bank {
-        Some(bank) => match sample_continuous_ambient_crop(bank, n, sample_rate, rng)? {
-            Some(bed) => bed,
+    // 3 & 4. Continuous ambient bed mixing (75% noisy sub-tier only; 25% bed-free skips bed & SNR)
+    if !ff_params.bed_free {
+        let (bed_l, bed_r) = match ambient_bank {
+            Some(bank) => match sample_continuous_ambient_crop(bank, n, sample_rate, rng)? {
+                Some(bed) => bed,
+                None => generate_synthetic_farfield_ambient_bed(n, sample_rate, rng),
+            },
             None => generate_synthetic_farfield_ambient_bed(n, sample_rate, rng),
-        },
-        None => generate_synthetic_farfield_ambient_bed(n, sample_rate, rng),
-    };
+        };
 
-    // 4. Mix piano + ambient bed at uniform SNR in [-4, +10] dB
-    let piano_rms = stereo_rms(&sample.0, &sample.1);
-    let bed_rms = stereo_rms(&bed_l, &bed_r);
-    if bed_rms.is_finite() && bed_rms >= 1e-7 {
-        if piano_rms.is_finite() && piano_rms >= 1e-5 {
-            let snr_db = sample_farfield_snr_db(rng);
-            let n_scale = ((piano_rms / bed_rms) * 10.0f64.powf(-snr_db / 20.0)) as f32;
-            if n_scale.is_finite() && n_scale > 0.0 {
-                for i in 0..n {
-                    let nl = sample.0[i] + bed_l[i] * n_scale;
-                    let nr = sample.1[i] + bed_r[i] * n_scale;
-                    if nl.is_finite() {
-                        sample.0[i] = nl;
-                    }
-                    if nr.is_finite() {
-                        sample.1[i] = nr;
+        // Mix piano + ambient bed at uniform SNR in [-4, +10] dB
+        let piano_rms = stereo_rms(&sample.0, &sample.1);
+        let bed_rms = stereo_rms(&bed_l, &bed_r);
+        if bed_rms.is_finite() && bed_rms >= 1e-7 {
+            if piano_rms.is_finite() && piano_rms >= 1e-5 {
+                let snr_db = sample_farfield_snr_db(rng);
+                let n_scale = ((piano_rms / bed_rms) * 10.0f64.powf(-snr_db / 20.0)) as f32;
+                if n_scale.is_finite() && n_scale > 0.0 {
+                    for i in 0..n {
+                        let nl = sample.0[i] + bed_l[i] * n_scale;
+                        let nr = sample.1[i] + bed_r[i] * n_scale;
+                        if nl.is_finite() {
+                            sample.0[i] = nl;
+                        }
+                        if nr.is_finite() {
+                            sample.1[i] = nr;
+                        }
                     }
                 }
+            } else {
+                // Silent piano window: fill with ambient bed without exploding SNR scale
+                sample.0[..n].copy_from_slice(&bed_l[..n]);
+                sample.1[..n].copy_from_slice(&bed_r[..n]);
             }
-        } else {
-            // Silent piano window: fill with ambient bed without exploding SNR scale
-            sample.0[..n].copy_from_slice(&bed_l[..n]);
-            sample.1[..n].copy_from_slice(&bed_r[..n]);
         }
     }
 
-    // 5. Set final mixture stereo RMS to U(-40, -6) dBFS using one shared stereo gain
-    let target_db = rng.gen_range(-40.0f64..=-6.0f64);
-    let target_rms = 10.0f64.powf(target_db / 20.0);
-    let mix_rms = stereo_rms(&sample.0, &sample.1);
-    if mix_rms.is_finite() && mix_rms >= 1e-8 {
-        let mut scale = (target_rms / mix_rms) as f32;
-        let peak = stereo_peak(&sample.0, &sample.1);
-        let max_peak = 1.5f32;
-        if peak * scale > max_peak && peak > 0.0 {
-            scale = max_peak / peak;
-        }
-        if scale.is_finite() && scale > 0.0 {
-            for i in 0..n {
-                let l = sample.0[i] * scale;
-                let r = sample.1[i] * scale;
-                sample.0[i] = if l.is_finite() { l } else { 0.0 };
-                sample.1[i] = if r.is_finite() { r } else { 0.0 };
-            }
-        }
-    }
+    // 5. Shared symmetric level stage (50% prod-norm unit RMS vs 50% raw U(-40, -6) dBFS)
+    apply_farfield_level_stage(&mut sample.0, &mut sample.1, rng);
     Ok(())
 }
 
-/// Replace a window with a pure far-field ambient bed scaled to [-40, 0] dBFS and hard-zero
-/// all piano/pedal event targets (`pedal_mask = 1.0`, bypassing label smoothing).
+/// Replace a window with a pure far-field ambient bed scaled via the exact same symmetric
+/// level stage as `farfield_positive_sample_with_root` (50% production-normalized unit RMS `1.0`
+/// vs 50% raw `U(-40, -6)` dBFS with `max_peak = 6.0`) and hard-zero all piano/pedal event
+/// targets (`pedal_mask = 1.0`, bypassing label smoothing).
 fn farfield_negative_sample<R: Rng>(
     sample: &mut (Vec<f32>, Vec<f32>),
     events: &mut [Vec<f32>],
@@ -4346,25 +4515,7 @@ fn farfield_negative_sample<R: Rng>(
         None => generate_synthetic_farfield_ambient_bed(n, sample_rate, rng),
     };
 
-    let target_db = rng.gen_range(-40.0f64..=0.0f64);
-    let target_rms = 10.0f64.powf(target_db / 20.0);
-    let cur_rms = stereo_rms(&bed_l, &bed_r);
-    if cur_rms.is_finite() && cur_rms >= 1e-8 {
-        let mut scale = (target_rms / cur_rms) as f32;
-        let peak = stereo_peak(&bed_l, &bed_r);
-        let max_peak = 6.0f32;
-        if peak * scale > max_peak && peak > 0.0 {
-            scale = max_peak / peak;
-        }
-        if scale.is_finite() && scale > 0.0 {
-            for i in 0..n {
-                let l = bed_l[i] * scale;
-                let r = bed_r[i] * scale;
-                bed_l[i] = if l.is_finite() { l } else { 0.0 };
-                bed_r[i] = if r.is_finite() { r } else { 0.0 };
-            }
-        }
-    }
+    apply_farfield_level_stage(&mut bed_l, &mut bed_r, rng);
 
     sample.0 = bed_l;
     sample.1 = bed_r;
@@ -5116,11 +5267,21 @@ fn try_transform_for_training_with_rng(
     settings: &DatasetTransfromSettings,
     is_mono: Option<&[bool]>,
     allow_stereo_augment_on_mono: bool,
+    farfield_positive_mask: Option<&[bool]>,
     rng: &mut impl Rng,
 ) -> Result<(), String> {
     let distractor_bank = load_distractor_bank_if_enabled(settings, sample_rate)?;
     let farfield_bank = load_farfield_bank_if_enabled(settings, sample_rate)?;
     let size = events_and_audio.samples.len();
+    if let Some(mask) = farfield_positive_mask {
+        if mask.len() != size {
+            return Err(format!(
+                "farfield_positive_mask length {} does not match batch size {}",
+                mask.len(),
+                size
+            ));
+        }
+    }
     if size == 0 {
         return Ok(());
     }
@@ -5133,13 +5294,21 @@ fn try_transform_for_training_with_rng(
     let farfield_roles: Vec<FarFieldRole> = if farfield_active {
         pre_seeds
             .iter()
-            .map(|&seed| {
+            .enumerate()
+            .map(|(idx, &seed)| {
                 let mut ff_rng = derive_farfield_rng(seed);
                 let u = ff_rng.gen::<f64>();
                 if u < p_ff_neg {
                     FarFieldRole::Negative
                 } else if u < p_ff_neg + p_ff_pos {
-                    FarFieldRole::Positive
+                    let pos_eligible = farfield_positive_mask
+                        .and_then(|mask| mask.get(idx).copied())
+                        .unwrap_or(true);
+                    if pos_eligible {
+                        FarFieldRole::Positive
+                    } else {
+                        FarFieldRole::None
+                    }
                 } else {
                     FarFieldRole::None
                 }
@@ -5305,6 +5474,7 @@ fn try_transform_for_training_with_options(
     settings: &DatasetTransfromSettings,
     is_mono: Option<&[bool]>,
     allow_stereo_augment_on_mono: bool,
+    farfield_positive_mask: Option<&[bool]>,
 ) -> Result<(), String> {
     if let Some(seed) = settings.seed {
         // Derive the stream from the batch's sample names too, so a fixed seed stays reproducible
@@ -5323,6 +5493,7 @@ fn try_transform_for_training_with_options(
             settings,
             is_mono,
             allow_stereo_augment_on_mono,
+            farfield_positive_mask,
             &mut rng,
         )
     } else {
@@ -5333,6 +5504,7 @@ fn try_transform_for_training_with_options(
             settings,
             is_mono,
             allow_stereo_augment_on_mono,
+            farfield_positive_mask,
             &mut rng,
         )
     }
@@ -5352,6 +5524,7 @@ fn transform_for_training_with_options(
         settings,
         is_mono,
         allow_stereo_augment_on_mono,
+        None,
     )
     .expect("transform_for_training_with_options failed");
 }
@@ -5365,8 +5538,87 @@ fn transform_for_training(
     transform_for_training_with_options(events_and_audio, sample_rate, settings, None, true);
 }
 
+fn extract_optional_bool_mask(
+    mask_opt: Option<&Bound<'_, PyAny>>,
+    expected_len: usize,
+    arg_name: &str,
+) -> PyResult<Option<Vec<bool>>> {
+    let Some(obj) = mask_opt else {
+        return Ok(None);
+    };
+    if obj.is_none() {
+        return Ok(None);
+    }
+
+    let values: Vec<bool> = if let Ok(untyped) = obj.downcast::<PyUntypedArray>() {
+        if untyped.ndim() != 1 {
+            return Err(PyValueError::new_err(format!(
+                "{} must be a 1D bool array, got {}D array",
+                arg_name,
+                untyped.ndim()
+            )));
+        }
+        if obj.downcast::<PyArray<bool, ndarray::Ix1>>().is_err() {
+            return Err(PyTypeError::new_err(format!(
+                "{} must have dtype=bool, got dtype={}",
+                arg_name,
+                untyped.dtype()
+            )));
+        }
+        // Convert via NumPy's `tolist()` instead of reading raw `PyReadonlyArray1<bool>` bytes:
+        // NumPy allows non-canonical backing bytes (e.g. `uint8` values 2 or 255 viewed as `bool_`),
+        // which would violate Rust's `bool` validity invariant if dereferenced as `&[bool]`.
+        // `tolist()` safely normalizes every non-zero byte to Python `True` for all strides.
+        obj.call_method0("tolist")?.extract::<Vec<bool>>()?
+    } else if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
+        let mut out = Vec::with_capacity(obj.len().unwrap_or(0));
+        for item in obj.try_iter()? {
+            let item = item?;
+            if item.is_instance_of::<PyBool>() {
+                out.push(item.extract::<bool>()?);
+            } else {
+                let type_name = item.get_type().name()?;
+                let name_str = type_name.to_string_lossy();
+                if name_str == "bool_" || name_str == "bool" {
+                    let py_val = item.call_method0("item")?;
+                    if py_val.is_instance_of::<PyBool>() {
+                        out.push(py_val.extract::<bool>()?);
+                    } else {
+                        return Err(PyTypeError::new_err(format!(
+                            "{} elements must be bool, got {}",
+                            arg_name, name_str
+                        )));
+                    }
+                } else {
+                    return Err(PyTypeError::new_err(format!(
+                        "{} elements must be bool, got {}",
+                        arg_name, name_str
+                    )));
+                }
+            }
+        }
+        out
+    } else {
+        return Err(PyTypeError::new_err(format!(
+            "{} must be a 1D bool numpy array or sequence of bools, got {}",
+            arg_name,
+            obj.get_type().name()?.to_string_lossy()
+        )));
+    };
+
+    if values.len() != expected_len {
+        return Err(PyValueError::new_err(format!(
+            "{} length {} does not match expected length {}",
+            arg_name,
+            values.len(),
+            expected_len
+        )));
+    }
+    Ok(Some(values))
+}
+
 #[pyfunction]
-#[pyo3(signature = (audio, events, settings, is_mono=None, allow_stereo_augment_on_mono=false, sample_rate=16000))]
+#[pyo3(signature = (audio, events, settings, is_mono=None, allow_stereo_augment_on_mono=false, sample_rate=16000, farfield_positive_mask=None))]
 fn transform_events_and_audio(
     py: Python<'_>,
     audio: PyReadonlyArray3<'_, f32>,
@@ -5375,6 +5627,7 @@ fn transform_events_and_audio(
     is_mono: Option<Vec<bool>>,
     allow_stereo_augment_on_mono: bool,
     sample_rate: u32,
+    farfield_positive_mask: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<(Py<PyArray3<f32>>, Py<PyArray3<f32>>)> {
     settings.validate()?;
     let audio_view = audio.as_array();
@@ -5415,6 +5668,7 @@ fn transform_events_and_audio(
             )));
         }
     }
+    let ff_pos_mask = extract_optional_bool_mask(farfield_positive_mask, batch, "farfield_positive_mask")?;
 
     if batch == 0 {
         // Still validate/load the distractor bank so invalid manifests fail eagerly
@@ -5507,6 +5761,7 @@ fn transform_events_and_audio(
             &settings,
             is_mono.as_deref(),
             allow_stereo_augment_on_mono,
+            ff_pos_mask.as_deref(),
         )?;
         Ok(pack_events_and_audio_arrays(
             &events_and_audio,
@@ -5603,7 +5858,7 @@ fn load_events_and_preloaded_audio(
 
     let (audio_out, events_out, out_names) = py
         .allow_threads(move || -> Result<(Array3<f32>, Array3<f32>, Vec<String>), String> {
-            let events_and_audio = load_events_and_preloaded_audio_rust(
+            let (events_and_audio, _clip_window_counts) = load_events_and_preloaded_audio_rust(
                 &sample_files,
                 raw_audio,
                 sample_rate,
@@ -5630,7 +5885,7 @@ fn load_events_and_preloaded_audio(
 }
 
 #[pyfunction]
-#[pyo3(signature = (dataset_dir, sample_names, preloaded_audio, sample_rate, model_duration, num_model_outputs, settings, apply_sustain=true, include_finger_release=false))]
+#[pyo3(signature = (dataset_dir, sample_names, preloaded_audio, sample_rate, model_duration, num_model_outputs, settings, apply_sustain=true, include_finger_release=false, farfield_positive_mask=None))]
 #[allow(clippy::too_many_arguments)]
 fn load_events_and_preloaded_audio_with_transformations(
     py: Python<'_>,
@@ -5643,6 +5898,7 @@ fn load_events_and_preloaded_audio_with_transformations(
     settings: DatasetTransfromSettings,
     apply_sustain: bool,
     include_finger_release: bool,
+    farfield_positive_mask: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<(Py<PyArray3<f32>>, Py<PyArray3<f32>>, Py<PyList>)> {
     settings.validate()?;
     if sample_names.len() != preloaded_audio.len() {
@@ -5652,6 +5908,8 @@ fn load_events_and_preloaded_audio_with_transformations(
             sample_names.len()
         )));
     }
+    let clip_ff_mask =
+        extract_optional_bool_mask(farfield_positive_mask, sample_names.len(), "farfield_positive_mask")?;
     let sample_files = get_sample_files(py, dataset_dir, sample_names)?;
     let raw_audio = extract_preloaded_audio_list(py, preloaded_audio)?;
     let samples_per_window = (sample_rate as f64 * model_duration) as usize;
@@ -5664,7 +5922,7 @@ fn load_events_and_preloaded_audio_with_transformations(
 
     let (audio_out, events_out, out_names) = py
         .allow_threads(move || -> Result<(Array3<f32>, Array3<f32>, Vec<String>), String> {
-            let mut events_and_audio = load_events_and_preloaded_audio_rust(
+            let (mut events_and_audio, clip_window_counts) = load_events_and_preloaded_audio_rust(
                 &sample_files,
                 raw_audio,
                 sample_rate,
@@ -5673,12 +5931,15 @@ fn load_events_and_preloaded_audio_with_transformations(
                 apply_sustain,
                 include_finger_release,
             )?;
+            let window_ff_mask =
+                expand_clip_mask_to_windows(clip_ff_mask.as_deref(), &clip_window_counts)?;
             try_transform_for_training_with_options(
                 &mut events_and_audio,
                 sample_rate,
                 &settings,
                 None,
                 true,
+                window_ff_mask.as_deref(),
             )?;
             let (audio_arr, events_arr) = pack_events_and_audio_arrays(
                 &events_and_audio,
@@ -5698,7 +5959,7 @@ fn load_events_and_preloaded_audio_with_transformations(
 }
 
 #[pyfunction]
-#[pyo3(signature = (dataset_dir, sample_names, sample_rate, model_duration, num_model_outputs, settings, skip_cache, apply_sustain=true, include_finger_release=false))]
+#[pyo3(signature = (dataset_dir, sample_names, sample_rate, model_duration, num_model_outputs, settings, skip_cache, apply_sustain=true, include_finger_release=false, farfield_positive_mask=None))]
 #[allow(clippy::too_many_arguments)]
 fn load_events_and_audio_with_transformations(
     py: Python,
@@ -5711,13 +5972,16 @@ fn load_events_and_audio_with_transformations(
     skip_cache: bool,
     apply_sustain: bool,
     include_finger_release: bool,
+    farfield_positive_mask: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<(Py<PyList>, Py<PyList>, Py<PyList>)> {
     settings.validate()?;
+    let clip_ff_mask =
+        extract_optional_bool_mask(farfield_positive_mask, sample_names.len(), "farfield_positive_mask")?;
     let sample_files = get_sample_files(py, dataset_dir, sample_names)?;
 
     let events_and_audio = py.allow_threads(move || -> Result<EventsAndAudio, String> {
         TOKIO_RUNTIME.block_on(async {
-            let mut events_and_audio = load_events_and_audio_rust(
+            let (mut events_and_audio, clip_window_counts) = load_events_and_audio_rust(
                 &sample_files,
                 sample_rate,
                 model_duration,
@@ -5727,7 +5991,16 @@ fn load_events_and_audio_with_transformations(
                 include_finger_release,
             )
             .await;
-            try_transform_for_training_with_options(&mut events_and_audio, sample_rate, &settings, None, true)?;
+            let window_ff_mask =
+                expand_clip_mask_to_windows(clip_ff_mask.as_deref(), &clip_window_counts)?;
+            try_transform_for_training_with_options(
+                &mut events_and_audio,
+                sample_rate,
+                &settings,
+                None,
+                true,
+                window_ff_mask.as_deref(),
+            )?;
             Ok(events_and_audio)
         })
     })
@@ -5790,7 +6063,7 @@ fn apply_augmentations(
 
     let mut batch = EventsAndAudio { samples, events, sample_names };
     py.allow_threads(|| -> Result<(), String> {
-        try_transform_for_training_with_options(&mut batch, sample_rate, &settings, None, true)
+        try_transform_for_training_with_options(&mut batch, sample_rate, &settings, None, true, None)
     })
     .map_err(PyValueError::new_err)?;
 
@@ -5814,7 +6087,7 @@ fn load_events_and_audio(
 ) -> PyResult<(Py<PyList>, Py<PyList>, Py<PyList>)> {
     let sample_files = get_sample_files(py, dataset_dir, sample_names)?;
 
-    let events_and_audio = py.allow_threads(move || {
+    let (events_and_audio, _clip_window_counts) = py.allow_threads(move || {
         TOKIO_RUNTIME.block_on(async {
             load_events_and_audio_rust(
                 &sample_files,
@@ -8187,14 +8460,15 @@ mod tests {
         pos_settings.gain_probability = 1.0;
         pos_settings.gain_max_db = 12.0;
         transform_for_training(&mut pos_batch, sr, &pos_settings);
-        assert_finite_and_bounded(&pos_batch, 2.0);
+        assert_finite_and_bounded(&pos_batch, 12.0);
         assert_eq!(pos_batch.events[0], ev, "farfield positive must preserve exact MIDI targets");
         let pos_rms = stereo_rms(&pos_batch.samples[0].0, &pos_batch.samples[0].1);
         let pos_db = 20.0 * pos_rms.max(1e-9).log10();
         assert!(
-            (-41.0..=-5.5).contains(&pos_db),
-            "expected farfield positive RMS in [-40, -6] dBFS, got {:.2} dBFS",
-            pos_db
+            (-41.0..=-5.5).contains(&pos_db) || (pos_rms - 1.0).abs() < 1e-2,
+            "expected farfield positive RMS in [-40, -6] dBFS (raw) or ~1.0 (prod-norm), got {:.2} dBFS (rms={:.4})",
+            pos_db,
+            pos_rms
         );
 
         // Negative far-field sample hard-zeros all note targets, sets pedal_mask=1, bypasses label smoothing
@@ -8207,7 +8481,7 @@ mod tests {
         neg_settings.farfield_negative_probability = 1.0;
         neg_settings.label_smoothing_alpha = 0.05;
         transform_for_training(&mut neg_batch, sr, &neg_settings);
-        assert_finite_and_bounded(&neg_batch, 6.5);
+        assert_finite_and_bounded(&neg_batch, 12.0);
         for frame in &neg_batch.events[0] {
             for (idx, &v) in frame.iter().enumerate() {
                 if idx == PEDAL_MASK_INDEX {
@@ -8220,9 +8494,10 @@ mod tests {
         let neg_rms = stereo_rms(&neg_batch.samples[0].0, &neg_batch.samples[0].1);
         let neg_db = 20.0 * neg_rms.max(1e-9).log10();
         assert!(
-            (-41.0..=0.5).contains(&neg_db),
-            "expected farfield negative RMS in [-40, 0] dBFS, got {:.2} dBFS",
-            neg_db
+            (-41.0..=-5.5).contains(&neg_db) || (neg_rms - 1.0).abs() < 1e-2,
+            "expected farfield negative RMS in [-40, -6] dBFS (raw) or ~1.0 (prod-norm), got {:.2} dBFS (rms={:.4})",
+            neg_db,
+            neg_rms
         );
 
         // Stereo RIR alignment preserves earliest direct arrival + exact inter-channel delay (ITD)
@@ -8665,7 +8940,9 @@ mod tests {
             .map(|i| 0.45 * (2.0 * PI * 554.37 * (i as f64) / (sr as f64)).sin() as f32)
             .collect();
 
-        for seed in 0..12u64 {
+        let mut prod_norm_count = 0usize;
+        let mut raw_count = 0usize;
+        for seed in 0..40u64 {
             let mut s1 = (base_l.clone(), base_r.clone());
             let mut s2 = (base_l.clone(), base_r.clone());
             let mut rng1 = StdRng::seed_from_u64(7000 + seed);
@@ -8689,25 +8966,456 @@ mod tests {
                     "farfield_positive_sample R must be deterministic at seed={seed}, idx={i}"
                 );
             }
-            let peak = stereo_peak(&s1.0, &s1.1);
-            assert!(
-                peak.is_finite() && peak <= 1.5001,
-                "farfield_positive_sample peak {peak} exceeded 1.5 ceiling at seed={seed}"
-            );
             let rms = stereo_rms(&s1.0, &s1.1);
             let rms_db = 20.0 * rms.max(1e-12).log10();
-            assert!(
-                (-41.0..=-5.5).contains(&rms_db),
-                "expected farfield_positive_sample RMS in [-40, -6] dBFS, got {rms_db:.2} dBFS at seed={seed}"
-            );
+            let peak = stereo_peak(&s1.0, &s1.1);
+            assert!(peak.is_finite(), "non-finite peak at seed={seed}");
+            if (rms - 1.0).abs() < 1e-3 {
+                prod_norm_count += 1;
+            } else {
+                raw_count += 1;
+                assert!(
+                    (-40.5..=-5.9).contains(&rms_db),
+                    "expected raw farfield positive RMS in [-40, -6] dBFS, got {rms_db:.2} dBFS at seed={seed}"
+                );
+                assert!(
+                    peak <= FARFIELD_RAW_MAX_PEAK + 1e-3,
+                    "raw farfield positive peak {peak} exceeded {} at seed={seed}",
+                    FARFIELD_RAW_MAX_PEAK
+                );
+            }
+        }
+        assert!(prod_norm_count >= 10, "expected ~50% prod-norm positives, got {prod_norm_count}/40");
+        assert!(raw_count >= 10, "expected ~50% raw positives, got {raw_count}/40");
+
+        // Silent piano window fallback must also stay finite across both bed-free & noisy sub-tiers
+        for seed in 0..16u64 {
+            let mut silent = (vec![0.0f32; n], vec![0.0f32; n]);
+            let mut rng_s = StdRng::seed_from_u64(9999 + seed);
+            farfield_positive_sample(&mut silent, sr, &[], None, &mut rng_s).unwrap();
+            assert!(silent.0.iter().all(|v| v.is_finite()));
+            assert!(silent.1.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn sample_farfield_positive_params_bed_free_and_wet_distribution() {
+        const N_DRAWS: usize = 20_000;
+        let mut rng1 = StdRng::seed_from_u64(20261211);
+        let mut rng2 = StdRng::seed_from_u64(20261211);
+
+        let mut bed_free_count = 0usize;
+        let mut bed_free_full_wet_count = 0usize;
+        let mut bed_free_partial_wet_count = 0usize;
+        let mut noisy_count = 0usize;
+        let mut noisy_wet_min = f32::INFINITY;
+        let mut noisy_wet_max = f32::NEG_INFINITY;
+        let mut bf_partial_min = f32::INFINITY;
+        let mut bf_partial_max = f32::NEG_INFINITY;
+
+        for _ in 0..N_DRAWS {
+            let p1 = sample_farfield_positive_params(&mut rng1);
+            let p2 = sample_farfield_positive_params(&mut rng2);
+            assert_eq!(p1, p2, "sample_farfield_positive_params must be deterministic");
+            if p1.bed_free {
+                bed_free_count += 1;
+                assert!(
+                    (0.85f32..=1.0f32).contains(&p1.wet),
+                    "bed-free wet out of [0.85, 1.0]: {}",
+                    p1.wet
+                );
+                if p1.wet == 1.0f32 {
+                    bed_free_full_wet_count += 1;
+                } else {
+                    bed_free_partial_wet_count += 1;
+                    bf_partial_min = bf_partial_min.min(p1.wet);
+                    bf_partial_max = bf_partial_max.max(p1.wet);
+                }
+            } else {
+                noisy_count += 1;
+                assert!(
+                    (0.55f32..=0.90f32).contains(&p1.wet),
+                    "noisy wet out of [0.55, 0.90]: {}",
+                    p1.wet
+                );
+                noisy_wet_min = noisy_wet_min.min(p1.wet);
+                noisy_wet_max = noisy_wet_max.max(p1.wet);
+            }
         }
 
-        // Silent piano window fallback must also stay finite and bounded
-        let mut silent = (vec![0.0f32; n], vec![0.0f32; n]);
-        let mut rng_s = StdRng::seed_from_u64(9999);
-        farfield_positive_sample(&mut silent, sr, &[], None, &mut rng_s).unwrap();
-        assert!(silent.0.iter().all(|v| v.is_finite()));
-        assert!(silent.1.iter().all(|v| v.is_finite()));
-        assert!(stereo_peak(&silent.0, &silent.1) <= 1.5001);
+        let bf_frac = (bed_free_count as f64) / (N_DRAWS as f64);
+        let bf_full_frac = (bed_free_full_wet_count as f64) / (N_DRAWS as f64);
+        let bf_part_frac = (bed_free_partial_wet_count as f64) / (N_DRAWS as f64);
+        let noisy_frac = (noisy_count as f64) / (N_DRAWS as f64);
+
+        assert!((0.235..=0.265).contains(&bf_frac), "expected ~25% bed-free, got {bf_frac:.4}");
+        assert!((0.110..=0.140).contains(&bf_full_frac), "expected ~12.5% bed-free wet=1.0, got {bf_full_frac:.4}");
+        assert!((0.110..=0.140).contains(&bf_part_frac), "expected ~12.5% bed-free U(0.85,1.0), got {bf_part_frac:.4}");
+        assert!((0.735..=0.765).contains(&noisy_frac), "expected ~75% noisy, got {noisy_frac:.4}");
+        assert!(bf_partial_min < 0.855 && bf_partial_max > 0.995);
+        assert!(noisy_wet_min < 0.555 && noisy_wet_max > 0.895);
+    }
+
+    #[test]
+    fn farfield_symmetric_level_stage_prod_norm_and_no_dead_zone() {
+        let sr = 16_000u32;
+        let n = 4_096usize;
+        // High-crest piano-like impulse burst (crest factor > 8.0) so prod-norm verifies NO 1.5 peak cap!
+        let mut spiky_l = vec![0.02f32; n];
+        let mut spiky_r = vec![0.02f32; n];
+        for i in 0..n {
+            let t = (i as f64) / (sr as f64);
+            let env = (-((i % 1024) as f64) / 28.0).exp() as f32;
+            spiky_l[i] = env * (2.0 * PI * 440.0 * t).sin() as f32;
+            spiky_r[i] = env * (2.0 * PI * 554.37 * t).sin() as f32;
+        }
+        // Very quiet input (peak = 0.005 < 0.05) to confirm pre-norm scaling still triggers prod-norm!
+        let quiet_l: Vec<f32> = spiky_l.iter().map(|&v| v * 0.005).collect();
+        let quiet_r: Vec<f32> = spiky_r.iter().map(|&v| v * 0.005).collect();
+
+        let mut rng = StdRng::seed_from_u64(5150);
+        let mut prod_count = 0usize;
+        let mut raw_count = 0usize;
+        let mut prod_max_peak = 0.0f32;
+        const TRIALS: usize = 400;
+        for _ in 0..TRIALS {
+            let mut l = quiet_l.clone();
+            let mut r = quiet_r.clone();
+            apply_farfield_level_stage(&mut l, &mut r, &mut rng);
+            let rms = stereo_rms(&l, &r);
+            let db = 20.0 * rms.max(1e-12).log10();
+            let pk = stereo_peak(&l, &r);
+            assert!(
+                !(-5.5..=-0.1).contains(&db),
+                "unexpected dead-zone RMS {db:.2} dBFS (rms={rms:.4})"
+            );
+            if (rms - 1.0).abs() < 1e-3 {
+                prod_count += 1;
+                prod_max_peak = prod_max_peak.max(pk);
+            } else {
+                raw_count += 1;
+                assert!(
+                    (-40.2..=-5.8).contains(&db),
+                    "raw level outside [-40, -6] dBFS: {db:.2} dBFS"
+                );
+                assert!(pk <= FARFIELD_RAW_MAX_PEAK + 1e-3);
+            }
+        }
+        let prod_frac = (prod_count as f64) / (TRIALS as f64);
+        assert!(
+            (0.43..=0.57).contains(&prod_frac),
+            "expected ~50% prod-norm trigger rate even from quiet inputs, got {prod_frac:.3} ({prod_count}/{TRIALS})"
+        );
+        assert!(
+            prod_max_peak > 3.0,
+            "prod-norm must NOT cap high-crest piano peaks at 1.5, observed max peak={prod_max_peak:.3}"
+        );
+        assert_eq!(prod_count + raw_count, TRIALS);
+
+        // Exact symmetry between farfield_positive_sample and farfield_negative_sample over 120 seeds each
+        let mut pos_prod = 0usize;
+        let mut neg_prod = 0usize;
+        let dummy_ev = vec![vec![0.0f32; PACKED_TARGET_DIM]; 8];
+        for seed in 0..120u64 {
+            let mut ps = (spiky_l.clone(), spiky_r.clone());
+            let mut prng = StdRng::seed_from_u64(10_000 + seed);
+            farfield_positive_sample(&mut ps, sr, &[], None, &mut prng).unwrap();
+            let prms = stereo_rms(&ps.0, &ps.1);
+            let pdb = 20.0 * prms.max(1e-12).log10();
+            assert!(
+                !(-5.5..=-0.1).contains(&pdb),
+                "positive landed in dead zone: {pdb:.2} dBFS at seed={seed}"
+            );
+            if (prms - 1.0).abs() < 1e-3 {
+                pos_prod += 1;
+            } else {
+                assert!((-40.5..=-5.8).contains(&pdb), "pos raw out of range: {pdb:.2}");
+            }
+
+            let mut ns = (spiky_l.clone(), spiky_r.clone());
+            let mut nev = dummy_ev.clone();
+            let mut nrng = StdRng::seed_from_u64(20_000 + seed);
+            farfield_negative_sample(&mut ns, &mut nev, sr, None, &mut nrng).unwrap();
+            let nrms = stereo_rms(&ns.0, &ns.1);
+            let ndb = 20.0 * nrms.max(1e-12).log10();
+            assert!(
+                !(-5.5..=-0.1).contains(&ndb),
+                "negative landed in dead zone: {ndb:.2} dBFS at seed={seed}"
+            );
+            if (nrms - 1.0).abs() < 1e-3 {
+                neg_prod += 1;
+            } else {
+                assert!((-40.5..=-5.8).contains(&ndb), "neg raw out of range: {ndb:.2}");
+            }
+        }
+        assert!((42..=78).contains(&pos_prod), "expected ~60/120 prod-norm positives, got {pos_prod}");
+        assert!((42..=78).contains(&neg_prod), "expected ~60/120 prod-norm negatives, got {neg_prod}");
+
+        // Constant-magnitude square wave (minimum possible crest factor = 1.0): every prod-norm
+        // draw (even at the -25.5 dBFS lower endpoint) must clear the 0.05 peak gate and hit RMS=1.0!
+        let sq_l: Vec<f32> = (0..n).map(|i| if i % 2 == 0 { 0.002 } else { -0.002 }).collect();
+        let sq_r: Vec<f32> = (0..n).map(|i| if i % 2 == 0 { -0.002 } else { 0.002 }).collect();
+        let mut sq_rng = StdRng::seed_from_u64(8080);
+        let mut sq_prod = 0usize;
+        let mut sq_raw = 0usize;
+        for _ in 0..200 {
+            let mut l = sq_l.clone();
+            let mut r = sq_r.clone();
+            apply_farfield_level_stage(&mut l, &mut r, &mut sq_rng);
+            let rms = stereo_rms(&l, &r);
+            let db = 20.0 * rms.max(1e-12).log10();
+            if (rms - 1.0).abs() < 1e-3 {
+                sq_prod += 1;
+            } else {
+                sq_raw += 1;
+                assert!(
+                    (-40.2..=-5.8).contains(&db),
+                    "crest-factor-1 waveform missed prod-norm gate or exceeded raw range: {db:.2} dBFS"
+                );
+            }
+        }
+        assert!(
+            (80..=120).contains(&sq_prod),
+            "expected ~50% prod-norm on crest-factor-1 square wave, got {sq_prod}/200"
+        );
+        assert_eq!(sq_prod + sq_raw, 200);
+        assert!(
+            10.0f64.powf(FARFIELD_PROD_PRE_MIN_DB / 20.0) > (FARFIELD_PROD_NORM_PEAK_GATE as f64),
+            "FARFIELD_PROD_PRE_MIN_DB must stay strictly above 20*log10(0.05)"
+        );
+
+        // Sub-1e-8 RMS nonzero square wave (±1e-9): f64 gain path must scale cleanly in BOTH modes
+        let tiny_l: Vec<f32> = (0..n).map(|i| if i % 2 == 0 { 1e-9 } else { -1e-9 }).collect();
+        let tiny_r: Vec<f32> = (0..n).map(|i| if i % 2 == 0 { -1e-9 } else { 1e-9 }).collect();
+        let mut tiny_rng = StdRng::seed_from_u64(8181);
+        let mut tiny_prod = 0usize;
+        let mut tiny_raw = 0usize;
+        for _ in 0..100 {
+            let mut l = tiny_l.clone();
+            let mut r = tiny_r.clone();
+            apply_farfield_level_stage(&mut l, &mut r, &mut tiny_rng);
+            let rms = stereo_rms(&l, &r);
+            let db = 20.0 * rms.max(1e-12).log10();
+            if (rms - 1.0).abs() < 1e-3 {
+                tiny_prod += 1;
+            } else {
+                tiny_raw += 1;
+                assert!(
+                    (-40.2..=-5.8).contains(&db),
+                    "sub-1e-8 nonzero waveform bypassed raw/prod scaling: {db:.2} dBFS"
+                );
+            }
+        }
+        assert!(
+            (32..=68).contains(&tiny_prod),
+            "expected ~50% prod-norm on ±1e-9 square wave, got {tiny_prod}/100"
+        );
+        assert_eq!(tiny_prod + tiny_raw, 100);
+
+        // Pure silence stays exact 0.0 under BOTH prod-norm and raw branches
+        let mut sil_rng = StdRng::seed_from_u64(9090);
+        for _ in 0..20 {
+            let mut sil_l = vec![0.0f32; n];
+            let mut sil_r = vec![0.0f32; n];
+            apply_farfield_level_stage(&mut sil_l, &mut sil_r, &mut sil_rng);
+            assert!(sil_l.iter().all(|&v| v == 0.0));
+            assert!(sil_r.iter().all(|&v| v == 0.0));
+        }
+    }
+
+    #[test]
+    fn farfield_bed_free_subtier_skips_ambient_bed_on_waveform() {
+        // Use a pure 4000 Hz ambient bed + pure 220 Hz piano tone, with identity RIR:
+        // bed-free positives must have ZERO energy at 4000 Hz (~25%), noisy positives have high 4000 Hz energy (~75%).
+        let sr = 16_000u32;
+        let n = 8_192usize;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "a2m_ff_bed_free_test_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        let amb_wav = root.join("train/tone4k.wav");
+        std::fs::create_dir_all(amb_wav.parent().unwrap()).unwrap();
+        let tone4k: Vec<f32> = (0..(sr as usize * 2))
+            .map(|i| 0.5 * (2.0 * PI * 4000.0 * (i as f64) / (sr as f64)).sin() as f32)
+            .collect();
+        write_test_f32_mono_wav(&amb_wav, sr, &tone4k);
+        let manifest = r#"{"version":1,"entries":[{"path":"train/tone4k.wav","category":"ambient","split":"train","mode":"continuous"}]}"#;
+        std::fs::write(root.join("manifest.json"), manifest).unwrap();
+        let bank = DistractorBank::load_cached(&root.to_string_lossy(), "train", sr).unwrap();
+
+        let piano_220: Vec<f32> = (0..n)
+            .map(|i| 0.5 * (2.0 * PI * 220.0 * (i as f64) / (sr as f64)).sin() as f32)
+            .collect();
+        // Bin for 4000 Hz in 8192-point FFT at 16 kHz is k = 2048
+        let mut bed_free_observed = 0usize;
+        let mut noisy_observed = 0usize;
+        const TRIALS: usize = 80;
+        for seed in 0..TRIALS as u64 {
+            let mut s = (piano_220.clone(), piano_220.clone());
+            let mut rng = StdRng::seed_from_u64(30_000 + seed);
+            farfield_positive_sample(&mut s, sr, &[], Some(&bank), &mut rng).unwrap();
+            let mut re = s.0.clone();
+            let mut im = vec![0.0f32; n];
+            with_fft_plan_f32(n, |plan| fft_forward_f32(&mut re, &mut im, plan));
+            let p_4k = (re[2048] as f64).powi(2) + (im[2048] as f64).powi(2);
+            let p_total: f64 = (1..=(n / 2))
+                .map(|k| (re[k] as f64).powi(2) + (im[k] as f64).powi(2))
+                .sum();
+            let frac_4k = p_4k / p_total.max(1e-12);
+            if frac_4k < 1e-4 {
+                bed_free_observed += 1;
+            } else {
+                noisy_observed += 1;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(
+            (10..=32).contains(&bed_free_observed),
+            "expected ~25% (20/80) bed-free positives with zero 4kHz bed energy, got {bed_free_observed}/{TRIALS}"
+        );
+        assert_eq!(bed_free_observed + noisy_observed, TRIALS);
+    }
+
+    #[test]
+    fn farfield_positive_mask_gates_positives_allows_negatives_and_keeps_legacy_parity() {
+        let sr = 16_000u32;
+        let n = 4_096usize;
+        let piano_l: Vec<f32> = (0..n)
+            .map(|i| 0.4 * (2.0 * PI * 440.0 * (i as f64) / (sr as f64)).sin() as f32)
+            .collect();
+        let piano_r: Vec<f32> = (0..n)
+            .map(|i| 0.35 * (2.0 * PI * 660.0 * (i as f64) / (sr as f64)).sin() as f32)
+            .collect();
+        let mut ev = vec![vec![0.0f32; PACKED_TARGET_DIM]; 10];
+        ev[2][ONSET_OFFSET + 48] = 1.0;
+        ev[2][FRAME_OFFSET + 48] = 1.0;
+        ev[2][PEDAL_MASK_INDEX] = 1.0;
+
+        let make_batch = || EventsAndAudio {
+            samples: vec![
+                (piano_l.clone(), piano_r.clone()),
+                (piano_l.clone(), piano_r.clone()),
+            ],
+            events: vec![ev.clone(), ev.clone()],
+            sample_names: vec![String::from("clip_a"), String::from("clip_b")],
+        };
+
+        // 1. With farfield_probability=1.0 and mask=[true, false]:
+        //    - idx 0 gets far-field positive (altered from normal gain-only output)
+        //    - idx 1 skips far-field positive and matches farfield_probability=0.0 bit-for-bit!
+        let mut ff_settings = zero_settings(Some(4242));
+        ff_settings.farfield_probability = 1.0;
+        ff_settings.gain_probability = 1.0;
+        ff_settings.gain_max_db = 3.0;
+
+        let mut no_ff_settings = zero_settings(Some(4242));
+        no_ff_settings.gain_probability = 1.0;
+        no_ff_settings.gain_max_db = 3.0;
+
+        let mut masked_batch = make_batch();
+        let mut ref_no_ff = make_batch();
+        let mut unmasked_batch = make_batch();
+        let mut all_true_batch = make_batch();
+
+        try_transform_for_training_with_options(
+            &mut masked_batch,
+            sr,
+            &ff_settings,
+            None,
+            true,
+            Some(&[true, false]),
+        )
+        .unwrap();
+        try_transform_for_training_with_options(
+            &mut ref_no_ff,
+            sr,
+            &no_ff_settings,
+            None,
+            true,
+            None,
+        )
+        .unwrap();
+        try_transform_for_training_with_options(
+            &mut unmasked_batch,
+            sr,
+            &ff_settings,
+            None,
+            true,
+            None,
+        )
+        .unwrap();
+        try_transform_for_training_with_options(
+            &mut all_true_batch,
+            sr,
+            &ff_settings,
+            None,
+            true,
+            Some(&[true, true]),
+        )
+        .unwrap();
+
+        // None mask and all-true mask must be bit-for-bit identical
+        assert_eq!(unmasked_batch.samples, all_true_batch.samples);
+        assert_eq!(unmasked_batch.events, all_true_batch.events);
+        // idx 0 (mask=true) matches unmasked far-field positive bit-for-bit
+        assert_eq!(masked_batch.samples[0], unmasked_batch.samples[0]);
+        assert_ne!(masked_batch.samples[0], ref_no_ff.samples[0]);
+        // idx 1 (mask=false) skips far-field positive and matches legacy no-farfield path bit-for-bit!
+        assert_eq!(masked_batch.samples[1], ref_no_ff.samples[1]);
+        assert_eq!(masked_batch.events[1], ref_no_ff.events[1]);
+
+        // 2. mask=[false, false] still allows farfield_negative cleanly!
+        let mut neg_settings = zero_settings(Some(5353));
+        neg_settings.farfield_negative_probability = 1.0;
+        let mut neg_batch = make_batch();
+        try_transform_for_training_with_options(
+            &mut neg_batch,
+            sr,
+            &neg_settings,
+            None,
+            true,
+            Some(&[false, false]),
+        )
+        .unwrap();
+        for item in &neg_batch.events {
+            for frame in item {
+                assert_eq!(frame[ONSET_OFFSET + 48], 0.0);
+                assert_eq!(frame[FRAME_OFFSET + 48], 0.0);
+                assert_eq!(frame[PEDAL_MASK_INDEX], 1.0);
+            }
+        }
+
+        // 3. Mismatched mask length returns Err
+        let mut bad_batch = make_batch();
+        let err = try_transform_for_training_with_options(
+            &mut bad_batch,
+            sr,
+            &ff_settings,
+            None,
+            true,
+            Some(&[true]),
+        );
+        assert!(err.is_err());
+
+        // 4. Legacy parity: when farfield_probability=0 and farfield_negative_probability=0,
+        //    providing any valid mask produces bit-for-bit identical output to None.
+        let mut leg_a = make_batch();
+        let mut leg_b = make_batch();
+        try_transform_for_training_with_options(&mut leg_a, sr, &no_ff_settings, None, true, None).unwrap();
+        try_transform_for_training_with_options(&mut leg_b, sr, &no_ff_settings, None, true, Some(&[false, false])).unwrap();
+        assert_eq!(leg_a.samples, leg_b.samples);
+        assert_eq!(leg_a.events, leg_b.events);
+
+        // 5. Per-clip mask expansion to variable window counts
+        let expanded = expand_clip_mask_to_windows(Some(&[true, false, true]), &[2, 3, 1]).unwrap();
+        assert_eq!(expanded, Some(vec![true, true, false, false, false, true]));
+        assert!(expand_clip_mask_to_windows(Some(&[true]), &[2, 3]).is_err());
+        assert_eq!(expand_clip_mask_to_windows(None, &[2, 3]).unwrap(), None);
     }
 }
