@@ -4107,33 +4107,22 @@ fn generate_synthetic_farfield_ambient_bed(
     (out_l, out_r)
 }
 
-/// Hard-SNR split parameters for positive far-field ambient mixing:
-/// 50% hard regime `U(-4.0, 0.0] dB` and 50% moderate regime `U(0.0, +10.0] dB`
-/// (exact bounds `[-4.0, +10.0] dB`). At `farfield_probability = 0.06`, this doubles
-/// `<= 0 dB` window exposure from ~1.71% to 3.00% without changing clean windows,
-/// `farfield_negative_probability`, or final `U(-40, -6) dBFS` output RMS scaling.
-const FARFIELD_HARD_SNR_PROB: f64 = 0.5;
-const FARFIELD_HARD_SNR_MIN_DB: f64 = -4.0;
-const FARFIELD_SNR_SPLIT_DB: f64 = 0.0;
-const FARFIELD_EASY_SNR_MAX_DB: f64 = 10.0;
+/// Positive far-field ambient mixing SNR bounds (uniform `U(-4.0, +10.0]` dB).
+/// Reverted from PR #84's 50/50 hard-SNR split after `v0.6.0` evaluation showed
+/// starving `> 0 dB` exposure regressed `large_hall_clean` and `heathrow_like_-4dB`.
+const FARFIELD_SNR_MIN_DB: f64 = -4.0;
+const FARFIELD_SNR_MAX_DB: f64 = 10.0;
 
-/// Sample positive far-field piano-to-ambient SNR in dB using a 50/50 hard/moderate split:
-///   - 50% `U(-4.0, 0.0]` dB (hard low-SNR regime)
-///   - 50% `U(0.0, +10.0]` dB (moderate regime)
+/// Sample positive far-field piano-to-ambient SNR in dB uniformly from `[-4.0, +10.0]`.
 fn sample_farfield_snr_db<R: Rng>(rng: &mut R) -> f64 {
-    if rng.gen::<f64>() < FARFIELD_HARD_SNR_PROB {
-        rng.gen_range(FARFIELD_HARD_SNR_MIN_DB..=FARFIELD_SNR_SPLIT_DB)
-    } else {
-        rng.gen_range(FARFIELD_SNR_SPLIT_DB..=FARFIELD_EASY_SNR_MAX_DB)
-    }
+    rng.gen_range(FARFIELD_SNR_MIN_DB..=FARFIELD_SNR_MAX_DB)
 }
 
 /// Apply far-field public-space acoustic chain to a positive piano window:
 ///   1. Large-hall RIR convolution (RT60 in [1.2, 3.5] s, wet in [0.55, 0.90])
 ///   2. Optional distance air-absorption low-pass filter (50% chance, 2.5-6 kHz)
 ///   3. Continuous ambient bed mixing (real `farfield_dir` bank if provided, else synthetic
-///      <500 Hz-dominant terminal roar) using a 50/50 hard-SNR split:
-///      50% U(-4, 0] dB / 50% U(0, +10] dB
+///      <500 Hz-dominant terminal roar) at uniform SNR in [-4, +10] dB
 ///   4. Shared stereo level scaling to final mixture RMS in [-40, -6] dBFS (no post-mix unit norm).
 #[allow(dead_code)]
 fn farfield_positive_sample<R: Rng>(
@@ -4286,7 +4275,7 @@ fn farfield_positive_sample_with_root<R: Rng>(
         None => generate_synthetic_farfield_ambient_bed(n, sample_rate, rng),
     };
 
-    // 4. Mix piano + ambient bed with 50/50 hard-SNR split: 50% U(-4, 0] dB / 50% U(0, +10] dB
+    // 4. Mix piano + ambient bed at uniform SNR in [-4, +10] dB
     let piano_rms = stereo_rms(&sample.0, &sample.1);
     let bed_rms = stereo_rms(&bed_l, &bed_r);
     if bed_rms.is_finite() && bed_rms >= 1e-7 {
@@ -8615,22 +8604,17 @@ mod tests {
     }
 
     #[test]
-    fn sample_farfield_snr_db_50_50_split_bounds_and_determinism() {
-        // Pin contract constants to exact literals independently of sampler internals
-        assert_eq!(FARFIELD_HARD_SNR_PROB, 0.5);
-        assert_eq!(FARFIELD_HARD_SNR_MIN_DB, -4.0);
-        assert_eq!(FARFIELD_SNR_SPLIT_DB, 0.0);
-        assert_eq!(FARFIELD_EASY_SNR_MAX_DB, 10.0);
+    fn sample_farfield_snr_db_uniform_bounds_and_determinism() {
+        assert_eq!(FARFIELD_SNR_MIN_DB, -4.0);
+        assert_eq!(FARFIELD_SNR_MAX_DB, 10.0);
 
         const N_DRAWS: usize = 10_000;
         let seed = 20260417u64;
         let mut rng1 = StdRng::seed_from_u64(seed);
         let mut rng2 = StdRng::seed_from_u64(seed);
 
-        let mut hard_count = 0usize;
-        let mut moderate_count = 0usize;
-        let mut hard_sum = 0.0f64;
-        let mut moderate_sum = 0.0f64;
+        let mut le_zero_count = 0usize;
+        let mut total_sum = 0.0f64;
         let mut min_val = f64::INFINITY;
         let mut max_val = f64::NEG_INFINITY;
 
@@ -8649,48 +8633,24 @@ mod tests {
             );
             min_val = min_val.min(v1);
             max_val = max_val.max(v1);
+            total_sum += v1;
             if v1 <= 0.0f64 {
-                assert!(
-                    (-4.0f64..=0.0f64).contains(&v1),
-                    "hard SNR draw {v1} out of [-4.0, 0.0]"
-                );
-                hard_count += 1;
-                hard_sum += v1;
-            } else {
-                assert!(
-                    (0.0f64..=10.0f64).contains(&v1),
-                    "moderate SNR draw {v1} out of [0.0, 10.0]"
-                );
-                moderate_count += 1;
-                moderate_sum += v1;
+                le_zero_count += 1;
             }
         }
 
-        assert_eq!(hard_count + moderate_count, N_DRAWS);
-        let hard_frac = (hard_count as f64) / (N_DRAWS as f64);
-        let moderate_frac = (moderate_count as f64) / (N_DRAWS as f64);
+        let le_zero_frac = (le_zero_count as f64) / (N_DRAWS as f64);
+        let mean_val = total_sum / (N_DRAWS as f64);
+        assert!(min_val < -3.9, "expected draws near -4.0 dB, got min={min_val}");
+        assert!(max_val > 9.9, "expected draws near +10.0 dB, got max={max_val}");
+        // Uniform[-4, 10]: P(X <= 0) = 4/14 = 0.2857, E[X] = +3.0 dB
         assert!(
-            (0.48..=0.52).contains(&hard_frac),
-            "expected hard [-4.0, 0.0] dB fraction in 50% ± 2%, got {:.4} ({hard_count}/{N_DRAWS})",
-            hard_frac
+            (0.265..=0.305).contains(&le_zero_frac),
+            "expected <= 0 dB fraction near 4/14 (0.2857), got {le_zero_frac:.4}"
         );
         assert!(
-            (0.48..=0.52).contains(&moderate_frac),
-            "expected moderate [0.0, 10.0] dB fraction in 50% ± 2%, got {:.4} ({moderate_count}/{N_DRAWS})",
-            moderate_frac
-        );
-        // Verify full-range uniform coverage in both halves (mean -2.0 dB and +5.0 dB)
-        assert!(min_val < -3.9, "expected draws near -4.0 dB lower bound, got min={min_val}");
-        assert!(max_val > 9.9, "expected draws near +10.0 dB upper bound, got max={max_val}");
-        let hard_mean = hard_sum / (hard_count as f64);
-        let moderate_mean = moderate_sum / (moderate_count as f64);
-        assert!(
-            (-2.15..=-1.85).contains(&hard_mean),
-            "expected hard-regime mean near -2.0 dB, got {hard_mean:.4}"
-        );
-        assert!(
-            (4.75..=5.25).contains(&moderate_mean),
-            "expected moderate-regime mean near +5.0 dB, got {moderate_mean:.4}"
+            (2.85..=3.15).contains(&mean_val),
+            "expected uniform mean near +3.0 dB, got {mean_val:.4}"
         );
     }
 
