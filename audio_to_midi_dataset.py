@@ -21,7 +21,7 @@ import matplotlib.pyplot as plt
 import matplotlib.ticker as ticker
 from jaxtyping import Array, Float, Integer
 from numpy.typing import NDArray
-from typing import Optional, List
+from typing import Optional, List, Sequence
 from threading import Lock
 import math
 import modelutil
@@ -393,6 +393,32 @@ class AudioToMidiDatasetLoader:
 
         return midi_events, audio_samples, sample_names
     
+    @staticmethod
+    def _validate_optional_bool_mask(
+        mask: Optional[Sequence[bool]],
+        expected_len: int,
+        arg_name: str,
+    ) -> Optional[np.ndarray]:
+        if mask is None:
+            return None
+        if isinstance(mask, np.ndarray):
+            if mask.ndim != 1:
+                raise ValueError(f"{arg_name} must be a 1D bool array, got shape {mask.shape}")
+            if mask.dtype != np.bool_:
+                raise TypeError(f"{arg_name} must have dtype=bool, got {mask.dtype}")
+            arr = np.ascontiguousarray(mask, dtype=bool)
+        else:
+            vals = list(mask)
+            for item in vals:
+                if not isinstance(item, (bool, np.bool_)):
+                    raise TypeError(f"{arg_name} elements must be bool, got {type(item).__name__}")
+            arr = np.asarray(vals, dtype=bool)
+        if arr.shape[0] != expected_len:
+            raise ValueError(
+                f"{arg_name} length {arr.shape[0]} does not match expected length {expected_len}"
+            )
+        return arr
+
     @classmethod
     def load_samples_with_transformations(
         cls,
@@ -405,8 +431,14 @@ class AudioToMidiDatasetLoader:
         skip_cache: bool = False,
         apply_sustain: bool = True,
         include_finger_release: bool = False,
+        farfield_positive_mask: Optional[Sequence[bool]] = None,
     ):
         extra_kw = {"include_finger_release": True} if include_finger_release else {}
+        ff_mask_arr = cls._validate_optional_bool_mask(
+            farfield_positive_mask, len(samples), "farfield_positive_mask"
+        )
+        if ff_mask_arr is not None:
+            extra_kw["farfield_positive_mask"] = ff_mask_arr
         target_dim = PACKED_TARGET_WITH_KEY_RELEASE_DIM if include_finger_release else MIDI_EVENT_VOCCAB_SIZE
         if cls._should_use_preloaded_rust(
             "load_events_and_audio_with_transformations",
@@ -445,7 +477,11 @@ class AudioToMidiDatasetLoader:
                 **extra_kw,
             )
         except TypeError as exc:
-            if not cls._is_unsupported_apply_sustain_error(exc) or include_finger_release:
+            if (
+                not cls._is_unsupported_apply_sustain_error(exc)
+                or include_finger_release
+                or ff_mask_arr is not None
+            ):
                 raise
             if apply_sustain:
                 raise RuntimeError(
