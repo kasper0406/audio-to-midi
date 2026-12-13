@@ -1695,17 +1695,34 @@ class DualAxisFeedForward(eqx.Module):
         return self.dropout(out, inference=inference, key=key)
 
 
-def _attn_res_precompute_logits(v: Array, query_matrix: Array) -> Array:
-    """Compute RMSNorm-scaled AttnRes logits in FP32 for one depth value across all queries.
+def _attn_res_prepare(v: Array, query_matrix: Array, theta: Array) -> Tuple[Array, Array]:
+    """Normalize a depth value with overflow-safe max-rescaled RMSNorm and bounded channel gain.
 
-    Uses `dot(v / rms(v), q) == dot(v, q) * rsqrt(mean(v^2) + eps)` so each depth
-    representation `v_k` is normalized and read ONCE rather than once per downstream mixer,
-    while keeping all dot products and query gradients strictly in FP32.
+    Computes:
+        scale  = max(max_c |x_c|, 1e-2)
+        z      = x / scale
+        u      = z * rsqrt(mean(z^2) + (1e-2 / scale)^2)
+        logits = matmul(u, query_matrix.T)
+        gain   = 1.0 + 0.5 * tanh(theta)      in (0.5, 1.5)
+        value  = (u * gain).astype(v.dtype)
+
+    Each depth representation `v_k` is normalized once for both downstream query dot products
+    and cached values, bounding cached value RMS <= 1.5 while keeping finite gradients on exact
+    zeros and preventing FP16/BF16 overflow on large activations.
     """
-    v_f32 = v.astype(jnp.float32)
-    inv_rms = jax.lax.rsqrt(jnp.mean(jnp.square(v_f32), axis=-1, keepdims=True) + 1e-6)
-    dots = jnp.matmul(v_f32, query_matrix.astype(jnp.float32).T)
-    return dots * inv_rms
+    x = v.astype(jnp.float32)
+    eps = jnp.asarray(1e-2, dtype=jnp.float32)
+    scale = jnp.maximum(jnp.max(jnp.abs(x), axis=-1, keepdims=True), eps)
+    z = x / scale
+    u = z * jax.lax.rsqrt(
+        jnp.mean(z * z, axis=-1, keepdims=True) + jnp.square(eps / scale)
+    )
+    logits = jnp.matmul(u, query_matrix.astype(jnp.float32).T)
+    gain = jnp.asarray(1.0, dtype=jnp.float32) + jnp.asarray(0.5, dtype=jnp.float32) * jnp.tanh(
+        theta.astype(jnp.float32)
+    )
+    value = (u * gain).astype(v.dtype)
+    return value, logits
 
 
 def _attn_res_weighted_sum(values: Tuple[Array, ...], logits_stack: Array) -> Array:
@@ -1717,20 +1734,36 @@ def _attn_res_weighted_sum(values: Tuple[Array, ...], logits_stack: Array) -> Ar
     return acc.astype(values[0].dtype)
 
 
-def _attn_res_mix(values: Tuple[Array, ...], query: Array) -> Array:
-    """Depth-wise Attention Residuals (AttnRes) mixing over prior depth representations.
+def _attn_res_mix(
+    values: Tuple[Array, ...],
+    query: Array,
+    value_gains: Optional[Tuple[Array, ...]] = None,
+) -> Array:
+    """Depth-wise Normalized Attention Residuals (Norm-AttnRes) mixing over prior depth representations.
 
-    Computes per-(frame, key) softmax weights over RMS-normalized depth sources:
-        alpha_i(t, k) = softmax_i( dot(RMSNorm(v_i[t, k]), query) )
-        out[t, k]     = sum_i alpha_i(t, k) * v_i[t, k]
-    Zero-initialized `query = 0` yields uniform convex weights `1 / len(values)`.
+    Computes per-(frame, key) softmax weights over max-rescaled RMS-normalized depth sources,
+    applying bounded per-depth/per-channel learned gains `1.0 + 0.5 * tanh(theta_i)` to the
+    normalized cached values:
+        u_i            = RMSNorm_safe(v_i, eps=1e-2)
+        alpha_i(t, k)  = softmax_i( dot(u_i[t, k], query) )
+        val_i          = u_i * (1.0 + 0.5 * tanh(theta_i))
+        out[t, k]      = sum_i alpha_i(t, k) * val_i[t, k]
+    Zero-initialized `query = 0` yields uniform convex weights `1 / len(values)`,
+    and zero-initialized `theta_i = 0` yields unit gain `1.0`.
     """
     q_mat = query[None, :]
-    logits = jnp.stack(
-        [_attn_res_precompute_logits(v, q_mat)[..., 0] for v in values],
-        axis=0,
-    )
-    return _attn_res_weighted_sum(tuple(values), logits)
+    if value_gains is None:
+        thetas = tuple(jnp.zeros((values[0].shape[-1],), dtype=jnp.float32) for _ in values)
+    else:
+        if len(value_gains) != len(values):
+            raise ValueError(
+                f"Expected {len(values)} value_gains to match values, got {len(value_gains)}"
+            )
+        thetas = value_gains
+    prepared = [_attn_res_prepare(v, q_mat, theta) for v, theta in zip(values, thetas)]
+    norm_values = tuple(val for val, _ in prepared)
+    logits = jnp.stack([lg[..., 0] for _, lg in prepared], axis=0)
+    return _attn_res_weighted_sum(norm_values, logits)
 
 
 class DualAxisLayer(eqx.Module):
@@ -1895,18 +1928,20 @@ class DualAxisLayer(eqx.Module):
 
 
 class DualAxisTransformerStack(eqx.Module):
-    """Stack of `num_layers` DualAxisLayers with 88-key positional embeddings and AttnRes.
+    """Stack of `num_layers` DualAxisLayers with 88-key positional embeddings and Norm-AttnRes.
 
-    Version 2 (default) uses Moonshot-style depth-wise Attention Residuals (`depth_attn_queries`)
-    over the stem representation `v_0` and each layer delta `v_1..v_L`, plus per-head relative
-    semitone frequency bias (`freq_rel_bias`). Version 1 preserves legacy residual checkpoint
-    compatibility. Supports per-layer `jax.checkpoint` (`remat=True`, including depth mixers) for
-    memory-efficient training and `unroll=True` for static loop-free CoreML/StableHLO export.
+    Version 2 (default) uses Normalized depth-wise Attention Residuals (`depth_attn_queries` +
+    bounded per-depth/per-channel `depth_attn_value_gains`) over the stem representation `v_0`
+    and each layer delta `v_1..v_L`, plus per-head relative semitone frequency bias
+    (`freq_rel_bias`). Version 1 preserves legacy residual checkpoint compatibility. Supports
+    per-layer `jax.checkpoint` (`remat=True`, including depth mixers) for memory-efficient
+    training and `unroll=True` for static loop-free CoreML/StableHLO export.
     """
 
     freq_pos_emb: Array
     layers: DualAxisLayer
     depth_attn_queries: Optional[Tuple[Array, ...]]
+    depth_attn_value_gains: Optional[Tuple[Array, ...]]
     num_layers: int = eqx.field(static=True)
     num_keys: int = eqx.field(static=True)
     hidden_dim: int = eqx.field(static=True)
@@ -1961,9 +1996,18 @@ class DualAxisTransformerStack(eqx.Module):
 
         keys = _split_key(layers_key, num=self.num_layers)
         self.layers = eqx.filter_vmap(make_layer)(keys)
-        # 1D zero-initialized depth queries for v2 (None for legacy v1 checkpoints)
+        # 1D zero-initialized depth queries and value gains for v2 (None for legacy v1 checkpoints);
+        # kept outside eqx.filter_vmap so every 1D leaf routes to AdamW (weight_decay=0.0).
         self.depth_attn_queries = (
             tuple(jnp.zeros((self.hidden_dim,), dtype=jnp.float32) for _ in range(self.num_layers))
+            if use_v2
+            else None
+        )
+        self.depth_attn_value_gains = (
+            tuple(
+                jnp.zeros((self.hidden_dim,), dtype=jnp.float32)
+                for _ in range(self.num_layers + 1)
+            )
             if use_v2
             else None
         )
@@ -2045,7 +2089,16 @@ class DualAxisTransformerStack(eqx.Module):
             output, _ = jax.lax.scan(f, v0, (dynamic_layers, layer_keys))
             return output
 
-        # Version 2: AttnRes depth mixing + per-layer checkpointing (incl. mixers when remat='full')
+        # Version 2: Norm-AttnRes depth mixing + per-layer checkpointing (incl. mixers when remat='full')
+        if (
+            self.depth_attn_value_gains is None
+            or len(self.depth_attn_value_gains) != self.num_layers + 1
+        ):
+            raise ValueError(
+                f"DualAxisTransformerStack v2 requires {self.num_layers + 1} "
+                f"depth_attn_value_gains leaves, got {None if self.depth_attn_value_gains is None else len(self.depth_attn_value_gains)}"
+            )
+
         def _run_layer(dynamic_layer, h_in, layer_key):
             layer = eqx.combine(dynamic_layer, static_layer)
             return layer(
@@ -2068,10 +2121,10 @@ class DualAxisTransformerStack(eqx.Module):
             if use_full_remat
             else _run_layer
         )
-        logits_fn = (
-            jax.checkpoint(_attn_res_precompute_logits)
+        prepare_fn = (
+            jax.checkpoint(_attn_res_prepare)
             if use_full_remat
-            else _attn_res_precompute_logits
+            else _attn_res_prepare
         )
         mix_fn = (
             jax.checkpoint(_attn_res_weighted_sum)
@@ -2079,15 +2132,16 @@ class DualAxisTransformerStack(eqx.Module):
             else _attn_res_weighted_sum
         )
 
-        # Precompute RMSNorm-scaled depth logits once per depth representation only for downstream
+        # Normalize each depth value once for both cached values (bounded RMS <= 1.5) and downstream
         # queries (`query_matrix[i:]` for layer `i`'s delta), avoiding dead upper-triangle query dots
-        # while keeping exact bit-for-bit AttnRes math and zero 5D FP32 activation stacks.
+        # and zero 5D FP32 activation stacks while preserving the raw `v0` bypass into layer 0.
         query_matrix = jnp.stack(self.depth_attn_queries, axis=0)  # (L, C)
-        depth_values: list[Array] = [v0]
-        depth_logits: list[Tuple[int, Array]] = [(0, logits_fn(v0, query_matrix))]
+        v0_val, v0_logits = prepare_fn(v0, query_matrix, self.depth_attn_value_gains[0])
+        depth_values: list[Array] = [v0_val]
+        depth_logits: list[Tuple[int, Array]] = [(0, v0_logits)]
         for i in range(self.num_layers):
             if i == 0:
-                h_in = depth_values[0]
+                h_in = v0
             else:
                 q_idx = i - 1
                 logits_i = jnp.stack(
@@ -2098,8 +2152,11 @@ class DualAxisTransformerStack(eqx.Module):
             dynamic_layer = jax.tree_util.tree_map(lambda a: a[i], dynamic_layers)
             layer_key = None if layer_keys is None else layer_keys[i]
             delta = layer_fn(dynamic_layer, h_in, layer_key)
-            depth_values.append(delta)
-            depth_logits.append((i, logits_fn(delta, query_matrix[i:])))
+            delta_val, delta_logits = prepare_fn(
+                delta, query_matrix[i:], self.depth_attn_value_gains[i + 1]
+            )
+            depth_values.append(delta_val)
+            depth_logits.append((i, delta_logits))
 
         final_q_idx = self.num_layers - 1
         final_logits = jnp.stack(

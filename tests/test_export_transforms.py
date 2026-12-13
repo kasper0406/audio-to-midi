@@ -27,7 +27,7 @@ from export_transforms import (
     ExportDualAxisLayer,
     ExportDualAxisTransformerStack,
     ExportSelfAttention,
-    attn_res_precompute_logits_fp16_safe,
+    attn_res_prepare_fp16_safe,
     calculate_rope_interleaved,
     calculate_rope_rotate_half,
     fp32_input_region,
@@ -42,7 +42,7 @@ from model import (
     DualAxisTransformerStack,
     OutputSequenceGenerator,
     SelfAttention,
-    _attn_res_precompute_logits,
+    _attn_res_prepare,
     model_config,
 )
 from rope import calculate_rope, precompute_frequencies
@@ -102,16 +102,22 @@ def _make(cfg, seed):
 
 
 def _with_nonzero_v2_params(model, seed: int = 99):
-    """Populate realistic non-zero Dual-Axis v2 freq_rel_bias and depth_attn_queries."""
-    k_bias, k_queries = jax.random.split(jax.random.PRNGKey(seed), 2)
+    """Populate realistic non-zero Dual-Axis v2 freq_rel_bias, queries, and value gains."""
+    k_bias, k_queries, k_gains = jax.random.split(jax.random.PRNGKey(seed), 3)
     rel_bias = jax.random.normal(k_bias, model.transformer.layers.freq_rel_bias.shape) * 0.5
     q_keys = jax.random.split(k_queries, len(model.transformer.depth_attn_queries))
     queries = tuple(
         jax.random.normal(k, q.shape) * 0.5
         for k, q in zip(q_keys, model.transformer.depth_attn_queries)
     )
+    g_keys = jax.random.split(k_gains, len(model.transformer.depth_attn_value_gains))
+    gains = tuple(
+        jax.random.normal(k, g.shape) * 1.2
+        for k, g in zip(g_keys, model.transformer.depth_attn_value_gains)
+    )
     model = eqx.tree_at(lambda m: m.transformer.layers.freq_rel_bias, model, rel_bias)
     model = eqx.tree_at(lambda m: m.transformer.depth_attn_queries, model, queries)
+    model = eqx.tree_at(lambda m: m.transformer.depth_attn_value_gains, model, gains)
     return model
 
 
@@ -229,35 +235,40 @@ def test_bfloat16_attention_matches_xla_precision():
     )
 
 
-def test_attn_res_fp16_safe_logits_matches_fp32_and_avoids_fp16_overflow():
-    """Scale-invariant AttnRes RMSNorm matches model._attn_res_precompute_logits in fp32
+def test_attn_res_fp16_safe_prepare_matches_fp32_and_avoids_fp16_overflow():
+    """Overflow-safe Norm-AttnRes prepare matches model._attn_res_prepare in fp32
     and stays overflow-/NaN-free in pure fp16 across realistic & heterogeneous magnitudes."""
     q = jax.random.normal(jax.random.PRNGKey(30), (6, 128), dtype=jnp.float32) * 0.2
+    theta = jax.random.normal(jax.random.PRNGKey(32), (128,), dtype=jnp.float32) * 1.5
+    gain = jnp.asarray(1.0, dtype=jnp.float32) + jnp.asarray(0.5, dtype=jnp.float32) * jnp.tanh(theta)
     base = jax.random.normal(jax.random.PRNGKey(31), (8, 16, 128), dtype=jnp.float32)
-
-    def _pure_fp16_safe_logits(v, qm):
-        vf = v.astype(jnp.float16)
-        qf = qm.astype(jnp.float16)
-        floor = jnp.asarray(0.0625, dtype=jnp.float16)
-        scale = jnp.maximum(jnp.max(jnp.abs(vf), axis=-1, keepdims=True), floor)
-        v_scaled = vf / scale
-        eps_term = jnp.square(jnp.asarray(1e-3, dtype=jnp.float16) / scale)
-        inv_rms = jax.lax.rsqrt(jnp.mean(jnp.square(v_scaled), axis=-1, keepdims=True) + eps_term)
-        return jnp.matmul(v_scaled, jnp.transpose(qf)) * inv_rms
 
     # Uniformly scaled activations + heterogeneous spike channel [500, 1, ..., 1] (500:1 ratio)
     hetero = jnp.ones((4, 8, 128), dtype=jnp.float32).at[..., 0].set(500.0)
     cases = [(f"amp={amp}", base * amp) for amp in (0.0, 1e-4, 1.0, 500.0, 15000.0)]
     cases.append(("hetero_500_to_1", hetero))
     for label, v in cases:
-        ref = _attn_res_precompute_logits(v, q)
-        got_f32 = attn_res_precompute_logits_fp16_safe(v, q)
-        np.testing.assert_allclose(np.asarray(got_f32), np.asarray(ref), rtol=1e-5, atol=1e-5, err_msg=label)
-
-        got_f16 = _pure_fp16_safe_logits(v, q)
-        assert bool(jnp.all(jnp.isfinite(got_f16))), f"non-finite pure-fp16 at {label}"
+        ref_val, ref_logits = _attn_res_prepare(v, q, theta)
+        got_val_f32, got_logits_f32 = attn_res_prepare_fp16_safe(v, q, gain)
         np.testing.assert_allclose(
-            np.asarray(got_f16, np.float32), np.asarray(ref, np.float32), rtol=1e-2, atol=2e-2, err_msg=label
+            np.asarray(got_val_f32), np.asarray(ref_val), rtol=1e-5, atol=1e-5, err_msg=f"val/{label}"
+        )
+        np.testing.assert_allclose(
+            np.asarray(got_logits_f32), np.asarray(ref_logits), rtol=1e-5, atol=1e-5, err_msg=f"logits/{label}"
+        )
+
+        # Directly exercise production attn_res_prepare_fp16_safe in pure FP16 arithmetic
+        got_val_f16, got_logits_f16 = attn_res_prepare_fp16_safe(
+            v.astype(jnp.float16), q.astype(jnp.float16), gain.astype(jnp.float16), compute_dtype=jnp.float16
+        )
+        assert got_val_f16.dtype == jnp.float16 and got_logits_f16.dtype == jnp.float16
+        assert bool(jnp.all(jnp.isfinite(got_val_f16))), f"non-finite pure-fp16 value at {label}"
+        assert bool(jnp.all(jnp.isfinite(got_logits_f16))), f"non-finite pure-fp16 logits at {label}"
+        np.testing.assert_allclose(
+            np.asarray(got_val_f16, np.float32), np.asarray(ref_val, np.float32), rtol=2e-2, atol=2e-2, err_msg=f"val16/{label}"
+        )
+        np.testing.assert_allclose(
+            np.asarray(got_logits_f16, np.float32), np.asarray(ref_logits, np.float32), rtol=2e-2, atol=2e-2, err_msg=f"logits16/{label}"
         )
 
     # Verify the naive formula genuinely overflows in pure fp16 at amp=500 (matching real v0.3.0).
@@ -329,6 +340,18 @@ def test_dual_axis_v2_nonzero_freq_rel_bias_and_attn_res_parity(rope_layout):
         float(jnp.max(jnp.abs(getattr(got, head) - getattr(zero_q_got, head)))) for head in HEADS
     )
     assert max_q_effect > 1e-2
+
+    # Explicitly prove depth_attn_value_gains is active (not dropped or zeroed).
+    zero_g_model = eqx.tree_at(
+        lambda m: m.transformer.depth_attn_value_gains,
+        model,
+        tuple(jnp.zeros_like(g) for g in model.transformer.depth_attn_value_gains),
+    )
+    zero_g_got = _predict(prepare_model_for_coreml_export(zero_g_model, rope_layout=rope_layout), state, x, rope)
+    max_g_effect = max(
+        float(jnp.max(jnp.abs(getattr(got, head) - getattr(zero_g_got, head)))) for head in HEADS
+    )
+    assert max_g_effect > 1e-2
 
     if rope_layout == "half":
         kwargs = dict(sample_rate=cfg["sample_rate"], duration=0.25, max_pos=64, dtype=jnp.float16)
