@@ -244,8 +244,8 @@ class ExportDualAxisLayer(eqx.Module):
     freq_attn_norm: eqx.nn.LayerNorm
     freq_attn: eqx.Module
     freq_bias_matrix: Optional[jax.Array]
-    freq_ffn_norm: eqx.nn.LayerNorm
-    freq_ffn: eqx.Module
+    freq_ffn_norm: Optional[eqx.nn.LayerNorm]
+    freq_ffn: Optional[eqx.Module]
     time_attn_norm: eqx.nn.LayerNorm
     time_attn: eqx.Module
     time_ffn_norm: eqx.nn.LayerNorm
@@ -285,12 +285,18 @@ class ExportDualAxisLayer(eqx.Module):
             unroll=unroll,
         )
         h = inputs + d_fa
-        d_ff = self.freq_ffn(
-            _layer_norm_3d(self.freq_ffn_norm, h),
-            enable_dropout=False,
-            key=k_ff,
-        )
-        h = h + d_ff
+        d_ff: Optional[jax.Array] = None
+        if self.freq_ffn is not None:
+            if self.freq_ffn_norm is None:
+                raise ValueError("ExportDualAxisLayer.freq_ffn is set without freq_ffn_norm")
+            d_ff = self.freq_ffn(
+                _layer_norm_3d(self.freq_ffn_norm, h),
+                enable_dropout=False,
+                key=k_ff,
+            )
+            h = h + d_ff
+        elif self.freq_ffn_norm is not None:
+            raise ValueError("ExportDualAxisLayer.freq_ffn_norm is set without freq_ffn")
 
         h_kt = jnp.transpose(h, (1, 0, 2))
         d_ta = self.time_attn(
@@ -308,7 +314,11 @@ class ExportDualAxisLayer(eqx.Module):
             key=k_tf,
         )
         if return_delta:
-            delta_freq = d_fa.astype(jnp.float32) + d_ff.astype(jnp.float32)
+            delta_freq = (
+                d_fa.astype(jnp.float32)
+                if d_ff is None
+                else d_fa.astype(jnp.float32) + d_ff.astype(jnp.float32)
+            )
             delta_time = jnp.transpose(
                 d_ta.astype(jnp.float32) + d_tf.astype(jnp.float32), (1, 0, 2)
             )
@@ -469,14 +479,17 @@ def _root_function(op):
     return block
 
 
-def fp32_input_region(function) -> set:
+def fp32_input_region(function, *, fp32_dtype=None) -> set:
     """The ops reachable from ``function``'s inputs through fp32 values only.
 
     Starting at the inputs, an op joins the region when all its outputs are fp32
     tensors/scalars, and the walk continues through those outputs. A ``cast`` to
     fp16 (the stem's ``.astype(backbone_dtype)``) therefore ends the region.
     """
-    from coremltools.converters.mil.mil import types
+    if fp32_dtype is None:
+        from coremltools.converters.mil.mil import types
+
+        fp32_dtype = types.fp32
 
     region = set()
     stack = list(function.inputs.values())
@@ -485,15 +498,204 @@ def fp32_input_region(function) -> set:
         for op in var.child_ops:
             if op in region:
                 continue
-            if not op.outputs or any(out.dtype != types.fp32 for out in op.outputs):
+            if not op.outputs or any(out.dtype != fp32_dtype for out in op.outputs):
                 continue
             region.add(op)
             stack.extend(op.outputs)
     return region
 
 
-def fp32_input_region_selector():
-    """``op_selector`` for ``common::add_fp16_cast`` that keeps :func:`fp32_input_region` in fp32.
+_FP32_LAYOUT_OPS = frozenset(
+    {"transpose", "reshape", "squeeze", "expand_dims", "slice_by_index", "slice_by_size"}
+)
+_FP32_PROTECTED_CONSUMERS = frozenset({"layer_norm", "sigmoid"})
+
+
+def _iter_block_ops(block):
+    for op in getattr(block, "operations", ()):
+        yield op
+        for nested in getattr(op, "blocks", ()):
+            yield from _iter_block_ops(nested)
+
+
+def _get_binary_inputs(op):
+    if isinstance(op.inputs, dict):
+        return op.inputs.get("x"), op.inputs.get("y")
+    in_list = list(op.inputs)
+    return (in_list[0], in_list[1]) if len(in_list) >= 2 else (None, None)
+
+
+def _is_fp32_const_value(var, expected: float, fp32_dtype) -> bool:
+    if var is None or getattr(var, "dtype", None) != fp32_dtype:
+        return False
+    prod = getattr(var, "op", None)
+    if prod is not None and prod.op_type != "const":
+        return False
+    val = getattr(var, "val", None)
+    if val is None and prod is not None:
+        val_input = prod.inputs.get("val") if isinstance(prod.inputs, dict) else None
+        val = getattr(val_input, "val", val_input)
+    if val is None:
+        return False
+    arr = np.asarray(val, dtype=np.float64)
+    return arr.size > 0 and bool(np.all(arr == expected))
+
+
+def _trace_fp32_cast_origin(var, fp32_dtype) -> tuple[bool, Optional[list]]:
+    """Trace an fp32 ``add`` operand back through fp32 layout ops to an upcast or const.
+
+    Returns ``(is_cast_origin, fp32_ops_on_path)`` where ``is_cast_origin`` is True iff
+    the operand originates from a ``cast`` to fp32, and ``fp32_ops_on_path`` contains every
+    fp32 op on the path (or ``None`` if the operand comes from a non-const/non-cast op).
+    """
+    ops: list = []
+    cur = var
+    visited: set = set()
+    while cur is not None:
+        prod = getattr(cur, "op", None)
+        if prod is None:
+            if getattr(cur, "val", None) is not None and getattr(cur, "dtype", None) == fp32_dtype:
+                return False, ops
+            return False, None
+        if prod in visited:
+            return False, None
+        visited.add(prod)
+        if not prod.outputs or any(out.dtype != fp32_dtype for out in prod.outputs):
+            return False, None
+        if prod.op_type == "const":
+            return False, ops
+        if prod.op_type == "cast":
+            ops.append(prod)
+            return True, ops
+        if prod.op_type in _FP32_LAYOUT_OPS:
+            ops.append(prod)
+            # Follow the primary data tensor input (`x`)
+            in_vars = prod.inputs.values() if isinstance(prod.inputs, dict) else prod.inputs
+            cur = prod.inputs.get("x") if isinstance(prod.inputs, dict) else next(iter(in_vars), None)
+            continue
+        return False, None
+    return False, None
+
+
+def _match_decomposed_sigmoid(neg_op, src_var, fp32_dtype) -> list:
+    """Match JAX's decomposed fp32 sigmoid ``1 / (1 + exp(-x))`` starting at negation."""
+    if not neg_op.outputs or any(out.dtype != fp32_dtype for out in neg_op.outputs):
+        return []
+    is_neg = False
+    if neg_op.op_type == "neg":
+        x_in = neg_op.inputs.get("x") if isinstance(neg_op.inputs, dict) else next(iter(neg_op.inputs), None)
+        is_neg = x_in is src_var
+    elif neg_op.op_type == "sub":
+        x_in, y_in = _get_binary_inputs(neg_op)
+        is_neg = y_in is src_var and _is_fp32_const_value(x_in, 0.0, fp32_dtype)
+    elif neg_op.op_type == "mul":
+        x_in, y_in = _get_binary_inputs(neg_op)
+        is_neg = (x_in is src_var and _is_fp32_const_value(y_in, -1.0, fp32_dtype)) or (
+            y_in is src_var and _is_fp32_const_value(x_in, -1.0, fp32_dtype)
+        )
+    if not is_neg:
+        return []
+
+    matched: list = []
+    neg_out = neg_op.outputs[0]
+    for exp_op in getattr(neg_out, "child_ops", ()):
+        if exp_op.op_type != "exp" or not exp_op.outputs or any(out.dtype != fp32_dtype for out in exp_op.outputs):
+            continue
+        exp_out = exp_op.outputs[0]
+        for add1_op in getattr(exp_out, "child_ops", ()):
+            if add1_op.op_type != "add" or not add1_op.outputs or any(out.dtype != fp32_dtype for out in add1_op.outputs):
+                continue
+            ax, ay = _get_binary_inputs(add1_op)
+            if not (
+                (ax is exp_out and _is_fp32_const_value(ay, 1.0, fp32_dtype))
+                or (ay is exp_out and _is_fp32_const_value(ax, 1.0, fp32_dtype))
+            ):
+                continue
+            add1_out = add1_op.outputs[0]
+            for div_op in getattr(add1_out, "child_ops", ()):
+                if not div_op.outputs or any(out.dtype != fp32_dtype for out in div_op.outputs):
+                    continue
+                if div_op.op_type == "real_div":
+                    dx, dy = _get_binary_inputs(div_op)
+                    if dy is add1_out and _is_fp32_const_value(dx, 1.0, fp32_dtype):
+                        matched.extend((neg_op, exp_op, add1_op, div_op))
+                elif div_op.op_type == "reciprocal":
+                    matched.extend((neg_op, exp_op, add1_op, div_op))
+    return matched
+
+
+def _trace_fp32_protected_consumers(var, fp32_dtype) -> list:
+    """Walk forward from an fp32 ``add`` output through fp32 layout ops to ``layer_norm``,
+    fused ``sigmoid``, or JAX's decomposed ``1 / (1 + exp(-x))`` sigmoid chain."""
+    matched: list = []
+    stack = [(var, [])]
+    visited: set = set()
+    while stack:
+        cur_var, path_ops = stack.pop()
+        for child in getattr(cur_var, "child_ops", ()):
+            if child in visited:
+                continue
+            visited.add(child)
+            if not child.outputs or any(out.dtype != fp32_dtype for out in child.outputs):
+                continue
+            if child.op_type in _FP32_PROTECTED_CONSUMERS:
+                matched.extend(path_ops)
+                matched.append(child)
+            elif child.op_type in ("sub", "neg", "mul"):
+                sig_chain = _match_decomposed_sigmoid(child, cur_var, fp32_dtype)
+                if sig_chain:
+                    matched.extend(path_ops)
+                    matched.extend(sig_chain)
+            elif child.op_type in _FP32_LAYOUT_OPS:
+                for out in child.outputs:
+                    stack.append((out, [*path_ops, child]))
+    return matched
+
+
+def fp32_prenorm_sum_region(function, *, fp32_dtype=None) -> set:
+    """FP32-promoted decoder branch additions feeding ``layer_norm`` or ``sigmoid``.
+
+    Identifies the exact structural islands emitted by Arm B1 (``cond_conv + fb_conv -> cond_norm``)
+    and Arm C (``refine_h + refine_fb -> key_refine_norm``, ``key_logits + delta -> sigmoid``
+    in either fused ``sigmoid`` or JAX's decomposed ``1 / (1 + exp(-x))`` form):
+    an fp32 ``add`` whose operands originate from fp16->fp32 ``cast`` (or constant-folded fp32 bias)
+    with at least one ``cast`` operand, feeding an fp32 ``layer_norm`` or ``sigmoid`` chain.
+    Empty on all legacy models (v1/v2 Dual-Axis and 1D Transformer without B1/Arm C).
+    """
+    if fp32_dtype is None:
+        from coremltools.converters.mil.mil import types
+
+        fp32_dtype = types.fp32
+
+    region: set = set()
+    for op in _iter_block_ops(function):
+        if op.op_type != "add":
+            continue
+        if not op.outputs or any(out.dtype != fp32_dtype for out in op.outputs):
+            continue
+        x_var, y_var = _get_binary_inputs(op)
+        if x_var is None or y_var is None:
+            continue
+
+        x_is_cast, x_ops = _trace_fp32_cast_origin(x_var, fp32_dtype)
+        y_is_cast, y_ops = _trace_fp32_cast_origin(y_var, fp32_dtype)
+        if x_ops is None or y_ops is None or not (x_is_cast or y_is_cast):
+            continue
+
+        downstream = _trace_fp32_protected_consumers(op.outputs[0], fp32_dtype)
+        if not downstream:
+            continue
+
+        region.update(x_ops)
+        region.update(y_ops)
+        region.add(op)
+        region.update(downstream)
+    return region
+
+
+def fp32_input_region_selector(*, fp32_dtype=None):
+    """``op_selector`` for ``common::add_fp16_cast`` that keeps :func:`fp32_input_region`
+    and :func:`fp32_prenorm_sum_region` in fp32.
 
     The region is computed on the first call, before the pass has changed
     anything; the pass then asks about the original ops of that graph.
@@ -504,7 +706,10 @@ def fp32_input_region_selector():
         function = _root_function(op)
         key = id(function)
         if key not in regions:
-            regions[key] = (function, fp32_input_region(function))
+            protected = fp32_input_region(
+                function, fp32_dtype=fp32_dtype
+            ) | fp32_prenorm_sum_region(function, fp32_dtype=fp32_dtype)
+            regions[key] = (function, protected)
         return op not in regions[key][1]
 
     select.regions = regions  # for inspection in tests / logs

@@ -891,14 +891,20 @@ def load_newest_checkpoint(
     ckpt_metadata = checkpoint_manager.metadata()
     # orbax >= 0.11 returns a RootMetadata wrapping the dict passed at save time
     ckpt_metadata = getattr(ckpt_metadata, "custom_metadata", ckpt_metadata)
+    saved_raw = (ckpt_metadata or {}).get("model", {}) if isinstance(ckpt_metadata, dict) else {}
     saved_config = resolve_checkpoint_model_config(ckpt_metadata)
     if config is not None:
         override = dict(config)
-        if override.get("backbone") == "dual-axis" and "dual_axis_version" not in override:
-            override["dual_axis_version"] = saved_config["dual_axis_version"]
-        if "stem_mono" not in override:
-            override["stem_mono"] = saved_config["stem_mono"]
-        active_config = resolve_checkpoint_model_config({"model": override})
+        if "dims" in override:
+            if "transformer_hidden_dim" not in override:
+                override["transformer_hidden_dim"] = override["dims"][-1]
+            if override.get("dft_hop_length") is None:
+                raw_kernel = override.get(
+                    "raw_stem_kernel_size", saved_raw.get("raw_stem_kernel_size", 5)
+                )
+                override["dft_hop_length"] = raw_kernel * 2 ** (len(override["dims"]) - 1)
+        merged = {**saved_config, **override}
+        active_config = resolve_checkpoint_model_config({"model": merged})
     else:
         active_config = saved_config
 

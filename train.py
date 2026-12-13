@@ -5,6 +5,7 @@ import argparse
 import inspect
 import json
 import math
+import numbers
 import os
 import queue
 import shutil
@@ -510,7 +511,12 @@ def resolve_training_model_config(
     dual_axis_heads: Optional[int] = None,
     num_dual_axis_layers: Optional[int] = None,
     dual_axis_ffn_expansion: Optional[float] = None,
+    dual_axis_single_ffn: Optional[bool] = None,
     finger_release_head: Optional[bool] = None,
+    decoder_feedback_kernel_size: Optional[int] = None,
+    finger_release_refine: Optional[bool] = None,
+    finger_release_refine_kernel_size: Optional[int] = None,
+    finger_release_refine_dim: Optional[int] = None,
     explicit_args: Sequence[str] | set[str] = (),
 ) -> tuple[dict, int | None]:
     """Resolve the model config before constructing the model, honoring any existing checkpoint.
@@ -532,11 +538,56 @@ def resolve_training_model_config(
         if dual_axis_ffn_expansion is None
         else float(dual_axis_ffn_expansion)
     )
-    resolved_finger_release = (
-        bool(model_config["finger_release_head"])
-        if finger_release_head is None
-        else bool(finger_release_head)
+    def _require_optional_bool(name: str, val, default: bool) -> bool:
+        if val is None:
+            return bool(default)
+        if not isinstance(val, bool):
+            raise ValueError(f"{name} must be a bool, got {val!r}")
+        return val
+
+    def _require_optional_int(name: str, val, default: int) -> int:
+        if val is None:
+            return int(default)
+        if isinstance(val, bool) or not isinstance(val, numbers.Integral):
+            raise ValueError(f"{name} must be an integer, got {val!r}")
+        return int(val)
+
+    resolved_da_single_ffn = _require_optional_bool(
+        "dual_axis_single_ffn", dual_axis_single_ffn, model_config["dual_axis_single_ffn"]
     )
+    resolved_finger_release = _require_optional_bool(
+        "finger_release_head", finger_release_head, model_config["finger_release_head"]
+    )
+    resolved_fb_k = _require_optional_int(
+        "decoder_feedback_kernel_size",
+        decoder_feedback_kernel_size,
+        model_config["decoder_feedback_kernel_size"],
+    )
+    if resolved_fb_k != 0 and (resolved_fb_k < 5 or resolved_fb_k % 2 == 0):
+        raise ValueError(
+            f"decoder_feedback_kernel_size must be 0 (disabled) or an odd integer >= 5, got {resolved_fb_k}"
+        )
+    resolved_fr_refine = _require_optional_bool(
+        "finger_release_refine", finger_release_refine, model_config["finger_release_refine"]
+    )
+    resolved_fr_refine_k = _require_optional_int(
+        "finger_release_refine_kernel_size",
+        finger_release_refine_kernel_size,
+        model_config["finger_release_refine_kernel_size"],
+    )
+    if resolved_fr_refine_k < 3 or resolved_fr_refine_k % 2 == 0:
+        raise ValueError(
+            f"finger_release_refine_kernel_size must be an odd integer >= 3, got {resolved_fr_refine_k}"
+        )
+    resolved_fr_refine_dim = _require_optional_int(
+        "finger_release_refine_dim",
+        finger_release_refine_dim,
+        model_config["finger_release_refine_dim"],
+    )
+    if resolved_fr_refine_dim < 4:
+        raise ValueError(
+            f"finger_release_refine_dim must be an integer >= 4, got {resolved_fr_refine_dim}"
+        )
 
     ckpt_dir = Path(checkpoint_path)
     step_to_restore = None
@@ -559,7 +610,12 @@ def resolve_training_model_config(
         active_config["dual_axis_heads"] = resolved_da_heads
         active_config["num_dual_axis_layers"] = resolved_da_layers
         active_config["dual_axis_ffn_expansion"] = resolved_da_ffn_exp
+        active_config["dual_axis_single_ffn"] = resolved_da_single_ffn
         active_config["finger_release_head"] = resolved_finger_release
+        active_config["decoder_feedback_kernel_size"] = resolved_fb_k
+        active_config["finger_release_refine"] = resolved_fr_refine
+        active_config["finger_release_refine_kernel_size"] = resolved_fr_refine_k
+        active_config["finger_release_refine_dim"] = resolved_fr_refine_dim
         validate_model_config(active_config)
         return active_config, None
 
@@ -605,6 +661,14 @@ def resolve_training_model_config(
             f"--dual-axis-ffn-expansion={resolved_da_ffn_exp}: checkpoint was saved with "
             f"dual_axis_ffn_expansion={resolved['dual_axis_ffn_expansion']}."
         )
+    if "dual_axis_single_ffn" in explicit and resolved_da_single_ffn != bool(
+        resolved.get("dual_axis_single_ffn", False)
+    ):
+        raise ValueError(
+            f"Cannot resume checkpoint at {ckpt_dir} (step {step_to_restore}) with "
+            f"--dual-axis-single-ffn={resolved_da_single_ffn}: checkpoint was saved with "
+            f"dual_axis_single_ffn={bool(resolved.get('dual_axis_single_ffn', False))}."
+        )
     if "finger_release_head" in explicit and resolved_finger_release != bool(
         resolved.get("finger_release_head", False)
     ):
@@ -612,6 +676,41 @@ def resolve_training_model_config(
             f"Cannot resume checkpoint at {ckpt_dir} (step {step_to_restore}) with "
             f"--finger-release-head={resolved_finger_release}: checkpoint was saved with "
             f"finger_release_head={bool(resolved.get('finger_release_head', False))}."
+        )
+    if "decoder_feedback_kernel_size" in explicit and resolved_fb_k != int(
+        resolved.get("decoder_feedback_kernel_size", model_config["decoder_feedback_kernel_size"])
+    ):
+        raise ValueError(
+            f"Cannot resume checkpoint at {ckpt_dir} (step {step_to_restore}) with "
+            f"--decoder-feedback-kernel-size={resolved_fb_k}: checkpoint was saved with "
+            f"decoder_feedback_kernel_size={int(resolved.get('decoder_feedback_kernel_size', 0))}."
+        )
+    if "finger_release_refine" in explicit and resolved_fr_refine != bool(
+        resolved.get("finger_release_refine", False)
+    ):
+        raise ValueError(
+            f"Cannot resume checkpoint at {ckpt_dir} (step {step_to_restore}) with "
+            f"--finger-release-refine={resolved_fr_refine}: checkpoint was saved with "
+            f"finger_release_refine={bool(resolved.get('finger_release_refine', False))}."
+        )
+    if "finger_release_refine_kernel_size" in explicit and resolved_fr_refine_k != int(
+        resolved.get(
+            "finger_release_refine_kernel_size",
+            model_config["finger_release_refine_kernel_size"],
+        )
+    ):
+        raise ValueError(
+            f"Cannot resume checkpoint at {ckpt_dir} (step {step_to_restore}) with "
+            f"--finger-release-refine-kernel-size={resolved_fr_refine_k}: checkpoint was saved with "
+            f"finger_release_refine_kernel_size={int(resolved.get('finger_release_refine_kernel_size', model_config['finger_release_refine_kernel_size']))}."
+        )
+    if "finger_release_refine_dim" in explicit and resolved_fr_refine_dim != int(
+        resolved.get("finger_release_refine_dim", model_config["finger_release_refine_dim"])
+    ):
+        raise ValueError(
+            f"Cannot resume checkpoint at {ckpt_dir} (step {step_to_restore}) with "
+            f"--finger-release-refine-dim={resolved_fr_refine_dim}: checkpoint was saved with "
+            f"finger_release_refine_dim={int(resolved.get('finger_release_refine_dim', model_config['finger_release_refine_dim']))}."
         )
     validate_model_config(resolved)
     return resolved, step_to_restore
@@ -3047,12 +3146,60 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         ),
     )
     parser.add_argument(
+        "--dual-axis-single-ffn",
+        action=_TrackExplicitBooleanOptionalAction,
+        default=bool(model_config["dual_axis_single_ffn"]),
+        help=(
+            "Omit per-layer freq_ffn in Dual-Axis blocks (FreqAttn -> TimeAttn -> time_ffn) "
+            "uniformly across all layers (default: disabled)."
+        ),
+    )
+    parser.add_argument(
+        "--decoder-feedback-kernel-size",
+        type=int,
+        default=int(model_config["decoder_feedback_kernel_size"]),
+        action=_TrackExplicitInt,
+        help=(
+            "Optional Arm B1 parallel feedback-only temporal Conv2d kernel size (0 disables, "
+            "or odd integer >= 5 such as 7) inside DualAxisConditionedDecoder (default: 0)."
+        ),
+    )
+    parser.add_argument(
         "--finger-release-head",
         action=_TrackExplicitBooleanOptionalAction,
         default=bool(model_config["finger_release_head"]),
         help=(
             "Add lightweight auxiliary raw key-release linear heads (key_frame + key_offset) "
             "supervised by un-extended MIDI targets (default: disabled)."
+        ),
+    )
+    parser.add_argument(
+        "--finger-release-refine",
+        action=_TrackExplicitBooleanOptionalAction,
+        default=bool(model_config["finger_release_refine"]),
+        help=(
+            "Enable Arm C dedicated playable finger-release refinement residual branch inside "
+            "DualAxisConditionedDecoder (requires --finger-release-head; default: disabled)."
+        ),
+    )
+    parser.add_argument(
+        "--finger-release-refine-kernel-size",
+        type=int,
+        default=int(model_config["finger_release_refine_kernel_size"]),
+        action=_TrackExplicitInt,
+        help=(
+            "Temporal kernel size (odd integer >= 3) for Arm C finger-release refinement conv "
+            f"(default: {model_config['finger_release_refine_kernel_size']})."
+        ),
+    )
+    parser.add_argument(
+        "--finger-release-refine-dim",
+        type=int,
+        default=int(model_config["finger_release_refine_dim"]),
+        action=_TrackExplicitInt,
+        help=(
+            "Hidden channel width (>= 4) for Arm C finger-release refinement branch "
+            f"(default: {model_config['finger_release_refine_dim']})."
         ),
     )
     parser.add_argument(
@@ -3446,6 +3593,22 @@ def parse_args(
         parser.error(
             f"--dual-axis-ffn-expansion must be finite and > 0, got {args.dual_axis_ffn_expansion}"
         )
+    if args.decoder_feedback_kernel_size != 0 and (
+        args.decoder_feedback_kernel_size < 5 or args.decoder_feedback_kernel_size % 2 == 0
+    ):
+        parser.error(
+            "--decoder-feedback-kernel-size must be 0 (disabled) or an odd integer >= 5, "
+            f"got {args.decoder_feedback_kernel_size}"
+        )
+    if args.finger_release_refine_kernel_size < 3 or args.finger_release_refine_kernel_size % 2 == 0:
+        parser.error(
+            "--finger-release-refine-kernel-size must be an odd integer >= 3, "
+            f"got {args.finger_release_refine_kernel_size}"
+        )
+    if args.finger_release_refine_dim < 4:
+        parser.error(
+            f"--finger-release-refine-dim must be >= 4, got {args.finger_release_refine_dim}"
+        )
     # Only enforce cross-field dim/heads and stem/backbone checks in parse_args when
     # BOTH conflicting flags were explicitly supplied; otherwise defer to
     # resolve_training_model_config() so resuming a saved checkpoint (e.g. dim=160,
@@ -3459,6 +3622,16 @@ def parse_args(
             parser.error(
                 f"Dual-axis head_dim ({args.dual_axis_dim // args.dual_axis_heads}) must be even for RoPE"
             )
+    if "finger_release_refine" in explicit_args and "finger_release_head" in explicit_args:
+        if args.finger_release_refine and not args.finger_release_head:
+            parser.error("--finger-release-refine requires --finger-release-head")
+    if "backbone" in explicit_args and args.backbone != "dual-axis":
+        if "dual_axis_single_ffn" in explicit_args and args.dual_axis_single_ffn:
+            parser.error("--dual-axis-single-ffn is only valid with --backbone dual-axis")
+        if "decoder_feedback_kernel_size" in explicit_args and args.decoder_feedback_kernel_size != 0:
+            parser.error("--decoder-feedback-kernel-size > 0 is only valid with --backbone dual-axis")
+        if "finger_release_refine" in explicit_args and args.finger_release_refine:
+            parser.error("--finger-release-refine is only valid with --backbone dual-axis")
 
     if not math.isfinite(args.lr_min_ratio) or not (0.0 <= args.lr_min_ratio <= 1.0):
         parser.error(f"--lr-min-ratio must be finite and in [0.0, 1.0], got {args.lr_min_ratio}")
@@ -3545,7 +3718,12 @@ def main():
         dual_axis_heads=int(args.dual_axis_heads),
         num_dual_axis_layers=int(args.dual_axis_layers),
         dual_axis_ffn_expansion=float(args.dual_axis_ffn_expansion),
+        dual_axis_single_ffn=bool(args.dual_axis_single_ffn),
         finger_release_head=bool(args.finger_release_head),
+        decoder_feedback_kernel_size=int(args.decoder_feedback_kernel_size),
+        finger_release_refine=bool(args.finger_release_refine),
+        finger_release_refine_kernel_size=int(args.finger_release_refine_kernel_size),
+        finger_release_refine_dim=int(args.finger_release_refine_dim),
         explicit_args=getattr(args, "_explicit_args", set()),
     )
     if existing_step is not None:
@@ -3911,7 +4089,12 @@ def main():
     print(
         f"Starting training with stem_mono={active_config['stem_mono']}, "
         f"dual_axis_ffn_expansion={active_config['dual_axis_ffn_expansion']}, "
+        f"dual_axis_single_ffn={active_config.get('dual_axis_single_ffn', False)}, "
+        f"decoder_feedback_kernel_size={active_config.get('decoder_feedback_kernel_size', 0)}, "
         f"finger_release_head={include_finger_release}, "
+        f"finger_release_refine={active_config.get('finger_release_refine', False)} "
+        f"(dim={active_config.get('finger_release_refine_dim', 16)}, "
+        f"k={active_config.get('finger_release_refine_kernel_size', 7)}), "
         f"loss weights: {loss_weights}, "
         f"loss_options={loss_options}, "
         f"lr_schedule={args.lr_schedule}, lr_decay_steps={args.lr_decay_steps}, "
