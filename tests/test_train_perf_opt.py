@@ -306,8 +306,8 @@ def test_dual_axis_stack_remat_modes_and_attn_res_exact_parity(dtype):
 
 
 def test_dual_axis_stack_sliced_attn_res_matches_unsliced_oracle():
-    """Verify sliced query_matrix[i:] matches the unsliced Norm-AttnRes oracle."""
-    from model import _attn_res_prepare, _attn_res_weighted_sum
+    """Verify sliced query_matrix[i:] matches the original 3d7a674 unsliced AttnRes oracle."""
+    from model import _attn_res_precompute_logits, _attn_res_weighted_sum
 
     stack = DualAxisTransformerStack(
         hidden_dim=32,
@@ -325,12 +325,6 @@ def test_dual_axis_stack_sliced_attn_res_matches_unsliced_oracle():
         stack,
         tuple(jax.random.normal(k, (32,)) * 0.25 for k in q_keys),
     )
-    g_keys = jax.random.split(jax.random.PRNGKey(25), 5)
-    stack = eqx.tree_at(
-        lambda s: s.depth_attn_value_gains,
-        stack,
-        tuple(jax.random.normal(k, (32,)) * 0.8 for k in g_keys),
-    )
     stack = eqx.tree_at(
         lambda s: s.layers.freq_rel_bias,
         stack,
@@ -342,19 +336,17 @@ def test_dual_axis_stack_sliced_attn_res_matches_unsliced_oracle():
         v0 = inp + m.freq_pos_emb[None, :, :].astype(inp.dtype)
         dyn_layers, static_layer = eqx.partition(m.layers, eqx.is_inexact_array)
         q_mat = jnp.stack(m.depth_attn_queries, axis=0)
-        v0_val, v0_logits = _attn_res_prepare(v0, q_mat, m.depth_attn_value_gains[0])
-        d_vals = [v0_val]
-        d_logits = [v0_logits]
+        d_vals = [v0]
+        d_logits = [_attn_res_precompute_logits(v0, q_mat)]
         for i in range(m.num_layers):
-            h_in = v0 if i == 0 else _attn_res_weighted_sum(
+            h_in = d_vals[0] if i == 0 else _attn_res_weighted_sum(
                 tuple(d_vals), jnp.stack([dl[..., i - 1] for dl in d_logits], axis=0)
             )
             dl = jax.tree_util.tree_map(lambda a: a[i], dyn_layers)
             layer = eqx.combine(dl, static_layer)
             delta = layer(h_in, rope_freqs=rope, attention_implementation="xla", return_delta=True)
-            d_val, d_lg = _attn_res_prepare(delta, q_mat, m.depth_attn_value_gains[i + 1])
-            d_vals.append(d_val)
-            d_logits.append(d_lg)
+            d_vals.append(delta)
+            d_logits.append(_attn_res_precompute_logits(delta, q_mat))
         final_logits = jnp.stack([dl[..., m.num_layers - 1] for dl in d_logits], axis=0)
         return _attn_res_weighted_sum(tuple(d_vals), final_logits)
 
@@ -409,8 +401,8 @@ def test_coreml_export_transforms_work_for_both_dual_axis_versions(dual_axis_ver
     assert bool(jnp.all(jnp.isfinite(probs.to_packed())))
 
 
-def test_dual_axis_v2_parameter_tree_structure():
-    """Verify exact leaf paths, shapes, and dtypes for the Dual-Axis v2 Norm-AttnRes schema."""
+def test_v050_parameter_tree_structure_unchanged():
+    """Verify exact leaf paths, shapes, and dtypes match v0.5.0 Dual-Axis checkpoint schema."""
     cfg = _tiny_dual_axis_config()
     model, _state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(5))
     leaves = [
@@ -448,10 +440,6 @@ def test_dual_axis_v2_parameter_tree_structure():
         (".transformer.depth_attn_queries[0]", (32,), "float32"),
         (".transformer.depth_attn_queries[1]", (32,), "float32"),
         (".transformer.depth_attn_queries[2]", (32,), "float32"),
-        (".transformer.depth_attn_value_gains[0]", (32,), "float32"),
-        (".transformer.depth_attn_value_gains[1]", (32,), "float32"),
-        (".transformer.depth_attn_value_gains[2]", (32,), "float32"),
-        (".transformer.depth_attn_value_gains[3]", (32,), "float32"),
     ]
     assert transformer_leaves == expected_transformer_leaves
 

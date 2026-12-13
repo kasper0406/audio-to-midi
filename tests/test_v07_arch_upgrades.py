@@ -60,6 +60,7 @@ from rope import precompute_frequencies
 import train as train_mod
 
 ALL_7_HEADS = ("onset", "offset", "frame", "velocity", "pedal", "key_frame", "key_offset")
+V050_CKPT_ROOT = Path("/home/knielsen/.gemini/antigravity-cli/scratch/run_100k_v050_armB_poolv6/checkpoints")
 
 
 def _small_dual_axis_cfg(**overrides) -> dict:
@@ -126,8 +127,8 @@ def _full_v07_cfg(**overrides) -> dict:
 
 
 def _with_nonzero_v07_weights(model: OutputSequenceGenerator, seed: int = 77) -> OutputSequenceGenerator:
-    """Populate realistic nonzero weights in v2 Norm-AttnRes/bias + B1 fb_conv + C key_refine_*."""
-    keys = jax.random.split(jax.random.PRNGKey(seed), 7)
+    """Populate realistic nonzero weights in v2 AttnRes/bias + B1 fb_conv + C key_refine_*."""
+    keys = jax.random.split(jax.random.PRNGKey(seed), 6)
     tr = model.transformer
     if isinstance(tr, DualAxisTransformerStack):
         if tr.layers.freq_rel_bias is not None:
@@ -140,13 +141,6 @@ def _with_nonzero_v07_weights(model: OutputSequenceGenerator, seed: int = 77) ->
                 for k, q in zip(q_keys, tr.depth_attn_queries)
             )
             model = eqx.tree_at(lambda m: m.transformer.depth_attn_queries, model, queries)
-        if tr.depth_attn_value_gains is not None:
-            g_keys = jax.random.split(keys[6], len(tr.depth_attn_value_gains))
-            gains = tuple(
-                jax.random.normal(k, g.shape) * 0.8
-                for k, g in zip(g_keys, tr.depth_attn_value_gains)
-            )
-            model = eqx.tree_at(lambda m: m.transformer.depth_attn_value_gains, model, gains)
     dec = model.decoder
     if isinstance(dec, DualAxisConditionedDecoder):
         if dec.fb_conv is not None:
@@ -387,9 +381,9 @@ def test_legacy_default_pytree_fields_and_no_extra_leaves():
     assert not any("fb_conv" in p or "key_refine" in p for p in leaf_paths)
 
 
-# Serialized Orbax parameter manifest for a baseline Dual-Axis v2 (Norm-AttnRes) model
-# without optional Arm B1 / Arm C / single-FFN upgrades (_tiny_multires_dual_axis_cfg(finger_release_head=True), E=1).
-V07_BASELINE_TINY_DUAL_AXIS_MANIFEST: dict[tuple[str, ...], tuple[int, ...]] = {
+# Exact serialized Orbax parameter manifest captured from origin/main (c49ed34)
+# for _tiny_multires_dual_axis_cfg(finger_release_head=True), ensemble_size=1.
+C49ED34_TINY_DUAL_AXIS_MANIFEST: dict[tuple[str, ...], tuple[int, ...]] = {
     ("decoder", "cond_conv", "bias"): (1, 16, 1, 1),
     ("decoder", "cond_conv", "weight"): (1, 16, 20, 3, 1),
     ("decoder", "cond_gamma"): (1, 16),
@@ -443,9 +437,6 @@ V07_BASELINE_TINY_DUAL_AXIS_MANIFEST: dict[tuple[str, ...], tuple[int, ...]] = {
     ("dft_stem", "backbone", "freq_to_key", "out_proj", "weight"): (1, 16, 16),
     ("transformer", "depth_attn_queries", "0"): (1, 16),
     ("transformer", "depth_attn_queries", "1"): (1, 16),
-    ("transformer", "depth_attn_value_gains", "0"): (1, 16),
-    ("transformer", "depth_attn_value_gains", "1"): (1, 16),
-    ("transformer", "depth_attn_value_gains", "2"): (1, 16),
     ("transformer", "freq_pos_emb"): (1, 88, 16),
     ("transformer", "layers", "freq_attn", "key_proj", "weight"): (1, 2, 16, 16),
     ("transformer", "layers", "freq_attn", "output_proj", "weight"): (1, 2, 16, 16),
@@ -475,11 +466,10 @@ V07_BASELINE_TINY_DUAL_AXIS_MANIFEST: dict[tuple[str, ...], tuple[int, ...]] = {
 }
 
 
-def test_portable_baseline_dual_axis_checkpoint_restore_and_pre_norm_mismatch(tmp_path: Path):
-    """Self-contained CI check: build a baseline Dual-Axis v2 Norm-AttnRes Orbax checkpoint
-    omitting optional v0.7 B1/C/single-FFN metadata keys and verify clean restore, plus confirm
-    pre-Norm-AttnRes checkpoints lacking `depth_attn_value_gains` fail fast on restore."""
-    ckpt_dir = tmp_path / "baseline_v07_ckpt"
+def test_portable_legacy_c49ed34_checkpoint_restore_in_ci(tmp_path: Path):
+    """Self-contained CI check: build an Orbax checkpoint directly from the pinned c49ed34
+    manifest (independent of current OutputSequenceGenerator) and restore via load_newest_checkpoint."""
+    ckpt_dir = tmp_path / "legacy_c49ed34_ckpt"
     cfg = _tiny_multires_dual_axis_cfg(finger_release_head=True)
     legacy_meta = get_model_metadata(cfg)
     for k in (
@@ -493,7 +483,7 @@ def test_portable_baseline_dual_axis_checkpoint_restore_and_pre_norm_mismatch(tm
 
     rng = np.random.default_rng(55)
     nested_params: dict = {}
-    for path_tuple, shape in V07_BASELINE_TINY_DUAL_AXIS_MANIFEST.items():
+    for path_tuple, shape in C49ED34_TINY_DUAL_AXIS_MANIFEST.items():
         cur = nested_params
         for part in path_tuple[:-1]:
             cur = cur.setdefault(part, {})
@@ -504,15 +494,12 @@ def test_portable_baseline_dual_axis_checkpoint_restore_and_pre_norm_mismatch(tm
         )
         cur[path_tuple[-1]] = val
 
-    # Convert sequence nodes (`blocks` list, `depth_attn_queries`, `depth_attn_value_gains` tuples)
+    # Convert sequence nodes (`blocks` list and `depth_attn_queries` tuple) to match Orbax PyTree structure
     nested_params["dft_stem"]["backbone"]["blocks"] = [
         nested_params["dft_stem"]["backbone"]["blocks"][str(i)] for i in range(2)
     ]
     nested_params["transformer"]["depth_attn_queries"] = tuple(
         nested_params["transformer"]["depth_attn_queries"][str(i)] for i in range(2)
-    )
-    nested_params["transformer"]["depth_attn_value_gains"] = tuple(
-        nested_params["transformer"]["depth_attn_value_gains"][str(i)] for i in range(3)
     )
 
     mgr = ocp.CheckpointManager(
@@ -541,30 +528,44 @@ def test_portable_baseline_dual_axis_checkpoint_restore_and_pre_norm_mismatch(tm
         assert np.all(np.isfinite(np.asarray(getattr(logits, head))))
         assert np.all(np.isfinite(np.asarray(getattr(probs, head))))
 
-    # Explicitly confirm pre-Norm-AttnRes checkpoints missing depth_attn_value_gains fail fast
-    pre_norm_dir = tmp_path / "pre_norm_ckpt"
-    pre_norm_params = {
-        **nested_params,
-        "transformer": {
-            k: v for k, v in nested_params["transformer"].items() if k != "depth_attn_value_gains"
-        },
-    }
-    pre_mgr = ocp.CheckpointManager(
-        pre_norm_dir,
-        item_names=("params", "state"),
-        options=ocp.CheckpointManagerOptions(create=True, max_to_keep=2),
-        metadata=legacy_meta,
+
+def test_restore_real_v050_ema_checkpoint_readonly():
+    if not (V050_CKPT_ROOT / "100000" / "ema_params").exists():
+        pytest.skip(f"Real v0.5.0 checkpoint not present at {V050_CKPT_ROOT}")
+
+    probe_mgr = ocp.CheckpointManager(
+        V050_CKPT_ROOT,
+        options=ocp.CheckpointManagerOptions(read_only=True, create=False),
     )
-    pre_mgr.save(
-        step=1,
-        args=ocp.args.Composite(
-            params=ocp.args.StandardSave(pre_norm_params),
-            state=ocp.args.StandardSave({"_empty": np.zeros((1,), dtype=np.float32)}),
-        ),
+    assert probe_mgr.latest_step() == 100_000
+    resolved = resolve_checkpoint_model_config(probe_mgr.metadata())
+    assert resolved["backbone"] == "dual-axis"
+    assert resolved["finger_release_head"] is True
+    assert resolved["dual_axis_single_ffn"] is False
+    assert resolved["decoder_feedback_kernel_size"] == 0
+    assert resolved["finger_release_refine"] is False
+
+    model, state = load_newest_checkpoint(
+        V050_CKPT_ROOT,
+        model_replication=False,
+        use_ema=True,
     )
-    pre_mgr.wait_until_finished()
-    with pytest.raises(ValueError, match="Checkpoint parameter mismatch"):
-        load_newest_checkpoint(pre_norm_dir, model_replication=False)
+    model = eqx.nn.inference_mode(model)
+    assert model.decoder.fb_conv is None
+    assert model.decoder.key_refine_head is None
+    assert model.transformer.layers.freq_ffn is not None
+
+    # Run a short 1-second stereo window on CPU and verify finite outputs across all 7 heads
+    audio = jax.random.normal(jax.random.PRNGKey(50), (2, 16_000), dtype=jnp.float32) * 0.1
+    rope = precompute_frequencies(get_model_attention_size(model), 128)
+    logits, probs = model.predict(state, audio, rope, attention_implementation="xla")
+    for head in ALL_7_HEADS:
+        l_arr = np.asarray(getattr(logits, head))
+        p_arr = np.asarray(getattr(probs, head))
+        assert l_arr is not None and p_arr is not None, head
+        assert np.all(np.isfinite(l_arr)), f"Non-finite logit in {head}"
+        assert np.all(np.isfinite(p_arr)), f"Non-finite prob in {head}"
+        assert float(np.min(p_arr)) >= 0.0 and float(np.max(p_arr)) <= 1.0, head
 
 
 # ---------------------------------------------------------------------------

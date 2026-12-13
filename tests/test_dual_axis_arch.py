@@ -766,8 +766,7 @@ def test_freq_rel_bias_and_attn_res_init_gradients_and_muon_routing():
     np.testing.assert_allclose(np.asarray(_attn_res_mix([v0, v1], zero_q)), 0.0, atol=1e-6)
     pos_q = jnp.ones((16,), dtype=jnp.float32) * 5.0
     mixed_pos = np.asarray(_attn_res_mix([v0, v1], pos_q))
-    # With Norm-AttnRes, RMS-normalized v0 (+2 -> ~+1.0) dominates at positive query
-    assert float(np.mean(mixed_pos)) > 0.9
+    assert float(np.mean(mixed_pos)) > 1.9
 
     # 2. Shapes, zero init, and Muon/weight-decay routing on Dual-Axis 128/4/6
     cfg_prod = {
@@ -785,10 +784,6 @@ def test_freq_rel_bias_and_attn_res_init_gradients_and_muon_routing():
     for q in m_prod.transformer.depth_attn_queries:
         assert q.shape == (128,)
         assert float(jnp.max(jnp.abs(q))) == 0.0
-    assert len(m_prod.transformer.depth_attn_value_gains) == 7
-    for g in m_prod.transformer.depth_attn_value_gains:
-        assert g.shape == (128,)
-        assert float(jnp.max(jnp.abs(g))) == 0.0
 
     params_prod = eqx.filter(m_prod, eqx.is_inexact_array)
     dim_nums = train_module.build_muon_dimension_numbers(params_prod)
@@ -798,11 +793,6 @@ def test_freq_rel_bias_and_attn_res_init_gradients_and_muon_routing():
     for dn_q, wd_q in zip(dim_nums.transformer.depth_attn_queries, wd_mask.transformer.depth_attn_queries):
         assert dn_q is None
         assert wd_q is False
-    for dn_g, wd_g in zip(
-        dim_nums.transformer.depth_attn_value_gains, wd_mask.transformer.depth_attn_value_gains
-    ):
-        assert dn_g is None
-        assert wd_g is False
     muon_n, adamw_n = train_module.summarize_muon_param_routing(params_prod)
     assert muon_n / (muon_n + adamw_n) > 0.98
 
@@ -836,10 +826,6 @@ def test_freq_rel_bias_and_attn_res_init_gradients_and_muon_routing():
         qg_np = np.asarray(qg)
         assert bool(np.all(np.isfinite(qg_np)))
         assert float(np.max(np.abs(qg_np))) > 0.0, f"Zero grad on depth_attn_queries[{idx}]"
-    for idx, gg in enumerate(grads.transformer.depth_attn_value_gains):
-        gg_np = np.asarray(gg)
-        assert bool(np.all(np.isfinite(gg_np)))
-        assert float(np.max(np.abs(gg_np))) > 0.0, f"Zero grad on depth_attn_value_gains[{idx}]"
 
 
 def test_legacy_v1_dual_axis_checkpoint_restore_and_key_validation(tmp_path):
@@ -874,7 +860,6 @@ def test_legacy_v1_dual_axis_checkpoint_restore_and_key_validation(tmp_path):
     restored, restored_st = infer_module.load_newest_checkpoint(ckpt_dir, model_replication=False)
     assert restored.transformer.dual_axis_version == 1
     assert restored.transformer.depth_attn_queries is None
-    assert restored.transformer.depth_attn_value_gains is None
     assert restored.transformer.layers.freq_rel_bias is None
     rope = precompute_frequencies(infer_module.get_model_attention_size(restored), 64)
     (logits, _), _ = restored(jnp.zeros((2, 200), dtype=jnp.float32), restored_st, rope)
@@ -910,7 +895,6 @@ def test_legacy_v1_dual_axis_checkpoint_restore_and_key_validation(tmp_path):
     restored_v2, _ = infer_module.load_newest_checkpoint(v2_ckpt_dir, model_replication=False)
     assert restored_v2.transformer.dual_axis_version == 2
     assert restored_v2.transformer.depth_attn_queries is not None
-    assert restored_v2.transformer.depth_attn_value_gains is not None
     assert restored_v2.transformer.layers.freq_rel_bias is not None
     # Passing the original config dict (omitting dual_axis_version) inherits saved version=2
     restored_v2_override, _ = infer_module.load_newest_checkpoint(

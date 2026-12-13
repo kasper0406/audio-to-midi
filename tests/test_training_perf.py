@@ -1657,43 +1657,24 @@ def test_dual_axis_fused_qkv_and_attnres_independent_parity():
         rtol=1e-3,
     )
 
-    # Independent naive FP32 Norm-AttnRes stack reference (distinct nonzero queries & gains, num_layers=1 and 3)
-    def naive_attn_res_mix(values, query, value_gains=None):
+    # Independent naive FP32 AttnRes stack reference (distinct nonzero queries, num_layers=1 and 3)
+    def naive_attn_res_mix(values, query):
         stacked_f32 = jnp.stack(values, axis=0).astype(jnp.float32)
-        rms = jnp.sqrt(jnp.mean(jnp.square(stacked_f32), axis=-1, keepdims=True) + 1e-4)
-        u = stacked_f32 / rms
-        w = jax.nn.softmax(jnp.einsum("dtkc,c->dtk", u, query.astype(jnp.float32)), axis=0)
-        if value_gains is None:
-            gains = jnp.ones((len(values), 1, 1, stacked_f32.shape[-1]), dtype=jnp.float32)
-        else:
-            theta = jnp.stack(value_gains, axis=0).astype(jnp.float32)
-            gains = (1.0 + 0.5 * jnp.tanh(theta))[:, None, None, :]
-        vals = (u * gains).astype(values[0].dtype).astype(jnp.float32)
-        return jnp.einsum("dtk,dtkc->tkc", w, vals).astype(values[0].dtype)
+        rms = jnp.sqrt(jnp.mean(jnp.square(stacked_f32), axis=-1, keepdims=True) + 1e-6)
+        w = jax.nn.softmax(jnp.einsum("dtkc,c->dtk", stacked_f32 / rms, query.astype(jnp.float32)), axis=0)
+        return jnp.einsum("dtk,dtkc->tkc", w, stacked_f32).astype(values[0].dtype)
 
     def naive_stack_forward(stack, inputs, rope_freqs):
         v0 = inputs + stack.freq_pos_emb[None, :, :].astype(inputs.dtype)
         dyn_layers, static_layer = eqx.partition(stack.layers, eqx.is_inexact_array)
         depth_values = [v0]
         for i in range(stack.num_layers):
-            h_in = (
-                v0
-                if i == 0
-                else naive_attn_res_mix(
-                    depth_values,
-                    stack.depth_attn_queries[i - 1],
-                    stack.depth_attn_value_gains[: len(depth_values)],
-                )
-            )
+            h_in = depth_values[0] if i == 0 else naive_attn_res_mix(depth_values, stack.depth_attn_queries[i - 1])
             dyn_i = jax.tree_util.tree_map(lambda a: a[i], dyn_layers)
             layer = eqx.combine(dyn_i, static_layer)
             delta = layer(h_in, rope_freqs=rope_freqs, enable_dropout=False, attention_implementation="xla", return_delta=True)
             depth_values.append(delta)
-        return naive_attn_res_mix(
-            depth_values,
-            stack.depth_attn_queries[stack.num_layers - 1],
-            stack.depth_attn_value_gains,
-        )
+        return naive_attn_res_mix(depth_values, stack.depth_attn_queries[stack.num_layers - 1])
 
     rope = precompute_frequencies(head_dim, 32)
     for num_layers in (1, 3):
@@ -1721,14 +1702,6 @@ def test_dual_axis_fused_qkv_and_attnres_independent_parity():
                 for i in range(num_layers)
             ),
         )
-        stack = eqx.tree_at(
-            lambda s: s.depth_attn_value_gains,
-            stack,
-            tuple(
-                jax.random.normal(jax.random.PRNGKey(70 + num_layers * 10 + i), (dim,), dtype=jnp.float32) * 0.6
-                for i in range(num_layers + 1)
-            ),
-        )
 
         for dtype in (jnp.float32, jnp.bfloat16):
             st_d = change_fp_precision(stack, dtype=dtype)
@@ -1747,7 +1720,7 @@ def test_dual_axis_fused_qkv_and_attnres_independent_parity():
             _, g_naive = eqx.filter_value_and_grad(
                 lambda s: jnp.mean(naive_stack_forward(s, xd, rope).astype(jnp.float32) ** 2)
             )(st_d)
-            # Independently verify freq_rel_bias, depth_attn_queries, and depth_attn_value_gains gradients
+            # Independently verify freq_rel_bias and each depth_attn_query gradient
             fb_atol = 1e-3 if dtype == jnp.bfloat16 else 1e-5
             np.testing.assert_allclose(
                 np.asarray(g_prod.layers.freq_rel_bias.astype(jnp.float32)),
@@ -1759,13 +1732,6 @@ def test_dual_axis_fused_qkv_and_attnres_independent_parity():
                 np.testing.assert_allclose(
                     np.asarray(q_prod.astype(jnp.float32)),
                     np.asarray(q_naive.astype(jnp.float32)),
-                    atol=fb_atol,
-                    rtol=1e-3,
-                )
-            for g_p, g_n in zip(g_prod.depth_attn_value_gains, g_naive.depth_attn_value_gains):
-                np.testing.assert_allclose(
-                    np.asarray(g_p.astype(jnp.float32)),
-                    np.asarray(g_n.astype(jnp.float32)),
                     atol=fb_atol,
                     rtol=1e-3,
                 )

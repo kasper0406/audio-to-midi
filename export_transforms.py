@@ -25,11 +25,10 @@ Two kinds of changes live here, and they are kept apart on purpose:
      stride-2 slices and the rank-5 stack/concat of the interleaved form.
    * Dual-Axis v2 relative-interval frequency bias (``freq_rel_bias``) is
      pre-materialized into its static ``(heads, keys, keys)`` table at export
-     time (removing runtime ``gather`` ops), and Norm-AttnRes depth value/logit
-     preparation uses the overflow-safe max-rescaled RMSNorm (dividing by
-     ``max(max_c |v_c|, 1e-2)``) with pre-folded bounded channel gains
-     ``1.0 + 0.5 * tanh(theta)`` so ``v^2`` never overflows float16 and zero
-     runtime ``tanh`` ops are emitted.
+     time (removing runtime ``gather`` ops), and AttnRes depth RMSNorm logits
+     use an algebraically equivalent scale-invariant form (dividing by
+     ``max(max_c |v_c|, 1/16)``) so ``v^2`` never overflows float16 even on
+     trained checkpoints with ``|v| > 256``.
 
 2. ``fp32_input_region_selector`` -- the precision policy, applied by Core ML's
    ``common::add_fp16_cast`` pass. Everything runs in fp16 except the island of
@@ -207,41 +206,31 @@ def _to_export_attention(module, rope_layout: str) -> ExportSelfAttention:
     )
 
 
-def attn_res_prepare_fp16_safe(
-    v: jax.Array,
-    query_matrix: jax.Array,
-    gain: jax.Array,
-    *,
-    compute_dtype=jnp.float32,
-) -> tuple[jax.Array, jax.Array]:
-    """Overflow-safe FP16 Norm-AttnRes value + logit preparation for Core ML export.
+def attn_res_precompute_logits_fp16_safe(v: jax.Array, query_matrix: jax.Array) -> jax.Array:
+    """Scale-invariant RMSNorm-scaled AttnRes logits safe under Core ML fp16 lowering.
 
-    Algebraically identical to ``model._attn_res_prepare`` with pre-folded
-    ``gain = 1.0 + 0.5 * tanh(theta)``:
-        scale  = max(max_c |x_c|, 1e-2)
-        z      = x / scale
-        u      = z * rsqrt(mean(z^2) + (1e-2 / scale)^2)
-        logits = matmul(u, query_matrix.T)
-        value  = (u * gain).astype(v.dtype)
-
-    Because ``|z| <= 1`` whenever ``max_c |x_c| >= 1e-2``, ``z^2`` never overflows
-    float16 even when raw activations exceed ``|v| = 256`` (where naive ``v^2 > 65504``
-    overflows fp16 to ``inf``), and ``(1e-2 / scale)^2 == 1.0`` when ``x == 0``
-    (avoiding subnormal flush-to-zero in ``rsqrt``) while cleanly underflowing to 0
-    without intermediate ``inf`` when ``scale`` is large. Passing
-    ``compute_dtype=jnp.float16`` lets tests exercise the exact production formula
-    under pure FP16 arithmetic matching Core ML's ``common::add_fp16_cast`` lowering.
+    Algebraically identical to ``model._attn_res_precompute_logits``:
+        dot(v, q) / sqrt(mean(v^2) + eps) == dot(v / s, q) / sqrt(mean((v / s)^2) + (sqrt(eps) / s)^2)
+    with ``s = max(max_c |v_c|, 1/16)``. Because ``|v / s| <= 1`` whenever ``max_c |v_c| >= 1/16``,
+    ``(v / s)^2`` never overflows float16 even when trained Dual-Axis v2 depth activations
+    exceed ``|v| = 256`` (where naive ``v^2 > 65504`` overflows fp16 to ``inf``), and
+    ``(1e-3 / s)^2`` stays a normal fp16 value when ``v == 0`` (avoiding subnormal
+    flush-to-zero in ``rsqrt``) while cleanly underflowing to 0 without intermediate
+    ``inf`` when ``s`` is large. Standard IEEE-754 fp16 dynamic-range limits still apply
+    to extreme (>1e4:1) intra-vector channel ratios and outputs near fp16 max (65504);
+    callers needing full fp32 AttnRes numerics can pass ``fp16_compute=False``.
     """
-    x = v.astype(compute_dtype)
-    eps = jnp.asarray(1e-2, dtype=compute_dtype)
-    scale = jnp.maximum(jnp.max(jnp.abs(x), axis=-1, keepdims=True), eps)
-    z = x / scale
-    u = z * jax.lax.rsqrt(
-        jnp.mean(z * z, axis=-1, keepdims=True) + jnp.square(eps / scale)
+    v_f32 = v.astype(jnp.float32)
+    q_f32 = query_matrix.astype(jnp.float32)
+    floor = jnp.asarray(0.0625, dtype=jnp.float32)  # 2^-4: exact power of 2 in fp16 & fp32
+    scale = jnp.maximum(jnp.max(jnp.abs(v_f32), axis=-1, keepdims=True), floor)
+    v_scaled = v_f32 / scale
+    eps_term = jnp.square(jnp.asarray(1e-3, dtype=jnp.float32) / scale)
+    inv_rms_scaled = jax.lax.rsqrt(
+        jnp.mean(jnp.square(v_scaled), axis=-1, keepdims=True) + eps_term
     )
-    logits = jnp.matmul(u, jnp.transpose(query_matrix.astype(compute_dtype)))
-    value = (u * gain.astype(compute_dtype)).astype(v.dtype)
-    return value, logits
+    dots_scaled = jnp.matmul(v_scaled, jnp.transpose(q_f32))
+    return dots_scaled * inv_rms_scaled
 
 
 class ExportDualAxisLayer(eqx.Module):
@@ -338,18 +327,16 @@ class ExportDualAxisLayer(eqx.Module):
 
 
 class ExportDualAxisTransformerStack(eqx.Module):
-    """Inference-only stand-in for v2 ``DualAxisTransformerStack`` (Norm-AttnRes).
+    """Inference-only stand-in for v2 ``DualAxisTransformerStack`` (AttnRes).
 
-    Uses :func:`attn_res_prepare_fp16_safe` with pre-folded ``value_gains``
-    (``1.0 + 0.5 * tanh(theta)``) and pre-stacked ``query_matrix`` so depth-wise
-    Norm-AttnRes values and logits stay overflow-free when Core ML lowers the
-    post-STFT graph to float16 with zero runtime ``tanh``/``gather``/rank-5+ ops.
+    Uses :func:`attn_res_precompute_logits_fp16_safe` so depth-wise RMSNorm logits
+    stay overflow-free when Core ML lowers the post-STFT graph to float16, and
+    pre-stacks ``depth_attn_queries`` into a single ``(num_layers, hidden_dim)`` matrix.
     """
 
     freq_pos_emb: jax.Array
     layers: eqx.Module
     query_matrix: jax.Array
-    value_gains: tuple[jax.Array, ...]
     num_layers: int = eqx.field(static=True)
     num_keys: int = eqx.field(static=True)
     hidden_dim: int = eqx.field(static=True)
@@ -370,11 +357,6 @@ class ExportDualAxisTransformerStack(eqx.Module):
         del remat, freq_attention_implementation
         if enable_dropout:
             raise ValueError("ExportDualAxisTransformerStack is inference-only")
-        if len(self.value_gains) != self.num_layers + 1:
-            raise ValueError(
-                f"ExportDualAxisTransformerStack requires {self.num_layers + 1} "
-                f"value_gains leaves, got {len(self.value_gains)}"
-            )
         v0 = inputs + self.freq_pos_emb[None, :, :].astype(inputs.dtype)
         dynamic_layers, static_layer = eqx.partition(self.layers, eqx.is_inexact_array)
 
@@ -383,18 +365,13 @@ class ExportDualAxisTransformerStack(eqx.Module):
         else:
             layer_keys = jnp.stack(_split_key(key, num=self.num_layers))
 
-        v0_val, v0_logits = attn_res_prepare_fp16_safe(v0, self.query_matrix, self.value_gains[0])
-        depth_values: list[jax.Array] = [v0_val]
-        depth_logits: list[tuple[int, jax.Array]] = [(0, v0_logits)]
+        depth_values: list[jax.Array] = [v0]
+        depth_logits: list[jax.Array] = [attn_res_precompute_logits_fp16_safe(v0, self.query_matrix)]
         for i in range(self.num_layers):
             if i == 0:
-                h_in = v0
+                h_in = depth_values[0]
             else:
-                q_idx = i - 1
-                logits_i = jnp.stack(
-                    [dl[..., q_idx - offset] for offset, dl in depth_logits],
-                    axis=0,
-                )
+                logits_i = jnp.stack([dl[..., i - 1] for dl in depth_logits], axis=0)
                 h_in = _attn_res_weighted_sum(tuple(depth_values), logits_i)
             dynamic_layer = jax.tree_util.tree_map(lambda a: a[i], dynamic_layers)
             layer_key = None if layer_keys is None else layer_keys[i]
@@ -409,16 +386,11 @@ class ExportDualAxisTransformerStack(eqx.Module):
                 unroll=unroll,
                 return_delta=True,
             )
-            delta_val, delta_logits = attn_res_prepare_fp16_safe(
-                delta, self.query_matrix[i:], self.value_gains[i + 1]
-            )
-            depth_values.append(delta_val)
-            depth_logits.append((i, delta_logits))
+            depth_values.append(delta)
+            depth_logits.append(attn_res_precompute_logits_fp16_safe(delta, self.query_matrix))
 
-        final_q_idx = self.num_layers - 1
         final_logits = jnp.stack(
-            [dl[..., final_q_idx - offset] for offset, dl in depth_logits],
-            axis=0,
+            [dl[..., self.num_layers - 1] for dl in depth_logits], axis=0
         )
         return _attn_res_weighted_sum(tuple(depth_values), final_logits)
 
@@ -444,27 +416,10 @@ def _to_export_dual_axis_layer(module: DualAxisLayer) -> ExportDualAxisLayer:
 
 
 def _to_export_dual_axis_stack(module: DualAxisTransformerStack) -> ExportDualAxisTransformerStack:
-    if (
-        module.depth_attn_value_gains is None
-        or len(module.depth_attn_value_gains) != int(module.num_layers) + 1
-    ):
-        raise ValueError(
-            f"DualAxisTransformerStack v2 requires {int(module.num_layers) + 1} "
-            f"depth_attn_value_gains leaves, got "
-            f"{None if module.depth_attn_value_gains is None else len(module.depth_attn_value_gains)}"
-        )
-    value_gains = tuple(
-        (
-            jnp.asarray(1.0, dtype=jnp.float32)
-            + jnp.asarray(0.5, dtype=jnp.float32) * jnp.tanh(g.astype(jnp.float32))
-        )
-        for g in module.depth_attn_value_gains
-    )
     return ExportDualAxisTransformerStack(
         freq_pos_emb=module.freq_pos_emb,
         layers=module.layers,
         query_matrix=jnp.stack(module.depth_attn_queries, axis=0),
-        value_gains=value_gains,
         num_layers=int(module.num_layers),
         num_keys=int(module.num_keys),
         hidden_dim=int(module.hidden_dim),
