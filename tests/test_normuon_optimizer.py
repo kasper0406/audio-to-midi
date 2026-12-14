@@ -242,7 +242,7 @@ def test_algorithm1_epsilon_placement_mixed_scale_and_fresh_tiny_slices():
         atol=1e-7,
     )
 
-    # Fresh-state tiny nonzero slices must preserve exact relative Frobenius norm (no attenuation)
+    # Fresh-state tiny nonzero slices (dense and sparse) must preserve exact relative Frobenius norm
     for mag in (1e-12, 1e-16, 1e-18):
         tiny_slice = jnp.array([[mag]], dtype=jnp.float32)
         out_tiny, st_tiny = tx.update(tiny_slice, tx.init(tiny_slice))
@@ -254,6 +254,18 @@ def test_algorithm1_epsilon_placement_mixed_scale_and_fresh_tiny_slices():
             rtol=1e-5,
             atol=0.0,
         )
+
+    # Sparse (1, 128) tiny slice: row_sq_sum = 1e-36 (normal FP32) even when mean = 7.8e-39 < normal min
+    sparse_tiny = jnp.zeros((1, 128), dtype=jnp.float32).at[0, 0].set(1e-18)
+    out_sparse, st_sparse = tx.update(sparse_tiny, tx.init(sparse_tiny))
+    assert bool(jnp.all(jnp.isfinite(out_sparse)))
+    assert bool(jnp.all(jnp.isfinite(st_sparse.second_moment)))
+    np.testing.assert_allclose(
+        float(jnp.linalg.norm(out_sparse, ord="fro")),
+        1e-18,
+        rtol=1e-5,
+        atol=0.0,
+    )
 
     # Adaptive mode is explicitly rejected so batched layer/ensemble slice independence cannot break
     with pytest.raises(ValueError, match="adaptive=True"):
@@ -759,7 +771,9 @@ def test_normuon_orbax_checkpoint_round_trip_and_resume(tmp_path):
     def init_opt(m):
         return tx.init(eqx.filter(m, eqx.is_inexact_array))
 
-    opt_state_ens = init_opt(model_ens)
+    # Start with a non-zero schedule count (17) distinct from checkpoint step (2) so restoration
+    # must read the persisted count (19) rather than falling back to step == 2.
+    opt_state_ens = train_module.set_optimizer_schedule_count(init_opt(model_ens), [17])
     rope = precompute_frequencies(cfg["dual_axis_dim"] // cfg["dual_axis_heads"], 64)
     device_mesh = jax.experimental.mesh_utils.create_device_mesh((len(jax.devices()),))
     _, replicate_everywhere, _ = train_module.create_training_shardings(device_mesh)
@@ -845,10 +859,10 @@ def test_normuon_orbax_checkpoint_round_trip_and_resume(tmp_path):
     resume_counts = train_module.extract_checkpoint_schedule_counts(
         restore_mgr, 2, ensemble_size=1, sidecar=sidecar
     )
-    assert resume_counts == [2]
+    assert resume_counts == [19]
 
     resumed_opt = train_module.set_optimizer_schedule_count(init_opt(restored_model), resume_counts)
-    assert train_module.extract_optimizer_update_count(resumed_opt, 0) == 2
+    assert train_module.extract_optimizer_update_count(resumed_opt, 0) == 19
 
     final_model, _, final_opt = train_module.train(
         _DummyWriter(),
@@ -871,7 +885,7 @@ def test_normuon_orbax_checkpoint_round_trip_and_resume(tmp_path):
         minibatch_size=2,
     )
     restore_mgr.wait_until_finished()
-    assert train_module.extract_optimizer_update_count(final_opt, 0) == 4
+    assert train_module.extract_optimizer_update_count(final_opt, 0) == 21
     assert all(
         bool(jnp.all(jnp.isfinite(x)))
         for x in jax.tree.leaves(eqx.filter(final_model, eqx.is_inexact_array))

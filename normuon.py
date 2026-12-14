@@ -290,11 +290,13 @@ def scale_by_normuon_variance(
         one_minus_beta2_f32 = jnp.float32(1.0 - beta2_val)
         eps_f32 = jnp.float32(eps_val)
 
-        # Mean squared orthogonalized update per output neuron (reduces input/kernel axes).
-        v_mean = jnp.mean(jnp.square(u_f32), axis=reduction_axes, keepdims=True)
+        # Per-output-neuron squared norm and mean squared update across reduction (input) axes.
+        # Compute row_sq_sum directly before dividing by red_dim_size so sparse tiny slices
+        # (e.g. a single 1e-18 entry in a 128-wide row) do not flush to zero on FTZ backends.
+        row_sq_sum = jnp.sum(jnp.square(u_f32), axis=reduction_axes, keepdims=True)
+        v_mean = row_sq_sum / jnp.float32(red_dim_size)
 
         # Per-slice pre-scaling Frobenius norm (sum across output_axes; batch axes preserved).
-        row_sq_sum = v_mean * jnp.float32(red_dim_size)
         v_norm = jnp.sqrt(jnp.sum(row_sq_sum, axis=output_axes, keepdims=True))
 
         # Per-output-neuron second-moment EMA.
