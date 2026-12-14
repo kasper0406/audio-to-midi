@@ -79,6 +79,12 @@ from grain_loader import (
     derive_deterministic_seed,
 )
 from maestro_dataset import create_mixed_dataset_loader
+from normuon import (
+    DEFAULT_NORMUON_BETA2,
+    NorMuonVarianceState,
+    normuon as normuon_optimizer,
+    validate_normuon_beta2,
+)
 from rope import precompute_frequencies, RopeFreqs
 
 from metrics import (
@@ -98,7 +104,8 @@ MODEL_DTYPE = jnp.float32
 FORWARD_DTYPE = jnp.bfloat16
 BACKWARD_DTYPE = jnp.bfloat16
 
-VALID_OPTIMIZERS = ("muon", "adamw")
+VALID_OPTIMIZERS = ("muon", "normuon", "adamw")
+MUON_FAMILY_OPTIMIZERS = ("muon", "normuon")
 DEFAULT_OPTIMIZER = "muon"
 VALID_LR_SCHEDULES = ("cosine", "wsd")
 DEFAULT_LR_SCHEDULE = "cosine"
@@ -2454,14 +2461,17 @@ def summarize_muon_param_routing(params) -> tuple[int, int]:
 
 
 def is_muon_opt_state(opt_state) -> bool:
-    """Return True if ``opt_state`` contains Optax Muon partition state."""
+    """Return True if ``opt_state`` contains Optax Muon or NorMuon partition state."""
     muon_state_cls = getattr(optax.contrib, "MuonState", None)
-    if muon_state_cls is None:
+    state_types = tuple(
+        cls for cls in (muon_state_cls, NorMuonVarianceState) if cls is not None
+    )
+    if not state_types:
         return False
     return any(
-        isinstance(node, muon_state_cls)
+        isinstance(node, state_types)
         for node in jax.tree_util.tree_leaves(
-            opt_state, is_leaf=lambda n: isinstance(n, muon_state_cls)
+            opt_state, is_leaf=lambda n: isinstance(n, state_types)
         )
     )
 
@@ -2648,6 +2658,7 @@ def setup_optimizers(
     muon_lr_multiplier: float | None = None,
     lr_schedule: str = DEFAULT_LR_SCHEDULE,
     lr_decay_steps: Optional[int] = None,
+    normuon_beta2: float = DEFAULT_NORMUON_BETA2,
 ):
     if optimizer not in VALID_OPTIMIZERS:
         raise ValueError(
@@ -2668,6 +2679,7 @@ def setup_optimizers(
         raise ValueError(
             f"muon_lr_multiplier must be finite and > 0, got {muon_lr_multiplier!r}"
         )
+    normuon_beta2_val = validate_normuon_beta2(normuon_beta2)
     schedule = create_learning_rate_schedule(
         base_learning_rate,
         warmup_steps,
@@ -2677,7 +2689,7 @@ def setup_optimizers(
         num_steps=num_steps,
         lr_decay_steps=lr_decay_steps,
     )
-    if optimizer == "muon":
+    if optimizer in MUON_FAMILY_OPTIMIZERS:
         muon_schedule = create_learning_rate_schedule(
             base_learning_rate * float(muon_lr_multiplier),
             warmup_steps,
@@ -2687,25 +2699,31 @@ def setup_optimizers(
             num_steps=num_steps,
             lr_decay_steps=lr_decay_steps,
         )
+        common_muon_kwargs = dict(
+            learning_rate=muon_schedule,
+            ns_steps=5,
+            beta=0.95,
+            weight_decay=weight_decay,
+            weight_decay_mask=build_weight_decay_mask,
+            mu_dtype=jnp.float32,
+            nesterov=True,
+            adam_b1=0.9,
+            adam_b2=0.999,
+            # Optax muon/normuon do not apply weight_decay_mask to the Adam partition, which is
+            # overwhelmingly biases/norms/embeddings; keep adam_weight_decay=0.0 to exempt them.
+            adam_weight_decay=0.0,
+            adam_learning_rate=schedule,
+            muon_weight_dimension_numbers=build_muon_dimension_numbers,
+            consistent_rms=0.2,
+        )
+        inner_tx = (
+            normuon_optimizer(**common_muon_kwargs, beta2=normuon_beta2_val)
+            if optimizer == "normuon"
+            else optax.contrib.muon(**common_muon_kwargs)
+        )
         tx = optax.chain(
             optax.clip_by_global_norm(1.0),
-            optax.contrib.muon(
-                learning_rate=muon_schedule,
-                ns_steps=5,
-                beta=0.95,
-                weight_decay=weight_decay,
-                weight_decay_mask=build_weight_decay_mask,
-                mu_dtype=jnp.float32,
-                nesterov=True,
-                adam_b1=0.9,
-                adam_b2=0.999,
-                # Optax muon does not apply weight_decay_mask to its Adam partition, which is
-                # overwhelmingly biases/norms/embeddings; keep adam_weight_decay=0.0 to exempt them.
-                adam_weight_decay=0.0,
-                adam_learning_rate=schedule,
-                muon_weight_dimension_numbers=build_muon_dimension_numbers,
-                consistent_rms=0.2,
-            ),
+            inner_tx,
         )
         return tx, muon_schedule
     else:
@@ -3360,7 +3378,16 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         "--optimizer",
         choices=VALID_OPTIMIZERS,
         default=DEFAULT_OPTIMIZER,
-        help=f"Optimizer for training: 'muon' or 'adamw' (default: {DEFAULT_OPTIMIZER}).",
+        help=f"Optimizer for training: 'muon', 'normuon', or 'adamw' (default: {DEFAULT_OPTIMIZER}).",
+    )
+    parser.add_argument(
+        "--normuon-beta2",
+        type=float,
+        default=DEFAULT_NORMUON_BETA2,
+        help=(
+            "Per-neuron second-moment EMA decay beta2 in [0.0, 1.0) for --optimizer normuon "
+            f"(default: {DEFAULT_NORMUON_BETA2})."
+        ),
     )
     parser.add_argument(
         "--distractor-dir",
@@ -3552,6 +3579,10 @@ def parse_args(
             parser.error(f"--farfield-rir-dir directory not found: {args.farfield_rir_dir}")
     try:
         args.ema_decay = validate_ema_decay(args.ema_decay)
+    except ValueError as exc:
+        parser.error(str(exc))
+    try:
+        args.normuon_beta2 = validate_normuon_beta2(args.normuon_beta2)
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -3842,8 +3873,10 @@ def main():
     h_params["train/phone_mic_probability"] = float(transform_settings.phone_mic_probability)
     h_params["train/rir_dir"] = str(transform_settings.rir_dir or "")
     h_params["train/optimizer"] = str(args.optimizer)
-    if args.optimizer == "muon":
+    if args.optimizer in MUON_FAMILY_OPTIMIZERS:
         h_params["train/muon_lr_multiplier"] = float(DEFAULT_MUON_LR_MULTIPLIER)
+    if args.optimizer == "normuon":
+        h_params["train/normuon_beta2"] = float(args.normuon_beta2)
     h_params["train/distractor_probability"] = float(transform_settings.distractor_probability)
     h_params["train/distractor_negative_probability"] = float(
         transform_settings.distractor_negative_probability
@@ -3985,18 +4018,20 @@ def main():
         optimizer=args.optimizer,
         lr_schedule=args.lr_schedule,
         lr_decay_steps=args.lr_decay_steps,
+        normuon_beta2=float(args.normuon_beta2),
     )
     single_member_params = jax.tree_util.tree_map(
         lambda x: x[0], eqx.filter(audio_to_midi_ensemble, eqx.is_inexact_array)
     )
-    if args.optimizer == "muon":
+    if args.optimizer in MUON_FAMILY_OPTIMIZERS:
         muon_params, adamw_params = summarize_muon_param_routing(single_member_params)
         total_params = max(1, muon_params + adamw_params)
+        beta2_desc = f", beta2={args.normuon_beta2}" if args.optimizer == "normuon" else ""
         print(
-            f"Optimizer: muon ({100.0 * muon_params / total_params:.1f}% Muon @ "
+            f"Optimizer: {args.optimizer} ({100.0 * muon_params / total_params:.1f}% Muon @ "
             f"{base_learning_rate * DEFAULT_MUON_LR_MULTIPLIER:.2e} / "
             f"{100.0 * adamw_params / total_params:.1f}% AdamW @ {base_learning_rate:.2e}; "
-            f"{muon_params:,} Muon / {adamw_params:,} AdamW params)"
+            f"{muon_params:,} Muon / {adamw_params:,} AdamW params{beta2_desc})"
         )
     else:
         total_params = sum(
@@ -4014,7 +4049,7 @@ def main():
             num_steps=num_steps,
             lr_decay_steps=args.lr_decay_steps,
         )
-        if args.optimizer == "muon"
+        if args.optimizer in MUON_FAMILY_OPTIMIZERS
         else None
     )
 
@@ -4104,7 +4139,9 @@ def main():
         f"channel_switch_probability={transform_settings.channel_switch_probability}, "
         f"mono_fold_probability={transform_settings.mono_fold_probability}, "
         f"phone_mic_probability={transform_settings.phone_mic_probability}, rir_dir={transform_settings.rir_dir}, "
-        f"optimizer={args.optimizer}, "
+        f"optimizer={args.optimizer}"
+        + (f" (beta2={args.normuon_beta2})" if args.optimizer == "normuon" else "")
+        + ", "
         f"ema_decay={args.ema_decay}, "
         f"apply_sustain={args.maestro_apply_sustain}, minibatch_size={minibatch_size}, "
         f"remat_transformer={resolved_remat_mode}, "
