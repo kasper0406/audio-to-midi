@@ -15,18 +15,29 @@ Algorithm (per matrix slice defined by ``MuonDimensionNumbers``):
   4. Neuron-wise second-moment EMA (stored in FP32):
        ``v_t = beta2 * v_{t-1} + (1 - beta2) * v_mean``
   5. Neuron-wise inverse-RMS scaling & exact per-slice Frobenius norm preservation:
-       ``step_size = rsqrt(max(v_t, eps))``
-       ``||O'_t||_F = sqrt(sum((v_mean * |reduction_axes|) * step_size^2, axis=output_axes, keepdims=True))``
-       ``O_final = O_t * (step_size * (||O_t||_F / max(||O'_t||_F, eps)))``
+       ``step_size = 1 / (sqrt(v_t) + eps)``
+       ``||O'_t||_F = sqrt(sum((sqrt(v_mean * |reduction_axes|) * step_size)^2, axis=output_axes, keepdims=True))``
+       ``O_final = O_t * (step_size * (||O_t||_F / ||O'_t||_F))`` (exact zero if ``||O'_t||_F == 0``)
   6. Shape scaling (``consistent_rms=0.2`` -> ``0.2 * sqrt(max(fan_in, fan_out))``),
      decoupled weight decay, and learning-rate scaling.
+
+Note on RMS scaling vs literal Algorithm 1:
+  Preserving ``||O_t||_F`` and applying Optax's ``consistent_rms=0.2`` shape
+  multiplier gives elementwise RMS ``0.2 * ||O_t||_F / sqrt(min(m, n))``. This
+  matches the authors' norm-preservation formulation and guarantees exact parity
+  with ``optax.contrib.muon(..., consistent_rms=0.2)`` under uniform neuron
+  norms, coinciding with literal Algorithm 1's ``0.2`` RMS whenever
+  ``||O_t||_F == sqrt(min(m, n))``.
 
 Note on zero initialization of ``v_t``:
   At every step ``t >= 1``, ``v_t = (1 - beta2^t) * v_hat_t`` where the bias
   factor ``(1 - beta2^t)`` is uniform across all output neurons in a matrix
-  slice. It therefore cancels algebraically inside the per-slice Frobenius
-  norm-preservation ratio ``step_size * (||O_t||_F / ||O'_t||_F)`` whenever
-  ``v_t >= eps``, while zero-update slices yield exact zeros without ``NaN``.
+  slice. In the regime ``sqrt(v_t) >> eps``, ``(1 - beta2^t)^{-1/2}`` cancels
+  algebraically inside the per-slice Frobenius norm-preservation ratio
+  ``step_size * (||O_t||_F / ||O'_t||_F)``; near the ``eps`` stabilization floor
+  (``sqrt(v_t) <= eps``), the ``+ eps`` denominator follows Algorithm 1 and the
+  authors' reference implementation directly while keeping zero-update slices
+  at exact zero without ``NaN``.
 """
 
 from __future__ import annotations
@@ -289,15 +300,22 @@ def scale_by_normuon_variance(
         # Per-output-neuron second-moment EMA.
         v_new = beta2_f32 * v_prev_f32 + one_minus_beta2_f32 * v_mean
 
-        # Inverse-RMS per-neuron step multiplier.
-        step_size = jax.lax.rsqrt(jnp.maximum(v_new, eps_f32))
+        # Inverse-RMS per-neuron step multiplier matching Algorithm 1: 1 / (sqrt(v_t) + eps).
+        step_size = jnp.float32(1.0) / (jnp.sqrt(jnp.maximum(v_new, jnp.float32(0.0))) + eps_f32)
 
         # Per-slice post-scaling Frobenius norm ||u_f32 * step_size||_F.
-        scaled_sq_sum = row_sq_sum * jnp.square(step_size)
-        v_norm_new = jnp.sqrt(jnp.sum(scaled_sq_sum, axis=output_axes, keepdims=True))
+        # Multiplying row_norm by step_size before squaring avoids intermediate overflow.
+        scaled_row_norm = jnp.sqrt(row_sq_sum) * step_size
+        v_norm_new = jnp.sqrt(
+            jnp.sum(jnp.square(scaled_row_norm), axis=output_axes, keepdims=True)
+        )
 
-        # Norm-preserving combined scale; exact zero update slices stay exact zero.
-        final_scale = step_size * (v_norm / jnp.maximum(v_norm_new, eps_f32))
+        # Zero-specific safe denominator preserves exact Frobenius norm even for tiny nonzero
+        # slices (v_norm_new < eps) while mapping exact-zero slices cleanly to 0.
+        nonzero_slice = v_norm_new > jnp.float32(0.0)
+        safe_v_norm_new = jnp.where(nonzero_slice, v_norm_new, jnp.float32(1.0))
+        norm_ratio = jnp.where(nonzero_slice, v_norm / safe_v_norm_new, jnp.float32(0.0))
+        final_scale = step_size * norm_ratio
         out = (u_f32 * final_scale).astype(orig_dtype)
         return _LeafPair(out, v_new.astype(v_dtype_canon))
 
@@ -340,6 +358,12 @@ def _build_scale_by_muon(
     preconditioning: Literal["frobenius", "spectral", "aol", "schatten"],
     weight_dimension_numbers: WeightDimNumOrFn | None,
 ) -> base.GradientTransformation:
+    if adaptive:
+        raise ValueError(
+            "adaptive=True is not supported by NorMuon because Optax's adaptive dual-norm "
+            "scaling reduces across the entire tensor leaf and couples batched layer/ensemble "
+            "slices; pass adaptive=False."
+        )
     kwargs: dict[str, Any] = {
         "ns_coeffs": _resolve_ns_coeffs(ns_coeffs),
         "ns_steps": ns_steps,
@@ -347,7 +371,7 @@ def _build_scale_by_muon(
         "eps": eps,
         "mu_dtype": mu_dtype,
         "nesterov": nesterov,
-        "adaptive": adaptive,
+        "adaptive": False,
         "weight_dimension_numbers": weight_dimension_numbers,
     }
     if "preconditioning" in _SCALE_BY_MUON_PARAMS:
@@ -455,7 +479,10 @@ def normuon(
 
     Because ``scale_by_muon`` remains at index 0 of the ``'muon'`` chain,
     ``opt_state`` keeps Optax's ``MuonState`` at the exact same PyTree path as
-    ``optax.contrib.muon``, preserving full telemetry and checkpoint compatibility.
+    ``optax.contrib.muon``, preserving ``train.py`` telemetry (``is_muon_opt_state``,
+    ``build_muon_telemetry_flags``) and checkpoint-resume schedule-count restoration
+    (``train.py`` persists model params/state/EMA + schedule counts and reinitializes
+    optimizer momentum/variance buffers on resume, identically to ``muon``).
     """
     validate_normuon_beta2(beta2)
     validate_normuon_eps(normuon_eps)

@@ -207,7 +207,7 @@ def test_skewed_neuron_boost_and_exact_frobenius_norm_preservation():
     assert out2_row_norms[0] > out2_row_norms[1]
 
     # Verify algebraic invariance to zero-init bias factor (1 - beta2^t) across multiple steps
-    # by comparing against explicit bias-corrected reference implementation.
+    # in the sqrt(v_t) >> eps regime against the exact paper Algorithm 1 reference denominator.
     v_ref = jnp.zeros((8, 1), dtype=jnp.float32)
     st_check = tx.init(skewed_O)
     for t, mat in enumerate((skewed_O, spiked_O, skewed_O * 2.0), start=1):
@@ -215,9 +215,51 @@ def test_skewed_neuron_boost_and_exact_frobenius_norm_preservation():
         v_mean = jnp.mean(jnp.square(mat), axis=1, keepdims=True)
         v_ref = 0.95 * v_ref + 0.05 * v_mean
         v_hat = v_ref / (1.0 - 0.95 ** t)
-        o_prime = mat * jax.lax.rsqrt(jnp.maximum(v_hat, 1e-10))
+        o_prime = mat / (jnp.sqrt(v_hat) + 1e-10)
         out_ref = o_prime * (jnp.linalg.norm(mat, ord="fro") / jnp.linalg.norm(o_prime, ord="fro"))
         np.testing.assert_allclose(np.asarray(out_impl), np.asarray(out_ref), rtol=1e-5, atol=1e-6)
+
+
+def test_algorithm1_epsilon_placement_mixed_scale_and_fresh_tiny_slices():
+    """Verify Algorithm 1 denominator 1/(sqrt(v)+eps) on mixed-scale rows and norm preservation on tiny slices."""
+    dn = optax.contrib.MuonDimensionNumbers(reduction_axis=1, output_axis=0)
+    tx = scale_by_normuon_variance(beta2=0.95, eps=1e-10, weight_dimension_numbers=dn)
+
+    # Mixed-scale rows [1.0] vs [1e-6]: with 1/(sqrt(v) + 1e-10), weak/strong ratio is ~0.999553
+    # (whereas clamping inside rsqrt(max(v, 1e-10)) would wrongly yield ~0.022361).
+    mixed = jnp.array([[1.0], [1e-6]], dtype=jnp.float32)
+    out_mixed, _ = tx.update(mixed, tx.init(mixed))
+    ratio = float(jnp.abs(out_mixed[1, 0]) / jnp.abs(out_mixed[0, 0]))
+    expected_denom_weak = np.sqrt(0.05 * (1e-6 ** 2)) + 1e-10
+    expected_denom_strong = np.sqrt(0.05 * (1.0 ** 2)) + 1e-10
+    expected_ratio = (1e-6 / expected_denom_weak) / (1.0 / expected_denom_strong)
+    np.testing.assert_allclose(ratio, expected_ratio, rtol=1e-5, atol=1e-6)
+    assert ratio > 0.999
+    np.testing.assert_allclose(
+        float(jnp.linalg.norm(out_mixed, ord="fro")),
+        float(jnp.linalg.norm(mixed, ord="fro")),
+        rtol=1e-6,
+        atol=1e-7,
+    )
+
+    # Fresh-state tiny nonzero slices must preserve exact relative Frobenius norm (no attenuation)
+    for mag in (1e-12, 1e-16, 1e-18):
+        tiny_slice = jnp.array([[mag]], dtype=jnp.float32)
+        out_tiny, st_tiny = tx.update(tiny_slice, tx.init(tiny_slice))
+        assert bool(jnp.all(jnp.isfinite(out_tiny)))
+        assert bool(jnp.all(jnp.isfinite(st_tiny.second_moment)))
+        np.testing.assert_allclose(
+            float(jnp.linalg.norm(out_tiny, ord="fro")),
+            mag,
+            rtol=1e-5,
+            atol=0.0,
+        )
+
+    # Adaptive mode is explicitly rejected so batched layer/ensemble slice independence cannot break
+    with pytest.raises(ValueError, match="adaptive=True"):
+        scale_by_normuon(adaptive=True)
+    with pytest.raises(ValueError, match="adaptive=True"):
+        normuon(learning_rate=1e-3, adaptive=True)
 
 
 def test_stacked_layer_and_ensemble_slice_independence():
@@ -691,6 +733,149 @@ def test_normuon_end_to_end_train_loop_telemetry_and_schedule_resume():
         assert step_m == expected_step and step_a == expected_step
         assert np.isclose(val_m, float(muon_schedule(5 + idx)), rtol=1e-6, atol=1e-9)
         assert np.isclose(val_a, float(adam_schedule(5 + idx)), rtol=1e-6, atol=1e-9)
+
+
+def test_normuon_orbax_checkpoint_round_trip_and_resume(tmp_path):
+    """Real Orbax save/restore round-trip restores params, state, and NorMuon schedule counts cleanly."""
+    cfg = _tiny_dual_axis_config()
+
+    @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
+    def make_ens(k):
+        return eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, k)
+
+    model_ens, state_ens = make_ens(jax.random.split(jax.random.PRNGKey(91), 1))
+    model_ens = change_fp_precision(model_ens, dtype=train_module.MODEL_DTYPE)
+    tx, muon_schedule = train_module.setup_optimizers(
+        base_learning_rate=1e-3,
+        weight_decay=5e-3,
+        warmup_steps=5,
+        num_steps=20,
+        optimizer="normuon",
+        normuon_beta2=0.95,
+    )
+    adam_schedule = train_module.create_learning_rate_schedule(1e-3, 5, 15)
+
+    @eqx.filter_vmap
+    def init_opt(m):
+        return tx.init(eqx.filter(m, eqx.is_inexact_array))
+
+    opt_state_ens = init_opt(model_ens)
+    rope = precompute_frequencies(cfg["dual_axis_dim"] // cfg["dual_axis_heads"], 64)
+    device_mesh = jax.experimental.mesh_utils.create_device_mesh((len(jax.devices()),))
+    _, replicate_everywhere, _ = train_module.create_training_shardings(device_mesh)
+
+    ckpt_dir = tmp_path / "normuon_ckpt"
+    ckpt_options = train_module.build_checkpoint_manager_options(
+        checkpoint_every=2,
+        max_checkpoints_to_keep=2,
+    )
+    ckpt_mgr = train_module.create_training_checkpoint_manager(
+        ckpt_dir,
+        active_config=cfg,
+        options=ckpt_options,
+        item_names=("params", "state"),
+    )
+
+    class _DummyWriter:
+        def add_scalar(self, *args, **kwargs):
+            pass
+
+        def add_figure(self, *args, **kwargs):
+            pass
+
+        def flush(self):
+            pass
+
+    def _batch_iter():
+        audio = np.zeros((2, 2, 200), dtype=np.float32)
+        events = np.zeros((2, 10, PACKED_TARGET_DIM), dtype=np.float32)
+        while True:
+            yield (events, audio)
+
+    # Phase 1: train 2 steps and save real Orbax checkpoint at step 2
+    saved_model, saved_state, saved_opt = train_module.train(
+        _DummyWriter(),
+        model_ens,
+        state_ens,
+        tx,
+        _batch_iter(),
+        opt_state_ens,
+        ckpt_mgr,
+        learning_rate_schedule=muon_schedule,
+        adam_learning_rate_schedule=adam_schedule,
+        device_mesh=device_mesh,
+        rope_freqs=rope,
+        num_model_output_frames=10,
+        testset_dirs={},
+        num_steps=2,
+        print_every=10,
+        key=jax.random.PRNGKey(92),
+        testset_loss_every=100,
+        minibatch_size=2,
+    )
+    ckpt_mgr.wait_until_finished()
+    assert ckpt_mgr.latest_step() == 2
+
+    # Phase 2: restore via a fresh CheckpointManager, restore schedule counts, and resume 2 more steps
+    restore_mgr = train_module.create_training_checkpoint_manager(
+        ckpt_dir,
+        active_config=cfg,
+        options=ckpt_options,
+        item_names=("params", "state"),
+        existing_step=2,
+    )
+    fresh_model, fresh_state = make_ens(jax.random.split(jax.random.PRNGKey(99), 1))
+    fresh_model = change_fp_precision(fresh_model, dtype=train_module.MODEL_DTYPE)
+    restored_model, restored_state, _, _ = train_module.restore_training_checkpoint(
+        restore_mgr,
+        ckpt_dir,
+        2,
+        fresh_model,
+        fresh_state,
+        replicate_everywhere,
+        ema_decay=0.0,
+    )
+    for orig_leaf, rest_leaf in zip(
+        jax.tree.leaves(eqx.filter(saved_model, eqx.is_inexact_array)),
+        jax.tree.leaves(eqx.filter(restored_model, eqx.is_inexact_array)),
+    ):
+        np.testing.assert_allclose(np.asarray(rest_leaf), np.asarray(orig_leaf), rtol=0.0, atol=0.0)
+
+    sidecar = train_module.load_checkpoint_sidecar(ckpt_dir)
+    resume_counts = train_module.extract_checkpoint_schedule_counts(
+        restore_mgr, 2, ensemble_size=1, sidecar=sidecar
+    )
+    assert resume_counts == [2]
+
+    resumed_opt = train_module.set_optimizer_schedule_count(init_opt(restored_model), resume_counts)
+    assert train_module.extract_optimizer_update_count(resumed_opt, 0) == 2
+
+    final_model, _, final_opt = train_module.train(
+        _DummyWriter(),
+        restored_model,
+        restored_state,
+        tx,
+        _batch_iter(),
+        resumed_opt,
+        restore_mgr,
+        learning_rate_schedule=muon_schedule,
+        adam_learning_rate_schedule=adam_schedule,
+        device_mesh=device_mesh,
+        rope_freqs=rope,
+        num_model_output_frames=10,
+        testset_dirs={},
+        num_steps=4,
+        print_every=10,
+        key=jax.random.PRNGKey(93),
+        testset_loss_every=100,
+        minibatch_size=2,
+    )
+    restore_mgr.wait_until_finished()
+    assert train_module.extract_optimizer_update_count(final_opt, 0) == 4
+    assert all(
+        bool(jnp.all(jnp.isfinite(x)))
+        for x in jax.tree.leaves(eqx.filter(final_model, eqx.is_inexact_array))
+    )
 
 
 def test_normuon_cli_parsing_and_hyperparameter_validation():
