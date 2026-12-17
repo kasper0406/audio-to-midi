@@ -1353,38 +1353,3 @@ def test_codex_v2_p2_headerless_csv_and_zero_duration_reattack_sustain_parity(tm
     assert rust_targets[50, ONSET_OFFSET + c4] == pytest.approx(1.0, abs=1e-6)
     assert rust_targets[100, OFFSET_OFFSET + c4] == pytest.approx(1.0, abs=1e-6)
     assert np.all(rust_targets[5:100, FRAME_OFFSET + c4] == 1.0)
-
-
-def test_codex_v2_p2_dataset_loader_surfaces_worker_exception_without_hanging(monkeypatch, tmp_path):
-    """Codex v2 P2: Background worker exceptions in AudioToMidiDatasetLoader propagate immediately
-    to the consumer iterator instead of hanging on an empty queue."""
-    import audio_to_midi_dataset as dataset_module
-
-    monkeypatch.setattr(
-        dataset_module.AudioToMidiDatasetLoader,
-        "load_sample_names",
-        classmethod(lambda cls, d: ["sample_0", "sample_1"]),
-    )
-
-    def legacy_load_without_sustain(dataset_dir, samples, sr, dur, num_frames, skip_cache):
-        return [], [], []
-
-    fake_mod = types.SimpleNamespace(
-        load_events_and_audio=legacy_load_without_sustain,
-        load_events_and_audio_with_transformations=legacy_load_without_sustain,
-    )
-    monkeypatch.setattr(dataset_module, "modelutil", fake_mod)
-
-    # Worker fails immediately on stale modelutil with apply_sustain=True -> consumer gets RuntimeError promptly
-    with dataset_module.AudioToMidiDatasetLoader(
-        dataset_dir=tmp_path,
-        num_model_output_frames=10,
-        batch_size=1,
-        prefetch_count=2,
-        key=jax.random.PRNGKey(0),
-        num_workers=1,
-        epochs=2,
-        apply_sustain=True,
-    ) as loader:
-        with pytest.raises(RuntimeError, match="apply_sustain"):
-            next(iter(loader))

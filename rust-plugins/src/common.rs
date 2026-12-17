@@ -4,9 +4,6 @@ use num_traits::Zero;
 
 use log::debug;
 
-/// Legacy-compatible note tuple `(onset_frame, key_0_to_87, duration_frames, midi_velocity_1_to_127)`.
-pub type MidiEvents = Vec<(u32, u32, u32, u32)>;
-
 /// Number of piano keys (A0 = MIDI 21 .. C8 = MIDI 108).
 pub const NUM_PIANO_KEYS: usize = 88;
 pub const MIDI_KEY_MIN: u32 = 21;
@@ -1798,25 +1795,6 @@ where
         pedal_opt.as_ref(),
         config,
     ))
-}
-
-/// Convenience helper returning note tuples `(onset_frame, key, duration_frames, midi_velocity)`
-/// for packed `(T, 355|356|444)` inputs.
-pub fn extract_events<T>(packed_probs: &ArrayView2<T>) -> MidiEvents
-where
-    T: AsPrimitive<f32>,
-{
-    let Some(decoded) = decode_packed_events(packed_probs, &DecodeConfig::default()) else {
-        return Vec::new();
-    };
-    decoded
-        .notes
-        .into_iter()
-        .map(|n| {
-            let dur = n.offset_frame.saturating_sub(n.onset_frame).max(1);
-            (n.onset_frame, n.key as u32, dur, n.velocity as u32)
-        })
-        .collect()
 }
 
 #[cfg(test)]

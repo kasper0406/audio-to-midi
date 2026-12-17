@@ -8,7 +8,6 @@
 
 use crate::common::PEDAL_MASK_INDEX;
 
-use once_cell::sync::Lazy;
 use rand::prelude::*;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -16,7 +15,7 @@ use std::f64::consts::PI;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::UNIX_EPOCH;
 
 // ---------------------------------------------------------------------------
@@ -710,7 +709,7 @@ struct BankCacheState {
     order: VecDeque<(PathBuf, String, u32)>,
 }
 
-static DISTRACTOR_BANK_CACHE: Lazy<RwLock<BankCacheState>> = Lazy::new(|| {
+static DISTRACTOR_BANK_CACHE: LazyLock<RwLock<BankCacheState>> = LazyLock::new(|| {
     RwLock::new(BankCacheState {
         map: HashMap::new(),
         order: VecDeque::new(),

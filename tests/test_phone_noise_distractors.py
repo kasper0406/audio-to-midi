@@ -881,8 +881,6 @@ def test_p1_to_modelutils_backward_compat_with_old_extension(monkeypatch):
     def legacy_ctor(
         pan_probability=0.0,
         channel_switch_probability=0.0,
-        random_erasing_probability=0.0,
-        mixup_probability=0.0,
         gain_probability=0.0,
         noise_probability=0.0,
         label_smoothing_alpha=0.0,
@@ -1113,8 +1111,6 @@ def test_v2_review_fixes_shared_loader_snr_keys_active_silence_symlink_and_disab
     def legacy_ctor(
         pan_probability=0.0,
         channel_switch_probability=0.0,
-        random_erasing_probability=0.0,
-        mixup_probability=0.0,
         gain_probability=0.0,
         noise_probability=0.0,
         label_smoothing_alpha=0.0,

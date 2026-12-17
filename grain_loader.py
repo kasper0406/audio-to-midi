@@ -141,8 +141,6 @@ def compute_farfield_positive_mask(
 class TransformSettings:
     pan_probability: float = 0.0
     channel_switch_probability: float = 0.0
-    random_erasing_probability: float = 0.0
-    mixup_probability: float = 0.0
     gain_probability: float = 0.0
     noise_probability: float = 0.0
     label_smoothing_alpha: float = 0.0
@@ -268,8 +266,6 @@ class TransformSettings:
         kwargs = dict(
             pan_probability=self.pan_probability,
             channel_switch_probability=self.channel_switch_probability,
-            random_erasing_probability=self.random_erasing_probability,
-            mixup_probability=self.mixup_probability,
             gain_probability=self.gain_probability,
             noise_probability=self.noise_probability,
             label_smoothing_alpha=self.label_smoothing_alpha,

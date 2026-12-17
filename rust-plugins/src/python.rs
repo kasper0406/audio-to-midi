@@ -1,9 +1,9 @@
 use crate::common::{
-    build_factored_frame_targets_with_bounds, decode_packed_events, key_to_piano_index,
-    normalize_velocity, normalize_velocity_f64, parse_events_csv_str,
+    build_factored_frame_targets_with_bounds, decode_packed_events,
+    normalize_velocity_f64, parse_events_csv_str,
     try_stitch_probs_with_starts, DecodeConfig, FactoredTargetIndex, NoteEvent,
-    ParsedTrackEvents, PedalEvent, VelocityReadout, FRAME_OFFSET, KEY_FRAME_OFFSET,
-    KEY_OFFSET_OFFSET, NUM_PIANO_KEYS, OFFSET_OFFSET, ONSET_OFFSET, PACKED_HEAD_DIM,
+    ParsedTrackEvents, PedalEvent, VelocityReadout, FRAME_OFFSET,
+    NUM_PIANO_KEYS, OFFSET_OFFSET, PACKED_HEAD_DIM,
     PACKED_TARGET_DIM, PACKED_TARGET_WITH_KEY_RELEASE_DIM, PEDAL_MASK_INDEX, PEDAL_OFFSET,
     VELOCITY_MASK_OFFSET, VELOCITY_OFFSET,
 };
@@ -15,11 +15,11 @@ use crate::distractor::{
 };
 
 use std::cell::RefCell;
-use std::path::Path;
 use std::fmt;
-use std::str::EncodeUtf16;
+use std::io::Read;
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use std::env;
 
 use ndarray::{Array2, Array3};
 use numpy::{ PyArray, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray2, PyReadonlyArray3, PyUntypedArray, PyUntypedArrayMethods };
@@ -29,59 +29,15 @@ use pyo3::wrap_pyfunction;
 use pyo3::types::{PyBool, PyFloat, PyInt, PyList, PyModule, PyTuple};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 
-use tokio::fs::File;
-use tokio::io::AsyncReadExt;
-use tokio::runtime::Runtime;
-use tokio::process::Command;
-use tokio::io::{BufReader, AsyncBufReadExt, AsyncWriteExt};
-use once_cell::sync::Lazy;
-use serde::Deserialize;
-use uuid::Uuid;
-use std::process::Stdio;
-use futures::future::join_all;
 use half::f16;
-use num_traits::cast::AsPrimitive;
-use futures::TryFutureExt;
 use sha2::{Sha256, Digest};
 use rand::prelude::*;
 use rand::rngs::StdRng;
-use rand_distr::{Distribution, Uniform, Normal, Beta};
+use rand_distr::{Distribution, Uniform, Normal};
 use rayon::prelude::*;
 use std::f64::consts::PI;
 
-use log::{debug, error, info, trace, warn};
-
-static TOKIO_RUNTIME: Lazy<Runtime> = Lazy::new(|| {
-    Runtime::new().expect("Failed to create Tokio runtime")
-});
-
-#[cfg(test)]
-
-#[cfg(test)]
-fn key_to_event(key: u32) -> Option<u32> {
-    key_to_piano_index(key as i32).map(|k| k as u32)
-}
-
-async fn get_events_from_file(path: &str) -> Result<ParsedTrackEvents, std::io::Error> {
-    let mut file = File::open(path).await?;
-    let mut contents = String::new();
-    file.read_to_string(&mut contents).await?;
-
-    // Also load companion `<stem>.pedal.csv` if present alongside `<stem>.csv`
-    let pedal_path = Path::new(path).with_extension("pedal.csv");
-    let pedal_contents = if let Ok(mut pfile) = File::open(&pedal_path).await {
-        let mut buf = String::new();
-        if pfile.read_to_string(&mut buf).await.is_ok() {
-            Some(buf)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    Ok(parse_events_csv_str(&contents, pedal_contents.as_deref()))
-}
+use log::{debug, error};
 
 fn get_sample_files(_py: Python, dataset_dir: String, sample_names: &Bound<'_, PyList>) -> Result<Vec<String>, PyErr> {
     let mut sample_files = vec![];
@@ -120,8 +76,8 @@ fn is_aac_file(input_file: &str) -> bool {
     input_file.ends_with(".aac")
 }
 
-async fn get_aac_sample_rate(input_file: &str) -> Result<f64, AudioLoadingError> {
-    let mut process = Command::new("ffprobe")
+fn get_aac_sample_rate(input_file: &str) -> Result<f64, AudioLoadingError> {
+    let output = Command::new("ffprobe")
         .arg(input_file)
         .arg("-show_streams")
         .arg("-show_entries")
@@ -133,17 +89,15 @@ async fn get_aac_sample_rate(input_file: &str) -> Result<f64, AudioLoadingError>
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
+        .output()
         .map_err(|err| AudioLoadingError::IoError(err, String::from(input_file)))?;
 
-    let stdout = process.stdout.take().expect("child did not have a handle to stdout");
-    let mut reader = BufReader::new(stdout);
-    let mut line = String::new();
-    reader.read_line(&mut line).await.map_err(|err| AudioLoadingError::IoError(err, String::from(input_file)))?;
-
-    let sample_rate: u32 =  line.trim().parse().map_err(|_err| AudioLoadingError::ParseSampleRateError())?;
-
-    process.wait().await.map_err(|err| AudioLoadingError::IoError(err, String::from(input_file)))?;
+    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    let line = stdout_str.lines().next().unwrap_or("");
+    let sample_rate: u32 = line
+        .trim()
+        .parse()
+        .map_err(|_err| AudioLoadingError::ParseSampleRateError())?;
     debug!["Obtained sample rate {} for {}", sample_rate, input_file];
     Ok(sample_rate as f64)
 }
@@ -264,14 +218,14 @@ fn deinterleave_mono_f32le_to_stereo(
     (mono, right)
 }
 
-async fn generate_raw_audio_using_ffmpeg_piped(
+fn generate_raw_audio_using_ffmpeg_piped(
     input_file: &str,
     sample_rate: u32,
     maybe_max_duration: Option<f32>,
 ) -> Result<(Vec<f16>, Vec<f16>), AudioLoadingError> {
     let aac_delay_secs = if is_aac_file(input_file) {
         debug!["Processing aac file {}", input_file];
-        let aac_sample_rate = get_aac_sample_rate(input_file).await?;
+        let aac_sample_rate = get_aac_sample_rate(input_file)?;
         let delay = (2 * 1024) as f64 / aac_sample_rate; // 2 AAC frames of 1024 samples over the sample rate
         debug!["Detecting AAC file, correcting with delay {}", delay];
         Some(delay)
@@ -283,13 +237,7 @@ async fn generate_raw_audio_using_ffmpeg_piped(
     // - Mono (1 ch) decodes as 1-channel and duplicates L=R at exact 0 dB (avoiding FFmpeg's -3 dB pan law).
     // - Multichannel (>2 ch) downmixes to mono via -ac 1 and duplicates L=R so center channels are preserved.
     // - Stereo (2 ch) or unknown probes decode as 2-channel stereo.
-    let path_for_probe = input_file.to_string();
-    let probed_channels = tokio::task::spawn_blocking(move || {
-        probe_audio_channels_ffprobe(Path::new(&path_for_probe))
-    })
-    .await
-    .ok()
-    .flatten();
+    let probed_channels = probe_audio_channels_ffprobe(Path::new(input_file));
     let decode_mono = matches!(probed_channels, Some(c) if c == 1 || c > 2);
 
     let mut args = build_ffmpeg_args(input_file, "pipe:1", sample_rate, maybe_max_duration, aac_delay_secs);
@@ -309,19 +257,26 @@ async fn generate_raw_audio_using_ffmpeg_piped(
         .spawn()
         .map_err(|err| AudioLoadingError::IoError(err, String::from(input_file)))?;
 
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| AudioLoadingError::IoError(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "missing ffmpeg stdout"), String::from(input_file)))?;
+    let mut stdout = match child.stdout.take() {
+        Some(stdout) => stdout,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(AudioLoadingError::IoError(
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "missing ffmpeg stdout"),
+                String::from(input_file),
+            ));
+        }
+    };
     let mut bytes = Vec::new();
-    stdout
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|err| AudioLoadingError::IoError(err, String::from(input_file)))?;
+    if let Err(err) = stdout.read_to_end(&mut bytes) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(AudioLoadingError::IoError(err, String::from(input_file)));
+    }
 
     let status = child
         .wait()
-        .await
         .map_err(|err| AudioLoadingError::IoError(err, String::from(input_file)))?;
     if !status.success() {
         return Err(AudioLoadingError::FfmpegError(status.code().unwrap_or(-1)));
@@ -335,7 +290,7 @@ async fn generate_raw_audio_using_ffmpeg_piped(
     Ok(normalize_stereo_samples(&left_samples, &right_samples))
 }
 
-async fn load_audio_sample_uncached(file_path: &str, sample_rate: u32) -> Result<(Vec<f16>, Vec<f16>), AudioLoadingError> {
+fn load_audio_sample_uncached(file_path: &str, sample_rate: u32) -> Result<(Vec<f16>, Vec<f16>), AudioLoadingError> {
     // Fast zero-subprocess native WAV path using distractor.rs::read_plain_wav
     let is_wav = Path::new(file_path)
         .extension()
@@ -343,9 +298,7 @@ async fn load_audio_sample_uncached(file_path: &str, sample_rate: u32) -> Result
         .map(|e| e.eq_ignore_ascii_case("wav"))
         .unwrap_or(false);
     if is_wav {
-        let path_owned = file_path.to_string();
-        let wav_res = tokio::task::spawn_blocking(move || read_plain_wav(Path::new(&path_owned), sample_rate)).await;
-        if let Ok(Ok(clip)) = wav_res {
+        if let Ok(clip) = read_plain_wav(Path::new(file_path), sample_rate) {
             return match clip {
                 ClipAudio::Mono(m) => Ok(normalize_stereo_samples(&m, &m)),
                 ClipAudio::Stereo(l, r) => Ok(normalize_stereo_samples(&l, &r)),
@@ -354,165 +307,48 @@ async fn load_audio_sample_uncached(file_path: &str, sample_rate: u32) -> Result
         // Fall through to piped ffmpeg for non-PCM compressed WAVs or clips exceeding read_plain_wav's cap.
     }
 
-    generate_raw_audio_using_ffmpeg_piped(file_path, sample_rate, None).await
+    generate_raw_audio_using_ffmpeg_piped(file_path, sample_rate, None)
 }
 
-fn generate_cache_filename(path: &str, sample_rate: u32) -> String {
-    // Hashing the complete path to ensure uniqueness
-    let mut hasher = Sha256::new();
-    hasher.update(path);
-    let hash_result = hasher.finalize();
-    let hash_str = format!("{:x}", hash_result); // Convert hash to hex string
-
-    // Truncate hash to first 30 characters for brevity
-    let short_hash = &hash_str[..30];
-
-    // Combine truncated hash with filename
-    format!("{}_{}", short_hash, sample_rate)
-}
-
-fn path_to_string_lossy<P: AsRef<Path>>(path: P) -> String {
-    path.as_ref().to_string_lossy().into_owned()
-}
-
-async fn load_audio_sample_with_cache_dir(
-    file_path: &str,
-    sample_rate: u32,
-    skip_cache: bool,
-    cache_dir: Option<&str>,
-) -> Result<(Vec<f32>, Vec<f32>), AudioLoadingError> {
-    if skip_cache {
-        let (left_samples, right_samples) = load_audio_sample_uncached(file_path, sample_rate).await?;
-        return Ok((
-            left_samples.iter().map(|sample| sample.to_f32()).collect(),
-            right_samples.iter().map(|sample| sample.to_f32()).collect(),
-        ));
-    }
-
-    match cache_dir {
-        Some(cache_dir) => {
-            let cache_filename = generate_cache_filename(file_path, sample_rate);
-            let left_cache_file = Path::new(cache_dir).join(&cache_filename[..4]).join(format!["{}_left.raw", cache_filename]);
-            let right_cache_file = Path::new(cache_dir).join(&cache_filename[..4]).join(format!["{}_right.raw", cache_filename]);
-
-            tokio::fs::create_dir_all(left_cache_file.parent().unwrap()).await
-                .map_err(|err| AudioLoadingError::IoError(err, path_to_string_lossy(&left_cache_file)))?;
-            tokio::fs::create_dir_all(right_cache_file.parent().unwrap()).await
-                .map_err(|err| AudioLoadingError::IoError(err, path_to_string_lossy(&right_cache_file)))?;
-
-            if left_cache_file.exists() && right_cache_file.exists() {
-                debug!["Reading samples from cache {} {}", file_path, sample_rate];
-
-                // Read the cached files
-                let mut encoded_left = Vec::new();
-                File::open(&left_cache_file).await
-                    .map_err(|err| AudioLoadingError::IoError(err, path_to_string_lossy(&left_cache_file)))?
-                    .read_to_end(&mut encoded_left).await
-                    .map_err(|err| AudioLoadingError::IoError(err, path_to_string_lossy(&left_cache_file)))?;
-                let maybe_left_samples: Result<Vec<f16>, _> = bincode::deserialize(&encoded_left[..]);
-
-                let mut encoded_right = Vec::new();
-                File::open(&right_cache_file).await
-                    .map_err(|err| AudioLoadingError::IoError(err, path_to_string_lossy(&right_cache_file)))?
-                    .read_to_end(&mut encoded_right).await
-                    .map_err(|err| AudioLoadingError::IoError(err, path_to_string_lossy(&right_cache_file)))?;
-                let maybe_right_samples: Result<Vec<f16>, _> = bincode::deserialize(&encoded_right[..]);
-
-                if let Ok(left_samples) = maybe_left_samples {
-                    if let Ok(right_samples) = maybe_right_samples {
-                        return Ok((
-                            left_samples.iter().map(|sample| sample.to_f32()).collect(),
-                            right_samples.iter().map(|sample| sample.to_f32()).collect()
-                        ))
-                    }
-                }
-
-                // Remove corrupt cache entry and fall through to decode and rewrite below.
-                tokio::fs::remove_file(left_cache_file.clone()).await
-                    .map_err(|err| AudioLoadingError::IoError(err, path_to_string_lossy(&left_cache_file)))?;
-                tokio::fs::remove_file(right_cache_file.clone()).await
-                    .map_err(|err| AudioLoadingError::IoError(err, path_to_string_lossy(&right_cache_file)))?;
-            }
-
-            let (left_samples, right_samples) = load_audio_sample_uncached(file_path, sample_rate).await?;
-
-            // Update the cache
-            File::create(&left_cache_file).await
-                .map_err(|err| AudioLoadingError::IoError(err, path_to_string_lossy(&left_cache_file)))?
-                .write_all(&bincode::serialize(&left_samples).unwrap()).await
-                .map_err(|err| AudioLoadingError::IoError(err, path_to_string_lossy(&left_cache_file)))?;
-            File::create(&right_cache_file).await
-                .map_err(|err| AudioLoadingError::IoError(err, path_to_string_lossy(&right_cache_file)))?
-                .write_all(&bincode::serialize(&right_samples).unwrap()).await
-                .map_err(|err| AudioLoadingError::IoError(err, path_to_string_lossy(&right_cache_file)))?;
-
-            Ok((
-                left_samples.iter().map(|sample| sample.to_f32()).collect(),
-                right_samples.iter().map(|sample| sample.to_f32()).collect()
-            ))
-        },
-        None => {
-            let (left_samples, right_samples) = load_audio_sample_uncached(file_path, sample_rate).await?;
-            Ok((
-                left_samples.iter().map(|sample| sample.to_f32()).collect(),
-                right_samples.iter().map(|sample| sample.to_f32()).collect()
-            ))
-        }
-    }
-}
-
-async fn load_audio_sample(file_path: &str, sample_rate: u32, skip_cache: bool) -> Result<(Vec<f32>, Vec<f32>), AudioLoadingError> {
-    let cache_dir = if skip_cache { None } else { env::var("SAMPLE_CACHE_DIR").ok() };
-    load_audio_sample_with_cache_dir(file_path, sample_rate, skip_cache, cache_dir.as_deref()).await
+fn load_audio_sample(file_path: &str, sample_rate: u32) -> Result<(Vec<f32>, Vec<f32>), AudioLoadingError> {
+    let (left_samples, right_samples) = load_audio_sample_uncached(file_path, sample_rate)?;
+    Ok((
+        left_samples.iter().map(|sample| sample.to_f32()).collect(),
+        right_samples.iter().map(|sample| sample.to_f32()).collect(),
+    ))
 }
 
 #[pyfunction]
 fn load_full_audio(py: Python, file: String, sample_rate: u32) -> PyResult<Py<PyArray2<f32>>> {
-    let (left_samples, right_samples) = py.allow_threads(move || {
-        TOKIO_RUNTIME.block_on(async {
-            let future = TOKIO_RUNTIME.spawn(async move { load_audio_sample(&file, sample_rate, true).await });
-            match future.await {
-                Ok(Ok(samples)) => {
-                    Ok(samples)
-                },
-                Ok(Err(err)) => {
-                    Err(PyTypeError::new_err(format!("Failed to read sample: {:?}", err)))
-                },
-                Err(err) => {
-                    Err(PyTypeError::new_err(format!("Error during processing: {:?}", err)))
-                }
-            }
-        })
+    let (left_samples, right_samples) = py.detach(move || {
+        load_audio_sample(&file, sample_rate)
+            .map_err(|err| PyTypeError::new_err(format!("Failed to read sample: {:?}", err)))
     })?;
 
     let samples_vec = vec![left_samples, right_samples];
     Ok(PyArray2::from_vec2(py, &samples_vec)?.unbind())
 }
 
-async fn file_exists(file: &str) -> bool {
-    match tokio::fs::metadata(file).await {
-        Ok(metadata) => {
-            true
-        }
+fn file_exists(file: &str) -> bool {
+    match std::fs::metadata(file) {
+        Ok(_metadata) => true,
         Err(e) => {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                false
-            } else {
+            if e.kind() != std::io::ErrorKind::NotFound {
                 error!["Failed to check file existence: {}", file];
-                false
             }
+            false
         }
     }
 }
 
-async fn resolve_audio_samples(sample_file: &str) -> String {
+fn resolve_audio_samples(sample_file: &str) -> Result<String, String> {
     for ext in ["aac", "aif", "wav", "flac"] {
         let candidate = format!("{}.{}", sample_file, ext);
-        if file_exists(&candidate).await {
-            return candidate;
+        if file_exists(&candidate) {
+            return Ok(candidate);
         }
     }
-    panic!("Audio not found for sample: {}", sample_file);
+    Err(format!("Audio not found for sample: {}", sample_file))
 }
 
 fn convert_notes_and_pedals_to_frame_events(
@@ -540,6 +376,7 @@ fn convert_notes_and_pedals_to_frame_events(
     )
 }
 
+#[cfg(test)]
 fn convert_to_frame_events(
     parsed: &ParsedTrackEvents,
     model_output_size: i32,
@@ -750,44 +587,36 @@ fn expand_clip_mask_to_windows(
     Ok(Some(expanded))
 }
 
-async fn load_events_and_audio_rust(
+fn load_events_and_audio_rust(
     sample_files: &[String],
     sample_rate: u32,
     model_duration: f64,
     num_model_outputs: i32,
-    skip_cache: bool,
     apply_sustain: bool,
     include_finger_release: bool,
-) -> (EventsAndAudio, Vec<usize>) {
-    let mut audio_futures = vec![];
-    let mut event_futures = vec![];
+) -> Result<(EventsAndAudio, Vec<usize>), String> {
+    let pairs: Result<Vec<((Vec<f32>, Vec<f32>), ParsedTrackEvents)>, String> = sample_files
+        .par_iter()
+        .map(|sample_file| {
+            let audio_filename = resolve_audio_samples(sample_file)?;
+            let audio = load_audio_sample(&audio_filename, sample_rate)
+                .map_err(|err| format!("Failed reading audio '{}': {}", audio_filename, err))?;
+            let event_filename = format!("{}.csv", sample_file);
+            let parsed = get_events_from_file_sync(&event_filename)
+                .map_err(|e| format!("Failed reading events CSV '{}': {}", event_filename, e))?;
+            Ok((audio, parsed))
+        })
+        .collect();
 
-    for sample_file in sample_files {
-        let sampel_file_clone = sample_file.clone();
-
-        let audio_future = TOKIO_RUNTIME.spawn(async move {
-            let audio_filename = resolve_audio_samples(&sampel_file_clone).await;
-            load_audio_sample(&audio_filename, sample_rate, skip_cache).await
-        });
-        audio_futures.push(audio_future);
-
-        let event_filename = format!["{}.csv", sample_file.clone()];
-        let event_future = TOKIO_RUNTIME.spawn(async move { get_events_from_file(&event_filename).await });
-        event_futures.push(event_future);
+    let pairs = pairs?;
+    let mut audio_samples = Vec::with_capacity(pairs.len());
+    let mut events = Vec::with_capacity(pairs.len());
+    for (audio, ev) in pairs {
+        audio_samples.push(audio);
+        events.push(ev);
     }
 
-    let audio_samples: Vec<(Vec<f32>, Vec<f32>)> = join_all(audio_futures).await
-        .into_iter()
-        .map(|result| result.unwrap())
-        .map(|result| result.unwrap())
-        .collect();
-    let events: Vec<ParsedTrackEvents> = join_all(event_futures).await
-        .into_iter()
-        .map(|result| result.unwrap())
-        .map(|result| result.unwrap())
-        .collect();
-
-    build_windowed_events_and_audio_with_clip_counts(
+    Ok(build_windowed_events_and_audio_with_clip_counts(
         sample_files,
         &audio_samples,
         &events,
@@ -796,7 +625,7 @@ async fn load_events_and_audio_rust(
         num_model_outputs,
         apply_sustain,
         include_finger_release,
-    )
+    ))
 }
 
 fn load_events_and_preloaded_audio_rust(
@@ -907,7 +736,7 @@ fn audio_and_samples_to_python(py: Python, events_and_audio: EventsAndAudio) -> 
     let iter = all_audio_samples.into_iter()
         .zip(events_by_frame.into_iter())
         .zip(sample_names.into_iter())
-        .map(|((((a, b), c), d))| (a, b, c, d));
+        .map(|(((a, b), c), d)| (a, b, c, d));
     for (left_samples, right_samples, events_by_frame, sample_name) in iter {
         let samples_vec = vec![left_samples, right_samples];
         let audio_array = PyArray2::from_vec2(py, &samples_vec)?.unbind();
@@ -934,133 +763,6 @@ fn is_stereo_eligible(
         return true;
     }
     !is_mono.and_then(|flags| flags.get(idx).copied()).unwrap_or(false)
-}
-
-fn mixup_transformation(
-    events_and_audio: &mut EventsAndAudio,
-    mixup_probability: f64,
-    farfield_roles: &[FarFieldRole],
-    rng: &mut impl Rng,
-) {
-    let size = events_and_audio.samples.len();
-    if size < 2 || mixup_probability <= 0.0 {
-        return;
-    }
-
-    let all_eligible = farfield_roles.iter().all(|&r| r == FarFieldRole::None);
-    let eligible_indices: Vec<usize> = if all_eligible {
-        Vec::new()
-    } else {
-        farfield_roles
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &r)| (r == FarFieldRole::None).then_some(i))
-            .collect()
-    };
-    if !all_eligible && eligible_indices.len() < 2 {
-        return;
-    }
-
-    let sample_range = if all_eligible {
-        Uniform::from(0..size)
-    } else {
-        Uniform::from(0..eligible_indices.len())
-    };
-    let beta = Beta::new(2.0, 2.0).unwrap();
-
-    // Pre-draw all mixup partner indices and lambdas sequentially so results are 100%
-    // independent of parallel thread scheduling.
-    let mut any_mixup = false;
-    let plan: Vec<Option<(usize, f32)>> = (0..size)
-        .map(|a| {
-            if !all_eligible && farfield_roles[a] != FarFieldRole::None {
-                return None;
-            }
-            if rng.gen::<f64>() >= mixup_probability {
-                None
-            } else {
-                let b = if all_eligible {
-                    let mut cand = sample_range.sample(rng);
-                    if cand == a {
-                        cand = (a + 1) % size;
-                    }
-                    cand
-                } else {
-                    let pos = sample_range.sample(rng);
-                    let mut cand = eligible_indices[pos];
-                    if cand == a {
-                        cand = eligible_indices[(pos + 1) % eligible_indices.len()];
-                    }
-                    cand
-                };
-                // Clamp lambda to [0.25, 0.75] so neither track becomes inaudibly quiet while labeled active
-                let lambda = (beta.sample(rng) as f32).clamp(0.25, 0.75);
-                any_mixup = true;
-                Some((b, lambda))
-            }
-        })
-        .collect();
-
-    if !any_mixup {
-        return;
-    }
-
-    // Snapshot originals so in-place mutations never compound across samples in a single pass
-    let orig_samples = events_and_audio.samples.clone();
-    let orig_events = events_and_audio.events.clone();
-
-    events_and_audio
-        .samples
-        .par_iter_mut()
-        .zip(events_and_audio.events.par_iter_mut())
-        .enumerate()
-        .for_each(|(a, ((out_left, out_right), out_events))| {
-            let Some((b, lambda)) = plan[a] else {
-                return;
-            };
-            debug!["Applying MixUp at (a, b) = ({}, {}) with lambda = {}", a, b, lambda];
-
-            let (ref a_left, ref a_right) = orig_samples[a];
-            let (ref b_left, ref b_right) = orig_samples[b];
-            let len = a_left.len().min(b_left.len());
-            let inv_lambda = 1.0 - lambda;
-            for i in 0..len {
-                out_left[i] = lambda * a_left[i] + inv_lambda * b_left[i];
-                out_right[i] = lambda * a_right[i] + inv_lambda * b_right[i];
-            }
-
-            let num_frames = orig_events[a].len().min(orig_events[b].len());
-            for i in 0..num_frames {
-                let num_channels = orig_events[a][i].len().min(orig_events[b][i].len());
-                for event_idx in 0..num_channels {
-                    let event_val_a = orig_events[a][i][event_idx];
-                    let event_val_b = orig_events[b][i][event_idx];
-                    if (VELOCITY_OFFSET..PEDAL_OFFSET).contains(&event_idx) {
-                        let key = event_idx - VELOCITY_OFFSET;
-                        let mask_a = orig_events[a][i][VELOCITY_MASK_OFFSET + key] > 0.5;
-                        let mask_b = orig_events[b][i][VELOCITY_MASK_OFFSET + key] > 0.5;
-                        let active_a = orig_events[a][i][FRAME_OFFSET + key] > 0.5;
-                        let active_b = orig_events[b][i][FRAME_OFFSET + key] > 0.5;
-                        out_events[i][event_idx] = match (mask_a, mask_b) {
-                            (true, true) => lambda * event_val_a + inv_lambda * event_val_b,
-                            (true, false) => event_val_a,
-                            (false, true) => event_val_b,
-                            (false, false) => match (active_a, active_b) {
-                                (true, true) => lambda * event_val_a + inv_lambda * event_val_b,
-                                (true, false) => event_val_a,
-                                (false, true) => event_val_b,
-                                (false, false) => 0.0,
-                            },
-                        };
-                    } else if event_idx == PEDAL_MASK_INDEX {
-                        // Only supervise pedal when BOTH mixed clips carried pedal labels
-                        out_events[i][event_idx] = event_val_a.min(event_val_b);
-                    } else {
-                        out_events[i][event_idx] = event_val_a.max(event_val_b);
-                    }
-                }
-            }
-        });
 }
 
 fn channel_switch_sample(
@@ -1145,73 +847,6 @@ fn pan_sample(
     for i in 0..left_channel.len() {
         left_channel[i] *= left_gain;
         right_channel[i] *= right_gain;
-    }
-}
-
-fn random_erasing_sample(
-    idx: usize,
-    sample: &mut (Vec<f32>, Vec<f32>),
-    events: &mut Vec<Vec<f32>>,
-    erase_probability: f64,
-    rng: &mut impl Rng,
-) {
-    if erase_probability <= 0.0 {
-        return;
-    }
-    if rng.gen::<f64>() >= erase_probability {
-        return;
-    }
-
-    let min_frac: f64 = 0.01;
-    let max_frac: f64 = 0.10;
-    let num_samples = sample.0.len();
-    let num_frames = events.len();
-    if num_samples == 0 || num_frames == 0 {
-        return;
-    }
-
-    // Align the erased span to exact frame boundaries so audio and frame labels stay consistent
-    let min_frames = ((min_frac * num_frames as f64).ceil() as usize).max(1).min(num_frames);
-    let max_frames = ((max_frac * num_frames as f64).floor() as usize).max(min_frames).min(num_frames);
-
-    let erase_frames = if min_frames == max_frames {
-        min_frames
-    } else {
-        rng.gen_range(min_frames..=max_frames)
-    };
-    let max_start = num_frames.saturating_sub(erase_frames);
-    let frame_start = if max_start == 0 { 0 } else { rng.gen_range(0..=max_start) };
-    let frame_end = (frame_start + erase_frames).min(num_frames);
-
-    let audio_start = ((frame_start as f64 / num_frames as f64) * num_samples as f64).round() as usize;
-    let audio_end = (((frame_end as f64 / num_frames as f64) * num_samples as f64).round() as usize).min(num_samples);
-    debug!["Erasing idx {} frames {}..{} (samples {}..{})", idx, frame_start, frame_end, audio_start, audio_end];
-
-    let (ref mut left_channel, ref mut right_channel) = sample;
-    for i in audio_start..audio_end {
-        left_channel[i] = 0.0;
-        right_channel[i] = 0.0;
-    }
-
-    // Mask the ground-truth labels consistently across the erased frames
-    for frame in frame_start..frame_end {
-        for val in &mut events[frame] {
-            *val = 0.0;
-        }
-    }
-
-    // Notes still sounding when the audio resumes at `frame_end` re-enter abruptly, so label
-    // them as a re-attack onset at `frame_end` in the factored layout. Do NOT set velocity_mask
-    // on this synthetic re-attack frame since there is no true hammer strike.
-    if frame_start < frame_end && frame_end < num_frames {
-        for key in 0..NUM_PIANO_KEYS {
-            if events[frame_end][FRAME_OFFSET + key] > 0.5 {
-                events[frame_end][ONSET_OFFSET + key] = 1.0;
-            }
-        }
-        if events[frame_end][PEDAL_OFFSET + 2] > 0.5 {
-            events[frame_end][PEDAL_OFFSET] = 1.0;
-        }
     }
 }
 
@@ -4552,19 +4187,13 @@ fn label_smoothing_sample(events: &mut [Vec<f32>], alpha: f32) {
 }
 
 #[derive(Debug, Clone)]
-#[pyclass]
+#[pyclass(from_py_object)]
 struct DatasetTransfromSettings {
     #[pyo3(get, set)]
     pan_probability: f64,
 
     #[pyo3(get)]
     channel_switch_probability: f64,
-
-    #[pyo3(get, set)]
-    random_erasing_probability: f64,
-
-    #[pyo3(get, set)]
-    mixup_probability: f64,
 
     #[pyo3(get, set)]
     gain_probability: f64,
@@ -4889,8 +4518,6 @@ impl DatasetTransfromSettings {
     fn try_new(
         pan_probability: f64,
         channel_switch_probability: f64,
-        random_erasing_probability: f64,
-        mixup_probability: f64,
         gain_probability: f64,
         noise_probability: f64,
         label_smoothing_alpha: f32,
@@ -4942,8 +4569,6 @@ impl DatasetTransfromSettings {
         Ok(DatasetTransfromSettings {
             pan_probability,
             channel_switch_probability,
-            random_erasing_probability,
-            mixup_probability,
             gain_probability,
             noise_probability,
             label_smoothing_alpha,
@@ -5010,8 +4635,6 @@ impl DatasetTransfromSettings {
     #[pyo3(signature = (
         pan_probability = 0.0,
         channel_switch_probability = 0.0,
-        random_erasing_probability = 0.0,
-        mixup_probability = 0.0,
         gain_probability = 0.0,
         noise_probability = 0.0,
         label_smoothing_alpha = 0.0,
@@ -5040,9 +4663,7 @@ impl DatasetTransfromSettings {
     #[allow(clippy::too_many_arguments)]
     fn new(
         pan_probability: f64,
-        #[pyo3(from_py_with = "extract_f64_no_bool_arg")] channel_switch_probability: f64,
-        random_erasing_probability: f64,
-        mixup_probability: f64,
+        #[pyo3(from_py_with = extract_f64_no_bool_arg)] channel_switch_probability: f64,
         gain_probability: f64,
         noise_probability: f64,
         label_smoothing_alpha: f32,
@@ -5060,10 +4681,10 @@ impl DatasetTransfromSettings {
         distractor_probability: f64,
         distractor_negative_probability: f64,
         distractor_split: String,
-        #[pyo3(from_py_with = "extract_f64_no_bool_arg")] phone_mic_probability: f64,
-        #[pyo3(from_py_with = "extract_f64_no_bool_arg")] mono_fold_probability: f64,
-        #[pyo3(from_py_with = "extract_f64_no_bool_arg")] farfield_probability: f64,
-        #[pyo3(from_py_with = "extract_f64_no_bool_arg")] farfield_negative_probability: f64,
+        #[pyo3(from_py_with = extract_f64_no_bool_arg)] phone_mic_probability: f64,
+        #[pyo3(from_py_with = extract_f64_no_bool_arg)] mono_fold_probability: f64,
+        #[pyo3(from_py_with = extract_f64_no_bool_arg)] farfield_probability: f64,
+        #[pyo3(from_py_with = extract_f64_no_bool_arg)] farfield_negative_probability: f64,
         farfield_dir: Option<String>,
         farfield_rir_dir: Option<String>,
         farfield_split: String,
@@ -5071,8 +4692,6 @@ impl DatasetTransfromSettings {
         Self::try_new(
             pan_probability,
             channel_switch_probability,
-            random_erasing_probability,
-            mixup_probability,
             gain_probability,
             noise_probability,
             label_smoothing_alpha,
@@ -5202,8 +4821,6 @@ impl DatasetTransfromSettings {
             r#"DatasetTransfromSettings(
                 pan_probability={},
                 channel_switch_probability={},
-                random_erasing_probability={},
-                mixup_probability={},
                 gain_probability={},
                 noise_probability={},
                 label_smoothing_alpha={},
@@ -5231,8 +4848,6 @@ impl DatasetTransfromSettings {
             )"#,
             self.pan_probability,
             self.channel_switch_probability,
-            self.random_erasing_probability,
-            self.mixup_probability,
             self.gain_probability,
             self.noise_probability,
             self.label_smoothing_alpha,
@@ -5373,13 +4988,9 @@ fn try_transform_for_training_with_rng(
                 eq_sample(sample, settings.eq_probability, settings.eq_max_db, sample_rate, &mut sample_rng);
                 mono_fold_sample(sample, settings.mono_fold_probability, stereo_eligible, &mut sample_rng);
             }
-            random_erasing_sample(idx, sample, events, settings.random_erasing_probability, &mut sample_rng);
         });
 
-    // Phase 2: cross-sample MixUp (pre-draws pairing & lambdas sequentially, blends in parallel).
-    mixup_transformation(events_and_audio, settings.mixup_probability, &farfield_roles, rng);
-
-    // Phase 3: post-mixup per-sample augmentations in parallel with deterministically pre-drawn seeds.
+    // Phase 2: post-acoustic per-sample augmentations in parallel with deterministically pre-drawn seeds.
     let post_seeds: Vec<u64> = (0..size).map(|_| rng.gen::<u64>()).collect();
     let p_pos = settings.distractor_probability;
     let p_neg = settings.distractor_negative_probability;
@@ -5550,7 +5161,7 @@ fn extract_optional_bool_mask(
         return Ok(None);
     }
 
-    let values: Vec<bool> = if let Ok(untyped) = obj.downcast::<PyUntypedArray>() {
+    let values: Vec<bool> = if let Ok(untyped) = obj.cast::<PyUntypedArray>() {
         if untyped.ndim() != 1 {
             return Err(PyValueError::new_err(format!(
                 "{} must be a 1D bool array, got {}D array",
@@ -5558,7 +5169,7 @@ fn extract_optional_bool_mask(
                 untyped.ndim()
             )));
         }
-        if obj.downcast::<PyArray<bool, ndarray::Ix1>>().is_err() {
+        if obj.cast::<PyArray<bool, ndarray::Ix1>>().is_err() {
             return Err(PyTypeError::new_err(format!(
                 "{} must have dtype=bool, got dtype={}",
                 arg_name,
@@ -5713,7 +5324,7 @@ fn transform_events_and_audio(
         (None, None)
     };
 
-    let (audio_out, events_out) = py.allow_threads(move || -> Result<(Array3<f32>, Array3<f32>), String> {
+    let (audio_out, events_out) = py.detach(move || -> Result<(Array3<f32>, Array3<f32>), String> {
         let samples_vec = match (samples_vec_fallback, flat_audio_opt) {
             (Some(v), _) => v,
             (None, Some(audio_flat)) => {
@@ -5786,7 +5397,7 @@ fn extract_preloaded_audio_list(
     let elem_size = std::mem::size_of::<f32>() as isize;
     let mut out = Vec::with_capacity(preloaded_audio.len());
     for (idx, item) in preloaded_audio.iter().enumerate() {
-        let raw_arr = item.downcast::<PyArray<f32, ndarray::Ix2>>().map_err(|_| {
+        let raw_arr = item.cast::<PyArray<f32, ndarray::Ix2>>().map_err(|_| {
             PyTypeError::new_err(format!(
                 "preloaded_audio[{}] must be a 2D float32 numpy array of shape (2, N)",
                 idx
@@ -5857,7 +5468,7 @@ fn load_events_and_preloaded_audio(
     };
 
     let (audio_out, events_out, out_names) = py
-        .allow_threads(move || -> Result<(Array3<f32>, Array3<f32>, Vec<String>), String> {
+        .detach(move || -> Result<(Array3<f32>, Array3<f32>, Vec<String>), String> {
             let (events_and_audio, _clip_window_counts) = load_events_and_preloaded_audio_rust(
                 &sample_files,
                 raw_audio,
@@ -5921,7 +5532,7 @@ fn load_events_and_preloaded_audio_with_transformations(
     };
 
     let (audio_out, events_out, out_names) = py
-        .allow_threads(move || -> Result<(Array3<f32>, Array3<f32>, Vec<String>), String> {
+        .detach(move || -> Result<(Array3<f32>, Array3<f32>, Vec<String>), String> {
             let (mut events_and_audio, clip_window_counts) = load_events_and_preloaded_audio_rust(
                 &sample_files,
                 raw_audio,
@@ -5969,7 +5580,7 @@ fn load_events_and_audio_with_transformations(
     model_duration: f64,
     num_model_outputs: i32,
     settings: DatasetTransfromSettings,
-    skip_cache: bool,
+    #[allow(unused_variables)] skip_cache: bool,
     apply_sustain: bool,
     include_finger_release: bool,
     farfield_positive_mask: Option<&Bound<'_, PyAny>>,
@@ -5979,30 +5590,26 @@ fn load_events_and_audio_with_transformations(
         extract_optional_bool_mask(farfield_positive_mask, sample_names.len(), "farfield_positive_mask")?;
     let sample_files = get_sample_files(py, dataset_dir, sample_names)?;
 
-    let events_and_audio = py.allow_threads(move || -> Result<EventsAndAudio, String> {
-        TOKIO_RUNTIME.block_on(async {
-            let (mut events_and_audio, clip_window_counts) = load_events_and_audio_rust(
-                &sample_files,
-                sample_rate,
-                model_duration,
-                num_model_outputs,
-                skip_cache,
-                apply_sustain,
-                include_finger_release,
-            )
-            .await;
-            let window_ff_mask =
-                expand_clip_mask_to_windows(clip_ff_mask.as_deref(), &clip_window_counts)?;
-            try_transform_for_training_with_options(
-                &mut events_and_audio,
-                sample_rate,
-                &settings,
-                None,
-                true,
-                window_ff_mask.as_deref(),
-            )?;
-            Ok(events_and_audio)
-        })
+    let events_and_audio = py.detach(move || -> Result<EventsAndAudio, String> {
+        let (mut events_and_audio, clip_window_counts) = load_events_and_audio_rust(
+            &sample_files,
+            sample_rate,
+            model_duration,
+            num_model_outputs,
+            apply_sustain,
+            include_finger_release,
+        )?;
+        let window_ff_mask =
+            expand_clip_mask_to_windows(clip_ff_mask.as_deref(), &clip_window_counts)?;
+        try_transform_for_training_with_options(
+            &mut events_and_audio,
+            sample_rate,
+            &settings,
+            None,
+            true,
+            window_ff_mask.as_deref(),
+        )?;
+        Ok(events_and_audio)
     })
     .map_err(PyValueError::new_err)?;
 
@@ -6062,7 +5669,7 @@ fn apply_augmentations(
     }
 
     let mut batch = EventsAndAudio { samples, events, sample_names };
-    py.allow_threads(|| -> Result<(), String> {
+    py.detach(|| -> Result<(), String> {
         try_transform_for_training_with_options(&mut batch, sample_rate, &settings, None, true, None)
     })
     .map_err(PyValueError::new_err)?;
@@ -6081,26 +5688,24 @@ fn load_events_and_audio(
     sample_rate: u32,
     model_duration: f64,
     num_model_outputs: i32,
-    skip_cache: bool,
+    #[allow(unused_variables)] skip_cache: bool,
     apply_sustain: bool,
     include_finger_release: bool,
 ) -> PyResult<(Py<PyList>, Py<PyList>, Py<PyList>)> {
     let sample_files = get_sample_files(py, dataset_dir, sample_names)?;
 
-    let (events_and_audio, _clip_window_counts) = py.allow_threads(move || {
-        TOKIO_RUNTIME.block_on(async {
+    let (events_and_audio, _clip_window_counts) = py
+        .detach(move || {
             load_events_and_audio_rust(
                 &sample_files,
                 sample_rate,
                 model_duration,
                 num_model_outputs,
-                skip_cache,
                 apply_sustain,
                 include_finger_release,
             )
-            .await
         })
-    });
+        .map_err(PyValueError::new_err)?;
 
     audio_and_samples_to_python(py, events_and_audio)
 }
@@ -6184,7 +5789,7 @@ fn ensure_aligned_f32_array<'py, D: ndarray::Dimension>(
     let align = std::mem::align_of::<f32>();
     let elem_size = std::mem::size_of::<f32>() as isize;
 
-    if let Ok(arr) = obj.downcast::<PyArray<f32, D>>() {
+    if let Ok(arr) = obj.cast::<PyArray<f32, D>>() {
         let ptr = arr.data() as usize;
         let strides_ok = arr.strides().iter().all(|&s| s >= 0 && s % elem_size == 0);
         if ptr != 0 && ptr % align == 0 && strides_ok {
@@ -6205,7 +5810,7 @@ fn ensure_aligned_f32_array<'py, D: ndarray::Dimension>(
             "Expected {expected_ndim}D float32 array, got {ndim}D"
         )));
     }
-    let arr = contig.downcast_into::<PyArray<f32, D>>().map_err(|_| {
+    let arr = contig.cast_into::<PyArray<f32, D>>().map_err(|_| {
         PyValueError::new_err(format!("Expected {expected_ndim}D float32 numpy array"))
     })?;
     let ptr = arr.data() as usize;
@@ -6279,52 +5884,17 @@ fn stitch_probs_with_starts(
     Ok(stitched.into_pyarray(py).unbind())
 }
 
-#[pyfunction]
-fn extract_events(py: Python, py_probs: &Bound<'_, PyAny>) -> PyResult<Py<PyList>> {
-    let aligned = ensure_aligned_f32_array::<ndarray::Ix2>(py, py_probs, 2)?;
-    let array = aligned.readonly();
-    let probs = array.as_array();
-
-    let events = crate::common::extract_events(&probs);
-    Ok(PyList::new(py, &events)?.unbind())
-}
-
-#[pyfunction]
-fn extract_factored_events(py: Python, py_probs: &Bound<'_, PyAny>) -> PyResult<(Py<PyList>, Py<PyList>)> {
-    let aligned = ensure_aligned_f32_array::<ndarray::Ix2>(py, py_probs, 2)?;
-    let array = aligned.readonly();
-    let probs = array.as_array();
-
-    let decoded = decode_packed_events(&probs, &DecodeConfig::default()).unwrap_or(
-        crate::common::DecodedEvents {
-            notes: Vec::new(),
-            pedals: Vec::new(),
-        },
-    );
-    let notes: Vec<(u32, u32, u32, u32)> = decoded
-        .notes
-        .into_iter()
-        .map(|n| {
-            let dur = n.offset_frame.saturating_sub(n.onset_frame).max(1);
-            (n.onset_frame, n.key as u32, dur, n.velocity as u32)
-        })
-        .collect();
-    let pedals: Vec<(u32, u32)> = decoded
-        .pedals
-        .into_iter()
-        .map(|p| (p.onset_frame, p.offset_frame))
-        .collect();
-    Ok((PyList::new(py, &notes)?.unbind(), PyList::new(py, &pedals)?.unbind()))
-}
-
 /// Extractor for non-negative `u32` frame counts matching `labels.validate_decode_config`:
 /// accepts `int` and `numbers.Integral` scalars (e.g. `np.int64`), and explicitly rejects
 /// `bool`, `np.bool_`, floats, strings, `np.ndarray`, negatives, and values `> u32::MAX`.
 #[derive(Clone, Copy, Debug)]
 struct PyNonBoolU32(u32);
 
-impl<'py> FromPyObject<'py> for PyNonBoolU32 {
-    fn extract_bound(ob: &Bound<'py, PyAny>) -> PyResult<Self> {
+impl<'a, 'py> FromPyObject<'a, 'py> for PyNonBoolU32 {
+    type Error = PyErr;
+
+    fn extract(ob: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        let ob = ob.to_owned();
         if ob.is_instance_of::<PyBool>() {
             return Err(PyValueError::new_err(format!(
                 "Expected a non-negative int (not bool), got {ob}"
@@ -6357,8 +5927,11 @@ impl<'py> FromPyObject<'py> for PyNonBoolU32 {
 #[derive(Clone, Copy, Debug)]
 struct PyStrictF64(f64);
 
-impl<'py> FromPyObject<'py> for PyStrictF64 {
-    fn extract_bound(ob: &Bound<'py, PyAny>) -> PyResult<Self> {
+impl<'a, 'py> FromPyObject<'a, 'py> for PyStrictF64 {
+    type Error = PyErr;
+
+    fn extract(ob: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        let ob = ob.to_owned();
         if ob.is_instance_of::<PyBool>() {
             return Err(PyValueError::new_err(format!(
                 "Expected a real number (not bool), got {ob}"
@@ -6479,44 +6052,6 @@ fn decode_factored_events_rust(
         })
         .collect();
     Ok((PyList::new(py, &notes)?.unbind(), PyList::new(py, &pedals)?.unbind()))
-}
-
-#[pyfunction]
-fn to_frame_events(py: Python, py_events: Py<PyList>, frame_count: usize) -> PyResult<Py<PyList>> {
-    let all_events: Vec<ParsedTrackEvents> = py_events.bind(py).iter()
-        .map(|element| {
-            let mut notes = vec![];
-            for event in element.try_iter().unwrap() {
-                let event = event.unwrap();
-                if let Ok((attack_frame, key, duration_frame, velocity)) = event.extract::<(u32, u32, u32, u32)>() {
-                    if (key as usize) < NUM_PIANO_KEYS {
-                        notes.push(NoteEvent {
-                            onset_sec: attack_frame as f64,
-                            offset_sec: (attack_frame + duration_frame.max(1)) as f64,
-                            key: key as u8,
-                            velocity: normalize_velocity(velocity as f32),
-                        });
-                    }
-                } else {
-                    eprintln!("Unknown event: {:?}", event);
-                }
-            }
-            ParsedTrackEvents {
-                notes,
-                pedals: Vec::new(),
-                has_pedal: false,
-            }
-        })
-        .collect();
-
-    let converted: Vec<_> = all_events.iter()
-        .map(|parsed| {
-            let rust_converted = convert_to_frame_events(parsed, frame_count as i32, 0, frame_count as i32, 1.0);
-            PyArray2::from_vec2(py, &rust_converted).unwrap().unbind()
-        })
-        .collect();
-
-    Ok(PyList::new(py, &converted)?.unbind())
 }
 
 #[pyclass]
@@ -6666,10 +6201,7 @@ fn modelutil(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(transform_events_and_audio, m)?)?;
     m.add_function(wrap_pyfunction!(stitch_probs, m)?)?;
     m.add_function(wrap_pyfunction!(stitch_probs_with_starts, m)?)?;
-    m.add_function(wrap_pyfunction!(extract_events, m)?)?;
-    m.add_function(wrap_pyfunction!(extract_factored_events, m)?)?;
     m.add_function(wrap_pyfunction!(decode_factored_events_rust, m)?)?;
-    m.add_function(wrap_pyfunction!(to_frame_events, m)?)?;
     m.add_function(wrap_pyfunction!(clear_rir_caches, m)?)?;
     m.add_function(wrap_pyfunction!(set_rir_cache_mode, m)?)?;
     Ok(())
@@ -6678,6 +6210,8 @@ fn modelutil(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::{key_to_piano_index, KEY_FRAME_OFFSET, KEY_OFFSET_OFFSET, ONSET_OFFSET};
+    use uuid::Uuid;
 
     #[test]
     fn build_ffmpeg_args_forces_stereo_for_mono_and_non_aac() {
@@ -6764,7 +6298,7 @@ mod tests {
 
     fn zero_settings(seed: Option<u64>) -> DatasetTransfromSettings {
         DatasetTransfromSettings::try_new(
-            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None, seed,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None, seed,
             3.0, 3.0, 0.10, 0.35, 0.60,
             None, 0.0, 0.0, String::from("train"),
             0.0,
@@ -6814,102 +6348,6 @@ mod tests {
         transform_for_training(&mut batch, 16000, &settings);
         let any_panned = batch.samples.iter().any(|(l, r)| (l[0] - r[0]).abs() > 1e-4);
         assert!(any_panned, "expected pan_probability=1.0 to pan samples even when channel_switch_probability=0.0");
-    }
-
-    #[test]
-    fn random_erasing_masks_audio_and_labels_consistently() {
-        let mut settings = zero_settings(Some(123));
-        settings.random_erasing_probability = 1.0;
-
-        let num_samples = 1600;
-        let num_frames = 40; // 40 samples per frame
-        let mut batch = make_sine_batch(4, num_samples, num_frames, 16000, 440.0);
-        // Set audio to constant 0.5 so zeroed samples are unambiguous
-        for (l, r) in &mut batch.samples {
-            l.fill(0.5);
-            r.fill(0.5);
-        }
-
-        transform_for_training(&mut batch, 16000, &settings);
-        assert_finite_and_bounded(&batch, 1.0);
-
-        for idx in 0..4 {
-            assert_eq!(batch.samples[idx].0.len(), num_samples);
-            assert_eq!(batch.events[idx].len(), num_frames);
-            let active_key = (39 + idx) % 88;
-            let mut erased_frames = 0usize;
-            for f in 0..num_frames {
-                let s0 = f * (num_samples / num_frames);
-                let s1 = (f + 1) * (num_samples / num_frames);
-                let audio_is_zero = batch.samples[idx].0[s0..s1].iter().all(|&v| v == 0.0)
-                    && batch.samples[idx].1[s0..s1].iter().all(|&v| v == 0.0);
-                let label_is_zero = batch.events[idx][f][FRAME_OFFSET + active_key] == 0.0;
-                assert_eq!(audio_is_zero, label_is_zero, "sample {} frame {}: audio/label erase mismatch", idx, f);
-                if audio_is_zero {
-                    erased_frames += 1;
-                }
-            }
-            assert!(erased_frames >= 1 && erased_frames <= 4, "unexpected erased frame count: {}", erased_frames);
-        }
-    }
-
-    #[test]
-    fn random_erasing_relabels_held_notes_as_reattack_after_window() {
-        let mut settings = zero_settings(Some(5));
-        settings.random_erasing_probability = 1.0;
-
-        let (num_samples, num_frames, key) = (4000, 100, 39);
-        let mut batch = make_sine_batch(1, num_samples, num_frames, 16000, 440.0);
-        let original_frames: Vec<Vec<f32>> = batch.events[0].clone();
-
-        transform_for_training(&mut batch, 16000, &settings);
-
-        let frame_vals: Vec<f32> = (0..num_frames).map(|f| batch.events[0][f][FRAME_OFFSET + key]).collect();
-        let start = frame_vals.iter().position(|&v| v == 0.0).expect("expected an erased window");
-        let end = start + frame_vals[start..].iter().position(|&v| v > 0.5).expect("window must end before the clip");
-        assert_eq!(&batch.events[0][..start], &original_frames[..start], "frames before the window are untouched");
-        assert_eq!(batch.events[0][end][ONSET_OFFSET + key], 1.0, "frame {} must mark a re-attack onset", end);
-        assert_eq!(batch.events[0][end][FRAME_OFFSET + key], 1.0);
-        if end + 1 < num_frames {
-            assert_eq!(batch.events[0][end + 1][ONSET_OFFSET + key], 0.0);
-        }
-    }
-
-    #[test]
-    fn mixup_preserves_factored_velocity_and_pedal_mask() {
-        let mut settings = zero_settings(Some(42));
-        settings.mixup_probability = 1.0;
-
-        let mut batch = make_sine_batch(2, 800, 20, 16000, 440.0);
-        // Sample 0: key 39 active (vel=0.9), key 40 inactive, has_pedal=true (mask=1.0)
-        // Sample 1: key 39 active (vel=0.3), key 40 active (vel=0.7), has_pedal=false (mask=0.0)
-        for f in 0..20 {
-            batch.events[0][f].fill(0.0);
-            batch.events[0][f][FRAME_OFFSET + 39] = 1.0;
-            batch.events[0][f][VELOCITY_OFFSET + 39] = 0.9;
-            batch.events[0][f][PEDAL_MASK_INDEX] = 1.0;
-
-            batch.events[1][f].fill(0.0);
-            batch.events[1][f][FRAME_OFFSET + 39] = 1.0;
-            batch.events[1][f][VELOCITY_OFFSET + 39] = 0.3;
-            batch.events[1][f][FRAME_OFFSET + 40] = 1.0;
-            batch.events[1][f][VELOCITY_OFFSET + 40] = 0.7;
-            batch.events[1][f][PEDAL_MASK_INDEX] = 0.0;
-        }
-
-        transform_for_training(&mut batch, 16000, &settings);
-        // Both samples mixed with the other:
-        for idx in 0..2 {
-            assert_eq!(batch.events[idx][5][FRAME_OFFSET + 39], 1.0);
-            assert_eq!(batch.events[idx][5][FRAME_OFFSET + 40], 1.0);
-            // Key 39 active in both -> lambda in [0.25, 0.75] gives vel in [0.45, 0.75]
-            let v39 = batch.events[idx][5][VELOCITY_OFFSET + 39];
-            assert!((0.44..=0.76).contains(&v39), "expected weighted velocity in [0.45, 0.75], got {}", v39);
-            // Key 40 active in only sample 1 -> exact velocity 0.7 (never diluted toward 0)
-            assert!((batch.events[idx][5][VELOCITY_OFFSET + 40] - 0.7).abs() < 1e-6);
-            // Pedal mask is min(1.0, 0.0) == 0.0
-            assert_eq!(batch.events[idx][5][PEDAL_MASK_INDEX], 0.0);
-        }
     }
 
     #[test]
@@ -7081,11 +6519,11 @@ mod tests {
     }
 
     #[test]
-    fn key_to_event_and_convert_to_frame_events_enforce_bounds() {
-        assert_eq!(key_to_event(20), None);
-        assert_eq!(key_to_event(21), Some(0));
-        assert_eq!(key_to_event(108), Some(87));
-        assert_eq!(key_to_event(109), None);
+    fn key_to_piano_index_and_convert_to_frame_events_enforce_bounds() {
+        assert_eq!(key_to_piano_index(20), None);
+        assert_eq!(key_to_piano_index(21), Some(0));
+        assert_eq!(key_to_piano_index(108), Some(87));
+        assert_eq!(key_to_piano_index(109), None);
 
         // Out-of-range key in convert_to_frame_events must be ignored rather than panicking
         let parsed = ParsedTrackEvents {
@@ -7115,9 +6553,10 @@ mod tests {
             let file_path = tmp_dir.join(format!("sample_{}.{}", ext, ext));
             std::fs::write(&file_path, b"").unwrap();
 
-            let resolved = TOKIO_RUNTIME.block_on(resolve_audio_samples(&stem.to_string_lossy()));
+            let resolved = resolve_audio_samples(&stem.to_string_lossy()).unwrap();
             assert_eq!(resolved, file_path.to_string_lossy());
         }
+        assert!(resolve_audio_samples(&tmp_dir.join("missing").to_string_lossy()).is_err());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -7127,8 +6566,6 @@ mod tests {
         let settings = DatasetTransfromSettings::try_new(
             0.8,   // pan
             0.5,   // channel_switch
-            0.4,   // random_erasing
-            0.6,   // mixup
             0.8,   // gain
             0.8,   // noise
             0.005, // label_smoothing
@@ -7261,7 +6698,7 @@ mod tests {
     }
 
     #[test]
-    fn velocity_mask_is_preserved_across_label_smoothing_erasing_mixup_and_tuning_jitter() {
+    fn velocity_mask_is_preserved_across_label_smoothing_and_tuning_jitter() {
         // 1. Label smoothing must NEVER touch velocity_mask, velocity, or pedal_mask
         let mut settings = zero_settings(Some(10));
         settings.label_smoothing_alpha = 0.05;
@@ -7282,75 +6719,7 @@ mod tests {
         assert_eq!(batch.events[0][5][PEDAL_MASK_INDEX], 1.0);
         assert_eq!(batch.events[0][0][PEDAL_MASK_INDEX], 0.0);
 
-        // 2. Random erasing zeros velocity_mask inside erased range and does NOT set it on synthetic re-attack
-        let mut erase_settings = zero_settings(Some(5));
-        erase_settings.random_erasing_probability = 1.0;
-        let mut e_batch = make_sine_batch(1, 4000, 100, 16000, 440.0);
-        // Set velocity_mask on every frame inside [0..100) except clear it on synthetic re-attack check:
-        // Specifically set velocity_mask=1 only at frame 0 (the true attack), 0 on sustain frames.
-        e_batch.events[0][0][VELOCITY_MASK_OFFSET + 39] = 1.0;
-        transform_for_training(&mut e_batch, 16000, &erase_settings);
-        let frame_vals: Vec<f32> = (0..100).map(|f| e_batch.events[0][f][FRAME_OFFSET + 39]).collect();
-        let start = frame_vals.iter().position(|&v| v == 0.0).unwrap();
-        let end = start + frame_vals[start..].iter().position(|&v| v > 0.5).unwrap();
-        for f in start..end {
-            assert_eq!(e_batch.events[0][f][VELOCITY_MASK_OFFSET + 39], 0.0);
-        }
-        assert_eq!(e_batch.events[0][end][ONSET_OFFSET + 39], 1.0);
-        assert_eq!(
-            e_batch.events[0][end][VELOCITY_MASK_OFFSET + 39],
-            0.0,
-            "synthetic re-attack frame after erasing must NOT set velocity_mask=1.0"
-        );
-
-        // 3. MixUp combines velocity_mask cleanly (both attack -> blend, one attack -> take that track's velocity if other inactive)
-        let mut mix_settings = zero_settings(Some(42));
-        mix_settings.mixup_probability = 1.0;
-        let mut m_batch = make_sine_batch(2, 800, 20, 16000, 440.0);
-        for idx in 0..2 {
-            for f in 0..20 {
-                m_batch.events[idx][f].fill(0.0);
-            }
-        }
-        // Frame 4, key 39: BOTH attack (0.9 vs 0.3) -> blended velocity, mask=1
-        m_batch.events[0][4][FRAME_OFFSET + 39] = 1.0;
-        m_batch.events[0][4][VELOCITY_OFFSET + 39] = 0.9;
-        m_batch.events[0][4][VELOCITY_MASK_OFFSET + 39] = 1.0;
-        m_batch.events[1][4][FRAME_OFFSET + 39] = 1.0;
-        m_batch.events[1][4][VELOCITY_OFFSET + 39] = 0.3;
-        m_batch.events[1][4][VELOCITY_MASK_OFFSET + 39] = 1.0;
-        // Frame 4, key 41: ONLY sample 0 attacks (0.8), sample 1 inactive -> vel=0.8, mask=1
-        m_batch.events[0][4][FRAME_OFFSET + 41] = 1.0;
-        m_batch.events[0][4][VELOCITY_OFFSET + 41] = 0.8;
-        m_batch.events[0][4][VELOCITY_MASK_OFFSET + 41] = 1.0;
-        // Frame 4, key 42: sample 0 attacks (vel=0.92, mask=1), sample 1 sustains same key (vel=0.20, frame=1, mask=0)
-        // -> sole genuine attack velocity 0.92 must NOT be corrupted by sample 1's sustain tail!
-        m_batch.events[0][4][FRAME_OFFSET + 42] = 1.0;
-        m_batch.events[0][4][VELOCITY_OFFSET + 42] = 0.92;
-        m_batch.events[0][4][VELOCITY_MASK_OFFSET + 42] = 1.0;
-        m_batch.events[1][4][FRAME_OFFSET + 42] = 1.0;
-        m_batch.events[1][4][VELOCITY_OFFSET + 42] = 0.20;
-        // Frame 6, key 39: sustain only (frame=1, vel_mask=0) -> vel_mask stays 0
-        m_batch.events[0][6][FRAME_OFFSET + 39] = 1.0;
-        m_batch.events[0][6][VELOCITY_OFFSET + 39] = 0.9;
-
-        transform_for_training(&mut m_batch, 16000, &mix_settings);
-        for idx in 0..2 {
-            assert_eq!(m_batch.events[idx][4][VELOCITY_MASK_OFFSET + 39], 1.0);
-            let v39 = m_batch.events[idx][4][VELOCITY_OFFSET + 39];
-            assert!((0.44..=0.76).contains(&v39), "got {}", v39);
-            assert_eq!(m_batch.events[idx][4][VELOCITY_MASK_OFFSET + 41], 1.0);
-            assert!((m_batch.events[idx][4][VELOCITY_OFFSET + 41] - 0.8).abs() < 1e-6);
-            assert_eq!(m_batch.events[idx][4][VELOCITY_MASK_OFFSET + 42], 1.0);
-            assert!(
-                (m_batch.events[idx][4][VELOCITY_OFFSET + 42] - 0.92).abs() < 1e-6,
-                "sustain tail corrupted sole attack velocity: got {}",
-                m_batch.events[idx][4][VELOCITY_OFFSET + 42]
-            );
-            assert_eq!(m_batch.events[idx][6][VELOCITY_MASK_OFFSET + 39], 0.0);
-        }
-
-        // 4. Tuning jitter forward-projects isolated 1-frame velocity_mask attacks without dropping them
+        // 2. Tuning jitter forward-projects isolated 1-frame velocity_mask attacks without dropping them
         // (regression test for seed=2 / 313-frame clip where nearest-neighbor inverse warp skipped isolated frames)
         for seed in [2u64, 7, 42, 99] {
             let mut tj_settings = zero_settings(Some(seed));
@@ -7933,18 +7302,17 @@ mod tests {
     }
 
     #[test]
-    fn skip_cache_never_writes_or_races_on_sample_cache_dir() {
+    fn parallel_load_audio_sample_is_thread_safe_across_rayon_workers() {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let tmp_dir = std::env::temp_dir().join(format!(
-            "a2m_skip_cache_test_{}_{}",
+            "a2m_parallel_load_test_{}_{}",
             std::process::id(),
             nonce
         ));
-        let cache_dir = tmp_dir.join("cache");
-        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&tmp_dir).unwrap();
         let wav_path = tmp_dir.join("tone.wav");
 
         // Write a tiny valid 16 kHz stereo 16-bit PCM WAV (0.1 s = 1600 frames).
@@ -7975,26 +7343,79 @@ mod tests {
         std::fs::write(&wav_path, &wav_bytes).unwrap();
 
         let wav_str = wav_path.to_string_lossy().into_owned();
-        let cache_str = cache_dir.to_string_lossy().into_owned();
+        let results: Vec<(Vec<f32>, Vec<f32>)> = (0..8)
+            .into_par_iter()
+            .map(|_| load_audio_sample(&wav_str, sr).unwrap())
+            .collect();
+        for (left, right) in &results {
+            assert_eq!(left.len(), num_frames);
+            assert_eq!(right.len(), num_frames);
+            assert_eq!(left, &results[0].0);
+            assert_eq!(right, &results[0].1);
+        }
 
-        TOKIO_RUNTIME.block_on(async {
-            let mut handles = Vec::new();
-            for _ in 0..8 {
-                let p = wav_str.clone();
-                let c = cache_str.clone();
-                handles.push(TOKIO_RUNTIME.spawn(async move {
-                    load_audio_sample_with_cache_dir(&p, sr, true, Some(&c)).await
-                }));
-            }
-            for h in handles {
-                let (left, right) = h.await.unwrap().unwrap();
-                assert_eq!(left.len(), num_frames);
-                assert_eq!(right.len(), num_frames);
-            }
-        });
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 
-        // Cache directory must remain completely empty when skip_cache=true.
-        assert_eq!(std::fs::read_dir(&cache_dir).unwrap().count(), 0);
+    #[test]
+    fn sync_loader_loads_pedal_csv_and_handles_missing_audio_and_bad_ffmpeg() {
+        let tmp_dir = std::env::temp_dir().join(format!("a2m_sync_loader_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let sr = 16_000u32;
+        let samples = vec![0.25f32; sr as usize * 5];
+        for idx in 0..2 {
+            let stem = tmp_dir.join(format!("clip_{idx}"));
+            write_test_f32_mono_wav(&stem.with_extension("wav"), sr, &samples);
+            std::fs::write(
+                stem.with_extension("csv"),
+                "time,duration,key,velocity\n0.20,0.40,60,0.80\n",
+            )
+            .unwrap();
+            std::fs::write(
+                stem.with_extension("pedal.csv"),
+                "time,duration,value\n0.10,1.00,127\n",
+            )
+            .unwrap();
+        }
+
+        let stems: Vec<String> = (0..2)
+            .map(|idx| tmp_dir.join(format!("clip_{idx}")).to_string_lossy().into_owned())
+            .collect();
+        let (loaded, counts) = load_events_and_audio_rust(&stems, sr, 5.0, 250, true, false)
+            .expect("sync rayon loader should load WAV + CSV + companion .pedal.csv");
+        assert_eq!(counts, vec![1, 1]);
+        assert_eq!(loaded.events.len(), 2);
+        // Verify companion .pedal.csv populated PEDAL_MASK_INDEX and PEDAL_OFFSET
+        for item_events in &loaded.events {
+            assert_eq!(item_events[10][PEDAL_MASK_INDEX], 1.0);
+            assert!(
+                item_events.iter().any(|row| row[PEDAL_OFFSET + 2] > 0.5),
+                "expected active pedal frame channel from companion .pedal.csv"
+            );
+        }
+
+        // Missing audio returns Err instead of panicking
+        let missing = vec![tmp_dir.join("does_not_exist").to_string_lossy().into_owned()];
+        let err = load_events_and_audio_rust(&missing, sr, 5.0, 250, true, false)
+            .err()
+            .expect("missing audio must return Err");
+        assert!(err.contains("Audio not found"));
+
+        // Corrupt non-WAV input passed through piped ffmpeg returns FfmpegError cleanly without hanging
+        let bad_flac = tmp_dir.join("corrupt.flac");
+        std::fs::write(&bad_flac, b"not a valid flac stream").unwrap();
+        let ffmpeg_res = generate_raw_audio_using_ffmpeg_piped(
+            &bad_flac.to_string_lossy(),
+            sr,
+            None,
+        );
+        assert!(
+            matches!(ffmpeg_res, Err(AudioLoadingError::FfmpegError(_))),
+            "expected FfmpegError on corrupt input, got {:?}",
+            ffmpeg_res
+        );
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
@@ -8329,7 +7750,7 @@ mod tests {
         // 3. Validation rejects out-of-range / non-finite phone_mic_probability and mono_fold_probability
         for bad_p in [-0.01f64, 1.01, f64::NAN, f64::INFINITY] {
             let res = DatasetTransfromSettings::try_new(
-                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None, None,
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None, None,
                 3.0, 3.0, 0.10, 0.35, 0.60, None, 0.0, 0.0, String::from("train"),
                 bad_p,
                 0.0,
@@ -8337,7 +7758,7 @@ mod tests {
             );
             assert!(res.is_err(), "expected error for phone_mic_probability={bad_p}");
             let res_mf = DatasetTransfromSettings::try_new(
-                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None, None,
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None, None,
                 3.0, 3.0, 0.10, 0.35, 0.60, None, 0.0, 0.0, String::from("train"),
                 0.0,
                 bad_p,
@@ -8345,7 +7766,7 @@ mod tests {
             );
             assert!(res_mf.is_err(), "expected error for mono_fold_probability={bad_p}");
             let res_ff = DatasetTransfromSettings::try_new(
-                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None, None,
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None, None,
                 3.0, 3.0, 0.10, 0.35, 0.60, None, 0.0, 0.0, String::from("train"),
                 0.0,
                 0.0,
@@ -8354,7 +7775,7 @@ mod tests {
             assert!(res_ff.is_err(), "expected error for farfield_probability={bad_p}");
         }
         let res_sum = DatasetTransfromSettings::try_new(
-            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None, None,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None, None,
             3.0, 3.0, 0.10, 0.35, 0.60, None, 0.0, 0.0, String::from("train"),
             0.0, 0.0, 0.6, 0.5, None, None, String::from("train"),
         );
@@ -8540,7 +7961,7 @@ mod tests {
     }
 
     #[test]
-    fn finger_release_targets_sustain_mixup_jitter_and_negatives() {
+    fn finger_release_targets_sustain_jitter_and_negatives() {
         let sr = 16_000u32;
         let n = 80_000usize;
         let num_frames = 250i32;
@@ -8612,19 +8033,18 @@ mod tests {
             );
         }
 
-        // MixUp max-blends key_frame & key_offset identically to frame & offset
-        let mut mix_batch = EventsAndAudio {
+        // Tuning jitter preserves 620-col finger-release targets
+        let mut tj_batch = EventsAndAudio {
             samples: batch.samples.clone(),
             events: batch.events.clone(),
             sample_names: batch.sample_names.clone(),
         };
-        let mut mix_settings = zero_settings(Some(77));
-        mix_settings.mixup_probability = 1.0;
-        mix_settings.tuning_jitter_probability = 1.0;
-        transform_for_training(&mut mix_batch, sr, &mix_settings);
-        assert_eq!(mix_batch.events[0][0].len(), PACKED_TARGET_WITH_KEY_RELEASE_DIM);
-        assert!(mix_batch.events[0].iter().any(|r| r[KEY_FRAME_OFFSET + 39] > 0.5));
-        assert!(mix_batch.events[0].iter().any(|r| r[KEY_FRAME_OFFSET + 43] > 0.5));
+        let mut tj_settings = zero_settings(Some(77));
+        tj_settings.tuning_jitter_probability = 1.0;
+        transform_for_training(&mut tj_batch, sr, &tj_settings);
+        assert_eq!(tj_batch.events[0][0].len(), PACKED_TARGET_WITH_KEY_RELEASE_DIM);
+        assert!(tj_batch.events[0].iter().any(|r| r[KEY_FRAME_OFFSET + 39] > 0.5));
+        assert!(tj_batch.events[1].iter().any(|r| r[KEY_FRAME_OFFSET + 43] > 0.5));
 
         // Pure far-field negative hard-zeros key_frame & key_offset too
         let mut neg_settings = zero_settings(Some(99));

@@ -100,9 +100,9 @@ def test_transform_settings_phone_mic_probability_validation():
     ts_default = TransformSettings()
     assert ts_default.phone_mic_probability == 0.0
 
-    # Positional backward compatibility: rir_dir is still arg #11, seed is arg #12
+    # Positional construction: rir_dir is arg #9, seed is arg #10 (mixup & random_erasing removed)
     ts_pos = TransformSettings(
-        0.1, 0.0, 0.0, 0.0, 0.2, 0.1, 0.0, 0.1, 0.2, 0.2, "/tmp/rirs", 123
+        0.1, 0.0, 0.2, 0.1, 0.0, 0.1, 0.2, 0.2, "/tmp/rirs", 123
     )
     assert ts_pos.rir_dir == "/tmp/rirs"
     assert ts_pos.seed == 123

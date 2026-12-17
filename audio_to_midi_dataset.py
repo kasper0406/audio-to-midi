@@ -1,7 +1,5 @@
-from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import random
-import threading
 import types
 import numpy as np
 from functools import partial
@@ -10,10 +8,7 @@ import os
 from scipy.signal import resample_poly
 import soundfile as sf
 
-import jax
-import jax.experimental.mesh_utils as mesh_utils
 import jax.numpy as jnp
-from jax.sharding import Mesh, NamedSharding, PartitionSpec
 import matplotlib.pyplot as plt
 import matplotlib.ticker as ticker
 from jaxtyping import Array, Float, Integer
@@ -55,85 +50,6 @@ def get_data_prep_config():
 
 class AudioToMidiDatasetLoader:
     SAMPLE_RATE = 2 * FREQUENCY_CUTOFF
-
-    def __init__(
-        self,
-        num_model_output_frames: int,
-        dataset_dir: Path,
-        batch_size: int,
-        prefetch_count: int,
-        key: jax.random.PRNGKey,
-        num_workers: int = 1,
-        epochs: int = 1,
-        transform_settings: Optional[modelutil.DatasetTransfromSettings] = None,
-        apply_sustain: bool = True,
-    ):
-        self.num_model_output_frames = num_model_output_frames
-        self.dataset_dir = dataset_dir
-        self.batch_size = batch_size
-        self.prefetch_count = prefetch_count
-        self.apply_sustain = bool(apply_sustain)
-        self.queue = deque([], prefetch_count + 1)
-        self.sample_load_lock = Lock()
-        self._queue_cond = threading.Condition()
-        self._worker_error: Optional[BaseException] = None
-        self._active_workers: int = int(num_workers)
-        self._stop_event = threading.Event()
-        self._threads = []
-
-        num_devices = len(jax.devices())
-        device_mesh = mesh_utils.create_device_mesh((num_devices,))
-        batch_mesh = Mesh(device_mesh, ("batch",))
-        self.sharding = NamedSharding(
-            batch_mesh,
-            PartitionSpec(
-                "batch",
-            ),
-        )
-
-        all_sample_names = AudioToMidiDatasetLoader.load_sample_names(dataset_dir)
-
-        worker_keys = jax.random.split(key, num=num_workers)
-        for worker_id in range(num_workers):
-            worker_thread = threading.Thread(
-                target=partial(self._data_load_thread, all_sample_names=all_sample_names, batch_size=batch_size, key=worker_keys[worker_id], epochs=epochs, transform_settings=transform_settings),
-                daemon=True,
-            )
-            self._threads.append(worker_thread)
-            worker_thread.start()
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc_value, traceback):
-        # Signal all threads to stop and wake any blocked producer/consumer
-        with self._queue_cond:
-            self._stop_event.set()
-            self._queue_cond.notify_all()
-        for t in self._threads:
-            t.join()
-
-    def __iter__(self):
-        while True:
-            with self._queue_cond:
-                while not self.queue:
-                    if self._worker_error is not None:
-                        raise self._worker_error
-                    if self._active_workers <= 0 or self._stop_event.is_set():
-                        return
-                    self._queue_cond.wait(timeout=1.0)
-                    if (
-                        not self.queue
-                        and self._worker_error is None
-                        and self._active_workers > 0
-                        and not self._stop_event.is_set()
-                    ):
-                        print("WARNING: No elements in queue, should not really happen much...")
-                if self._worker_error is not None:
-                    raise self._worker_error
-                item = self.queue.popleft()
-                self._queue_cond.notify_all()
-            yield item
 
     @staticmethod
     def _is_unsupported_apply_sustain_error(exc: TypeError) -> bool:
@@ -237,12 +153,15 @@ class AudioToMidiDatasetLoader:
     def _should_use_preloaded_rust(
         legacy_attr: str,
         preloaded_attr: str,
-        skip_cache: bool,
+        skip_cache: bool = False,
     ) -> bool:
-        """Use the in-process soundfile + preloaded Rust path unless mocked or SAMPLE_CACHE_DIR is active."""
+        """Use the in-process soundfile + preloaded Rust path unless the legacy hook is mocked.
+
+        ``skip_cache`` is retained as an accepted no-op parameter for call-site compatibility
+        after removing the legacy bincode disk cache.
+        """
+        del skip_cache
         if not hasattr(modelutil, preloaded_attr):
-            return False
-        if os.environ.get("SAMPLE_CACHE_DIR"):
             return False
         legacy_fn = getattr(modelutil, legacy_attr, None)
         if legacy_fn is not None and not isinstance(legacy_fn, types.BuiltinFunctionType):
@@ -433,99 +352,6 @@ class AudioToMidiDatasetLoader:
 
         return midi_events, audio_samples, sample_names
 
-    def _data_load_thread(
-        self,
-        all_sample_names: List[str],
-        batch_size: int,
-        key: jax.random.PRNGKey,
-        epochs: int = 1,
-        transform_settings: Optional[modelutil.DatasetTransfromSettings] = None,
-    ):
-        try:
-            idx = 0
-            epoch = 0
-
-            # Shuffle all samples to make training see all kinds of data
-            key, shuffle_key = jax.random.split(key, num=2)
-            all_sample_names = np.array(all_sample_names, dtype=np.object_)
-            sample_name_mapping = jax.random.permutation(shuffle_key, len(all_sample_names))
-
-            # TODO: Consider to do this nicer.
-            #       Currently needed because load_samples can return more samples than request for longer audio files.
-            audio_batch = np.zeros((0, 2, int(MODEL_AUDIO_LENGTH * AudioToMidiDatasetLoader.SAMPLE_RATE)))
-            event_batch = np.zeros((0, self.num_model_output_frames, MIDI_EVENT_VOCCAB_SIZE))
-            sample_names_batch = []
-            while True:
-                if self._stop_event.is_set():
-                    return
-
-                key, noise_key = jax.random.split(key, num=2)
-
-                # print(f"Loading index {idx} epoch {epoch}")
-                sample_indices = sample_name_mapping[idx:idx + batch_size]
-                samples_to_load = list(all_sample_names[sample_indices])
-                idx = idx + batch_size
-                if idx > len(all_sample_names):
-                    num_leftover = batch_size - len(samples_to_load)
-                    leftovers = list(all_sample_names[sample_name_mapping[0:num_leftover]])
-                    samples_to_load += leftovers
-                    idx = num_leftover
-                    epoch += 1
-
-                    print(f"Starting epoch {epoch}")
-
-                    if epoch >= epochs:
-                        print(f"Stopping data loading because {epoch} epochs has been loaded")
-                        with self._queue_cond:
-                            self._stop_event.set()
-                            self._queue_cond.notify_all()
-                        return
-
-                # print(f"Loading {len(samples_to_load)} samples")
-                # print(f"Actual samplpes: {samples_to_load}")
-                if transform_settings is not None:
-                    midi_events, audio, sample_names = self.load_samples_with_transformations(self.dataset_dir, self.num_model_output_frames, samples_to_load, AudioToMidiDatasetLoader.SAMPLE_RATE, MODEL_AUDIO_LENGTH, transform_settings, apply_sustain=self.apply_sustain)
-                else:
-                    midi_events, audio, sample_names = self.load_samples(self.dataset_dir, self.num_model_output_frames, samples_to_load, AudioToMidiDatasetLoader.SAMPLE_RATE, MODEL_AUDIO_LENGTH, apply_sustain=self.apply_sustain)
-
-                audio_batch = np.concatenate([ audio_batch, audio ])
-                event_batch = np.concatenate([ event_batch, midi_events ])
-                sample_names_batch.extend(sample_names)
-
-                # sample_keys = jax.random.split(batch_key, num=batch_size)
-                # selected_audio_frames = jax.vmap(perturb_audio_frames)(frames, sample_keys)
-
-                while audio_batch.shape[0] >= batch_size:
-                    next_audio = audio_batch[0:batch_size, ...]
-                    next_events = event_batch[0:batch_size, ...]
-                    next_sample_names = sample_names_batch[0:batch_size]
-
-                    audio_batch = audio_batch[batch_size:, ...]
-                    event_batch = event_batch[batch_size:, ...]
-                    sample_names_batch = sample_names_batch[batch_size:]
-
-                    with self._queue_cond:
-                        while len(self.queue) >= self.prefetch_count and not self._stop_event.is_set():
-                            self._queue_cond.wait(timeout=0.05)
-                        if self._stop_event.is_set():
-                            return
-                        self.queue.append({
-                            "audio": next_audio,
-                            "events": next_events,
-                            "sample_names": next_sample_names,
-                        })
-                        self._queue_cond.notify_all()
-        except BaseException as exc:
-            with self._queue_cond:
-                if self._worker_error is None:
-                    self._worker_error = exc
-                self._stop_event.set()
-                self._queue_cond.notify_all()
-        finally:
-            with self._queue_cond:
-                self._active_workers -= 1
-                self._queue_cond.notify_all()
-
     @classmethod
     def load_and_slice_full_audio(cls, filename: Path, overlap: float = 0.5):
         audio_samples = modelutil.load_full_audio(str(filename), AudioToMidiDatasetLoader.SAMPLE_RATE)
@@ -692,15 +518,9 @@ if __name__ == "__main__":
     parser.add_argument("dataset_dir", type=Path, help="Path to the dataset directory.")
     args = parser.parse_args()
 
-    # os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
-    jax.config.update("jax_threefry_partitionable", True)
-    key = jax.random.PRNGKey(42)
-
     transform_settings = modelutil.DatasetTransfromSettings(
         pan_probability=0.8,
         channel_switch_probability=0.5,
-        random_erasing_probability=0.2,
-        mixup_probability=0.6,
         gain_probability=0.8,
         noise_probability=0.8,
         label_smoothing_alpha=0.005,
@@ -709,33 +529,20 @@ if __name__ == "__main__":
         eq_probability=0.5,
     )
 
-    dataset_loader = AudioToMidiDatasetLoader(
-        num_model_output_frames=150, # Just pick something sort of sensible
-        dataset_dir=args.dataset_dir,
-        batch_size=1,
-        prefetch_count=1,
-        transform_settings=transform_settings,
-        key=key,
-    )
-    dataset_loader_iter = iter(dataset_loader)
-
-    # agg_histogram = jnp.zeros(100, dtype=jnp.int32)
-    for num, loaded_batch in zip(range(0, 200), dataset_loader_iter):
-        print(f"Audio shape {num}:", loaded_batch["audio"].shape)
-
-        # seen_events = loaded_batch["seen_events"][:, :, 1] + 1 # +1 to make the blank event -1 appear as a 0
-        # flattened_events = jnp.reshape(seen_events, (seen_events.shape[0] * seen_events.shape[1]))
-        # special_mask = flattened_events < 3
-        # print(f"Seen events max: {jnp.max(flattened_events)}")
-        # print(f"Seen events min: {jnp.min(flattened_events[~special_mask])}")
-        # histogram = jnp.bincount(flattened_events, length=agg_histogram.shape[0])
-        # agg_histogram = agg_histogram + histogram
-        # print(f"Histogram: {agg_histogram}")
-
-        batch_idx = random.randint(0, loaded_batch["audio"].shape[0] - 1)
-        visualize_sample(
-            loaded_batch["sample_names"][batch_idx],
-            loaded_batch["audio"][batch_idx],
-            loaded_batch["events"][batch_idx],
+    sample_names = AudioToMidiDatasetLoader.load_sample_names(args.dataset_dir)
+    random.Random(42).shuffle(sample_names)
+    for num, sample_name in enumerate(sample_names[:200]):
+        events, audio, loaded_names = AudioToMidiDatasetLoader.load_samples_with_transformations(
+            args.dataset_dir,
+            num_model_output_frames=250,
+            samples=[sample_name],
+            sample_rate=AudioToMidiDatasetLoader.SAMPLE_RATE,
+            audio_duration=MODEL_AUDIO_LENGTH,
+            transform_settings=transform_settings,
         )
+        if audio.shape[0] == 0:
+            continue
+        print(f"Audio shape {num}:", audio.shape)
+        batch_idx = random.randint(0, audio.shape[0] - 1)
+        visualize_sample(loaded_names[batch_idx], audio[batch_idx], events[batch_idx])
         plt.show(block=True)

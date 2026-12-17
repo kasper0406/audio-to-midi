@@ -848,15 +848,6 @@ def test_p2_bouncer_discovery_aliases_cycles_casing_fork_pool_and_cache_skip(tmp
     p2_after = AudioToMidiDatasetLoader._get_decode_pool(2)
     assert p2_after.submit(lambda: 7).result() == 7
 
-    # When SAMPLE_CACHE_DIR is set, skip_cache=True must NOT bypass Rust cache refresh
-    monkeypatch.setenv("SAMPLE_CACHE_DIR", str(tmp_path / "cache"))
-    assert (
-        AudioToMidiDatasetLoader._should_use_preloaded_rust(
-            "load_events_and_audio", "load_events_and_preloaded_audio", skip_cache=True
-        )
-        is False
-    )
-
 
 def test_p2_maestro_meta_cache_no_fabrication_mixed_sr_and_rms_scale_overflow(tmp_path):
     """Failed probes must not fabricate native-SR cache entries, mixed-rate splits must be detected, and RMS scale must not overflow."""
