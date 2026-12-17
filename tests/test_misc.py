@@ -112,13 +112,18 @@ def test_infer_compute_testset_loss_stitches_all_windows(monkeypatch):
 
 @pytest.mark.parametrize("script", [
     "audio_to_midi.py",
+    "checkpointing.py",
+    "eval_metrics.py",
+    "evaluate.py",
     "export.py",
     "infer.py",
     "labels.py",
     "losses.py",
     "model.py",
+    "optim_utils.py",
     "stems.py",
     "train.py",
+    "train_cli.py",
     "grain_loader.py",
     "audio_to_midi_dataset.py",
 ])

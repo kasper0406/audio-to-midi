@@ -1,10 +1,8 @@
 import argparse
-import math
 from pathlib import Path
 from typing import Optional, Sequence
 
 import jax
-import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import numpy as np
 
@@ -15,10 +13,16 @@ from audio_to_midi_dataset import (
     plot_output_probs,
     visualize_sample,
 )
+from eval_metrics import (
+    add_ensemble_cli_args,
+    resolve_ensemble_cli_args,
+    slice_audio_windows,
+)
 from infer import (
     get_model_attention_size,
     get_model_rope_length,
     get_model_sample_rate,
+    load_checkpoint_for_inference,
     load_newest_checkpoint,
     predict_and_stitch,
     require_finger_release_head,
@@ -30,19 +34,22 @@ from labels import (
     decode_packed_probs,
 )
 from rope import precompute_frequencies
-from train import (
-    compute_model_output_frames,
-    compute_testset_loss,
-    compute_testset_loss_individual,
-)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
+    default_checkpoint = Path(__file__).resolve().parent / "audio_to_midi_checkpoints"
     parser = argparse.ArgumentParser(
         description="audio_to_midi a utility to convert piano audio files to midi events."
     )
     parser.add_argument("path", help="The path to the audio file or directory for validation")
     parser.add_argument("output", help="The output MIDI file", nargs="?")
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=default_checkpoint,
+        help="Path to the model checkpoint directory.",
+    )
+    add_ensemble_cli_args(parser, default_mode="all")
     parser.add_argument(
         "--visualize-audio",
         help="Visualize the audio samples and event probabilities using matplotlib",
@@ -84,16 +91,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> None:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    explicit_ensemble_flags = (
+        bool(getattr(args, "_ensemble_mode_explicit", False)) or args.ensemble_member is not None
+    )
+    ensemble_mode, ensemble_member = resolve_ensemble_cli_args(args, parser)
     if args.validation and args.finger_release:
         parser.error("--finger-release is only supported for audio-to-MIDI inference (cannot be combined with --validation).")
+    if args.validation and explicit_ensemble_flags:
+        parser.error(
+            "--ensemble-mode / --ensemble-member are only supported for audio-to-MIDI inference "
+            "(cannot be combined with --validation; --validation evaluates all stacked members via train.compute_testset_loss)."
+        )
 
     key = jax.random.PRNGKey(1234)
-    current_directory = Path(__file__).resolve().parent
-    checkpoint_path = current_directory / "audio_to_midi_checkpoints"
+    checkpoint_path = args.checkpoint
     plotted = False
 
     if not args.validation:
-        audio_to_midi, state = load_newest_checkpoint(checkpoint_path)
+        audio_to_midi, state = load_checkpoint_for_inference(
+            checkpoint_path,
+            ensemble_mode=ensemble_mode,
+            ensemble_member=ensemble_member,
+            loader=load_newest_checkpoint,
+        )
         if args.finger_release:
             require_finger_release_head(audio_to_midi)
         audio_file = Path(args.path)
@@ -104,22 +124,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         sample_rate = get_model_sample_rate(audio_to_midi)
         audio_samples = modelutil.load_full_audio(str(audio_file), sample_rate)
         valid_samples = int(audio_samples.shape[1])
-        window_size = round(MODEL_AUDIO_LENGTH * sample_rate)
-        overlap_samples = round(overlap * sample_rate)
-        step = window_size - overlap_samples
-        n_windows = max(1, math.ceil((valid_samples - overlap_samples) / step))
-        windows = []
-        for i in range(n_windows):
-            chunk = audio_samples[:, i * step : i * step + window_size]
-            if chunk.shape[1] < window_size:
-                chunk = jnp.pad(
-                    chunk,
-                    ((0, 0), (0, window_size - chunk.shape[1])),
-                    constant_values=(0, 0),
-                )
-            windows.append(chunk)
-        sample_windows = jnp.stack(windows)
-        window_duration = MODEL_AUDIO_LENGTH
+        sample_windows, window_duration = slice_audio_windows(
+            audio_samples, sample_rate, window_duration=MODEL_AUDIO_LENGTH, overlap=overlap
+        )
         print("Loaded samples")
 
         individual_probs, stitched_probs, duration_per_frame = predict_and_stitch(
@@ -171,6 +178,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             plotted = True
 
     if args.validation:
+        from train import (
+            compute_model_output_frames,
+            compute_testset_loss,
+            compute_testset_loss_individual,
+        )
+
         audio_to_midi, state = load_newest_checkpoint(checkpoint_path, ensemble_select=None)
         validation_dir = Path(args.path)
         rope_freqs = precompute_frequencies(
