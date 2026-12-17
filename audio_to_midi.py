@@ -12,8 +12,6 @@ import modelutil
 from audio_to_midi_dataset import (
     MODEL_AUDIO_LENGTH,
     AudioToMidiDatasetLoader,
-    plot_embedding,
-    plot_frequency_domain_audio,
     plot_output_probs,
     visualize_sample,
 )
@@ -31,7 +29,6 @@ from labels import (
     decode_finger_release_probs,
     decode_packed_probs,
 )
-from model import model_config
 from rope import precompute_frequencies
 from train import (
     compute_model_output_frames,

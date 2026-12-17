@@ -1092,7 +1092,7 @@ def test_maestro_cpu_training_smoke(tmp_path):
     import jax
     import optax
 
-    from model import OutputSequenceGenerator, model_config
+    from model import OutputSequenceGenerator, model_config, resolve_config_attention_size
     from rope import precompute_frequencies
     import train as train_module
 
@@ -1100,19 +1100,19 @@ def test_maestro_cpu_training_smoke(tmp_path):
     key = jax.random.PRNGKey(0)
     cfg = dict(model_config)
     cfg.update(
-        transformer_hidden_dim=4,
         sample_rate=1600,
+        dft_fmax=800.0,
         dft_hop_length=5,
         dft_n_fft=64,
-        dft_n_bins=16,
+        dft_short_n_fft=32,
         dft_backbone_channels=[4, 8],
-        num_transformer_layers=1,
-        num_transformer_heads=2,
-        attention_size=8,
-        transformer_dropout_rate=0.0,
+        dual_axis_dim=16,
+        dual_axis_heads=2,
+        num_dual_axis_layers=1,
+        dual_axis_dropout_rate=0.0,
         sdd_rate=0.0,
     )
-    rope = precompute_frequencies(cfg["attention_size"], 300)
+    rope = precompute_frequencies(resolve_config_attention_size(cfg), 300)
 
     @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
     def make_ens(k):

@@ -1,10 +1,10 @@
 """Comprehensive CPU-only tests for Phase 2.2: Multi-Resolution DFT + Dual-Axis Attention.
 
 Covers:
-1. Production-shape forward pass `(2, 80000) -> (250, 355)` for `dft` and `dft-multires`
+1. Production-shape forward pass `(2, 80000) -> (250, 355)` for `dft-harmonic`
    paired with `--backbone dual-axis`, verifying finiteness, exact shapes, and exact
    prior bias initialization on onset/offset/frame/velocity/pedal heads.
-2. Frequency-preserving `DFTStem` / channel-fused `MultiResDFTStem` (`use_fft=True` vs
+2. Frequency-preserving `HarmonicMultiResDFTStem` (`use_fft=True` vs
    `use_fft=False` parity) and validation of incompatible stem/backbone configurations.
 3. Backward gradient flow across all stem, FreqToKey, Freq/Time attention, FFN, pedal,
    and conditioned per-key head parameters, plus strict `stop_gradient` isolation and
@@ -76,11 +76,11 @@ from model import (
     resolve_config_attention_size,
 )
 from rope import precompute_frequencies
-from stems import DFTStem, FreqToKeyProjection, MultiResDFTStem
+from stems import FreqToKeyProjection, HarmonicMultiResDFTStem
 import train as train_module
 
 
-def _small_dual_axis_config(stem: str = "dft-multires", **overrides):
+def _small_dual_axis_config(stem: str = "dft-harmonic", **overrides):
     """Compact dual-axis config for fast CPU unit tests (hop=20 -> 10 frames on 200 samples)."""
     cfg = dict(model_config)
     cfg.update(
@@ -90,11 +90,11 @@ def _small_dual_axis_config(stem: str = "dft-multires", **overrides):
         dft_n_fft=64,
         dft_short_n_fft=32,
         dft_hop_length=20,
-        dft_n_bins=24,
-        dft_short_n_bins=16,
         dft_fmin=27.5,
         dft_fmax=800.0,
         dft_backbone_channels=[8, 12],
+        harmonic_bins_per_octave=12,
+        harmonic_base_bins=24,
         dual_axis_dim=16,
         dual_axis_heads=2,
         num_dual_axis_layers=2,
@@ -112,12 +112,11 @@ def _small_dual_axis_config(stem: str = "dft-multires", **overrides):
 # =============================================================================
 
 
-@pytest.mark.parametrize("stem", ["dft", "dft-multires"])
-def test_production_dual_axis_forward_shapes_and_prior_biases(stem):
-    """Both dft and dft-multires dual-axis models map (2, 80000) -> (250, 355) with exact priors."""
+def test_production_dual_axis_forward_shapes_and_prior_biases():
+    """Production dft-harmonic + dual-axis maps (2, 80000) -> (250, 355) with exact priors."""
     cfg = {
         **model_config,
-        "stem": stem,
+        "stem": "dft-harmonic",
         "backbone": "dual-axis",
         "num_dual_axis_layers": 1,  # keep CPU execution fast while preserving exact production shapes
         "dual_axis_dropout_rate": 0.0,
@@ -129,13 +128,8 @@ def test_production_dual_axis_forward_shapes_and_prior_biases(stem):
     assert model.backbone_type == "dual-axis"
     assert isinstance(model.transformer, DualAxisTransformerStack)
     assert isinstance(model.decoder, DualAxisConditionedDecoder)
-    assert model.dft_stem.preserve_freq is True
+    assert isinstance(model.dft_stem, HarmonicMultiResDFTStem)
     assert model.dft_stem.sample_rate == 16_000
-    if stem == "dft-multires":
-        assert isinstance(model.dft_stem, MultiResDFTStem)
-        assert model.dft_stem.fuse_channels is True
-    else:
-        assert isinstance(model.dft_stem, DFTStem)
 
     head_dim = infer_module.get_model_attention_size(model)
     assert head_dim == 32
@@ -191,59 +185,53 @@ def test_production_dual_axis_forward_shapes_and_prior_biases(stem):
         assert jnp.all(jnp.isfinite(leaf))
 
 
-def test_multires_channel_fusion_and_fft_conv_parity():
-    """Channel-fused MultiResDFTStem aligns long+short onto (2*C, T, F) with FFT==Conv1d parity."""
+def test_harmonic_stem_fft_conv_parity_and_stereo_channels():
+    """HarmonicMultiResDFTStem aligns harmonic+contrast channels with FFT==Conv1d parity."""
     rng = np.random.default_rng(202)
     audio = jnp.asarray(rng.normal(size=(2, 16_000)), dtype=jnp.float32)
 
-    stem_mono = MultiResDFTStem(
+    stem_mono = HarmonicMultiResDFTStem(
         sample_rate=16_000,
         long_n_fft=2048,
         short_n_fft=512,
         hop_length=320,
-        long_n_bins=229,
         backbone_channels=[8, 12, 16],
         out_dim=24,
         mono=True,
-        fuse_channels=True,
-        preserve_freq=True,
         out_freq_tokens=NUM_PIANO_KEYS,
         max_freq_downsamples=2,
         key=jax.random.PRNGKey(11),
     )
     spec_fft = stem_mono.extract_spectrogram(audio, use_fft=True)
     spec_conv = stem_mono.extract_spectrogram(audio, use_fft=False)
-    assert spec_fft.shape == (2, 50, 229)
-    assert float(jnp.max(jnp.abs(spec_fft - spec_conv))) < 1e-4
+    assert spec_fft.shape == (7, 50, 264)
+    assert float(jnp.max(jnp.abs(spec_fft - spec_conv))) < 5e-4
 
     feat_fft = stem_mono(audio, use_fft=True)
     feat_conv = stem_mono(audio, use_fft=False)
     assert feat_fft.shape == (50, NUM_PIANO_KEYS, 24)
-    assert float(jnp.max(jnp.abs(feat_fft - feat_conv))) < 1e-4
-    # 229 -> 115 -> 58 -> 58 (max_freq_downsamples=2 preserves 58 bins before FreqToKey)
-    assert stem_mono.backbone.out_freq_bins == 58
+    assert float(jnp.max(jnp.abs(feat_fft - feat_conv))) < 5e-4
+    # 264 -> 132 -> 66 -> 66 (max_freq_downsamples=2 preserves 66 bins before FreqToKey)
+    assert stem_mono.backbone.out_freq_bins == 66
 
-    # Stereo channel-fused -> 4 input channels (2 long + 2 short)
-    stem_stereo = MultiResDFTStem(
+    # Stereo -> 14 input channels (7 per channel)
+    stem_stereo = HarmonicMultiResDFTStem(
         sample_rate=16_000,
         long_n_fft=2048,
         short_n_fft=512,
         hop_length=320,
-        long_n_bins=229,
         backbone_channels=[8, 12],
         out_dim=16,
         mono=False,
-        fuse_channels=True,
-        preserve_freq=True,
         out_freq_tokens=NUM_PIANO_KEYS,
         key=jax.random.PRNGKey(12),
     )
-    assert stem_stereo.extract_spectrogram(audio, use_fft=True).shape == (4, 50, 229)
+    assert stem_stereo.extract_spectrogram(audio, use_fft=True).shape == (14, 50, 264)
     assert stem_stereo(audio, use_fft=True).shape == (50, NUM_PIANO_KEYS, 16)
 
 
 def test_dual_axis_config_validation():
-    """Invalid stem/backbone combinations and invalid head dimensions fail loudly."""
+    """Invalid stem/backbone combinations and pre-v0.5.0 configs fail loudly."""
     with pytest.raises(ValueError, match="divisible"):
         resolve_config_attention_size({"backbone": "dual-axis", "dual_axis_dim": 64, "dual_axis_heads": 3})
 
@@ -255,6 +243,22 @@ def test_dual_axis_config_validation():
             _small_dual_axis_config(backbone="nonexistent"), jax.random.PRNGKey(0)
         )
 
+    with pytest.raises(ValueError, match="Unsupported legacy 1D Transformer"):
+        eqx.nn.make_with_state(OutputSequenceGenerator)(
+            _small_dual_axis_config(backbone="transformer"), jax.random.PRNGKey(0)
+        )
+
+    for legacy_stem in ("dft", "dft-multires"):
+        with pytest.raises(ValueError, match="Unsupported legacy pre-v0.5.0 stem"):
+            eqx.nn.make_with_state(OutputSequenceGenerator)(
+                _small_dual_axis_config(stem=legacy_stem), jax.random.PRNGKey(0)
+            )
+
+    with pytest.raises(ValueError, match="Unsupported legacy pre-v0.5.0 dual_axis_version=1"):
+        eqx.nn.make_with_state(OutputSequenceGenerator)(
+            _small_dual_axis_config(dual_axis_version=1), jax.random.PRNGKey(0)
+        )
+
 
 # =============================================================================
 # 2. Backward Gradient Flow, Stop-Gradient Isolation & Smoke Training
@@ -263,7 +267,7 @@ def test_dual_axis_config_validation():
 
 def test_dual_axis_gradient_flow_and_stop_gradient_isolation():
     """All dual-axis components get finite non-zero grads; stop_gradient isolates onset/pedal heads."""
-    cfg = _small_dual_axis_config("dft-multires")
+    cfg = _small_dual_axis_config()
     model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(201))
     assert isinstance(model.decoder, DualAxisConditionedDecoder)
     rope = precompute_frequencies(infer_module.get_model_attention_size(model), 64)
@@ -358,8 +362,8 @@ def test_dual_axis_gradient_flow_and_stop_gradient_isolation():
 
 
 def test_dual_axis_cpu_smoke_training_reduces_loss():
-    """A few default-optimizer steps via train.setup_optimizers must reduce loss on dft-multires + dual-axis."""
-    cfg = _small_dual_axis_config("dft-multires")
+    """A few default-optimizer steps via train.setup_optimizers must reduce loss on dft-harmonic + dual-axis."""
+    cfg = _small_dual_axis_config()
     model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(210))
     rope = precompute_frequencies(infer_module.get_model_attention_size(model), 64)
 
@@ -413,7 +417,7 @@ def test_dual_axis_cpu_smoke_training_reduces_loss():
 
 def test_dual_axis_remat_gradient_and_unroll_forward_parity():
     """remat_transformer=True matches False in loss/grads; unroll_transformer=True matches False."""
-    cfg = _small_dual_axis_config("dft-multires", num_dual_axis_layers=3)
+    cfg = _small_dual_axis_config(num_dual_axis_layers=3)
     model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(301))
     model = eqx.nn.inference_mode(model)
     rope = precompute_frequencies(infer_module.get_model_attention_size(model), 64)
@@ -465,7 +469,7 @@ def test_dual_axis_cli_checkpoint_ema_and_evaluate_roundtrip(tmp_path):
     parsed = train_module.parse_args(
         [
             "--stem",
-            "dft-multires",
+            "dft-harmonic",
             "--backbone",
             "dual-axis",
             "--dual-axis-dim",
@@ -476,7 +480,7 @@ def test_dual_axis_cli_checkpoint_ema_and_evaluate_roundtrip(tmp_path):
             "3",
         ]
     )
-    assert parsed.stem == "dft-multires"
+    assert parsed.stem == "dft-harmonic"
     assert parsed.backbone == "dual-axis"
     assert parsed.dual_axis_dim == 64
     assert parsed.dual_axis_heads == 2
@@ -486,7 +490,7 @@ def test_dual_axis_cli_checkpoint_ema_and_evaluate_roundtrip(tmp_path):
         train_module.parse_args(["--backbone", "dual-axis", "--dual-axis-dim", "64", "--dual-axis-heads", "3"])
 
     # Build an ensemble checkpoint with raw params AND distinct FP32 EMA params
-    cfg = _small_dual_axis_config("dft-multires", dual_axis_dim=16, dual_axis_heads=2, num_dual_axis_layers=2)
+    cfg = _small_dual_axis_config(dual_axis_dim=16, dual_axis_heads=2, num_dual_axis_layers=2)
     ckpt_dir = tmp_path / "dual_axis_ckpt"
 
     @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
@@ -539,28 +543,21 @@ def test_dual_axis_cli_checkpoint_ema_and_evaluate_roundtrip(tmp_path):
     # resolve_training_model_config restores saved dual-axis metadata and rejects conflicting flags
     resolved_cfg, step = train_module.resolve_training_model_config(
         ckpt_dir,
-        stem="dft",
-        backbone="transformer",
+        stem="dft-harmonic",
+        backbone="dual-axis",
         explicit_args=(),
     )
     assert step == 7
-    assert resolved_cfg["stem"] == "dft-multires"
+    assert resolved_cfg["stem"] == "dft-harmonic"
     assert resolved_cfg["backbone"] == "dual-axis"
     assert resolved_cfg["dual_axis_dim"] == 16
     assert resolved_cfg["dual_axis_heads"] == 2
     assert resolved_cfg["num_dual_axis_layers"] == 2
 
-    with pytest.raises(ValueError, match="--backbone"):
-        train_module.resolve_training_model_config(
-            ckpt_dir,
-            stem="dft-multires",
-            backbone="transformer",
-            explicit_args={"backbone"},
-        )
     with pytest.raises(ValueError, match="--dual-axis-dim"):
         train_module.resolve_training_model_config(
             ckpt_dir,
-            stem="dft-multires",
+            stem="dft-harmonic",
             backbone="dual-axis",
             dual_axis_dim=32,
             explicit_args={"dual_axis_dim"},
@@ -625,11 +622,11 @@ def test_dual_axis_cli_checkpoint_ema_and_evaluate_roundtrip(tmp_path):
 # =============================================================================
 
 
-def test_production_fp16_stablehlo_export_audit_dft_multires_dual_axis():
-    """Exporting FP16 dft-multires + dual-axis (2, 80000) yields portable static StableHLO."""
+def test_production_fp16_stablehlo_export_audit_dft_harmonic_dual_axis():
+    """Exporting FP16 dft-harmonic + dual-axis (2, 80000) yields portable static StableHLO."""
     cfg = {
         **model_config,
-        "stem": "dft-multires",
+        "stem": "dft-harmonic",
         "backbone": "dual-axis",
         "dual_axis_dropout_rate": 0.0,
         "sdd_rate": 0.0,
@@ -677,7 +674,7 @@ def test_production_fp16_stablehlo_export_audit_dft_multires_dual_axis():
 
 def test_exported_fp16_dual_axis_numerical_parity():
     """Exported FP16 StableHLO graph matches eager JAX FP16 prediction numerically."""
-    cfg = _small_dual_axis_config("dft-multires")
+    cfg = _small_dual_axis_config()
     model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(505))
     model = eqx.nn.inference_mode(model)
 
@@ -727,32 +724,27 @@ def test_exported_fp16_dual_axis_numerical_parity():
 
 
 def test_parameter_count_and_macs_accounting():
-    """count_model_parameters and estimate_model_macs accurately track dual-axis and 1D models."""
-    cfg_1d = {**model_config, "stem": "dft", "backbone": "transformer"}
-    cfg_da = {**model_config, "stem": "dft-multires", "backbone": "dual-axis"}
-
-    m_1d, _ = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg_1d, jax.random.PRNGKey(601))
+    """count_model_parameters and estimate_model_macs accurately track dual-axis models."""
+    cfg_da = {**model_config, "stem": "dft-harmonic", "backbone": "dual-axis"}
     m_da, _ = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg_da, jax.random.PRNGKey(602))
 
-    for m in (m_1d, m_da):
-        counts = count_model_parameters(m)
-        exact_trainable = sum(
-            int(leaf.size) for leaf in jax.tree_util.tree_leaves(eqx.filter(m, eqx.is_inexact_array))
-        )
-        assert counts["trainable_total"] == exact_trainable
-        assert counts["fixed_buffers"] > 0
+    counts = count_model_parameters(m_da)
+    exact_trainable = sum(
+        int(leaf.size) for leaf in jax.tree_util.tree_leaves(eqx.filter(m_da, eqx.is_inexact_array))
+    )
+    assert counts["trainable_total"] == exact_trainable
+    assert counts["fixed_buffers"] > 0
 
-        macs = estimate_model_macs(m, num_samples=80_000)
-        assert macs["total_macs"] > 0
-        assert macs["total_flops"] == 2 * macs["total_macs"]
-        assert macs["dft_frontend"] > 0
-        assert macs["dft_backbone"] > 0
-        assert macs["transformer"] > 0
-        assert macs["decoder"] > 0
+    macs = estimate_model_macs(m_da, num_samples=80_000)
+    assert macs["total_macs"] > 0
+    assert macs["total_flops"] == 2 * macs["total_macs"]
+    assert macs["dft_frontend"] > 0
+    assert macs["dft_backbone"] > 0
+    assert macs["transformer"] > 0
+    assert macs["decoder"] > 0
 
     # Dual-axis with default C=96, H=3, L=4 should stay very lightweight (< 3M params)
-    da_counts = count_model_parameters(m_da)
-    assert 500_000 < da_counts["trainable_total"] < 3_000_000
+    assert 500_000 < counts["trainable_total"] < 3_000_000
 
 
 def test_freq_rel_bias_and_attn_res_init_gradients_and_muon_routing():
@@ -771,7 +763,7 @@ def test_freq_rel_bias_and_attn_res_init_gradients_and_muon_routing():
     # 2. Shapes, zero init, and Muon/weight-decay routing on Dual-Axis 128/4/6
     cfg_prod = {
         **model_config,
-        "stem": "dft-multires",
+        "stem": "dft-harmonic",
         "backbone": "dual-axis",
         "dual_axis_dim": 128,
         "dual_axis_heads": 4,
@@ -797,7 +789,7 @@ def test_freq_rel_bias_and_attn_res_init_gradients_and_muon_routing():
     assert muon_n / (muon_n + adamw_n) > 0.98
 
     # 3. Non-zero finite gradients flow into freq_rel_bias and every depth_attn_queries[i]
-    cfg_small = _small_dual_axis_config("dft-multires", num_dual_axis_layers=3)
+    cfg_small = _small_dual_axis_config(num_dual_axis_layers=3)
     m_small, st_small = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg_small, jax.random.PRNGKey(302))
     rope = precompute_frequencies(infer_module.get_model_attention_size(m_small), 64)
     tgt = build_factored_targets(
@@ -828,47 +820,10 @@ def test_freq_rel_bias_and_attn_res_init_gradients_and_muon_routing():
         assert float(np.max(np.abs(qg_np))) > 0.0, f"Zero grad on depth_attn_queries[{idx}]"
 
 
-def test_legacy_v1_dual_axis_checkpoint_restore_and_key_validation(tmp_path):
-    """Legacy checkpoints omitting dual_axis_version restore cleanly as v1; key count is validated."""
-    # 1. Legacy v1 checkpoint round-trip (metadata omits dual_axis_version)
-    v1_cfg = _small_dual_axis_config("dft-multires", dual_axis_version=1)
-    ckpt_dir = tmp_path / "legacy_v1_ckpt"
-
-    @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
-    def make_ens(k):
-        return eqx.nn.make_with_state(OutputSequenceGenerator)(v1_cfg, k)
-
-    ens, st = make_ens(jnp.stack([jax.random.PRNGKey(801)]))
-    legacy_meta = get_model_metadata(v1_cfg)
-    legacy_meta["model"].pop("dual_axis_version", None)
-    assert "dual_axis_version" not in legacy_meta["model"]
-
-    mgr = ocp.CheckpointManager(
-        ckpt_dir,
-        item_names=("params", "state"),
-        metadata=legacy_meta,
-    )
-    mgr.save(
-        step=1,
-        args=ocp.args.Composite(
-            params=ocp.args.StandardSave(eqx.filter(ens, eqx.is_inexact_array)),
-            state=ocp.args.StandardSave(st),
-        ),
-    )
-    mgr.wait_until_finished()
-
-    restored, restored_st = infer_module.load_newest_checkpoint(ckpt_dir, model_replication=False)
-    assert restored.transformer.dual_axis_version == 1
-    assert restored.transformer.depth_attn_queries is None
-    assert restored.transformer.layers.freq_rel_bias is None
-    rope = precompute_frequencies(infer_module.get_model_attention_size(restored), 64)
-    (logits, _), _ = restored(jnp.zeros((2, 200), dtype=jnp.float32), restored_st, rope)
-    packed = logits.to_packed()
-    assert packed.shape == (10, PACKED_HEAD_DIM)
-    assert bool(jnp.all(jnp.isfinite(packed)))
-
-    # 1b. Fresh v2 config omitting dual_axis_version persists version=2 in metadata & restores cleanly
-    v2_partial_cfg = _small_dual_axis_config("dft-multires")
+def test_dual_axis_v2_checkpoint_restore_and_key_validation(tmp_path):
+    """Fresh v2 configs omitting dual_axis_version persist version=2 & restore cleanly; key count is validated."""
+    # 1. Fresh v2 config omitting dual_axis_version persists version=2 in metadata & restores cleanly
+    v2_partial_cfg = _small_dual_axis_config()
     v2_partial_cfg.pop("dual_axis_version", None)
     v2_ckpt_dir = tmp_path / "fresh_v2_omitted_version_ckpt"
 
@@ -892,10 +847,15 @@ def test_legacy_v1_dual_axis_checkpoint_restore_and_key_validation(tmp_path):
         ),
     )
     v2_mgr.wait_until_finished()
-    restored_v2, _ = infer_module.load_newest_checkpoint(v2_ckpt_dir, model_replication=False)
+    restored_v2, restored_v2_st = infer_module.load_newest_checkpoint(v2_ckpt_dir, model_replication=False)
     assert restored_v2.transformer.dual_axis_version == 2
     assert restored_v2.transformer.depth_attn_queries is not None
     assert restored_v2.transformer.layers.freq_rel_bias is not None
+    rope = precompute_frequencies(infer_module.get_model_attention_size(restored_v2), 64)
+    (logits, _), _ = restored_v2(jnp.zeros((2, 200), dtype=jnp.float32), restored_v2_st, rope)
+    packed = logits.to_packed()
+    assert packed.shape == (10, PACKED_HEAD_DIM)
+    assert bool(jnp.all(jnp.isfinite(packed)))
     # Passing the original config dict (omitting dual_axis_version) inherits saved version=2
     restored_v2_override, _ = infer_module.load_newest_checkpoint(
         v2_ckpt_dir, config=v2_partial_cfg, model_replication=False
@@ -943,8 +903,8 @@ def test_stale_root_metadata_cleared_on_empty_checkpoint_dir(tmp_path):
     """P1-1: Empty checkpoint dir with stale root metadata writes fresh architecture metadata."""
     ckpt_dir = tmp_path / "interrupted_run_ckpt"
 
-    # Simulate an interrupted first run that initialized dft+transformer metadata but never saved a step
-    stale_cfg = {**model_config, "stem": "dft", "backbone": "transformer"}
+    # Simulate an interrupted first run that initialized stale metadata but never saved a step
+    stale_cfg = {**model_config, "dual_axis_dim": 64, "dual_axis_heads": 2}
     stale_mgr = ocp.CheckpointManager(
         ckpt_dir,
         item_names=("params", "state"),
@@ -953,10 +913,10 @@ def test_stale_root_metadata_cleared_on_empty_checkpoint_dir(tmp_path):
     assert stale_mgr.latest_step() is None
     assert (ckpt_dir / "metadata").exists()
 
-    # Now start a fresh dft-multires + dual-axis run in the same empty checkpoint dir
+    # Now start a fresh dft-harmonic + dual-axis run in the same empty checkpoint dir
     active_cfg, existing_step = train_module.resolve_training_model_config(
         ckpt_dir,
-        stem="dft-multires",
+        stem="dft-harmonic",
         backbone="dual-axis",
         dual_axis_dim=16,
         dual_axis_heads=2,
@@ -969,10 +929,10 @@ def test_stale_root_metadata_cleared_on_empty_checkpoint_dir(tmp_path):
         dft_n_fft=64,
         dft_short_n_fft=32,
         dft_hop_length=20,
-        dft_n_bins=24,
-        dft_short_n_bins=16,
         dft_fmax=800.0,
         dft_backbone_channels=[8, 12],
+        harmonic_bins_per_octave=12,
+        harmonic_base_bins=24,
         dual_axis_dropout_rate=0.0,
         sdd_rate=0.0,
     )
@@ -985,7 +945,7 @@ def test_stale_root_metadata_cleared_on_empty_checkpoint_dir(tmp_path):
         existing_step=existing_step,
     )
     meta = getattr(mgr.metadata(), "custom_metadata", mgr.metadata())
-    assert meta["model"]["stem"] == "dft-multires"
+    assert meta["model"]["stem"] == "dft-harmonic"
     assert meta["model"]["backbone"] == "dual-axis"
     assert meta["model"]["dual_axis_dim"] == 16
 
@@ -1007,27 +967,26 @@ def test_stale_root_metadata_cleared_on_empty_checkpoint_dir(tmp_path):
     assert train_module.clear_stale_root_metadata_if_empty(ckpt_dir) is False
     restored, _ = infer_module.load_newest_checkpoint(ckpt_dir, model_replication=False)
     assert isinstance(restored.transformer, DualAxisTransformerStack)
-    assert isinstance(restored.dft_stem, MultiResDFTStem)
+    assert isinstance(restored.dft_stem, HarmonicMultiResDFTStem)
 
 
 def test_abi_enforces_88_keys_and_3_pedal_channels():
     """P1-2: OutputSequenceGenerator rejects non-88 key counts or non-3 pedal counts."""
-    for backbone in ("dual-axis", "transformer"):
-        with pytest.raises(ValueError, match="num_piano_keys"):
-            eqx.nn.make_with_state(OutputSequenceGenerator)(
-                _small_dual_axis_config("dft", backbone=backbone, num_piano_keys=87),
-                jax.random.PRNGKey(710),
-            )
-        with pytest.raises(ValueError, match="num_pedal_channels"):
-            eqx.nn.make_with_state(OutputSequenceGenerator)(
-                _small_dual_axis_config("dft", backbone=backbone, num_pedal_channels=2),
-                jax.random.PRNGKey(711),
-            )
+    with pytest.raises(ValueError, match="num_piano_keys"):
+        eqx.nn.make_with_state(OutputSequenceGenerator)(
+            _small_dual_axis_config(num_piano_keys=87),
+            jax.random.PRNGKey(710),
+        )
+    with pytest.raises(ValueError, match="num_pedal_channels"):
+        eqx.nn.make_with_state(OutputSequenceGenerator)(
+            _small_dual_axis_config(num_pedal_channels=2),
+            jax.random.PRNGKey(711),
+        )
 
 
 def test_infer_predict_and_stitch_bounded_batching_parity():
     """P1-3: infer.predict_and_stitch chunked batching matches unchunked output exactly."""
-    cfg = _small_dual_axis_config("dft-multires")
+    cfg = _small_dual_axis_config()
     model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(720))
     model = eqx.nn.inference_mode(model)
 
@@ -1064,7 +1023,7 @@ def test_infer_predict_and_stitch_bounded_batching_parity():
 
 def test_resume_saved_nondefault_dim_with_only_heads_flag(tmp_path):
     """P2-1: Resuming a (dim=40, heads=5) checkpoint with only `--dual-axis-heads 5` succeeds."""
-    cfg = _small_dual_axis_config("dft-multires", dual_axis_dim=40, dual_axis_heads=5, num_dual_axis_layers=1)
+    cfg = _small_dual_axis_config(dual_axis_dim=40, dual_axis_heads=5, num_dual_axis_layers=1)
     ckpt_dir = tmp_path / "dim40_heads5_ckpt"
 
     @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
@@ -1147,18 +1106,16 @@ def test_audio_to_midi_validation_rope_length_at_least_512():
 
 
 def test_key_none_full_dual_axis_model_and_components():
-    """R2 P2: key=None works on MultiResDFTStem, DualAxis decoders, and full OutputSequenceGenerator."""
-    stem = MultiResDFTStem(
+    """R2 P2: key=None works on HarmonicMultiResDFTStem, DualAxis decoders, and full OutputSequenceGenerator."""
+    stem = HarmonicMultiResDFTStem(
         sample_rate=16000,
         long_n_fft=256,
         short_n_fft=128,
         hop_length=128,
-        long_n_bins=32,
-        short_n_bins=32,
+        base_bins=48,
+        bins_per_octave=12,
         backbone_channels=[8, 12],
         out_dim=16,
-        fuse_channels=True,
-        preserve_freq=True,
         out_freq_tokens=88,
         key=None,
     )
@@ -1167,7 +1124,7 @@ def test_key_none_full_dual_axis_model_and_components():
     assert jnp.all(jnp.isfinite(dec_cond(x_feat)[1].to_packed()))
 
     cfg = _small_dual_axis_config(
-        "dft-multires",
+        "dft-harmonic",
         sample_rate=16000,
         dft_hop_length=128,
         dft_n_fft=256,
@@ -1201,24 +1158,24 @@ def test_clear_stale_root_metadata_respects_custom_step_prefix(tmp_path):
     """R2 P2: custom step_prefix checkpoints are never treated as empty by metadata cleanup."""
     ckpt_dir = tmp_path / "prefixed_ckpt"
     opts = ocp.CheckpointManagerOptions(step_prefix="step")
-    multires_cfg = {**model_config, "stem": "dft-multires"}
+    cfg_orig = {**model_config, "dual_axis_dim": 128, "dual_axis_heads": 4}
     mgr1 = ocp.CheckpointManager(
         ckpt_dir,
         options=opts,
         item_names=("params",),
-        metadata=get_model_metadata(multires_cfg),
+        metadata=get_model_metadata(cfg_orig),
     )
     mgr1.save(1, args=ocp.args.Composite(params=ocp.args.StandardSave({"w": jnp.ones((2,))})))
     mgr1.wait_until_finished()
 
-    dft_cfg = {**model_config, "stem": "dft"}
+    cfg_other = {**model_config, "dual_axis_dim": 64, "dual_axis_heads": 2}
     mgr2 = train_module.create_training_checkpoint_manager(
         ckpt_dir,
-        active_config=dft_cfg,
+        active_config=cfg_other,
         options=opts,
         item_names=("params",),
         existing_step=None,
     )
     saved_meta = getattr(mgr2.metadata(), "custom_metadata", mgr2.metadata())
-    assert saved_meta["model"]["stem"] == "dft-multires"
+    assert saved_meta["model"]["dual_axis_dim"] == 128
     assert mgr2.latest_step() == 1

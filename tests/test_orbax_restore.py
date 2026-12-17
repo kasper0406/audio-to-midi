@@ -17,6 +17,8 @@ import jax.numpy as jnp
 import orbax.checkpoint as ocp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
+import pytest
+
 import infer
 from model import OutputSequenceGenerator, model_config
 
@@ -24,11 +26,16 @@ from model import OutputSequenceGenerator, model_config
 def _tiny_config():
     cfg = dict(model_config)
     cfg.update(
-        transformer_hidden_dim=4, dft_hop_length=5,
-        num_transformer_layers=1,
-        num_transformer_heads=2,
-        attention_size=8,
-        transformer_dropout_rate=0.0,
+        sample_rate=1600,
+        dft_fmax=800.0,
+        dft_hop_length=5,
+        dft_n_fft=64,
+        dft_short_n_fft=32,
+        dft_backbone_channels=[4, 8],
+        dual_axis_dim=16,
+        dual_axis_heads=2,
+        num_dual_axis_layers=1,
+        dual_axis_dropout_rate=0.0,
         sdd_rate=0.0,
     )
     return cfg
@@ -117,9 +124,9 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec
 from model import OutputSequenceGenerator, model_config
 
 assert len(jax.devices()) == 2
-cfg = dict(model_config, transformer_hidden_dim=4, dft_hop_length=5, num_transformer_layers=1, num_transformer_heads=2,
-           attention_size=8,
-           transformer_dropout_rate=0.0, sdd_rate=0.0)
+cfg = dict(model_config, sample_rate=1600, dft_fmax=800.0, dft_hop_length=5, dft_n_fft=64, dft_short_n_fft=32,
+           dft_backbone_channels=[4, 8], dual_axis_dim=16, dual_axis_heads=2, num_dual_axis_layers=1,
+           dual_axis_dropout_rate=0.0, sdd_rate=0.0)
 @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
 def make_ens(k):
     return eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, k)
@@ -147,9 +154,9 @@ from model import model_config
 
 expected_devices = {expected_devices}
 assert len(jax.devices()) == expected_devices, len(jax.devices())
-cfg = dict(model_config, transformer_hidden_dim=4, dft_hop_length=5, num_transformer_layers=1, num_transformer_heads=2,
-           attention_size=8,
-           transformer_dropout_rate=0.0, sdd_rate=0.0)
+cfg = dict(model_config, sample_rate=1600, dft_fmax=800.0, dft_hop_length=5, dft_n_fft=64, dft_short_n_fft=32,
+           dft_backbone_channels=[4, 8], dual_axis_dim=16, dual_axis_heads=2, num_dual_axis_layers=1,
+           dual_axis_dropout_rate=0.0, sdd_rate=0.0)
 infer.model_config = cfg
 
 restored, _ = infer.load_newest_checkpoint(
@@ -208,21 +215,27 @@ for idx, leaf in enumerate(single_leaves):
     )
 
 
-def test_resolve_checkpoint_model_config_preserves_legacy_missing_stem_mono():
-    """Legacy checkpoints omitting stem_mono resolve to stem_mono=True, while new checkpoints
-    with explicit stem_mono=False preserve stereo."""
+def test_resolve_checkpoint_model_config_stem_mono_and_rejects_pre_v050():
+    """Supported dft-harmonic checkpoints preserve explicit stem_mono and default to stereo;
+    pre-v0.5.0 checkpoints raise ValueError."""
     from infer import resolve_checkpoint_model_config
 
-    legacy_cfg = resolve_checkpoint_model_config({"model": {"stem": "dft", "backbone": "transformer"}})
-    assert legacy_cfg["stem_mono"] is True
+    with pytest.raises(ValueError, match="Unsupported legacy pre-v0.5.0"):
+        resolve_checkpoint_model_config({"model": {"stem": "dft", "backbone": "transformer"}})
 
-    explicit_mono = resolve_checkpoint_model_config({"model": {"stem": "dft-multires", "stem_mono": True}})
+    with pytest.raises(ValueError, match="Unsupported legacy pre-v0.5.0"):
+        resolve_checkpoint_model_config({"model": {"stem": "dft-multires", "stem_mono": True}})
+
+    explicit_mono = resolve_checkpoint_model_config({"model": {"stem": "dft-harmonic", "stem_mono": True}})
     assert explicit_mono["stem_mono"] is True
 
-    explicit_stereo = resolve_checkpoint_model_config({"model": {"stem": "dft-multires", "stem_mono": False}})
+    explicit_stereo = resolve_checkpoint_model_config({"model": {"stem": "dft-harmonic", "stem_mono": False}})
     assert explicit_stereo["stem_mono"] is False
 
-    # Empty legacy metadata also resolves to stem_mono=True so pre-v0.4.0 checkpoints without
-    # saved model metadata still restore their 1-channel stem weights cleanly.
+    default_stereo = resolve_checkpoint_model_config({"model": {"stem": "dft-harmonic"}})
+    assert default_stereo["stem_mono"] is False
+
     empty_cfg = resolve_checkpoint_model_config({})
-    assert empty_cfg["stem_mono"] is True
+    assert empty_cfg["stem"] == "dft-harmonic"
+    assert empty_cfg["backbone"] == "dual-axis"
+    assert empty_cfg["stem_mono"] is False

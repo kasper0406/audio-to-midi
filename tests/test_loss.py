@@ -50,23 +50,35 @@ from losses import (
     unpack_packed_targets,
     validate_loss_weights,
 )
-from model import ConditionedDecoder, OutputSequenceGenerator, TranscriptionHeads, model_config
+from model import (
+    DualAxisConditionedDecoder,
+    OutputSequenceGenerator,
+    TranscriptionHeads,
+    model_config,
+    resolve_config_attention_size,
+)
 from rope import precompute_frequencies
 
 
 def _small_model_config(**overrides):
     cfg = dict(model_config)
     cfg.update(
-        stem="dft",
-        transformer_hidden_dim=8,
+        stem="dft-harmonic",
+        backbone="dual-axis",
+        sample_rate=1600,
         dft_hop_length=10,
         dft_n_fft=64,
-        dft_n_bins=16,
+        dft_short_n_fft=32,
+        dft_fmin=27.5,
+        dft_fmax=800.0,
         dft_backbone_channels=[4, 8],
-        num_transformer_layers=2,
-        num_transformer_heads=2,
-        attention_size=8,
-        transformer_dropout_rate=0.0,
+        harmonic_bins_per_octave=12,
+        harmonic_base_bins=24,
+        dual_axis_dim=8,
+        dual_axis_heads=2,
+        num_dual_axis_layers=2,
+        dual_axis_ffn_expansion=2.0,
+        dual_axis_dropout_rate=0.0,
         sdd_rate=0.0,
     )
     cfg.update(overrides)
@@ -101,7 +113,7 @@ def test_estimate_class_prior_from_data():
 
 
 def test_decoder_initializes_bias_from_class_prior():
-    dec_default = ConditionedDecoder(dim=16, key=jax.random.PRNGKey(0))
+    dec_default = DualAxisConditionedDecoder(dim=16, key=jax.random.PRNGKey(0))
     assert jnp.allclose(dec_default.onset_head.bias, prior_to_bias(DEFAULT_ONSET_PRIOR), atol=1e-5)
     assert jnp.allclose(dec_default.offset_head.bias, prior_to_bias(DEFAULT_OFFSET_PRIOR), atol=1e-5)
     assert jnp.allclose(dec_default.frame_head.bias, prior_to_bias(DEFAULT_FRAME_PRIOR), atol=1e-5)
@@ -116,7 +128,11 @@ def test_decoder_initializes_bias_from_class_prior():
     assert jnp.allclose(dec_default.pedal_head.bias, expected_pedal_b0, atol=1e-5)
 
     # Onset and pedal priors are applied before the conditioning block.
-    logits, probs = dec_default(jnp.zeros((5, 16), dtype=jnp.float32))
+    # Zero pedal_conv.bias so zero input produces zero pre-head features for pedal_head too.
+    dec_zero_pconv = eqx.tree_at(
+        lambda d: d.pedal_conv.bias, dec_default, jnp.zeros_like(dec_default.pedal_conv.bias)
+    )
+    logits, probs = dec_zero_pconv(jnp.zeros((5, NUM_PIANO_KEYS, 16), dtype=jnp.float32))
     assert logits.onset.shape == (5, NUM_PIANO_KEYS)
     assert logits.offset.shape == (5, NUM_PIANO_KEYS)
     assert logits.frame.shape == (5, NUM_PIANO_KEYS)
@@ -206,7 +222,7 @@ def test_loss_is_mean_normalized_and_window_length_invariant():
 
 def test_train_validation_and_infer_losses_use_identical_definition(monkeypatch):
     cfg = _small_model_config()
-    rope = precompute_frequencies(cfg["attention_size"], 64)
+    rope = precompute_frequencies(resolve_config_attention_size(cfg), 64)
 
     @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
     def make_ens(k):
@@ -266,7 +282,7 @@ def test_pr2_cpu_smoke_train_loss_decreases():
     """With prior-initialized factored biases and mean loss, initial loss is low and decreases."""
     cfg = _small_model_config()
     model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(60))
-    rope = precompute_frequencies(cfg["attention_size"], 64)
+    rope = precompute_frequencies(resolve_config_attention_size(cfg), 64)
 
     x = jax.random.normal(jax.random.PRNGKey(61), (2, 2, 100), dtype=jnp.float32)
     y = jnp.zeros((2, 10, PACKED_TARGET_DIM), dtype=jnp.float32)
@@ -432,7 +448,7 @@ def test_validate_loss_weights_and_weighted_gradient_scaling():
 
     # Verify train() threads loss_weights so onset-only weight updates onset_head without moving frame_head
     cfg = _small_model_config()
-    rope = precompute_frequencies(cfg["attention_size"], 64)
+    rope = precompute_frequencies(resolve_config_attention_size(cfg), 64)
 
     @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
     def make_ens(k):
@@ -602,7 +618,7 @@ def test_traced_scalar_weights_and_compute_loss_backward_compat():
     cfg = _small_model_config()
     model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(101))
     bf16_model = infer.change_fp_precision(model, dtype=train_module.BACKWARD_DTYPE)
-    rope = precompute_frequencies(cfg["attention_size"], 64)
+    rope = precompute_frequencies(resolve_config_attention_size(cfg), 64)
     audio = jax.random.normal(jax.random.PRNGKey(102), (1, 2, 100), dtype=jnp.float32)
     y = jnp.zeros((1, 10, PACKED_TARGET_DIM), dtype=jnp.float32)
 

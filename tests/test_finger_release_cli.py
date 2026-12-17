@@ -41,7 +41,7 @@ from model import OutputSequenceGenerator, model_config
 def _small_model(finger_release_head: bool) -> tuple[OutputSequenceGenerator, object]:
     cfg = {
         **model_config,
-        "stem": "dft-multires",
+        "stem": "dft-harmonic",
         "backbone": "dual-axis",
         "stem_mono": False,
         "dual_axis_dim": 32,

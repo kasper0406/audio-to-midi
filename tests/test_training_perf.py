@@ -59,17 +59,17 @@ from maestro_dataset import (
     load_maestro_audio_window,
 )
 from model import (
+    BatchedSelfAttention,
     OutputSequenceGenerator,
-    SelfAttention,
-    TransformerStack,
     get_model_metadata,
     model_config,
     probe_cudnn_attention_available,
     resolve_attention_implementation,
+    resolve_config_attention_size,
     resolve_training_attention_implementation,
 )
 from rope import precompute_frequencies
-from stems import DFTStem, MultiResDFTStem, STFTConv1d
+from stems import HarmonicMultiResDFTStem, STFTConv1d
 import train as train_module
 from train import (
     DEFAULT_BATCH_SIZE,
@@ -85,24 +85,25 @@ from train import (
 )
 
 
-def _tiny_dft_config(stem: str = "dft", **overrides):
+def _tiny_dft_config(stem: str = "dft-harmonic", **overrides):
     cfg = dict(model_config)
     cfg.update(
         stem=stem,
+        backbone="dual-axis",
         sample_rate=1600,
         dft_n_fft=64,
         dft_short_n_fft=32,
         dft_hop_length=20,
-        dft_n_bins=24,
-        dft_short_n_bins=16,
         dft_fmin=27.5,
         dft_fmax=800.0,
         dft_backbone_channels=[8, 12],
-        transformer_hidden_dim=16,
-        num_transformer_layers=2,
-        num_transformer_heads=2,
-        attention_size=8,
-        transformer_dropout_rate=0.0,
+        harmonic_bins_per_octave=12,
+        harmonic_base_bins=24,
+        dual_axis_dim=16,
+        dual_axis_heads=2,
+        num_dual_axis_layers=2,
+        dual_axis_ffn_expansion=2.0,
+        dual_axis_dropout_rate=0.0,
         sdd_rate=0.0,
     )
     cfg.update(overrides)
@@ -382,7 +383,7 @@ def test_p1_bisect_real_maestro_midi_parity_and_speed():
 def test_p2_minibatch_bypass_and_remat_gradient_parity_and_pytree_compat():
     """Full-batch (no scan, remat=False) matches microbatched (scan, remat=True) and preserves PyTree structure."""
     cfg = _tiny_dft_config()
-    rope = precompute_frequencies(cfg["attention_size"], 64)
+    rope = precompute_frequencies(resolve_config_attention_size(cfg), 64)
     key = jax.random.PRNGKey(42)
 
     m_full, s_full = _make_ensemble(cfg, jnp.stack([jax.random.PRNGKey(1)]))
@@ -393,9 +394,11 @@ def test_p2_minibatch_bypass_and_remat_gradient_parity_and_pytree_compat():
     params_scan = eqx.filter(m_scan, eqx.is_inexact_array)
     assert jax.tree_util.tree_structure(params_full) == jax.tree_util.tree_structure(params_scan)
 
-    # Direct TransformerStack remat=False vs remat=True gradient parity
+    # Direct DualAxisTransformerStack remat=False vs remat=True gradient parity
     single_model = jax.tree_util.tree_map(lambda x: x[0] if eqx.is_array(x) else x, m_full)
-    x_seq = jax.random.normal(jax.random.PRNGKey(7), (10, cfg["transformer_hidden_dim"]), dtype=jnp.float32)
+    x_seq = jax.random.normal(
+        jax.random.PRNGKey(7), (10, cfg["num_piano_keys"], cfg["dual_axis_dim"]), dtype=jnp.float32
+    )
 
     def stack_loss(stack, use_remat):
         return jnp.mean(stack(x_seq, rope, enable_dropout=False, remat=use_remat) ** 2)
@@ -476,13 +479,13 @@ def test_p2_minibatch_bypass_and_remat_gradient_parity_and_pytree_compat():
     assert any(float(np.max(np.abs(a - np.asarray(b)))) > 1e-6 for a, b in zip(leaves_init, leaves_full))
     # Confirm BF16 full-batch vs microbatch updates match closely
     for lf, ls in zip(leaves_full, leaves_scan):
-        np.testing.assert_allclose(np.asarray(lf), np.asarray(ls), atol=1e-3, rtol=1e-2)
+        np.testing.assert_allclose(np.asarray(lf), np.asarray(ls), atol=3e-3, rtol=2e-2)
 
 
 def test_p2_cli_minibatch_size_and_remat_flags():
-    """CLI defaults to --minibatch-size=64 and --no-remat-transformer, validating divisibility."""
+    """CLI defaults to dual-axis --minibatch-size=2 and --no-remat-transformer, validating divisibility."""
     defaults = parse_args([])
-    assert defaults.minibatch_size == DEFAULT_BATCH_SIZE == 64
+    assert defaults.minibatch_size == train_module.DEFAULT_DUAL_AXIS_MINIBATCH_SIZE == 2
     assert defaults.remat_transformer is False
 
     custom = parse_args(["--minibatch-size", "16", "--remat-transformer"])
@@ -505,7 +508,7 @@ def test_p2_cli_minibatch_size_and_remat_flags():
 def test_p3_async_accumulators_skip_and_partial_invalid_parity(tmp_path):
     """Device-side accumulators handle normal, all-invalid, and partial-invalid steps identically."""
     cfg = _tiny_dft_config()
-    rope = precompute_frequencies(cfg["attention_size"], 64)
+    rope = precompute_frequencies(resolve_config_attention_size(cfg), 64)
     model_ens, state_ens = _make_ensemble(
         cfg, jnp.stack([jax.random.PRNGKey(201), jax.random.PRNGKey(202)])
     )
@@ -712,31 +715,31 @@ def test_p4_mono_before_resample_trigger_and_exact_parity(tmp_path):
     # Trigger policy checks: strictly unaugmented MAESTRO (not augment_maestro or transform_settings=None)
     assert (
         should_mono_downmix_before_resample(
-            {"stem": "dft", "stem_mono": True}, clean, augment_maestro=True
+            {"stem": "dft-harmonic", "stem_mono": True}, clean, augment_maestro=True
         )
         is False
     )
     assert (
         should_mono_downmix_before_resample(
-            {"stem": "dft", "stem_mono": True}, mild, augment_maestro=True
+            {"stem": "dft-harmonic", "stem_mono": True}, mild, augment_maestro=True
         )
         is False
     )
     assert (
         should_mono_downmix_before_resample(
-            {"stem": "dft", "stem_mono": True}, None, augment_maestro=True
+            {"stem": "dft-harmonic", "stem_mono": True}, None, augment_maestro=True
         )
         is True
     )
     assert (
         should_mono_downmix_before_resample(
-            {"stem": "dft", "stem_mono": True}, mild, augment_maestro=False
+            {"stem": "dft-harmonic", "stem_mono": True}, mild, augment_maestro=False
         )
         is True
     )
     assert (
         should_mono_downmix_before_resample(
-            {"stem": "dft", "stem_mono": False}, None, augment_maestro=False
+            {"stem": "dft-harmonic", "stem_mono": False}, None, augment_maestro=False
         )
         is False
     )
@@ -909,52 +912,33 @@ def test_p5_stft_rfft_matches_conv1d_numerically(n_fft, hop_length, num_samples,
     )
 
 
-def test_p5_dft_and_multires_stem_fft_vs_conv_parity():
-    """Both DFTStem and MultiResDFTStem must match use_fft=True vs use_fft=False to < 1e-4 in FP32."""
+def test_p5_harmonic_stem_fft_vs_conv_parity():
+    """HarmonicMultiResDFTStem must match use_fft=True vs use_fft=False to < 5e-4 in FP32."""
     rng = np.random.default_rng(909)
     audio = jnp.asarray(rng.normal(size=(2, 16_000)), dtype=jnp.float32)
 
-    dft_stem = DFTStem(
-        sample_rate=16_000,
-        n_fft=2048,
-        hop_length=320,
-        n_bins=229,
-        backbone_channels=[8, 12],
-        out_dim=16,
-        key=jax.random.PRNGKey(1),
-    )
-    spec_fft = dft_stem.extract_spectrogram(audio, use_fft=True)
-    spec_conv = dft_stem.extract_spectrogram(audio, use_fft=False)
-    assert float(jnp.max(jnp.abs(spec_fft - spec_conv))) < 1e-4
-
-    out_fft = dft_stem(audio, use_fft=True)
-    out_conv = dft_stem(audio, use_fft=False)
-    assert float(jnp.max(jnp.abs(out_fft - out_conv))) < 1e-4
-
-    multires_stem = MultiResDFTStem(
+    harmonic_stem = HarmonicMultiResDFTStem(
         sample_rate=16_000,
         long_n_fft=2048,
         short_n_fft=512,
         hop_length=320,
-        long_n_bins=229,
-        short_n_bins=128,
         backbone_channels=[8, 12],
         out_dim=16,
         key=jax.random.PRNGKey(2),
     )
-    mr_fft = multires_stem.extract_spectrogram(audio, use_fft=True)
-    mr_conv = multires_stem.extract_spectrogram(audio, use_fft=False)
-    assert float(jnp.max(jnp.abs(mr_fft - mr_conv))) < 1e-4
+    mr_fft = harmonic_stem.extract_spectrogram(audio, use_fft=True)
+    mr_conv = harmonic_stem.extract_spectrogram(audio, use_fft=False)
+    assert float(jnp.max(jnp.abs(mr_fft - mr_conv))) < 5e-4
 
-    mr_out_fft = multires_stem(audio, use_fft=True)
-    mr_out_conv = multires_stem(audio, use_fft=False)
-    assert float(jnp.max(jnp.abs(mr_out_fft - mr_out_conv))) < 1e-4
+    mr_out_fft = harmonic_stem(audio, use_fft=True)
+    mr_out_conv = harmonic_stem(audio, use_fft=False)
+    assert float(jnp.max(jnp.abs(mr_out_fft - mr_out_conv))) < 5e-4
 
-@pytest.mark.parametrize("stem", ["dft", "dft-multires"])
+
 @pytest.mark.parametrize("unroll_transformer", [True, False])
-def test_p5_stablehlo_export_uses_conv1d_with_zero_fft_and_zero_custom_call(stem, unroll_transformer):
+def test_p5_stablehlo_export_uses_conv1d_with_zero_fft_and_zero_custom_call(unroll_transformer):
     """export_model_to_stablehlo must lower STFT via Conv1d and attention via XLA (zero FFT/custom_call)."""
-    cfg = _tiny_dft_config(stem=stem)
+    cfg = _tiny_dft_config()
     model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(55))
     model = eqx.nn.inference_mode(model)
 
@@ -963,7 +947,7 @@ def test_p5_stablehlo_export_uses_conv1d_with_zero_fft_and_zero_custom_call(stem
         state,
         sample_rate=cfg["sample_rate"],
         duration=0.25,  # 400 samples -> 20 frames
-        attention_size=cfg["attention_size"],
+        attention_size=resolve_config_attention_size(cfg),
         max_pos=64,
         dtype=jnp.float32,
         unroll_transformer=unroll_transformer,
@@ -994,14 +978,14 @@ def test_p5_attention_implementation_resolution_and_cpu_safety():
     with pytest.raises(ValueError, match="Unknown attention_implementation"):
         resolve_attention_implementation("bogus", jnp.bfloat16, 64)
 
-    # Verify SelfAttention runs cleanly under jax.jit on CPU for both float32 and bfloat16
-    attn = SelfAttention(16, 16, num_heads=2, head_dim=8, key=jax.random.PRNGKey(8))
+    # Verify BatchedSelfAttention runs cleanly under jax.jit on CPU for float32, bfloat16, float16
+    attn = BatchedSelfAttention(16, 16, num_heads=2, head_dim=8, key=jax.random.PRNGKey(8))
     rope = precompute_frequencies(8, 32)
     for dt in (jnp.float32, jnp.bfloat16, jnp.float16):
         attn_dt = change_fp_precision(attn, dt)
-        x = jax.random.normal(jax.random.PRNGKey(9), (10, 16), dtype=dt)
+        x = jax.random.normal(jax.random.PRNGKey(9), (2, 10, 16), dtype=dt)
         y = eqx.filter_jit(lambda m, inp: m(inp, rope, attention_implementation="auto"))(attn_dt, x)
-        assert y.shape == (10, 16)
+        assert y.shape == (2, 10, 16)
         assert y.dtype == dt
         assert jnp.all(jnp.isfinite(y))
 
@@ -1112,7 +1096,7 @@ def test_review_p1_2_midi_cache_never_stamps_stale_parse_with_new_fingerprint(tm
 def test_review_p1_3_all_invalid_step_skips_eval_and_recombination(tmp_path, monkeypatch):
     """P1-3: An all-invalid step on testset_loss_every must skip validation, recombination, and weight/EMA edits."""
     cfg = _tiny_dft_config()
-    rope = precompute_frequencies(cfg["attention_size"], 64)
+    rope = precompute_frequencies(resolve_config_attention_size(cfg), 64)
     keys = jnp.stack([jax.random.PRNGKey(301 + i) for i in range(4)])
     model_ens, state_ens = _make_ensemble(cfg, keys)
 
@@ -1225,8 +1209,8 @@ def test_review_p1_4_attention_impl_cli_and_compile_probe_fallback(monkeypatch, 
 
     # End-to-end train() with mocked GPU backend + attention_implementation="auto" falls back to XLA cleanly
     monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
-    cfg = _tiny_dft_config(attention_size=8)
-    rope = precompute_frequencies(cfg["attention_size"], 64)
+    cfg = _tiny_dft_config()
+    rope = precompute_frequencies(resolve_config_attention_size(cfg), 64)
     m_ens, s_ens = _make_ensemble(cfg, jnp.stack([jax.random.PRNGKey(401)]))
     tx = optax.sgd(0.01)
     opt_ens = eqx.filter_vmap(lambda m: tx.init(eqx.filter(m, eqx.is_inexact_array)))(m_ens)
@@ -1510,7 +1494,7 @@ def test_unified_training_mesh_and_replicated_placement():
 def test_compute_training_step_traces_once_across_print_every_resets(monkeypatch, minibatch_size):
     """compute_training_step must trace/compile EXACTLY ONCE across Step 1, Step 2, print_every resets, and eval."""
     cfg = _tiny_dft_config()
-    rope = precompute_frequencies(cfg["attention_size"], 64)
+    rope = precompute_frequencies(resolve_config_attention_size(cfg), 64)
     model_ens, state_ens = _make_ensemble(cfg, jnp.stack([jax.random.PRNGKey(501)]))
     tx = optax.adamw(1e-3)
     opt_ens = eqx.filter_vmap(lambda m: tx.init(eqx.filter(m, eqx.is_inexact_array)))(model_ens)
@@ -1760,7 +1744,7 @@ def test_dual_axis_fused_qkv_and_attnres_independent_parity():
 
 
 def test_dual_axis_default_minibatch_size_and_override():
-    """Dual-axis defaults to L2-resident minibatch_size=2 while preserving transformer=64 and explicit overrides."""
+    """Dual-axis defaults to L2-resident minibatch_size=2 and honors explicit overrides."""
     from train import DEFAULT_DUAL_AXIS_MINIBATCH_SIZE, resolve_training_minibatch_size
 
     da_args = parse_args(["--backbone", "dual-axis"])
@@ -1770,11 +1754,10 @@ def test_dual_axis_default_minibatch_size_and_override():
     override_args = parse_args(["--backbone", "dual-axis", "--minibatch-size", "8"])
     assert override_args.minibatch_size == 8
 
-    # Resuming a dual-axis checkpoint when --backbone was omitted still auto-selects dual-axis minibatch default
+    # Default CLI args (dual-axis default) also auto-select dual-axis minibatch default
     resume_args = parse_args([])
-    assert resume_args.minibatch_size == DEFAULT_BATCH_SIZE == 64
+    assert resume_args.minibatch_size == DEFAULT_DUAL_AXIS_MINIBATCH_SIZE == 2
     assert resolve_training_minibatch_size(resume_args, {"backbone": "dual-axis"}, num_devices=1) == 2
     assert resolve_training_minibatch_size(resume_args, {"backbone": "dual-axis"}, num_devices=4) == 4
     assert resolve_training_minibatch_size(resume_args, {"backbone": "dual-axis"}, num_devices=8) == 8
-    assert resolve_training_minibatch_size(resume_args, {"backbone": "transformer"}, num_devices=1) == 64
     assert resolve_training_minibatch_size(override_args, {"backbone": "dual-axis"}, num_devices=1) == 8

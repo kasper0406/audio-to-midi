@@ -39,17 +39,18 @@ import train as train_module
 def _tiny_dual_axis_config():
     cfg = dict(model_config)
     cfg.update(
-        stem="dft-multires",
+        stem="dft-harmonic",
         backbone="dual-axis",
         sample_rate=1600,
+        dft_fmax=800.0,
         dft_hop_length=20,
         dft_n_fft=64,
-        dft_n_bins=16,
+        dft_short_n_fft=32,
         dft_backbone_channels=[8, 16],
         dual_axis_dim=16,
         dual_axis_heads=2,
         num_dual_axis_layers=2,
-        transformer_dropout_rate=0.0,
+        dual_axis_dropout_rate=0.0,
         sdd_rate=0.0,
     )
     return cfg
@@ -59,7 +60,7 @@ def _arm3_dual_axis_config():
     """Real DualAxis v2 Arm 3 (L=10 + B1 + C) configuration."""
     cfg = dict(model_config)
     cfg.update(
-        stem="dft-multires",
+        stem="dft-harmonic",
         backbone="dual-axis",
         dual_axis_dim=96,
         dual_axis_heads=3,

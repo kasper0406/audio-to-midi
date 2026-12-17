@@ -40,37 +40,18 @@ def _collect_routing(params):
 def _tiny_dual_axis_config():
     cfg = dict(model_config)
     cfg.update(
-        stem="dft-multires",
+        stem="dft-harmonic",
         backbone="dual-axis",
         sample_rate=1600,
+        dft_fmax=800.0,
         dft_hop_length=20,
         dft_n_fft=64,
-        dft_n_bins=16,
+        dft_short_n_fft=32,
         dft_backbone_channels=[8, 16],
         dual_axis_dim=16,
         dual_axis_heads=2,
         num_dual_axis_layers=2,
-        transformer_dropout_rate=0.0,
-        sdd_rate=0.0,
-    )
-    return cfg
-
-
-def _tiny_transformer_config():
-    cfg = dict(model_config)
-    cfg.update(
-        stem="dft",
-        backbone="transformer",
-        sample_rate=1600,
-        dft_hop_length=20,
-        dft_n_fft=64,
-        dft_n_bins=16,
-        dft_backbone_channels=[8, 16],
-        transformer_hidden_dim=16,
-        attention_size=16,
-        num_transformer_layers=2,
-        num_transformer_heads=2,
-        transformer_dropout_rate=0.0,
+        dual_axis_dropout_rate=0.0,
         sdd_rate=0.0,
     )
     return cfg
@@ -79,9 +60,8 @@ def _tiny_transformer_config():
 @pytest.mark.parametrize(
     "stem,dim,heads,layers",
     [
-        ("dft-multires", 96, 4, 4),
-        ("dft-multires", 128, 4, 6),
-        ("dft", 96, 4, 4),
+        ("dft-harmonic", 96, 4, 4),
+        ("dft-harmonic", 128, 4, 6),
     ],
 )
 def test_dual_axis_muon_routing_and_weight_decay_mask(stem, dim, heads, layers):
@@ -202,79 +182,8 @@ def test_dual_axis_muon_routing_and_weight_decay_mask(stem, dim, heads, layers):
     assert muon_frac > 0.95, f"Expected >95% Dual-Axis params in Muon, got {muon_frac:.4%}"
 
 
-@pytest.mark.parametrize("stem", ["dft", "dft-multires"])
-def test_1d_transformer_muon_routing_and_weight_decay_mask(stem):
-    cfg = {**model_config, "stem": stem, "backbone": "transformer"}
-    model, _ = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(1))
-    params = eqx.filter(model, eqx.is_inexact_array)
-    audit = _collect_routing(params)
-
-    stacked_dn = optax.contrib.MuonDimensionNumbers(reduction_axis=-1, output_axis=-2)
-    linear_dn = optax.contrib.MuonDimensionNumbers(reduction_axis=1, output_axis=0)
-    conv1d_dn = optax.contrib.MuonDimensionNumbers(reduction_axis=(1, 2), output_axis=0)
-    conv2d_dn = optax.contrib.MuonDimensionNumbers(reduction_axis=(1, 2, 3), output_axis=0)
-
-    # Stem out_proj 2D -> Muon
-    assert audit[".dft_stem.backbone.out_proj.weight"][1] == linear_dn
-    assert audit[".dft_stem.backbone.out_proj.weight"][2] is True
-
-    # Stacked 3D 1D-transformer linear weights -> per-layer Muon
-    for path in (
-        ".transformer.layers.attention_block.query_proj.weight",
-        ".transformer.layers.attention_block.key_proj.weight",
-        ".transformer.layers.attention_block.value_proj.weight",
-        ".transformer.layers.attention_block.output_proj.weight",
-        ".transformer.layers.feed_forward_block.attention_to_intermediate_proj.weight",
-        ".transformer.layers.feed_forward_block.intermediate_to_attention_proj.weight",
-    ):
-        shape, dn, wd = audit[path]
-        assert len(shape) == 3
-        assert dn == stacked_dn, f"{path} expected {stacked_dn}, got {dn}"
-        assert wd is True
-
-    # 3D Conv1d decoder.cond_conv.weight -> Muon
-    assert audit[".decoder.cond_conv.weight"][1] == conv1d_dn
-    assert audit[".decoder.cond_conv.weight"][2] is True
-
-    # All hidden 2D conv weights -> Muon (including blocks[0].skip_proj)
-    assert audit[".dft_stem.backbone.blocks[0].conv1.weight"][1] == conv2d_dn
-    assert audit[".dft_stem.backbone.blocks[0].skip_proj.weight"][1] == conv2d_dn
-    assert audit[".dft_stem.backbone.blocks[1].skip_proj.weight"][1] == conv2d_dn
-
-    # Stacked norms, stacked biases, conv biases, cond_gamma -> AdamW & no weight decay
-    for path in (
-        ".transformer.layers.attention_norm.weight",
-        ".transformer.layers.attention_norm.bias",
-        ".transformer.layers.feed_forward_norm.weight",
-        ".transformer.layers.feed_forward_norm.bias",
-        ".transformer.layers.feed_forward_block.attention_to_intermediate_proj.bias",
-        ".transformer.layers.feed_forward_block.intermediate_to_attention_proj.bias",
-        ".decoder.cond_conv.bias",
-        ".decoder.cond_gamma",
-    ):
-        _, dn, wd = audit[path]
-        assert dn is None, f"{path} must route to AdamW"
-        assert wd is False, f"{path} must have weight_decay=False"
-
-    # All 2D output heads (88, 256) and (3, 256) MUST route to AdamW
-    for head in ("onset_head", "offset_head", "frame_head", "velocity_head", "pedal_head"):
-        assert audit[f".decoder.{head}.weight"][1] is None
-        assert audit[f".decoder.{head}.bias"][1] is None
-        assert audit[f".decoder.{head}.weight"][2] is True
-        assert audit[f".decoder.{head}.bias"][2] is False
-
-    muon_count, adamw_count = train_module.summarize_muon_param_routing(params)
-    muon_frac = muon_count / (muon_count + adamw_count)
-    assert muon_frac > 0.95, f"Expected >95% 1D Transformer params in Muon, got {muon_frac:.4%}"
-
-
-@pytest.mark.parametrize(
-    "cfg_fn",
-    [_tiny_dual_axis_config, _tiny_transformer_config],
-    ids=["dual-axis", "transformer"],
-)
-def test_muon_bf16_unvmapped_and_ensemble_fp32_momentum_and_loss_drop(cfg_fn):
-    cfg = cfg_fn()
+def test_muon_bf16_unvmapped_and_ensemble_fp32_momentum_and_loss_drop():
+    cfg = _tiny_dual_axis_config()
     tx, _ = train_module.setup_optimizers(
         base_learning_rate=2e-2,
         weight_decay=5e-3,
@@ -335,11 +244,7 @@ def test_muon_bf16_unvmapped_and_ensemble_fp32_momentum_and_loss_drop(cfg_fn):
     assert all(leaf.dtype == jnp.float32 and leaf.shape[0] == 2 for leaf in ens_muon_mu)
 
     # 3. Synthetic 3-step training with BF16 forward/backward reduces loss cleanly
-    attn_size = (
-        cfg["dual_axis_dim"] // cfg["dual_axis_heads"]
-        if cfg["backbone"] == "dual-axis"
-        else cfg["attention_size"]
-    )
+    attn_size = cfg["dual_axis_dim"] // cfg["dual_axis_heads"]
     rope = precompute_frequencies(attn_size, 64)
     t = np.arange(200, dtype=np.float32) / float(cfg["sample_rate"])
     tone = np.sin(2.0 * np.pi * 261.63 * t)

@@ -3,7 +3,7 @@
 1. FP32 EMA updates, warmup decay, skipped-step protection, BF16 precision preservation,
    Orbax checkpoint save/restore, backward-compat with legacy ('params', 'state') checkpoints,
    and `--use-ema` loading/error handling across infer.py, evaluate.py, and export.py.
-2. ANE-friendly onset/pedal-conditioned decoder heads (`ConditionedDecoder`), forward shape &
+2. ANE-friendly onset/pedal-conditioned decoder heads (`DualAxisConditionedDecoder`), forward shape &
    finiteness, gradient flow, stop-gradient isolation, checkpoint round-trip, and
    `export.py` (`unroll_transformer=True` + StableHLO) parity.
 3. Rust CSV sustain extension (`sustain_extend_notes`) parity against Python
@@ -51,11 +51,12 @@ from labels import (
 from losses import compute_transcription_loss
 from maestro_dataset import ParsedMidi, create_mixed_dataset_loader
 from model import (
-    ConditionedDecoder,
+    DualAxisConditionedDecoder,
     OutputSequenceGenerator,
     TranscriptionHeads,
     get_model_metadata,
     model_config,
+    resolve_config_attention_size,
 )
 from rope import precompute_frequencies
 import train as train_module
@@ -64,16 +65,22 @@ import train as train_module
 def _small_config(**overrides):
     cfg = dict(model_config)
     cfg.update(
-        stem="dft",
-        transformer_hidden_dim=8,
+        stem="dft-harmonic",
+        backbone="dual-axis",
+        sample_rate=1600,
         dft_hop_length=10,
         dft_n_fft=64,
-        dft_n_bins=16,
+        dft_short_n_fft=32,
+        dft_fmin=27.5,
+        dft_fmax=800.0,
         dft_backbone_channels=[4, 8],
-        num_transformer_layers=2,
-        num_transformer_heads=2,
-        attention_size=8,
-        transformer_dropout_rate=0.0,
+        harmonic_bins_per_octave=12,
+        harmonic_base_bins=24,
+        dual_axis_dim=8,
+        dual_axis_heads=2,
+        num_dual_axis_layers=2,
+        dual_axis_ffn_expansion=2.0,
+        dual_axis_dropout_rate=0.0,
         sdd_rate=0.0,
     )
     cfg.update(overrides)
@@ -83,19 +90,22 @@ def _small_config(**overrides):
 def _small_dft_config(**overrides):
     cfg = dict(model_config)
     cfg.update(
-        stem="dft",
+        stem="dft-harmonic",
+        backbone="dual-axis",
         sample_rate=1600,
         dft_n_fft=64,
+        dft_short_n_fft=32,
         dft_hop_length=20,
-        dft_n_bins=16,
         dft_fmin=27.5,
         dft_fmax=800.0,
         dft_backbone_channels=[4, 8],
-        transformer_hidden_dim=8,
-        num_transformer_layers=2,
-        num_transformer_heads=2,
-        attention_size=8,
-        transformer_dropout_rate=0.0,
+        harmonic_bins_per_octave=12,
+        harmonic_base_bins=24,
+        dual_axis_dim=8,
+        dual_axis_heads=2,
+        num_dual_axis_layers=2,
+        dual_axis_ffn_expansion=2.0,
+        dual_axis_dropout_rate=0.0,
         sdd_rate=0.0,
     )
     cfg.update(overrides)
@@ -172,7 +182,7 @@ def test_ema_preserves_fp32_precision_under_bf16_updates():
 def test_ema_training_skipped_step_protection_and_checkpoint_roundtrip(tmp_path):
     """EMA updates only on non-skipped steps, stays FP32, saves/restores cleanly, and errors cleanly when absent."""
     cfg = _small_config()
-    rope = precompute_frequencies(cfg["attention_size"], 64)
+    rope = precompute_frequencies(resolve_config_attention_size(cfg), 64)
 
     @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
     def make_ens(k):
@@ -294,21 +304,17 @@ def test_legacy_checkpoint_backward_compat_and_use_ema_loud_error(tmp_path):
     legacy_meta_model = {
         **legacy_cfg,
         "conditioned_heads": True,
-        "dims": [4, 8],
-        "dft_hop_length": None,
     }
-    legacy_meta_model.pop("transformer_hidden_dim")
 
     @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
     def make_legacy_ens(k):
         return eqx.nn.make_with_state(OutputSequenceGenerator)(legacy_cfg, k)
 
     ens, st = make_legacy_ens(jnp.stack([jax.random.PRNGKey(201)]))
-    assert isinstance(ens.decoder, ConditionedDecoder)
+    assert isinstance(ens.decoder, DualAxisConditionedDecoder)
 
     saved_params = ocp.tree.serialize_tree(eqx.filter(ens, eqx.is_inexact_array), keep_empty_nodes=True)
     saved_params.update(layers=[], norm=None, transformer_projection=None, hybrid_fusion=None)
-    saved_params["dft_stem"].update(stft={"kernel": None}, freq_proj={"weight": None})
 
     ckpt_dir = tmp_path / "legacy_ckpt"
     legacy_mgr = ocp.CheckpointManager(
@@ -325,11 +331,11 @@ def test_legacy_checkpoint_backward_compat_and_use_ema_loud_error(tmp_path):
     )
     legacy_mgr.wait_until_finished()
 
-    # Default (use_ema=None) seamlessly falls back to raw params on legacy checkpoints
+    # Default (use_ema=None) seamlessly falls back to raw params on param-only checkpoints
     loaded_auto, _ = infer_module.load_newest_checkpoint(ckpt_dir, model_replication=False)
     loaded_raw, _ = infer_module.load_newest_checkpoint(ckpt_dir, model_replication=False, use_ema=False)
-    assert isinstance(loaded_auto.decoder, ConditionedDecoder)
-    assert isinstance(loaded_raw.decoder, ConditionedDecoder)
+    assert isinstance(loaded_auto.decoder, DualAxisConditionedDecoder)
+    assert isinstance(loaded_raw.decoder, DualAxisConditionedDecoder)
     for orig, auto_l, rest in zip(
         jax.tree_util.tree_leaves(eqx.filter(ens, eqx.is_inexact_array)),
         jax.tree_util.tree_leaves(eqx.filter(loaded_auto, eqx.is_inexact_array)),
@@ -397,13 +403,13 @@ def test_use_ema_cli_flags_removed_from_infer_evaluate_and_export(tmp_path):
 
 
 def test_conditioned_heads_forward_gradients_stop_gradient_and_metadata_roundtrip(tmp_path):
-    """ConditionedDecoder shapes, LayerScale init, onset/pedal conditioning, stop_gradient isolation, and Orbax roundtrip."""
+    """DualAxisConditionedDecoder shapes, LayerScale init, onset/pedal conditioning, stop_gradient isolation, and Orbax roundtrip."""
     cfg = _small_dft_config()
     model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(301))
-    assert isinstance(model.decoder, ConditionedDecoder)
+    assert isinstance(model.decoder, DualAxisConditionedDecoder)
     np.testing.assert_allclose(np.asarray(model.decoder.cond_gamma), 1e-2, atol=1e-7)
 
-    rope = precompute_frequencies(cfg["attention_size"], 64)
+    rope = precompute_frequencies(resolve_config_attention_size(cfg), 64)
     audio = jax.random.normal(jax.random.PRNGKey(302), (2, 200), dtype=jnp.float32)  # hop=20 -> 10 frames
 
     (logits, probs), _ = model(audio, state, rope)
@@ -497,7 +503,7 @@ def test_conditioned_heads_forward_gradients_stop_gradient_and_metadata_roundtri
     mgr.wait_until_finished()
 
     restored, restored_state = infer_module.load_newest_checkpoint(ckpt_dir, model_replication=False)
-    assert isinstance(restored.decoder, ConditionedDecoder)
+    assert isinstance(restored.decoder, DualAxisConditionedDecoder)
     single_orig = jax.tree_util.tree_map(lambda x: x[0] if eqx.is_array(x) else x, ens)
     single_state = jax.tree_util.tree_map(lambda x: x[0] if eqx.is_array(x) else x, st)
     single_orig = eqx.nn.inference_mode(single_orig)
@@ -507,14 +513,14 @@ def test_conditioned_heads_forward_gradients_stop_gradient_and_metadata_roundtri
 
 
 def test_conditioned_heads_export_and_unroll_parity():
-    """ConditionedDecoder exports cleanly via jax.export (unroll_transformer=True) in FP32 & FP16 with forward parity."""
+    """DualAxisConditionedDecoder exports cleanly via jax.export (unroll_transformer=True) in FP32 & FP16 with forward parity."""
     cfg = _small_dft_config()
     model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(401))
     model = eqx.nn.inference_mode(model)
 
     sample_rate = cfg["sample_rate"]
     duration = 0.25  # 400 samples, hop=20 -> 20 frames
-    rope = precompute_frequencies(cfg["attention_size"], 64)
+    rope = precompute_frequencies(resolve_config_attention_size(cfg), 64)
     x_f32 = jax.random.normal(jax.random.PRNGKey(402), (2, int(sample_rate * duration)), dtype=jnp.float32)
 
     # Normal (lax.scan) vs unroll_transformer=True parity
@@ -535,7 +541,7 @@ def test_conditioned_heads_export_and_unroll_parity():
             state,
             sample_rate=sample_rate,
             duration=duration,
-            attention_size=cfg["attention_size"],
+            attention_size=resolve_config_attention_size(cfg),
             max_pos=64,
             dtype=dtype,
             unroll_transformer=True,
@@ -563,13 +569,14 @@ def test_conditioned_heads_export_and_unroll_parity():
         _, direct_fft_probs = cast_model.predict(
             state, x_in, rope, unroll_transformer=True, use_fft_stft=True
         )
+        conv_tol = 1e-4 if dtype == jnp.float32 else 1e-3
         fft_tol = 1e-4 if dtype == jnp.float32 else 1e-3
         for name in COREML_OUTPUT_NAMES:
             np.testing.assert_allclose(
                 np.asarray(getattr(exported_probs, name), dtype=np.float32),
                 np.asarray(getattr(direct_conv_probs, name), dtype=np.float32),
-                atol=1e-4,
-                rtol=1e-4,
+                atol=conv_tol,
+                rtol=conv_tol,
             )
             np.testing.assert_allclose(
                 np.asarray(getattr(exported_probs, name), dtype=np.float32),
@@ -877,16 +884,17 @@ def test_p1_2_multi_member_ema_loading_and_index_validation(tmp_path):
 def test_p1_3_export_dft_stem_fp16_and_non_default_head_size(tmp_path, monkeypatch):
     """P1-3: export.py casts FP32 loaded weights to match FP16 audio (raw & EMA) and resolves RoPE
     head size from the loaded checkpoint rather than global model_config defaults."""
-    # Non-default attention_size=16 (global model_config default is 64)
+    # Non-default head_dim=16 (global model_config default is 96 // 3 = 32)
     raw_cfg = _small_config(
-        stem="dft",
-        transformer_hidden_dim=8,
+        sample_rate=16_000,
         dft_hop_length=160,
-        num_transformer_layers=1,
-        num_transformer_heads=2,
-        attention_size=16,
+        dft_fmax=8000.0,
+        dual_axis_dim=32,
+        dual_axis_heads=2,
+        num_dual_axis_layers=1,
     )
-    assert raw_cfg["attention_size"] != model_config["attention_size"]
+    assert resolve_config_attention_size(raw_cfg) == 16
+    assert resolve_config_attention_size(raw_cfg) != resolve_config_attention_size(model_config)
 
     @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
     def make_ens(k):
@@ -1042,7 +1050,7 @@ def test_p2_1_ensemble_recombination_resets_ema_for_replaced_members(tmp_path, m
     """P2-1: When ensemble recombination replaces losing members, their EMA weights reset to FP32
     copies of the replacement weights and their ema_step resets to 0, while winners keep EMA history."""
     cfg = _small_config()
-    rope = precompute_frequencies(cfg["attention_size"], 64)
+    rope = precompute_frequencies(resolve_config_attention_size(cfg), 64)
 
     @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
     def make_ens(k):
@@ -1141,7 +1149,7 @@ def test_p2_2_partial_invalid_ensemble_step_policy(tmp_path):
     """P2-2: When only a subset of ensemble members have non-finite grads, valid members update,
     invalid members stay untouched, scheduled checkpointing still saves, and NaN never poisons host stats."""
     cfg = _small_config()
-    rope = precompute_frequencies(cfg["attention_size"], 64)
+    rope = precompute_frequencies(resolve_config_attention_size(cfg), 64)
 
     @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
     def make_ens(k):

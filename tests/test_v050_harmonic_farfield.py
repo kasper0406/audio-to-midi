@@ -136,7 +136,6 @@ def test_harmonic_stem_exact_f_2f_3f_slice_alignment_and_fft_conv_parity():
         short_n_fft=512,
         hop_length=320,
         out_dim=32,
-        preserve_freq=True,
         key=jax.random.PRNGKey(0),
     )
     sr = 16_000
@@ -194,7 +193,6 @@ def test_smooth_floor_contrast_silence_roar_faint_gain_and_sustained_note():
         short_n_fft=512,
         hop_length=320,
         out_dim=32,
-        preserve_freq=True,
         key=jax.random.PRNGKey(1),
     )
     sr = 16_000

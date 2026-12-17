@@ -12,7 +12,6 @@ Also preserves the repository's legacy ``hit_rate`` field for continuity.
 
 from __future__ import annotations
 
-import csv
 from dataclasses import dataclass
 import math
 import os
@@ -184,57 +183,6 @@ class TranscriptionMetrics:
         return head + " | ".join(parts)
 
 
-def events_to_notes(
-    events: Iterable[Tuple[int, int, int, Any]],
-    duration_per_frame: float,
-    *,
-    include_velocity: bool = False,
-    key_offset: int = PIANO_MIN_MIDI,
-    num_velocity_categories: int = 10,
-    max_keys: int = NUM_PIANO_KEYS,
-) -> NoteList:
-    """Convert decoder frame events ``(attack_frame, key, duration_frame, velocity)`` to a ``NoteList``.
-
-    Designed for the current decoder (``modelutil.extract_events``) where ``key`` is
-    0-indexed from A0 (MIDI 21), ``duration_frame >= 1``, and velocity is currently a
-    placeholder category (so ``include_velocity`` defaults to ``False``). Future
-    factored heads can pass ``include_velocity=True`` once velocity is predicted.
-    """
-    if duration_per_frame <= 0:
-        raise ValueError(f"duration_per_frame must be positive, got {duration_per_frame}")
-
-    intervals: List[List[float]] = []
-    midi_pitches: List[float] = []
-    velocities: List[float] = []
-
-    for event in events:
-        attack_frame, key, duration_frame, velocity = event
-        key_int = int(key)
-        if key_int < 0 or key_int >= max_keys:
-            continue
-        dur_frames = max(int(duration_frame), 1)
-        onset_sec = float(attack_frame) * float(duration_per_frame)
-        offset_sec = float(attack_frame + dur_frames) * float(duration_per_frame)
-        intervals.append([onset_sec, offset_sec])
-        midi_pitches.append(float(key_int + key_offset))
-        if include_velocity:
-            vel_val = float(velocity)
-            if num_velocity_categories > 0 and vel_val <= num_velocity_categories:
-                vel_midi = (vel_val / float(num_velocity_categories)) * 127.0
-            else:
-                vel_midi = vel_val
-            velocities.append(float(np.clip(vel_midi, 0.0, 127.0)))
-
-    if not intervals:
-        return NoteList.empty(with_velocity=include_velocity)
-
-    return NoteList.from_midi_notes(
-        intervals=np.asarray(intervals, dtype=np.float64),
-        midi_pitches=np.asarray(midi_pitches, dtype=np.float64),
-        velocities=np.asarray(velocities, dtype=np.float64) if include_velocity else None,
-    )
-
-
 def factored_notes_to_note_list(
     note_events: Iterable[Any],
     *,
@@ -313,53 +261,6 @@ def load_notes_from_csv(
     pitches_arr = np.asarray(midi_pitches, dtype=np.float64)[order]
     vels_arr = np.asarray(velocities, dtype=np.float64)[order] if include_velocity else None
     return NoteList.from_midi_notes(intervals_arr, pitches_arr, vels_arr)
-
-
-def extract_reference_events_from_frames(
-    frame_targets: np.ndarray,
-    *,
-    active_threshold: float = 0.1,
-    onset_threshold: float = 0.5,
-    max_keys: int = NUM_PIANO_KEYS,
-) -> List[Tuple[int, int, int, int]]:
-    """Recover frame-quantized note events from ground-truth decaying-envelope frames.
-
-    Ground-truth frame targets created by ``convert_to_frame_events`` place ``1.0`` at
-    note onset, decay exponentially down to ``0.6`` during sustain, and force ``0.0``
-    at ``frame_start - 1`` before re-attacks.
-    """
-    arr = np.asarray(frame_targets, dtype=np.float32)
-    if arr.ndim != 2 or arr.shape[0] == 0:
-        return []
-
-    num_frames, num_cols = arr.shape
-    num_keys = min(num_cols, max_keys)
-    events: List[Tuple[int, int, int, int]] = []
-
-    for key in range(num_keys):
-        col = arr[:, key]
-        active_start: Optional[int] = None
-        prev_val = 0.0
-        for frame in range(num_frames):
-            val = float(col[frame])
-            if active_start is None:
-                if val > onset_threshold:
-                    active_start = frame
-            else:
-                if val <= active_threshold:
-                    events.append((active_start, key, max(frame - active_start, 1), 7))
-                    active_start = None
-                elif val >= 0.99 and prev_val < 0.99:
-                    # Back-to-back re-attack without an intervening zero frame
-                    events.append((active_start, key, max(frame - active_start, 1), 7))
-                    active_start = frame
-            prev_val = val
-
-        if active_start is not None:
-            events.append((active_start, key, max(num_frames - active_start, 1), 7))
-
-    events.sort()
-    return events
 
 
 def notes_to_frame_roll(
@@ -530,56 +431,6 @@ def evaluate_notes(
         frame_recall=float(frame_r),
         frame_f1=float(frame_f1),
         hit_rate=None if hit_rate is None else float(hit_rate),
-    )
-
-
-def evaluate_decoded_events(
-    est_events: Iterable[Tuple[int, int, int, Any]],
-    duration_per_frame: float,
-    *,
-    ref_notes: Optional[NoteList] = None,
-    ref_frame_targets: Optional[np.ndarray] = None,
-    est_frame_roll: Optional[np.ndarray] = None,
-    include_velocity: bool = False,
-    hit_rate: Optional[float] = None,
-    onset_tolerance: float = DEFAULT_ONSET_TOLERANCE,
-    offset_ratio: float = DEFAULT_OFFSET_RATIO,
-    offset_min_tolerance: float = DEFAULT_OFFSET_MIN_TOLERANCE,
-) -> TranscriptionMetrics:
-    """Evaluate current-decoder note events against either ``ref_notes`` or frame targets."""
-    est_notes = events_to_notes(
-        est_events,
-        duration_per_frame,
-        include_velocity=include_velocity,
-    )
-
-    if ref_notes is None:
-        if ref_frame_targets is None:
-            raise ValueError("Either ref_notes or ref_frame_targets must be provided")
-        ref_events = extract_reference_events_from_frames(ref_frame_targets)
-        ref_notes = events_to_notes(
-            ref_events,
-            duration_per_frame,
-            include_velocity=False,
-        )
-
-    if ref_frame_targets is not None and est_frame_roll is not None:
-        ref_frames: Optional[np.ndarray] = np.asarray(ref_frame_targets) > 0.0
-        est_frames: Optional[np.ndarray] = np.asarray(est_frame_roll) > 0.0
-    else:
-        ref_frames = None
-        est_frames = None
-
-    return evaluate_notes(
-        ref_notes,
-        est_notes,
-        ref_frames=ref_frames,
-        est_frames=est_frames,
-        frame_hop=duration_per_frame,
-        onset_tolerance=onset_tolerance,
-        offset_ratio=offset_ratio,
-        offset_min_tolerance=offset_min_tolerance,
-        hit_rate=hit_rate,
     )
 
 

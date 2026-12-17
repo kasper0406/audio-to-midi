@@ -1,9 +1,10 @@
-"""In-graph Fourier-transform stems and 2D log-frequency acoustic backbones.
+"""In-graph Fourier-transform harmonic stem and 2D acoustic backbone.
 
 Implements strided-Conv1d STFT front ends (using fixed Hann-windowed
-cosine/sine kernels), log1p magnitude compression, mel/CQT-style triangular
-log-frequency projections, and translation-invariant 2D convolutional backbones
-that flatten frequency into channels for the Transformer sequence mixer.
+cosine/sine kernels), exact constant-ratio geometric harmonic filterbanks
+(36 bins/octave = 3 bins/semitone), smooth stationary-noise-floor contrast,
+and translation-invariant 2D convolutional backbones projecting onto
+piano-key-aligned tokens for the Dual-Axis Transformer.
 
 Why Conv1d instead of jnp.fft.rfft:
     stablehlo-coreml has no FFT lowering, and CoreML lowers complex FFTs to DFT
@@ -24,15 +25,12 @@ import jax.numpy as jnp
 from jaxtyping import Array, Float, PRNGKeyArray
 import numpy as np
 
-VALID_STEMS = ("dft", "dft-multires", "dft-harmonic")
+VALID_STEMS = ("dft-harmonic",)
 DEFAULT_HOP_LENGTH = 320
-VALID_FILTERBANKS: Tuple[str, ...] = ("mel", "cqt")
 
 DEFAULT_SAMPLE_RATE: int = 16_000
 DEFAULT_BASE_N_FFT: int = 2048
 DEFAULT_BASE_SHORT_N_FFT: int = 512
-DEFAULT_N_BINS: int = 229
-DEFAULT_SHORT_N_BINS: int = 128
 DEFAULT_FMIN: float = 27.5  # A0 (MIDI 21)
 DEFAULT_FMAX: float = 8000.0
 DEFAULT_LOG_SCALE: float = 1.0
@@ -113,7 +111,12 @@ def scale_fft_size(
 
 def resolve_dft_config(conf: Mapping[str, Any]) -> Dict[str, Any]:
     """Resolve and validate DFT stem parameters from a model config dict."""
-    stem = conf.get("stem", "dft")
+    stem = conf.get("stem", "dft-harmonic")
+    if stem in ("dft", "dft-multires"):
+        raise ValueError(
+            f"Unsupported legacy pre-v0.5.0 stem {stem!r}: only {VALID_STEMS} is supported "
+            "(v0.5.0+ checkpoints use stem='dft-harmonic')."
+        )
     if stem not in VALID_STEMS:
         raise ValueError(f"Unknown stem {stem!r}; expected one of {VALID_STEMS}")
 
@@ -143,10 +146,6 @@ def resolve_dft_config(conf: Mapping[str, Any]) -> Dict[str, Any]:
     hop_length = DEFAULT_HOP_LENGTH if hop_cfg is None else int(hop_cfg)
     if hop_length <= 0:
         raise ValueError(f"dft_hop_length must be positive, got {hop_length}")
-    n_bins = int(conf.get("dft_n_bins", DEFAULT_N_BINS))
-    short_n_bins = int(conf.get("dft_short_n_bins", DEFAULT_SHORT_N_BINS))
-    if n_bins <= 0 or short_n_bins <= 0:
-        raise ValueError(f"dft_n_bins ({n_bins}) and dft_short_n_bins ({short_n_bins}) must be positive")
 
     nyquist = sample_rate / 2.0
     fmin = float(conf.get("dft_fmin", DEFAULT_FMIN))
@@ -156,10 +155,6 @@ def resolve_dft_config(conf: Mapping[str, Any]) -> Dict[str, Any]:
         raise ValueError(
             f"Require 0 < dft_fmin ({fmin}) < dft_fmax ({fmax}) <= nyquist ({nyquist})"
         )
-
-    filterbank = str(conf.get("dft_filterbank", "mel")).lower()
-    if filterbank not in VALID_FILTERBANKS:
-        raise ValueError(f"Unknown dft_filterbank {filterbank!r}; expected one of {VALID_FILTERBANKS}")
 
     log_scale = float(conf.get("dft_log_scale", DEFAULT_LOG_SCALE))
     if log_scale <= 0.0:
@@ -225,11 +220,8 @@ def resolve_dft_config(conf: Mapping[str, Any]) -> Dict[str, Any]:
         "n_fft": n_fft,
         "short_n_fft": short_n_fft,
         "hop_length": hop_length,
-        "n_bins": n_bins,
-        "short_n_bins": short_n_bins,
         "fmin": fmin,
         "fmax": fmax,
-        "filterbank": filterbank,
         "log_scale": log_scale,
         "mono": mono,
         "backbone_channels": backbone_channels,
@@ -289,139 +281,6 @@ def _cached_hann_window_np(n_fft: int, periodic: bool = True) -> np.ndarray:
     window = hann_window(n_fft, periodic=periodic).astype(np.float32)
     window.setflags(write=False)
     return window
-
-
-def hz_to_mel(freq_hz: np.ndarray | float) -> np.ndarray | float:
-    return 2595.0 * np.log10(1.0 + np.asarray(freq_hz, dtype=np.float64) / 700.0)
-
-
-def mel_to_hz(mel: np.ndarray | float) -> np.ndarray | float:
-    return 700.0 * (10.0 ** (np.asarray(mel, dtype=np.float64) / 2595.0) - 1.0)
-
-
-def logfreq_bin_centers(
-    n_bins: int,
-    fmin: float = DEFAULT_FMIN,
-    fmax: float = DEFAULT_FMAX,
-    scale: str = "mel",
-) -> np.ndarray:
-    """Return the `n_bins` filter center frequencies (Hz) spanning `[fmin, fmax]`."""
-    if n_bins <= 0:
-        raise ValueError(f"n_bins must be positive, got {n_bins}")
-    if not (0.0 < fmin < fmax):
-        raise ValueError(f"Require 0 < fmin ({fmin}) < fmax ({fmax})")
-    scale = scale.lower()
-    if scale == "mel":
-        mel_pts = np.linspace(hz_to_mel(fmin), hz_to_mel(fmax), n_bins, dtype=np.float64)
-        return np.asarray(mel_to_hz(mel_pts), dtype=np.float64)
-    if scale == "cqt":
-        log_pts = np.linspace(math.log2(fmin), math.log2(fmax), n_bins, dtype=np.float64)
-        return np.asarray(2.0 ** log_pts, dtype=np.float64)
-    raise ValueError(f"Unknown scale {scale!r}; expected one of {VALID_FILTERBANKS}")
-
-
-def build_logfreq_filterbank(
-    sample_rate: int,
-    n_fft: int,
-    n_bins: int = DEFAULT_N_BINS,
-    fmin: float = DEFAULT_FMIN,
-    fmax: Optional[float] = DEFAULT_FMAX,
-    scale: str = "mel",
-) -> np.ndarray:
-    """Build a row-normalized triangular mel or CQT-style log-frequency filterbank.
-
-    Filter centers span `[fmin, fmax]` inclusively (so A0 = 27.5 Hz sits at bin 0's
-    peak rather than its zero toe). When a narrow low-frequency filter (e.g. CQT or
-    short-window STFT) falls strictly between adjacent FFT bins, linear interpolation
-    between the bracketing bins prevents dead zero rows. Each row is normalized to
-    sum to 1.0 so log-magnitude inputs remain uniformly scaled across frequency.
-
-    Returns:
-        Array of shape `(n_bins, n_fft // 2 + 1)` in `float32`.
-    """
-    if sample_rate <= 0:
-        raise ValueError(f"sample_rate must be positive, got {sample_rate}")
-    if n_fft < 2 or n_fft % 2 != 0:
-        raise ValueError(f"n_fft must be an even integer >= 2, got {n_fft}")
-    if n_bins <= 0:
-        raise ValueError(f"n_bins must be positive, got {n_bins}")
-
-    nyquist = sample_rate / 2.0
-    fmax_eff = nyquist if fmax is None else min(float(fmax), nyquist)
-    if not (0.0 < fmin < fmax_eff <= nyquist):
-        raise ValueError(f"Require 0 < fmin ({fmin}) < fmax ({fmax_eff}) <= nyquist ({nyquist})")
-
-    scale = scale.lower()
-    if scale == "mel":
-        mel_centers = np.linspace(hz_to_mel(fmin), hz_to_mel(fmax_eff), n_bins, dtype=np.float64)
-        dm = float(mel_centers[1] - mel_centers[0]) if n_bins > 1 else float(hz_to_mel(fmax_eff) - hz_to_mel(fmin))
-        mel_edges = np.concatenate([[max(0.0, mel_centers[0] - dm)], mel_centers, [mel_centers[-1] + dm]])
-        hz_edges = np.clip(mel_to_hz(mel_edges), 0.0, nyquist)
-    elif scale == "cqt":
-        log_centers = np.linspace(math.log2(fmin), math.log2(fmax_eff), n_bins, dtype=np.float64)
-        dlog = float(log_centers[1] - log_centers[0]) if n_bins > 1 else 1.0 / 12.0
-        log_edges = np.concatenate([[log_centers[0] - dlog], log_centers, [log_centers[-1] + dlog]])
-        hz_edges = np.clip(2.0 ** log_edges, 0.0, nyquist)
-    else:
-        raise ValueError(f"Unknown scale {scale!r}; expected one of {VALID_FILTERBANKS}")
-
-    n_freqs = n_fft // 2 + 1
-    freqs = np.linspace(0.0, nyquist, n_freqs, dtype=np.float64)
-    df = float(sample_rate) / float(n_fft)
-
-    fb = np.zeros((n_bins, n_freqs), dtype=np.float64)
-    for m in range(n_bins):
-        f_left = float(hz_edges[m])
-        f_center = float(hz_edges[m + 1])
-        f_right = float(hz_edges[m + 2])
-
-        if f_center > f_left:
-            rising = (freqs - f_left) / (f_center - f_left)
-        else:
-            rising = np.where(freqs >= f_center, 1.0, 0.0)
-
-        if f_right > f_center:
-            falling = (f_right - freqs) / (f_right - f_center)
-        else:
-            # Occurs only when f_center == f_right == nyquist
-            falling = np.where(freqs <= f_center, 1.0, 0.0)
-
-        tri = np.maximum(0.0, np.minimum(rising, falling))
-        weight_sum = float(np.sum(tri))
-        if weight_sum <= 0.0:
-            # Sub-bin fallback: linearly interpolate between the two bracketing FFT bins
-            bin_pos = float(np.clip(f_center / df, 0.0, n_freqs - 1.0))
-            k_lo = int(math.floor(bin_pos))
-            k_hi = min(k_lo + 1, n_freqs - 1)
-            alpha = bin_pos - k_lo
-            tri[k_lo] += 1.0 - alpha
-            tri[k_hi] += alpha
-            weight_sum = float(np.sum(tri))
-
-        fb[m] = tri / weight_sum
-
-    return fb.astype(np.float32)
-
-
-@lru_cache(maxsize=32)
-def _cached_filterbank_np(
-    sample_rate: int,
-    n_fft: int,
-    n_bins: int,
-    fmin: float,
-    fmax: float,
-    scale: str,
-) -> np.ndarray:
-    fb = build_logfreq_filterbank(
-        sample_rate=sample_rate,
-        n_fft=n_fft,
-        n_bins=n_bins,
-        fmin=fmin,
-        fmax=fmax,
-        scale=scale,
-    )
-    fb.setflags(write=False)
-    return fb
 
 
 def harmonic_bin_centers(
@@ -736,75 +595,6 @@ class STFTConv1d(eqx.Module):
         return jnp.log1p(jnp.asarray(self.log_scale, dtype=jnp.float32) * mag)
 
 
-class LogFreqProjection(eqx.Module):
-    """Linear projection from linear FFT bins to log-spaced (mel or CQT) bins.
-
-    Initialized to row-normalized triangular filters covering `[fmin, fmax]`
-    (default 27.5 Hz .. 8000 Hz, 229 bins). The filters are frozen.
-    """
-
-    sample_rate: int = eqx.field(static=True)
-    n_fft: int = eqx.field(static=True)
-    n_bins: int = eqx.field(static=True)
-    fmin: float = eqx.field(static=True)
-    fmax: float = eqx.field(static=True)
-    scale: str = eqx.field(static=True)
-
-    def __init__(
-        self,
-        sample_rate: int,
-        n_fft: int,
-        n_bins: int = DEFAULT_N_BINS,
-        *,
-        fmin: float = DEFAULT_FMIN,
-        fmax: Optional[float] = DEFAULT_FMAX,
-        scale: str = "mel",
-    ):
-        nyquist = sample_rate / 2.0
-        fmax_eff = nyquist if fmax is None else min(float(fmax), nyquist)
-        self.sample_rate = int(sample_rate)
-        self.n_fft = int(n_fft)
-        self.n_bins = int(n_bins)
-        self.fmin = float(fmin)
-        self.fmax = float(fmax_eff)
-        self.scale = str(scale).lower()
-
-        # Validate early via filterbank construction
-        _cached_filterbank_np(
-            sample_rate=self.sample_rate,
-            n_fft=self.n_fft,
-            n_bins=self.n_bins,
-            fmin=self.fmin,
-            fmax=self.fmax,
-            scale=self.scale,
-        )
-
-    @property
-    def n_freqs(self) -> int:
-        return self.n_fft // 2 + 1
-
-    @property
-    def num_buffer_elements(self) -> int:
-        return self.n_bins * self.n_freqs
-
-    def get_weight(self) -> Array:
-        return jnp.asarray(
-            _cached_filterbank_np(
-                self.sample_rate,
-                self.n_fft,
-                self.n_bins,
-                self.fmin,
-                self.fmax,
-                self.scale,
-            ),
-            dtype=jnp.float32,
-        )
-
-    def __call__(self, log_mag: Float[Array, "frames n_freqs"]) -> Float[Array, "frames n_bins"]:
-        weight = self.get_weight()  # (n_bins, n_freqs)
-        return jnp.matmul(log_mag.astype(jnp.float32), jnp.transpose(weight, (1, 0)))
-
-
 class HarmonicFilterProjection(eqx.Module):
     """Frozen linear projection from linear FFT magnitudes onto an exact geometric harmonic grid."""
 
@@ -1036,25 +826,18 @@ class FreqToKeyProjection(eqx.Module):
 
 
 class AcousticConv2dBackbone(eqx.Module):
-    """2D translation-invariant conv stack along `(time, log-freq)` + readout projection.
+    """2D translation-invariant conv stack along `(time, log-freq)` + key projection.
 
-    When `preserve_freq=False` (default, 1D Transformer backbone), applies `len(channels)`
-    stride-`(1, 2)` `AcousticConv2dBlock` stages, then flattens `(C, F_out)` into per-frame
-    vectors `(T, out_dim)`.
-
-    When `preserve_freq=True` (Dual-Axis Transformer backbone), downsamples frequency on
-    at most `max_freq_downsamples` stages (default 2, e.g. `229 -> 115 -> 58 -> 58`) to
-    retain semitone-scale resolution, then maps `(C_last, T, F_grid)` via
-    `FreqToKeyProjection` onto `(T, out_freq_tokens, out_dim)` pitch-aligned tokens.
+    Downsamples frequency on at most `max_freq_downsamples` stages (default 2, e.g.
+    `264 -> 132 -> 66 -> 66`) to retain semitone-scale resolution, then maps
+    `(C_last, T, F_grid)` via `FreqToKeyProjection` onto `(T, out_freq_tokens, out_dim)`
+    pitch-aligned tokens.
     """
 
     blocks: list[AcousticConv2dBlock]
-    out_proj: Optional[eqx.nn.Linear]
-    out_norm: Optional[eqx.nn.LayerNorm]
-    freq_to_key: Optional[FreqToKeyProjection]
+    freq_to_key: FreqToKeyProjection
     out_freq_bins: int = eqx.field(static=True)
     out_dim: int = eqx.field(static=True)
-    preserve_freq: bool = eqx.field(static=True)
 
     def __init__(
         self,
@@ -1064,7 +847,6 @@ class AcousticConv2dBackbone(eqx.Module):
         out_dim: int,
         *,
         sdd_rate: float = 0.0,
-        preserve_freq: bool = False,
         out_freq_tokens: int = 88,
         max_freq_downsamples: int = 2,
         key: Optional[PRNGKeyArray] = None,
@@ -1081,12 +863,11 @@ class AcousticConv2dBackbone(eqx.Module):
         else:
             sdd_rates = [0.0]
 
-        self.preserve_freq = bool(preserve_freq)
         self.blocks = []
         c_in = int(in_channels)
         freq = int(freq_bins)
         for idx, (c_out, block_sdd, b_key) in enumerate(zip(channels, sdd_rates, block_keys)):
-            stride_f = 2 if (not self.preserve_freq or idx < int(max_freq_downsamples)) else 1
+            stride_f = 2 if idx < int(max_freq_downsamples) else 1
             self.blocks.append(
                 AcousticConv2dBlock(
                     c_in,
@@ -1102,21 +883,13 @@ class AcousticConv2dBackbone(eqx.Module):
 
         self.out_freq_bins = freq
         self.out_dim = int(out_dim)
-        if self.preserve_freq:
-            self.out_proj = None
-            self.out_norm = None
-            self.freq_to_key = FreqToKeyProjection(
-                in_channels=c_in,
-                in_freq_bins=freq,
-                out_freq_tokens=int(out_freq_tokens),
-                out_dim=self.out_dim,
-                key=proj_key,
-            )
-        else:
-            flat_dim = c_in * freq
-            self.out_proj = eqx.nn.Linear(flat_dim, self.out_dim, key=proj_key)
-            self.out_norm = eqx.nn.LayerNorm(self.out_dim)
-            self.freq_to_key = None
+        self.freq_to_key = FreqToKeyProjection(
+            in_channels=c_in,
+            in_freq_bins=freq,
+            out_freq_tokens=int(out_freq_tokens),
+            out_dim=self.out_dim,
+            key=proj_key,
+        )
 
     def __call__(
         self,
@@ -1129,13 +902,7 @@ class AcousticConv2dBackbone(eqx.Module):
         h = spec
         for block, b_key in zip(self.blocks, block_keys):
             h = block(h, enable_dropout=enable_dropout, key=b_key)
-        if self.preserve_freq:
-            return self.freq_to_key(h)
-        # Flatten (C, T, F_out) -> (T, C * F_out)
-        c_out, num_frames, f_out = h.shape
-        h = jnp.transpose(h, (1, 0, 2)).reshape(num_frames, c_out * f_out)
-        h = jax.vmap(self.out_proj)(h)
-        return jax.vmap(self.out_norm)(h.astype(jnp.float32)).astype(h.dtype)
+        return self.freq_to_key(h)
 
 
 def _prepare_audio_channels(samples: Float[Array, "channels num_samples"], mono: bool) -> Array:
@@ -1158,232 +925,6 @@ def _prepare_audio_channels(samples: Float[Array, "channels num_samples"], mono:
     if samples_f32.shape[0] == 2:
         return samples_f32
     raise ValueError(f"Expected 1 or 2 audio channels when mono=False, got shape {samples.shape}")
-
-
-class DFTStem(eqx.Module):
-    """Single-resolution in-graph STFT -> log1p -> log-freq projection -> 2D conv backbone."""
-
-    stft: STFTConv1d
-    freq_proj: LogFreqProjection
-    backbone: AcousticConv2dBackbone
-    sample_rate: int = eqx.field(static=True)
-    mono: bool = eqx.field(static=True)
-    preserve_freq: bool = eqx.field(static=True)
-
-    def __init__(
-        self,
-        *,
-        sample_rate: int = DEFAULT_SAMPLE_RATE,
-        n_fft: int = DEFAULT_BASE_N_FFT,
-        hop_length: int = 320,
-        n_bins: int = DEFAULT_N_BINS,
-        fmin: float = DEFAULT_FMIN,
-        fmax: Optional[float] = DEFAULT_FMAX,
-        filterbank: str = "mel",
-        log_scale: float = DEFAULT_LOG_SCALE,
-        mono: bool = False,
-        use_fft: bool = True,
-        backbone_channels: Sequence[int] = DEFAULT_BACKBONE_CHANNELS,
-        out_dim: int = 256,
-        sdd_rate: float = 0.0,
-        preserve_freq: bool = False,
-        out_freq_tokens: int = 88,
-        max_freq_downsamples: int = 2,
-        key: Optional[PRNGKeyArray] = None,
-    ):
-        if key is None:
-            key = jax.random.PRNGKey(0)
-        self.sample_rate = int(sample_rate)
-        self.mono = bool(mono)
-        self.preserve_freq = bool(preserve_freq)
-        self.stft = STFTConv1d(
-            n_fft=n_fft,
-            hop_length=hop_length,
-            log_scale=log_scale,
-            use_fft=use_fft,
-        )
-        self.freq_proj = LogFreqProjection(
-            sample_rate=sample_rate,
-            n_fft=n_fft,
-            n_bins=n_bins,
-            fmin=fmin,
-            fmax=fmax,
-            scale=filterbank,
-        )
-        in_channels = 1 if self.mono else 2
-        self.backbone = AcousticConv2dBackbone(
-            in_channels=in_channels,
-            freq_bins=n_bins,
-            channels=backbone_channels,
-            out_dim=out_dim,
-            sdd_rate=sdd_rate,
-            preserve_freq=self.preserve_freq,
-            out_freq_tokens=out_freq_tokens,
-            max_freq_downsamples=max_freq_downsamples,
-            key=key,
-        )
-
-    @property
-    def num_buffer_elements(self) -> int:
-        return self.stft.num_buffer_elements + self.freq_proj.num_buffer_elements
-
-    def extract_spectrogram(
-        self,
-        samples: Float[Array, "channels num_samples"],
-        *,
-        use_fft: Optional[bool] = None,
-    ) -> Array:
-        """Compute `(C_audio, T, n_bins)` log-frequency spectrogram in float32."""
-        audio = _prepare_audio_channels(samples, self.mono)
-        # Apply STFT + log-freq projection identically across each audio channel
-        return jax.vmap(lambda ch: self.freq_proj(self.stft(ch, use_fft=use_fft)))(audio)
-
-    def __call__(
-        self,
-        samples: Float[Array, "channels num_samples"],
-        *,
-        enable_dropout: bool = False,
-        key: Optional[PRNGKeyArray] = None,
-        use_fft: Optional[bool] = None,
-    ) -> Array:
-        backbone_dtype = self.backbone.blocks[0].conv1.weight.dtype
-        spec = self.extract_spectrogram(samples, use_fft=use_fft).astype(backbone_dtype)
-        return self.backbone(spec, enable_dropout=enable_dropout, key=key)
-
-
-class MultiResDFTStem(eqx.Module):
-    """Dual-resolution (long + short window) STFT stem.
-
-    Pairs the standard long window (2048 @ 16 kHz, 128 ms) for pitch resolution with a
-    short window (512 @ 16 kHz, 32 ms) for sharp attack transients. Both resolutions
-    share the exact same `hop_length` and sample-centered framing.
-
-    - When `fuse_channels=True` (used by `dual-axis`), both long and short STFTs are
-      projected onto the same `long_n_bins` log-frequency grid and stacked along the
-      channel axis `(2 * C_audio, T, long_n_bins)` so every `(time, freq)` position
-      has aligned pitch and transient evidence with no artificial frequency seam.
-    - When `fuse_channels=False` (legacy 1D transformer path), concatenates
-      `(long_n_bins + short_n_bins)` along frequency.
-    """
-
-    long_stft: STFTConv1d
-    long_freq_proj: LogFreqProjection
-    short_stft: STFTConv1d
-    short_freq_proj: LogFreqProjection
-    backbone: AcousticConv2dBackbone
-    sample_rate: int = eqx.field(static=True)
-    mono: bool = eqx.field(static=True)
-    fuse_channels: bool = eqx.field(static=True)
-    preserve_freq: bool = eqx.field(static=True)
-
-    def __init__(
-        self,
-        *,
-        sample_rate: int = DEFAULT_SAMPLE_RATE,
-        long_n_fft: int = DEFAULT_BASE_N_FFT,
-        short_n_fft: int = DEFAULT_BASE_SHORT_N_FFT,
-        hop_length: int = 320,
-        long_n_bins: int = DEFAULT_N_BINS,
-        short_n_bins: int = DEFAULT_SHORT_N_BINS,
-        fmin: float = DEFAULT_FMIN,
-        fmax: Optional[float] = DEFAULT_FMAX,
-        filterbank: str = "mel",
-        log_scale: float = DEFAULT_LOG_SCALE,
-        mono: bool = False,
-        use_fft: bool = True,
-        backbone_channels: Sequence[int] = DEFAULT_BACKBONE_CHANNELS,
-        out_dim: int = 256,
-        sdd_rate: float = 0.0,
-        fuse_channels: bool = False,
-        preserve_freq: bool = False,
-        out_freq_tokens: int = 88,
-        max_freq_downsamples: int = 2,
-        key: Optional[PRNGKeyArray] = None,
-    ):
-        if key is None:
-            key = jax.random.PRNGKey(0)
-        self.sample_rate = int(sample_rate)
-        self.mono = bool(mono)
-        self.fuse_channels = bool(fuse_channels)
-        self.preserve_freq = bool(preserve_freq)
-        effective_short_bins = int(long_n_bins) if self.fuse_channels else int(short_n_bins)
-        self.long_stft = STFTConv1d(
-            n_fft=long_n_fft,
-            hop_length=hop_length,
-            log_scale=log_scale,
-            use_fft=use_fft,
-        )
-        self.long_freq_proj = LogFreqProjection(
-            sample_rate=sample_rate,
-            n_fft=long_n_fft,
-            n_bins=long_n_bins,
-            fmin=fmin,
-            fmax=fmax,
-            scale=filterbank,
-        )
-        self.short_stft = STFTConv1d(
-            n_fft=short_n_fft,
-            hop_length=hop_length,
-            log_scale=log_scale,
-            use_fft=use_fft,
-        )
-        self.short_freq_proj = LogFreqProjection(
-            sample_rate=sample_rate,
-            n_fft=short_n_fft,
-            n_bins=effective_short_bins,
-            fmin=fmin,
-            fmax=fmax,
-            scale=filterbank,
-        )
-        base_channels = 1 if self.mono else 2
-        in_channels = (2 * base_channels) if self.fuse_channels else base_channels
-        freq_bins = int(long_n_bins) if self.fuse_channels else (int(long_n_bins) + effective_short_bins)
-        self.backbone = AcousticConv2dBackbone(
-            in_channels=in_channels,
-            freq_bins=freq_bins,
-            channels=backbone_channels,
-            out_dim=out_dim,
-            sdd_rate=sdd_rate,
-            preserve_freq=self.preserve_freq,
-            out_freq_tokens=out_freq_tokens,
-            max_freq_downsamples=max_freq_downsamples,
-            key=key,
-        )
-
-    @property
-    def num_buffer_elements(self) -> int:
-        return (
-            self.long_stft.num_buffer_elements
-            + self.long_freq_proj.num_buffer_elements
-            + self.short_stft.num_buffer_elements
-            + self.short_freq_proj.num_buffer_elements
-        )
-
-    def extract_spectrogram(
-        self,
-        samples: Float[Array, "channels num_samples"],
-        *,
-        use_fft: Optional[bool] = None,
-    ) -> Array:
-        """Compute multi-resolution spectrogram aligned as channels or concatenated along freq."""
-        audio = _prepare_audio_channels(samples, self.mono)
-        long_spec = jax.vmap(lambda ch: self.long_freq_proj(self.long_stft(ch, use_fft=use_fft)))(audio)
-        short_spec = jax.vmap(lambda ch: self.short_freq_proj(self.short_stft(ch, use_fft=use_fft)))(audio)
-        if self.fuse_channels:
-            return jnp.concatenate([long_spec, short_spec], axis=0)
-        return jnp.concatenate([long_spec, short_spec], axis=-1)
-
-    def __call__(
-        self,
-        samples: Float[Array, "channels num_samples"],
-        *,
-        enable_dropout: bool = False,
-        key: Optional[PRNGKeyArray] = None,
-        use_fft: Optional[bool] = None,
-    ) -> Array:
-        backbone_dtype = self.backbone.blocks[0].conv1.weight.dtype
-        spec = self.extract_spectrogram(samples, use_fft=use_fft).astype(backbone_dtype)
-        return self.backbone(spec, enable_dropout=enable_dropout, key=key)
 
 
 class HarmonicMultiResDFTStem(eqx.Module):
@@ -1412,7 +953,6 @@ class HarmonicMultiResDFTStem(eqx.Module):
     backbone: AcousticConv2dBackbone
     sample_rate: int = eqx.field(static=True)
     mono: bool = eqx.field(static=True)
-    preserve_freq: bool = eqx.field(static=True)
     base_bins: int = eqx.field(static=True)
     bins_per_octave: int = eqx.field(static=True)
     harmonic_shifts: Tuple[int, ...] = eqx.field(static=True)
@@ -1443,9 +983,8 @@ class HarmonicMultiResDFTStem(eqx.Module):
         mono: bool = False,
         use_fft: bool = True,
         backbone_channels: Sequence[int] = DEFAULT_BACKBONE_CHANNELS,
-        out_dim: int = 256,
+        out_dim: int = 96,
         sdd_rate: float = 0.0,
-        preserve_freq: bool = False,
         out_freq_tokens: int = 88,
         max_freq_downsamples: int = 2,
         key: Optional[PRNGKeyArray] = None,
@@ -1498,7 +1037,6 @@ class HarmonicMultiResDFTStem(eqx.Module):
 
         self.sample_rate = int(sample_rate)
         self.mono = bool(mono)
-        self.preserve_freq = bool(preserve_freq)
         self.base_bins = int(base_bins)
         self.bins_per_octave = int(bins_per_octave)
         self.harmonic_shifts = shifts
@@ -1546,7 +1084,6 @@ class HarmonicMultiResDFTStem(eqx.Module):
             channels=backbone_channels,
             out_dim=out_dim,
             sdd_rate=sdd_rate,
-            preserve_freq=self.preserve_freq,
             out_freq_tokens=out_freq_tokens,
             max_freq_downsamples=max_freq_downsamples,
             key=key,

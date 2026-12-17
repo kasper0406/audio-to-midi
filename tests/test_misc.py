@@ -16,7 +16,7 @@ import pytest
 
 import audio_to_midi_dataset
 import infer
-from audio_to_midi_dataset import AudioToMidiDatasetLoader, MIDI_EVENT_VOCCAB_SIZE, fft_audio
+from audio_to_midi_dataset import AudioToMidiDatasetLoader, MIDI_EVENT_VOCCAB_SIZE
 from labels import PACKED_HEAD_DIM
 from model import TranscriptionHeads
 from rope import precompute_frequencies
@@ -37,11 +37,6 @@ def test_load_sample_names_handles_trailing_slash(tmp_path):
     assert names_path == ["subdir/track1", "track2"]
 
 
-def test_fft_audio_raises_value_error_not_type_error():
-    with pytest.raises(ValueError, match="power of 2"):
-        fft_audio(jnp.zeros((100,), dtype=jnp.float32), window_size=30)
-
-
 def test_resolve_checkpoint_model_config_reads_orbax_metadata(tmp_path):
     import orbax.checkpoint as ocp
     from model import model_config
@@ -60,9 +55,20 @@ def test_resolve_checkpoint_model_config_reads_orbax_metadata(tmp_path):
     metadata = ocp.CheckpointManager(tmp_path / "ckpt", item_names=("params", "state")).metadata()
     resolved = infer.resolve_checkpoint_model_config(metadata)
     assert resolved["sdd_rate"] == 0.123
-    assert resolved["stem"] == "dft"
-    assert infer.resolve_checkpoint_model_config({"model": {**saved, "stem": "dft-multires"}})["stem"] == "dft-multires"
+    assert resolved["stem"] == "dft-harmonic"
+    assert resolved["backbone"] == "dual-axis"
+    assert resolved["stem_mono"] is False
     assert infer.resolve_checkpoint_model_config(None)["stem"] == model_config["stem"]
+
+    for unsupported_meta in (
+        {"model": {**saved, "stem": "dft"}},
+        {"model": {**saved, "stem": "dft-multires"}},
+        {"model": {**saved, "backbone": "transformer"}},
+        {"model": {**saved, "dual_axis_version": 1}},
+        {"model": {"dims": [8, 16, 64]}},
+    ):
+        with pytest.raises(ValueError, match="Unsupported legacy pre-v0.5.0"):
+            infer.resolve_checkpoint_model_config(unsupported_meta)
 
 
 def test_load_newest_checkpoint_missing_raises_file_not_found(tmp_path):
@@ -106,9 +112,7 @@ def test_infer_compute_testset_loss_stitches_all_windows(monkeypatch):
 
 @pytest.mark.parametrize("script", [
     "audio_to_midi.py",
-    "copy_weights.py",
     "export.py",
-    "inspect_model.py",
     "infer.py",
     "labels.py",
     "losses.py",

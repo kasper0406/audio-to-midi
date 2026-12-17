@@ -41,7 +41,6 @@ from model import (
     DualAxisLayer,
     DualAxisTransformerStack,
     OutputSequenceGenerator,
-    SelfAttention,
     _attn_res_precompute_logits,
     model_config,
 )
@@ -53,43 +52,23 @@ HEADS = ("onset", "offset", "frame", "velocity", "pedal")
 def _dual_axis_config(**overrides):
     cfg = dict(model_config)
     cfg.update(
-        stem="dft-multires",
+        stem="dft-harmonic",
         backbone="dual-axis",
         sample_rate=1600,
         dft_n_fft=64,
         dft_short_n_fft=32,
         dft_hop_length=20,
-        dft_n_bins=24,
-        dft_short_n_bins=16,
         dft_fmin=27.5,
         dft_fmax=800.0,
         dft_backbone_channels=[8, 12],
+        harmonic_bins_per_octave=12,
+        harmonic_base_bins=24,
         dual_axis_dim=16,
         dual_axis_heads=2,
         num_dual_axis_layers=2,
         dual_axis_ffn_expansion=2.0,
         dual_axis_dropout_rate=0.0,
         dual_axis_max_freq_downsamples=2,
-        sdd_rate=0.0,
-    )
-    cfg.update(overrides)
-    return cfg
-
-
-def _transformer_config(**overrides):
-    cfg = dict(model_config)
-    cfg.update(
-        stem="dft",
-        backbone="transformer",
-        transformer_hidden_dim=16,
-        dft_hop_length=10,
-        dft_n_fft=64,
-        dft_n_bins=16,
-        dft_backbone_channels=[4, 8],
-        num_transformer_layers=2,
-        num_transformer_heads=2,
-        attention_size=8,
-        transformer_dropout_rate=0.0,
         sdd_rate=0.0,
     )
     cfg.update(overrides)
@@ -158,18 +137,6 @@ def test_batched_attention_is_reproduced(rope_layout, with_rope):
     x = jax.random.normal(jax.random.PRNGKey(3), (5, 12, 16))
     np.testing.assert_allclose(
         export_attn(x, rope), attn(x, rope, attention_implementation="xla"), rtol=1e-5, atol=1e-5
-    )
-
-
-@pytest.mark.parametrize("rope_layout", ["half", "interleaved"])
-def test_unbatched_attention_is_reproduced(rope_layout):
-    attn = SelfAttention(input_size=16, output_size=16, num_heads=2, head_dim=8, key=jax.random.PRNGKey(4))
-    export_attn = prepare_model_for_coreml_export(attn, rope_layout=rope_layout)
-    rope = precompute_frequencies(8, 32)
-    x = jax.random.normal(jax.random.PRNGKey(5), (12, 16))
-    np.testing.assert_allclose(
-        export_attn(inputs=x, rope_freqs=rope), attn(inputs=x, rope_freqs=rope, attention_implementation="xla"),
-        rtol=1e-5, atol=1e-5,
     )
 
 
@@ -269,11 +236,10 @@ def test_attn_res_fp16_safe_logits_matches_fp32_and_avoids_fp16_overflow():
 
 
 @pytest.mark.parametrize("rope_layout", ["half", "interleaved"])
-@pytest.mark.parametrize("make_cfg,seconds", [(_dual_axis_config, 0.25), (_transformer_config, 0.05)])
-def test_transformed_model_matches_the_trained_model(make_cfg, seconds, rope_layout):
-    cfg = make_cfg()
+def test_transformed_model_matches_the_trained_model(rope_layout):
+    cfg = _dual_axis_config()
     model, state = _make(cfg, 11)
-    x = jax.random.normal(jax.random.PRNGKey(12), (2, int(cfg["sample_rate"] * seconds))) * 0.1
+    x = jax.random.normal(jax.random.PRNGKey(12), (2, int(cfg["sample_rate"] * 0.25))) * 0.1
     rope = precompute_frequencies(get_model_attention_size(model), 256)
 
     transformed = prepare_model_for_coreml_export(model, rope_layout=rope_layout)
@@ -355,35 +321,6 @@ def test_dual_axis_v2_nonzero_freq_rel_bias_and_attn_res_parity(rope_layout):
             np.testing.assert_allclose(a, b, atol=1e-2)
 
 
-def test_dual_axis_v1_legacy_parity_and_stablehlo_export():
-    """Legacy Dual-Axis v1 (no freq_rel_bias, no AttnRes) keeps exact parity and clean export."""
-    cfg = _dual_axis_config(dual_axis_version=1)
-    model, state = _make(cfg, 44)
-    assert model.transformer.depth_attn_queries is None
-    assert model.transformer.layers.freq_rel_bias is None
-    x = jax.random.normal(jax.random.PRNGKey(45), (2, int(cfg["sample_rate"] * 0.25))) * 0.1
-    rope = precompute_frequencies(get_model_attention_size(model), 256)
-
-    transformed = prepare_model_for_coreml_export(model)
-    assert isinstance(transformed.transformer, DualAxisTransformerStack)
-    assert isinstance(transformed.transformer.layers.time_attn, ExportSelfAttention)
-    expected = _predict(model, state, x, rope)
-    got = _predict(transformed, state, x, rope)
-    for head in HEADS:
-        np.testing.assert_allclose(getattr(got, head), getattr(expected, head), rtol=1e-5, atol=1e-5)
-
-    optimized, _ = export_model_to_stablehlo(
-        model, state, sample_rate=cfg["sample_rate"], duration=0.25, max_pos=64, dtype=jnp.float16, optimize=True
-    )
-    opt_mlir = optimized.mlir_module()
-    assert "stablehlo.while" not in opt_mlir
-    assert "stablehlo.custom_call" not in opt_mlir
-    assert "stablehlo.gather" not in opt_mlir
-    out = optimized.call(x.astype(jnp.float16))
-    for head in HEADS:
-        assert np.all(np.isfinite(np.asarray(getattr(out, head), np.float32))), head
-
-
 def test_transform_does_not_touch_the_trained_model():
     """Training state and checkpoint layout are unaffected: the input pytree keeps
     its structure, module types and (unpermuted) weights."""
@@ -433,7 +370,7 @@ def test_stablehlo_export_of_transformed_model_has_no_rank5_or_strided_ops():
 # -- Core ML ---------------------------------------------------------------------------
 
 
-def _mil_program(optimize, seed=16, fp16_compute=True, dual_axis_version=2):
+def _mil_program(optimize, seed=16, fp16_compute=True):
     """The Core ML MIL program after the export pass pipeline (no compilation)."""
     ct = pytest.importorskip("coremltools")
     pytest.importorskip("stablehlo_coreml")
@@ -442,10 +379,9 @@ def _mil_program(optimize, seed=16, fp16_compute=True, dual_axis_version=2):
 
     from export import build_coreml_pass_pipeline
 
-    cfg = _dual_axis_config(dual_axis_version=dual_axis_version)
+    cfg = _dual_axis_config()
     model, state = _make(cfg, seed)
-    if dual_axis_version >= 2:
-        model = _with_nonzero_v2_params(model, seed=seed + 100)
+    model = _with_nonzero_v2_params(model, seed=seed + 100)
     _, hlo = export_model_to_stablehlo(
         model, state, sample_rate=cfg["sample_rate"], duration=0.25, max_pos=64,
         dtype=jnp.float16 if fp16_compute else jnp.float32, optimize=optimize,
@@ -504,9 +440,8 @@ def test_fp32_input_region_selector_answers_per_function():
     assert len(select.regions) == 1
 
 
-@pytest.mark.parametrize("dual_axis_version", [1, 2])
-def test_optimized_pipeline_fuses_and_keeps_only_the_stft_in_fp32(dual_axis_version):
-    ops = _ops(_mil_program(optimize=True, dual_axis_version=dual_axis_version))
+def test_optimized_pipeline_fuses_and_keeps_only_the_stft_in_fp32():
+    ops = _ops(_mil_program(optimize=True))
     from coremltools.converters.mil.mil import types as mil_types
     from export import build_coreml_pass_pipeline
 
@@ -517,15 +452,12 @@ def test_optimized_pipeline_fuses_and_keeps_only_the_stft_in_fp32(dual_axis_vers
     op_types = [op.op_type for op in ops]
     assert "scaled_dot_product_attention" in op_types
     assert "gather" not in op_types
-    num_layers = _dual_axis_config(dual_axis_version=dual_axis_version)["num_dual_axis_layers"]
+    num_layers = _dual_axis_config()["num_dual_axis_layers"]
     assert op_types.count("scaled_dot_product_attention") == 2 * num_layers
     if has_ln_fusion:
         assert "layer_norm" in op_types
-        if dual_axis_version == 1:
-            assert "rsqrt" not in op_types
-        else:
-            # Only AttnRes's L+1 depth RMSNorms keep an rsqrt; all LayerNorms are fused.
-            assert op_types.count("rsqrt") == num_layers + 1
+        # Only AttnRes's L+1 depth RMSNorms keep an rsqrt; all LayerNorms are fused.
+        assert op_types.count("rsqrt") == num_layers + 1
         # Just the stem's two casts (fp16 input -> fp32 STFT -> fp16 network).
         assert op_types.count("cast") == 2
         for op in ops:
@@ -599,8 +531,7 @@ def test_coreml_export_matches_jax(optimize, compute_units, atol):
         assert np.abs(got - want).mean() < 1e-2, head
 
 
-@pytest.mark.parametrize("argv,optimize", [([], True), (["--legacy-export"], False)])
-def test_cli_exports_optimised_by_default(monkeypatch, argv, optimize):
+def test_cli_exports_optimised_by_default(monkeypatch):
     import export as export_module
 
     cfg = _dual_axis_config()
@@ -622,14 +553,14 @@ def test_cli_exports_optimised_by_default(monkeypatch, argv, optimize):
     # main() switches the global PRNG implementation; keep that out of later tests.
     prng_impl = jax.config.jax_default_prng_impl
     try:
-        export_module.main(["--checkpoint", "unused", "--no-plot", "--output", "unused.mlpackage", *argv])
+        export_module.main(["--checkpoint", "unused", "--no-plot", "--output", "unused.mlpackage"])
     finally:
         jax.config.update("jax_default_prng_impl", prng_impl)
     assert len(calls) == 1
-    assert calls[0]["optimize"] is optimize
+    assert calls[0].get("optimize", True) is True
 
 
-def test_pass_pipeline_and_remove_fp16_cast_compat(monkeypatch, capsys):
+def test_pass_pipeline_and_fp16_compute_validation(monkeypatch, capsys):
     """Verify build_coreml_pass_pipeline fallback warning & export_model_to_coreml precision kwargs."""
     import export as export_module
 
@@ -696,19 +627,11 @@ def test_pass_pipeline_and_remove_fp16_cast_compat(monkeypatch, capsys):
     assert "WARNING:" in captured and "common::fuse_layernorm" in captured
     assert "common::add_fp16_cast" not in p_legacy_fp16.passes
 
-    # Conflicting precision kwargs or fp16_compute=True with dtype=float32 fail loudly.
-    with pytest.raises(ValueError, match="at most one"):
-        export_module.export_model_to_coreml(
-            None, None, fp16_compute=True, remove_fp16_cast=True
-        )
-    for bad_kwargs in (
-        {"dtype": jnp.float32, "fp16_compute": True},
-        {"dtype": jnp.float32, "remove_fp16_cast": False},
-    ):
-        with pytest.raises(ValueError, match="requires dtype=jnp.float16"):
-            export_module.export_model_to_coreml(None, None, **bad_kwargs)
+    # fp16_compute=True with dtype=float32 fails loudly.
+    with pytest.raises(ValueError, match="requires dtype=jnp.float16"):
+        export_module.export_model_to_coreml(None, None, dtype=jnp.float32, fp16_compute=True)
 
-    # Verify remove_fp16_cast and fp16_compute resolve cleanly into build_coreml_pass_pipeline.
+    # Verify fp16_compute resolves cleanly into build_coreml_pass_pipeline.
     class _StopAfterPipeline(Exception):
         pass
 
@@ -727,8 +650,6 @@ def test_pass_pipeline_and_remove_fp16_cast_compat(monkeypatch, capsys):
     for kwargs, expected in (
         ({"dtype": jnp.float16}, (True, True)),
         ({"dtype": jnp.float32}, (True, False)),
-        ({"dtype": jnp.float16, "remove_fp16_cast": True}, (True, False)),
-        ({"dtype": jnp.float16, "remove_fp16_cast": False}, (True, True)),
         ({"dtype": jnp.float16, "fp16_compute": False}, (True, False)),
         ({"dtype": jnp.float16, "optimize": False}, (False, False)),
     ):
@@ -765,7 +686,7 @@ def test_stereo_dual_axis_v2_stablehlo_fp16_parity_stereo_and_mono_duplicated():
     conv_lines = [line for line in mlir.splitlines() if "stablehlo.convolution" in line]
     assert "tensor<2x1x400xf32>, tensor<66x1x64xf32>" in conv_lines[0]
     assert "tensor<2x1x396xf32>, tensor<34x1x32xf32>" in conv_lines[1]
-    assert "tensor<1x4x20x24xf16>" in conv_lines[2]
+    assert any("tensor<1x14x20x24xf16>" in line for line in conv_lines)
     assert "stablehlo.slice %arg0" not in mlir  # short STFT slices fp32 %0, never fp16 %arg0
 
     # Verify FP16 parity against FP32 JAX on BOTH true stereo and mono-duplicated [M, M] inputs.

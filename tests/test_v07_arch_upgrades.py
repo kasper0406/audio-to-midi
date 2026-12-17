@@ -3,7 +3,6 @@
 - Arm B1: Feedback-only wider temporal taps (`decoder_feedback_kernel_size`)
 - Arm C: Dedicated playable finger-release refinement residual
   (`finger_release_refine`, `finger_release_refine_kernel_size`, `finger_release_refine_dim`)
-- Uniform Single-FFN Dual-Axis block (`dual_axis_single_ffn`)
 """
 
 from __future__ import annotations
@@ -83,17 +82,15 @@ def _small_dual_axis_cfg(**overrides) -> dict:
     return cfg
 
 
-def _tiny_multires_dual_axis_cfg(**overrides) -> dict:
+def _tiny_harmonic_dual_axis_cfg(**overrides) -> dict:
     cfg = dict(model_config)
     cfg.update(
-        stem="dft-multires",
+        stem="dft-harmonic",
         backbone="dual-axis",
         sample_rate=1600,
         dft_n_fft=64,
         dft_short_n_fft=32,
         dft_hop_length=20,
-        dft_n_bins=24,
-        dft_short_n_bins=16,
         dft_fmin=27.5,
         dft_fmax=800.0,
         dft_backbone_channels=[8, 12],
@@ -193,7 +190,6 @@ def test_validate_model_config_rejects_invalid_v07_settings():
     validate_model_config(
         {
             **base,
-            "dual_axis_single_ffn": True,
             "decoder_feedback_kernel_size": 7,
             "finger_release_refine": True,
             "finger_release_refine_kernel_size": 7,
@@ -218,18 +214,15 @@ def test_validate_model_config_rejects_invalid_v07_settings():
         with pytest.raises(ValueError):
             validate_model_config({**base, "finger_release_refine_dim": bad_rd})
 
-    # Invalid dual_axis_single_ffn type or backbone
-    with pytest.raises(ValueError):
-        validate_model_config({**base, "dual_axis_single_ffn": 1})
-
-    tr_base = {**model_config, "backbone": "transformer", "finger_release_head": True}
-    validate_model_config(tr_base)
-    with pytest.raises(ValueError, match="dual-axis"):
-        validate_model_config({**tr_base, "dual_axis_single_ffn": True})
-    with pytest.raises(ValueError, match="dual-axis"):
-        validate_model_config({**tr_base, "decoder_feedback_kernel_size": 7})
-    with pytest.raises(ValueError, match="dual-axis"):
-        validate_model_config({**tr_base, "finger_release_refine": True})
+    # Legacy pre-v0.5.0 backbone, stems, and dual_axis_version=1 are explicitly rejected
+    with pytest.raises(ValueError, match="Unsupported legacy"):
+        validate_model_config({**base, "backbone": "transformer"})
+    with pytest.raises(ValueError, match="Unsupported legacy pre-v0.5.0"):
+        validate_model_config({**base, "stem": "dft"})
+    with pytest.raises(ValueError, match="Unsupported legacy pre-v0.5.0"):
+        validate_model_config({**base, "stem": "dft-multires"})
+    with pytest.raises(ValueError, match="Unsupported legacy pre-v0.5.0"):
+        validate_model_config({**base, "dual_axis_version": 1})
 
     # Direct DualAxisConditionedDecoder constructor guards & legacy positional key compatibility
     with pytest.raises(ValueError, match="finger_release_head"):
@@ -308,7 +301,6 @@ def test_validate_model_config_rejects_invalid_v07_settings():
 
 def test_train_cli_parses_and_validates_v07_flags():
     default_args = train_mod.parse_args([])
-    assert default_args.dual_axis_single_ffn is False
     assert default_args.decoder_feedback_kernel_size == 0
     assert default_args.finger_release_refine is False
     assert default_args.finger_release_refine_kernel_size == 7
@@ -318,7 +310,6 @@ def test_train_cli_parses_and_validates_v07_flags():
         [
             "--backbone",
             "dual-axis",
-            "--dual-axis-single-ffn",
             "--decoder-feedback-kernel-size",
             "7",
             "--finger-release-head",
@@ -329,14 +320,12 @@ def test_train_cli_parses_and_validates_v07_flags():
             "24",
         ]
     )
-    assert args.dual_axis_single_ffn is True
     assert args.decoder_feedback_kernel_size == 7
     assert args.finger_release_refine is True
     assert args.finger_release_refine_kernel_size == 5
     assert args.finger_release_refine_dim == 24
     explicit = getattr(args, "_explicit_args", set())
     assert {
-        "dual_axis_single_ffn",
         "decoder_feedback_kernel_size",
         "finger_release_refine",
         "finger_release_refine_kernel_size",
@@ -351,9 +340,7 @@ def test_train_cli_parses_and_validates_v07_flags():
         ["--finger-release-refine-kernel-size", "4"],
         ["--finger-release-refine-dim", "3"],
         ["--finger-release-refine", "--no-finger-release-head"],
-        ["--backbone", "transformer", "--dual-axis-single-ffn"],
-        ["--backbone", "transformer", "--decoder-feedback-kernel-size", "7"],
-        ["--backbone", "transformer", "--finger-release-refine"],
+        ["--backbone", "transformer"],
     ):
         with pytest.raises(SystemExit):
             train_mod.parse_args(bad_argv)
@@ -381,9 +368,9 @@ def test_legacy_default_pytree_fields_and_no_extra_leaves():
     assert not any("fb_conv" in p or "key_refine" in p for p in leaf_paths)
 
 
-# Exact serialized Orbax parameter manifest captured from origin/main (c49ed34)
-# for _tiny_multires_dual_axis_cfg(finger_release_head=True), ensemble_size=1.
-C49ED34_TINY_DUAL_AXIS_MANIFEST: dict[tuple[str, ...], tuple[int, ...]] = {
+# Exact serialized Orbax parameter manifest for v0.5.0/v0.6.1 dft-harmonic
+# _tiny_harmonic_dual_axis_cfg(finger_release_head=True), ensemble_size=1.
+V050_TINY_DUAL_AXIS_MANIFEST: dict[tuple[str, ...], tuple[int, ...]] = {
     ("decoder", "cond_conv", "bias"): (1, 16, 1, 1),
     ("decoder", "cond_conv", "weight"): (1, 16, 20, 3, 1),
     ("decoder", "cond_gamma"): (1, 16),
@@ -410,14 +397,14 @@ C49ED34_TINY_DUAL_AXIS_MANIFEST: dict[tuple[str, ...], tuple[int, ...]] = {
     ("decoder", "velocity_head", "bias"): (1, 1),
     ("decoder", "velocity_head", "weight"): (1, 1, 16),
     ("dft_stem", "backbone", "blocks", "0", "conv1", "bias"): (1, 8, 1, 1),
-    ("dft_stem", "backbone", "blocks", "0", "conv1", "weight"): (1, 8, 4, 3, 3),
+    ("dft_stem", "backbone", "blocks", "0", "conv1", "weight"): (1, 8, 14, 3, 3),
     ("dft_stem", "backbone", "blocks", "0", "conv2", "bias"): (1, 8, 1, 1),
     ("dft_stem", "backbone", "blocks", "0", "conv2", "weight"): (1, 8, 8, 3, 3),
     ("dft_stem", "backbone", "blocks", "0", "norm1", "bias"): (1, 8),
     ("dft_stem", "backbone", "blocks", "0", "norm1", "weight"): (1, 8),
     ("dft_stem", "backbone", "blocks", "0", "norm2", "bias"): (1, 8),
     ("dft_stem", "backbone", "blocks", "0", "norm2", "weight"): (1, 8),
-    ("dft_stem", "backbone", "blocks", "0", "skip_proj", "weight"): (1, 8, 4, 1, 1),
+    ("dft_stem", "backbone", "blocks", "0", "skip_proj", "weight"): (1, 8, 14, 1, 1),
     ("dft_stem", "backbone", "blocks", "1", "conv1", "bias"): (1, 12, 1, 1),
     ("dft_stem", "backbone", "blocks", "1", "conv1", "weight"): (1, 12, 8, 3, 3),
     ("dft_stem", "backbone", "blocks", "1", "conv2", "bias"): (1, 12, 1, 1),
@@ -428,7 +415,7 @@ C49ED34_TINY_DUAL_AXIS_MANIFEST: dict[tuple[str, ...], tuple[int, ...]] = {
     ("dft_stem", "backbone", "blocks", "1", "norm2", "weight"): (1, 12),
     ("dft_stem", "backbone", "blocks", "1", "skip_proj", "weight"): (1, 12, 8, 1, 1),
     ("dft_stem", "backbone", "freq_to_key", "freq_bias"): (1, 88, 16),
-    ("dft_stem", "backbone", "freq_to_key", "freq_weight"): (1, 16, 88, 6),
+    ("dft_stem", "backbone", "freq_to_key", "freq_weight"): (1, 16, 88, 66),
     ("dft_stem", "backbone", "freq_to_key", "in_proj", "bias"): (1, 16),
     ("dft_stem", "backbone", "freq_to_key", "in_proj", "weight"): (1, 16, 12),
     ("dft_stem", "backbone", "freq_to_key", "out_norm", "bias"): (1, 16),
@@ -466,24 +453,26 @@ C49ED34_TINY_DUAL_AXIS_MANIFEST: dict[tuple[str, ...], tuple[int, ...]] = {
 }
 
 
-def test_portable_legacy_c49ed34_checkpoint_restore_in_ci(tmp_path: Path):
-    """Self-contained CI check: build an Orbax checkpoint directly from the pinned c49ed34
+def test_portable_v050_checkpoint_restore_in_ci(tmp_path: Path):
+    """Self-contained CI check: build an Orbax checkpoint directly from the pinned v0.5.0/v0.6.1
     manifest (independent of current OutputSequenceGenerator) and restore via load_newest_checkpoint."""
-    ckpt_dir = tmp_path / "legacy_c49ed34_ckpt"
-    cfg = _tiny_multires_dual_axis_cfg(finger_release_head=True)
+    ckpt_dir = tmp_path / "v050_ckpt"
+    cfg = _tiny_harmonic_dual_axis_cfg(finger_release_head=True)
     legacy_meta = get_model_metadata(cfg)
     for k in (
-        "dual_axis_single_ffn",
         "decoder_feedback_kernel_size",
         "finger_release_refine",
         "finger_release_refine_kernel_size",
         "finger_release_refine_dim",
     ):
         legacy_meta["model"].pop(k, None)
+    # Extra legacy keys present in v0.5.0/v0.6.1/v0.7.0 _ROOT_METADATA are cleanly ignored on load
+    legacy_meta["model"]["dual_axis_single_ffn"] = False
+    legacy_meta["model"]["dft_n_bins"] = 229
 
     rng = np.random.default_rng(55)
     nested_params: dict = {}
-    for path_tuple, shape in C49ED34_TINY_DUAL_AXIS_MANIFEST.items():
+    for path_tuple, shape in V050_TINY_DUAL_AXIS_MANIFEST.items():
         cur = nested_params
         for part in path_tuple[:-1]:
             cur = cur.setdefault(part, {})
@@ -541,7 +530,7 @@ def test_restore_real_v050_ema_checkpoint_readonly():
     resolved = resolve_checkpoint_model_config(probe_mgr.metadata())
     assert resolved["backbone"] == "dual-axis"
     assert resolved["finger_release_head"] is True
-    assert resolved["dual_axis_single_ffn"] is False
+    assert "dual_axis_single_ffn" not in resolved
     assert resolved["decoder_feedback_kernel_size"] == 0
     assert resolved["finger_release_refine"] is False
 
@@ -626,8 +615,7 @@ def test_step0_exact_zero_logit_diff_vs_baseline(overrides):
 
 
 def test_step0_and_step1_gradient_flow_and_stop_gradient_contracts():
-    cfg = _tiny_multires_dual_axis_cfg(
-        dual_axis_single_ffn=True,
+    cfg = _tiny_harmonic_dual_axis_cfg(
         decoder_feedback_kernel_size=7,
         finger_release_refine=True,
         finger_release_refine_dim=16,
@@ -747,11 +735,10 @@ def test_step0_and_step1_gradient_flow_and_stop_gradient_contracts():
 
 
 @pytest.mark.parametrize("num_layers", [1, 10])
-def test_muon_and_weight_decay_routing_for_b1_c_and_single_ffn(num_layers: int):
+def test_muon_and_weight_decay_routing_for_b1_and_c(num_layers: int):
     cfg = _full_v07_cfg(
         num_dual_axis_layers=num_layers,
-        dual_axis_ffn_expansion=2.5,
-        dual_axis_single_ffn=True,
+        dual_axis_ffn_expansion=2.0,
         decoder_feedback_kernel_size=7,
         finger_release_refine=True,
         finger_release_refine_dim=16,
@@ -765,15 +752,14 @@ def test_muon_and_weight_decay_routing_for_b1_c_and_single_ffn(num_layers: int):
     linear_dn = optax.contrib.MuonDimensionNumbers(reduction_axis=1, output_axis=0)
     conv2d_dn = optax.contrib.MuonDimensionNumbers(reduction_axis=(1, 2, 3), output_axis=0)
 
-    # single_ffn: freq_ffn & freq_ffn_norm completely absent!
-    assert not any("freq_ffn" in p for p in audit)
-
-    # Remaining stacked 3D transformer weights -> per-layer Muon + decayed
+    # Stacked 3D transformer weights -> per-layer Muon + decayed
     for path in (
         ".transformer.layers.freq_attn.query_proj.weight",
         ".transformer.layers.freq_attn.key_proj.weight",
         ".transformer.layers.freq_attn.value_proj.weight",
         ".transformer.layers.freq_attn.output_proj.weight",
+        ".transformer.layers.freq_ffn.in_proj.weight",
+        ".transformer.layers.freq_ffn.out_proj.weight",
         ".transformer.layers.time_attn.query_proj.weight",
         ".transformer.layers.time_attn.key_proj.weight",
         ".transformer.layers.time_attn.value_proj.weight",
@@ -790,6 +776,10 @@ def test_muon_and_weight_decay_routing_for_b1_c_and_single_ffn(num_layers: int):
     for path in (
         ".transformer.layers.freq_attn_norm.weight",
         ".transformer.layers.freq_attn_norm.bias",
+        ".transformer.layers.freq_ffn_norm.weight",
+        ".transformer.layers.freq_ffn_norm.bias",
+        ".transformer.layers.freq_ffn.in_proj.bias",
+        ".transformer.layers.freq_ffn.out_proj.bias",
         ".transformer.layers.time_attn_norm.weight",
         ".transformer.layers.time_attn_norm.bias",
         ".transformer.layers.time_ffn_norm.weight",
@@ -838,8 +828,7 @@ def test_muon_and_weight_decay_routing_for_b1_c_and_single_ffn(num_layers: int):
 
     # Verify actual Muon optimizer runs with adam_weight_decay=0.0 on key_refine_head
     # (zero gradient + nonzero weight => zero update on key_refine_head!)
-    small_cfg = _tiny_multires_dual_axis_cfg(
-        dual_axis_single_ffn=True,
+    small_cfg = _tiny_harmonic_dual_axis_cfg(
         decoder_feedback_kernel_size=7,
         finger_release_refine=True,
     )
@@ -870,11 +859,8 @@ def test_muon_and_weight_decay_routing_for_b1_c_and_single_ffn(num_layers: int):
 
 
 @pytest.mark.parametrize("rope_layout", ["half", "interleaved"])
-@pytest.mark.parametrize("dual_axis_version", [2, 1])
-def test_coreml_export_mirror_parity_across_adversarial_inputs(rope_layout: str, dual_axis_version: int):
-    cfg = _tiny_multires_dual_axis_cfg(
-        dual_axis_version=dual_axis_version,
-        dual_axis_single_ffn=True,
+def test_coreml_export_mirror_parity_across_adversarial_inputs(rope_layout: str):
+    cfg = _tiny_harmonic_dual_axis_cfg(
         decoder_feedback_kernel_size=7,
         finger_release_refine=True,
         finger_release_refine_dim=12,
@@ -884,14 +870,10 @@ def test_coreml_export_mirror_parity_across_adversarial_inputs(rope_layout: str,
     model = eqx.nn.inference_mode(_with_nonzero_v07_weights(model, seed=402))
     transformed = prepare_model_for_coreml_export(model, rope_layout=rope_layout)
 
-    if dual_axis_version == 2:
-        assert isinstance(transformed.transformer, ExportDualAxisTransformerStack)
-        assert isinstance(transformed.transformer.layers, ExportDualAxisLayer)
-    else:
-        assert isinstance(transformed.transformer, DualAxisTransformerStack)
-        assert isinstance(transformed.transformer.layers, DualAxisLayer)
-    assert transformed.transformer.layers.freq_ffn is None
-    assert transformed.transformer.layers.freq_ffn_norm is None
+    assert isinstance(transformed.transformer, ExportDualAxisTransformerStack)
+    assert isinstance(transformed.transformer.layers, ExportDualAxisLayer)
+    assert transformed.transformer.layers.freq_ffn is not None
+    assert transformed.transformer.layers.freq_ffn_norm is not None
     assert isinstance(transformed.transformer.layers.freq_attn, ExportSelfAttention)
     assert isinstance(transformed.transformer.layers.time_attn, ExportSelfAttention)
 
@@ -958,7 +940,6 @@ def test_coreml_export_mirror_parity_across_adversarial_inputs(rope_layout: str,
             dict(
                 num_dual_axis_layers=8,
                 dual_axis_ffn_expansion=2.0,
-                dual_axis_single_ffn=False,
                 decoder_feedback_kernel_size=7,
                 finger_release_refine=True,
                 finger_release_refine_dim=16,
@@ -966,11 +947,10 @@ def test_coreml_export_mirror_parity_across_adversarial_inputs(rope_layout: str,
             ),
         ),
         (
-            "L10_singleffn_25x_B1_C",
+            "L10_2ffn_B1_C",
             dict(
                 num_dual_axis_layers=10,
-                dual_axis_ffn_expansion=2.5,
-                dual_axis_single_ffn=True,
+                dual_axis_ffn_expansion=2.0,
                 decoder_feedback_kernel_size=7,
                 finger_release_refine=True,
                 finger_release_refine_dim=16,
@@ -978,7 +958,7 @@ def test_coreml_export_mirror_parity_across_adversarial_inputs(rope_layout: str,
             ),
         ),
     ],
-    ids=["L8_2ffn_B1_C", "L10_singleffn_25x_B1_C"],
+    ids=["L8_2ffn_B1_C", "L10_2ffn_B1_C"],
 )
 def test_full_scale_stablehlo_fp16_audit_and_parity(label: str, overrides: dict):
     cfg = _full_v07_cfg(**overrides)
@@ -1037,11 +1017,8 @@ def test_full_scale_stablehlo_fp16_audit_and_parity(label: str, overrides: dict)
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("dual_axis_version", [2, 1])
-def test_remat_modes_forward_and_grad_parity_single_ffn_b1_c(dual_axis_version: int):
-    cfg = _tiny_multires_dual_axis_cfg(
-        dual_axis_version=dual_axis_version,
-        dual_axis_single_ffn=True,
+def test_remat_modes_forward_and_grad_parity_b1_c():
+    cfg = _tiny_harmonic_dual_axis_cfg(
         decoder_feedback_kernel_size=7,
         finger_release_refine=True,
         finger_release_refine_dim=12,
@@ -1088,13 +1065,12 @@ def test_remat_modes_forward_and_grad_parity_single_ffn_b1_c(dual_axis_version: 
                 np.asarray(rg),
                 rtol=1e-4,
                 atol=1e-5,
-                err_msg=f"v{dual_axis_version} remat={mode} {jax.tree_util.keystr(p)}",
+                err_msg=f"remat={mode} {jax.tree_util.keystr(p)}",
             )
 
 
-def test_ensemble_vmap_and_microbatch_parity_single_ffn_b1_c():
-    cfg = _tiny_multires_dual_axis_cfg(
-        dual_axis_single_ffn=True,
+def test_ensemble_vmap_and_microbatch_parity_b1_c():
+    cfg = _tiny_harmonic_dual_axis_cfg(
         decoder_feedback_kernel_size=7,
         finger_release_refine=True,
         finger_release_refine_dim=12,
@@ -1167,8 +1143,7 @@ def test_ensemble_vmap_and_microbatch_parity_single_ffn_b1_c():
 
 def test_orbax_roundtrip_and_resume_mismatch_rejection(tmp_path: Path):
     ckpt_dir = tmp_path / "v07_ckpt"
-    cfg = _tiny_multires_dual_axis_cfg(
-        dual_axis_single_ffn=True,
+    cfg = _tiny_harmonic_dual_axis_cfg(
         decoder_feedback_kernel_size=7,
         finger_release_head=True,
         finger_release_refine=True,
@@ -1201,7 +1176,7 @@ def test_orbax_roundtrip_and_resume_mismatch_rejection(tmp_path: Path):
 
     # 1. Restore via load_newest_checkpoint (no override & partial override)
     restored, restored_state = load_newest_checkpoint(ckpt_dir, model_replication=False)
-    assert restored.transformer.layers.freq_ffn is None
+    assert restored.transformer.layers.freq_ffn is not None
     assert restored.decoder.fb_conv is not None
     assert restored.decoder.fb_conv.kernel_size == (7, 1)
     assert restored.decoder.key_refine_fb_conv is not None
@@ -1233,7 +1208,6 @@ def test_orbax_roundtrip_and_resume_mismatch_rejection(tmp_path: Path):
             for k, v in cfg.items()
             if k
             not in (
-                "dual_axis_single_ffn",
                 "decoder_feedback_kernel_size",
                 "finger_release_refine",
                 "finger_release_refine_kernel_size",
@@ -1244,153 +1218,24 @@ def test_orbax_roundtrip_and_resume_mismatch_rejection(tmp_path: Path):
         restored_partial, _ = load_newest_checkpoint(
             ckpt_dir, config=override, model_replication=False
         )
-        assert restored_partial.transformer.layers.freq_ffn is None
+        assert restored_partial.transformer.layers.freq_ffn is not None
         assert restored_partial.decoder.fb_conv is not None
         assert restored_partial.decoder.key_refine_head is not None
 
-    # Legacy explicit `dims` override on a metadata-free checkpoint still translates width & hop
-    legacy_tr_dir = tmp_path / "legacy_dims_ckpt"
-    legacy_tr_cfg = {
-        **model_config,
-        "stem": "dft",
-        "backbone": "transformer",
-        "stem_mono": True,
-        "transformer_hidden_dim": 64,
-        "dft_hop_length": 10,
-        "dft_n_fft": 64,
-        "dft_n_bins": 16,
-        "dft_backbone_channels": [4, 8],
-        "num_transformer_layers": 1,
-        "num_transformer_heads": 2,
-        "attention_size": 8,
-        "transformer_dropout_rate": 0.0,
-        "sdd_rate": 0.0,
-    }
-
-    @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
-    def _make_tr_ens(k):
-        return eqx.nn.make_with_state(OutputSequenceGenerator)(legacy_tr_cfg, k)
-
-    tr_ens, tr_st = _make_tr_ens(jax.random.split(jax.random.PRNGKey(610), 1))
-    tr_mgr = ocp.CheckpointManager(
-        legacy_tr_dir,
-        item_names=("params", "state"),
-        options=ocp.CheckpointManagerOptions(create=True, max_to_keep=2),
-        metadata={},  # missing metadata: caller must supply legacy `dims` override
-    )
-    tr_mgr.save(
-        step=1,
-        args=ocp.args.Composite(
-            params=ocp.args.StandardSave(eqx.filter(tr_ens, eqx.is_inexact_array)),
-            state=ocp.args.StandardSave(tr_st),
-        ),
-    )
-    tr_mgr.wait_until_finished()
-    restored_dims, _ = load_newest_checkpoint(
-        legacy_tr_dir,
-        config={
-            "stem": "dft",
-            "backbone": "transformer",
-            "dims": [32, 64],
-            "dft_n_fft": 64,
-            "dft_n_bins": 16,
-            "dft_backbone_channels": [4, 8],
-            "num_transformer_layers": 1,
-            "num_transformer_heads": 2,
-            "attention_size": 8,
-            "transformer_dropout_rate": 0.0,
-            "sdd_rate": 0.0,
-        },
-        model_replication=False,
-    )
-    assert restored_dims.decoder.onset_head.in_features == 64
-    assert restored_dims.dft_stem.stft.hop_length == 10
-
-    # Nonempty saved legacy metadata (dims=[8, 16, 64] -> hop 20) overridden by dims=[32, 64] -> hop 10
-    legacy_tr_saved_dir = tmp_path / "legacy_dims_saved_hop_ckpt"
-    tr_mgr_saved = ocp.CheckpointManager(
-        legacy_tr_saved_dir,
-        item_names=("params", "state"),
-        options=ocp.CheckpointManagerOptions(create=True, max_to_keep=2),
-        metadata={
-            "model": {
-                "stem": "dft",
-                "backbone": "transformer",
-                "stem_mono": True,
-                "dims": [8, 16, 64],
-                "dft_n_fft": 64,
-                "dft_n_bins": 16,
-                "dft_backbone_channels": [4, 8],
-                "num_transformer_layers": 1,
-                "num_transformer_heads": 2,
-                "attention_size": 8,
-                "transformer_dropout_rate": 0.0,
-                "sdd_rate": 0.0,
-            }
-        },
-    )
-    tr_mgr_saved.save(
-        step=1,
-        args=ocp.args.Composite(
-            params=ocp.args.StandardSave(eqx.filter(tr_ens, eqx.is_inexact_array)),
-            state=ocp.args.StandardSave(tr_st),
-        ),
-    )
-    tr_mgr_saved.wait_until_finished()
-    restored_dims_override, _ = load_newest_checkpoint(
-        legacy_tr_saved_dir,
-        config={"dims": [32, 64]},
-        model_replication=False,
-    )
-    assert restored_dims_override.decoder.onset_head.in_features == 64
-    assert restored_dims_override.dft_stem.stft.hop_length == 10
-
-    # Nonempty saved legacy metadata with nondefault raw_stem_kernel_size=7 (dims=[8,16,64] -> hop 28):
-    # repeating dims preserves hop 28, shortening to [32,64] yields hop 14.
-    legacy_tr_k7_dir = tmp_path / "legacy_dims_k7_ckpt"
-    tr_mgr_k7 = ocp.CheckpointManager(
-        legacy_tr_k7_dir,
-        item_names=("params", "state"),
-        options=ocp.CheckpointManagerOptions(create=True, max_to_keep=2),
-        metadata={
-            "model": {
-                "stem": "dft",
-                "backbone": "transformer",
-                "stem_mono": True,
-                "dims": [8, 16, 64],
-                "raw_stem_kernel_size": 7,
-                "dft_n_fft": 64,
-                "dft_n_bins": 16,
-                "dft_backbone_channels": [4, 8],
-                "num_transformer_layers": 1,
-                "num_transformer_heads": 2,
-                "attention_size": 8,
-                "transformer_dropout_rate": 0.0,
-                "sdd_rate": 0.0,
-            }
-        },
-    )
-    tr_mgr_k7.save(
-        step=1,
-        args=ocp.args.Composite(
-            params=ocp.args.StandardSave(eqx.filter(tr_ens, eqx.is_inexact_array)),
-            state=ocp.args.StandardSave(tr_st),
-        ),
-    )
-    tr_mgr_k7.wait_until_finished()
-    restored_k7_same, _ = load_newest_checkpoint(
-        legacy_tr_k7_dir, config={"dims": [8, 16, 64]}, model_replication=False
-    )
-    assert restored_k7_same.dft_stem.stft.hop_length == 28
-    restored_k7_short, _ = load_newest_checkpoint(
-        legacy_tr_k7_dir, config={"dims": [32, 64]}, model_replication=False
-    )
-    assert restored_k7_short.dft_stem.stft.hop_length == 14
+    # Pre-v0.5.0 metadata overrides (legacy dims, dft, dft-multires, transformer, dual_axis_version=1) raise clearly
+    for bad_override in (
+        {"dims": [32, 64]},
+        {"stem": "dft"},
+        {"stem": "dft-multires"},
+        {"backbone": "transformer"},
+        {"dual_axis_version": 1},
+    ):
+        with pytest.raises(ValueError, match="Unsupported legacy pre-v0.5.0"):
+            resolve_checkpoint_model_config({"model": bad_override})
 
     # 2. Resume with no explicit flags OR matching explicit flags succeeds
-    resolved, step = train_mod.resolve_training_model_config(ckpt_dir, stem="dft-multires")
+    resolved, step = train_mod.resolve_training_model_config(ckpt_dir, stem="dft-harmonic")
     assert step == 5
-    assert resolved["dual_axis_single_ffn"] is True
     assert resolved["decoder_feedback_kernel_size"] == 7
     assert resolved["finger_release_refine"] is True
     assert resolved["finger_release_refine_kernel_size"] == 5
@@ -1398,14 +1243,12 @@ def test_orbax_roundtrip_and_resume_mismatch_rejection(tmp_path: Path):
 
     resolved_match, step_match = train_mod.resolve_training_model_config(
         ckpt_dir,
-        stem="dft-multires",
-        dual_axis_single_ffn=True,
+        stem="dft-harmonic",
         decoder_feedback_kernel_size=7,
         finger_release_refine=True,
         finger_release_refine_kernel_size=5,
         finger_release_refine_dim=12,
         explicit_args={
-            "dual_axis_single_ffn",
             "decoder_feedback_kernel_size",
             "finger_release_refine",
             "finger_release_refine_kernel_size",
@@ -1416,7 +1259,6 @@ def test_orbax_roundtrip_and_resume_mismatch_rejection(tmp_path: Path):
 
     # 3. Resume with mismatched explicit v0.7 flags raises ValueError cleanly
     mismatch_cases = [
-        dict(dual_axis_single_ffn=False, explicit_args={"dual_axis_single_ffn"}),
         dict(decoder_feedback_kernel_size=0, explicit_args={"decoder_feedback_kernel_size"}),
         dict(decoder_feedback_kernel_size=5, explicit_args={"decoder_feedback_kernel_size"}),
         dict(finger_release_refine=False, explicit_args={"finger_release_refine"}),
@@ -1425,15 +1267,13 @@ def test_orbax_roundtrip_and_resume_mismatch_rejection(tmp_path: Path):
     ]
     for kwargs in mismatch_cases:
         with pytest.raises(ValueError, match="Cannot resume checkpoint"):
-            train_mod.resolve_training_model_config(ckpt_dir, stem="dft-multires", **kwargs)
+            train_mod.resolve_training_model_config(ckpt_dir, stem="dft-harmonic", **kwargs)
 
     # 4. Resolver rejects malformed types BEFORE coercion on both fresh and resumed checkpoints
     fresh_dir = tmp_path / "fresh_empty"
     malformed_cases = [
         dict(decoder_feedback_kernel_size=7.9, explicit_args={"decoder_feedback_kernel_size"}),
         dict(decoder_feedback_kernel_size=True, explicit_args={"decoder_feedback_kernel_size"}),
-        dict(dual_axis_single_ffn="False", explicit_args={"dual_axis_single_ffn"}),
-        dict(dual_axis_single_ffn=1, explicit_args={"dual_axis_single_ffn"}),
         dict(finger_release_refine="False", explicit_args={"finger_release_refine"}),
         dict(finger_release_refine_kernel_size=5.9, explicit_args={"finger_release_refine_kernel_size"}),
         dict(finger_release_refine_dim=12.9, explicit_args={"finger_release_refine_dim"}),
@@ -1441,11 +1281,11 @@ def test_orbax_roundtrip_and_resume_mismatch_rejection(tmp_path: Path):
     for kwargs in malformed_cases:
         with pytest.raises(ValueError):
             train_mod.resolve_training_model_config(
-                ckpt_dir, stem="dft-multires", **kwargs
+                ckpt_dir, stem="dft-harmonic", **kwargs
             )
         with pytest.raises(ValueError):
             train_mod.resolve_training_model_config(
-                fresh_dir, stem="dft-multires", backbone="dual-axis", finger_release_head=True, **kwargs
+                fresh_dir, stem="dft-harmonic", backbone="dual-axis", finger_release_head=True, **kwargs
             )
 
 
@@ -1747,7 +1587,7 @@ def _assert_fp32_release_output_chain(out_var, fp16_dtype, fp32_dtype) -> None:
     )
 
 
-def test_coreml_mil_conversion_with_nonzero_b1_c_and_single_ffn():
+def test_coreml_mil_conversion_with_nonzero_b1_c():
     """Platform-gated Core ML MIL pass & conversion check (skipped when coremltools/stablehlo_coreml absent)."""
     ct = pytest.importorskip("coremltools")
     pytest.importorskip("stablehlo_coreml")
@@ -1756,8 +1596,7 @@ def test_coreml_mil_conversion_with_nonzero_b1_c_and_single_ffn():
     from stablehlo_coreml import convert
     from export import build_coreml_pass_pipeline, export_model_to_coreml
 
-    cfg = _tiny_multires_dual_axis_cfg(
-        dual_axis_single_ffn=True,
+    cfg = _tiny_harmonic_dual_axis_cfg(
         decoder_feedback_kernel_size=7,
         finger_release_head=True,
         finger_release_refine=True,
@@ -1886,23 +1725,10 @@ def test_exact_mac_and_parameter_budgets():
         ),
         jax.random.PRNGKey(700),
     )
-    m_l10_sffn, _ = eqx.nn.make_with_state(OutputSequenceGenerator)(
-        _full_v07_cfg(
-            num_dual_axis_layers=10,
-            dual_axis_ffn_expansion=2.5,
-            dual_axis_single_ffn=True,
-            decoder_feedback_kernel_size=7,
-            finger_release_refine=True,
-            finger_release_refine_dim=16,
-            finger_release_refine_kernel_size=7,
-        ),
-        jax.random.PRNGKey(700),
-    )
     m_l10_2ffn, _ = eqx.nn.make_with_state(OutputSequenceGenerator)(
         _full_v07_cfg(
             num_dual_axis_layers=10,
             dual_axis_ffn_expansion=2.0,
-            dual_axis_single_ffn=False,
             decoder_feedback_kernel_size=7,
             finger_release_refine=True,
             finger_release_refine_dim=16,
@@ -1914,23 +1740,20 @@ def test_exact_mac_and_parameter_budgets():
     p_base = count_model_parameters(m_base)
     p_b1 = count_model_parameters(m_b1)
     p_l8_b1_c = count_model_parameters(m_l8_b1_c)
-    p_l10_sffn = count_model_parameters(m_l10_sffn)
     p_l10_2ffn = count_model_parameters(m_l10_2ffn)
 
     # Exact delta parameter counts: Arm B1 = +3,584; Arm C (D=16, K=7) = +2,786
     assert p_b1["trainable_total"] - p_base["trainable_total"] == 3_584
     assert p_l8_b1_c["trainable_total"] - p_b1["trainable_total"] == 2_786
-    assert p_l10_sffn["trainable_total"] < p_l10_2ffn["trainable_total"]
+    assert p_l10_2ffn["trainable_total"] > p_l8_b1_c["trainable_total"]
 
     g_base = estimate_model_macs(m_base, 80_000)["total_macs"] / 1e9
     g_b1 = estimate_model_macs(m_b1, 80_000)["total_macs"] / 1e9
     g_l8_b1_c = estimate_model_macs(m_l8_b1_c, 80_000)["total_macs"] / 1e9
-    g_l10_sffn = estimate_model_macs(m_l10_sffn, 80_000)["total_macs"] / 1e9
     g_l10_2ffn = estimate_model_macs(m_l10_2ffn, 80_000)["total_macs"] / 1e9
 
     assert g_base == pytest.approx(79.6813, abs=1e-3)
     assert (g_b1 - g_base) == pytest.approx(0.078848, abs=1e-5)
     assert (g_l8_b1_c - g_b1) == pytest.approx(0.060544, abs=1e-5)
     assert g_l8_b1_c == pytest.approx(79.8206, abs=1e-3)
-    assert g_l10_sffn == pytest.approx(81.8256, abs=1e-3)
     assert g_l10_2ffn == pytest.approx(98.0458, abs=1e-3)
