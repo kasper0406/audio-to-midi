@@ -29,11 +29,12 @@ def _make_batch(num_items=3, num_samples=8000, num_frames=50, sample_rate=16000,
     return audio_list, events_list
 
 
-def test_transform_settings_drops_cut_and_rotate_and_adds_new_probabilities():
+def test_transform_settings_drops_removed_fields_and_keeps_active_probabilities():
     field_names = {f.name for f in dataclasses.fields(TransformSettings)}
     assert "cut_probability" not in field_names
     assert "rotate_probability" not in field_names
-    assert "random_erasing_probability" in field_names
+    assert "random_erasing_probability" not in field_names
+    assert "mixup_probability" not in field_names
     assert "tuning_jitter_probability" in field_names
     assert "reverb_probability" in field_names
     assert "eq_probability" in field_names
@@ -45,7 +46,6 @@ def test_transform_settings_drops_cut_and_rotate_and_adds_new_probabilities():
         tuning_jitter_probability=0.4,
         reverb_probability=0.3,
         eq_probability=0.2,
-        random_erasing_probability=0.1,
         seed=42,
     )
     assert ts.tuning_jitter_probability == 0.4
@@ -63,42 +63,6 @@ def test_zero_probability_is_exact_noop():
     for a_in, a_out, e_in, e_out in zip(audio_list, out_audio, events_list, out_events):
         assert np.array_equal(a_in, a_out)
         assert np.array_equal(e_in, e_out)
-
-
-@pytest.mark.skipif(not HAS_RUST_AUGS, reason="Compiled modelutil extension not available")
-def test_random_erasing_masks_audio_and_labels_consistently():
-    num_samples = 4000
-    num_frames = 40  # 100 samples/frame
-    audio_list = [np.full((2, num_samples), 0.5, dtype=np.float32) for _ in range(4)]
-    events_list = []
-    for _ in range(4):
-        ev = np.zeros((num_frames, MIDI_EVENT_VOCCAB_SIZE), dtype=np.float32)
-        ev[:, 39] = 0.85
-        events_list.append(ev)
-
-    s1 = TransformSettings(random_erasing_probability=1.0, seed=42).to_modelutils()
-    s2 = TransformSettings(random_erasing_probability=1.0, seed=42).to_modelutils()
-
-    out_a1, out_e1 = modelutil.apply_augmentations(audio_list, events_list, 16000, s1)
-    out_a2, out_e2 = modelutil.apply_augmentations(audio_list, events_list, 16000, s2)
-
-    for a1, a2, e1, e2 in zip(out_a1, out_a2, out_e1, out_e2):
-        assert np.array_equal(a1, a2)
-        assert np.array_equal(e1, e2)
-        assert a1.shape == (2, num_samples)
-        assert e1.shape == (num_frames, MIDI_EVENT_VOCCAB_SIZE)
-        assert np.all(np.isfinite(a1))
-
-        erased = 0
-        for f in range(num_frames):
-            s0 = f * (num_samples // num_frames)
-            s1_idx = (f + 1) * (num_samples // num_frames)
-            audio_zero = bool(np.all(a1[:, s0:s1_idx] == 0.0))
-            label_zero = bool(np.all(e1[f] == 0.0))
-            assert audio_zero == label_zero
-            if audio_zero:
-                erased += 1
-        assert 1 <= erased <= 4
 
 
 @pytest.mark.skipif(not HAS_RUST_AUGS, reason="Compiled modelutil extension not available")
@@ -216,8 +180,6 @@ def test_eq_filtering_and_full_pipeline_determinism_and_bounds():
     full_s1 = TransformSettings(
         pan_probability=0.8,
         channel_switch_probability=0.5,
-        random_erasing_probability=0.5,
-        mixup_probability=0.5,
         gain_probability=0.8,
         noise_probability=0.5,
         label_smoothing_alpha=0.005,
@@ -229,8 +191,6 @@ def test_eq_filtering_and_full_pipeline_determinism_and_bounds():
     full_s2 = TransformSettings(
         pan_probability=0.8,
         channel_switch_probability=0.5,
-        random_erasing_probability=0.5,
-        mixup_probability=0.5,
         gain_probability=0.8,
         noise_probability=0.5,
         label_smoothing_alpha=0.005,
@@ -325,52 +285,25 @@ def test_snr_referenced_noise_rust_and_numpy():
         assert abs(nr_a_r / nr_b_r - 1.0) < 0.02
 
 
-def test_mixup_sole_attack_over_sustain_tail_and_tuning_jitter_313_isolated_attack():
-    """Verify MixUp preserves sole attack velocity over sustain tail, and tuning jitter never drops isolated 1-frame attacks."""
+@pytest.mark.skipif(not HAS_RUST_AUGS, reason="Compiled modelutil extension not available")
+def test_tuning_jitter_313_isolated_attack():
+    """Verify tuning jitter never drops isolated 1-frame attacks."""
     from labels import FRAME_OFFSET, VELOCITY_MASK_OFFSET, VELOCITY_OFFSET
-    from maestro_dataset import _apply_transformations_numpy
 
-    # 1. MixUp: sample 0 attacks key 42 (vel=0.92, mask=1), sample 1 sustains key 42 (vel=0.20, frame=1, mask=0)
-    audio = np.full((2, 2, 800), 0.5, dtype=np.float32)
-    events = np.zeros((2, 20, MIDI_EVENT_VOCCAB_SIZE), dtype=np.float32)
-    events[0, 5, FRAME_OFFSET + 42] = 1.0
-    events[0, 5, VELOCITY_OFFSET + 42] = 0.92
-    events[0, 5, VELOCITY_MASK_OFFSET + 42] = 1.0
-    events[1, 5, FRAME_OFFSET + 42] = 1.0
-    events[1, 5, VELOCITY_OFFSET + 42] = 0.20
-    # mask on sample 1 is 0.0 (sustain tail)
-
-    ts_mix = TransformSettings(mixup_probability=1.0, seed=42)
-    ev_np, _ = _apply_transformations_numpy(
-        events, audio, ts_mix, is_mono=[True, True], allow_stereo_augment_on_mono=False,
-        rng=np.random.default_rng(42),
+    # Tuning jitter with seed=2 on 313-frame clip must preserve isolated 1-frame velocity_mask attacks
+    tj_audio = np.full((1, 2, 8000), 0.3, dtype=np.float32)
+    tj_events = np.zeros((1, 313, MIDI_EVENT_VOCCAB_SIZE), dtype=np.float32)
+    for src_f in (30, 100, 156, 220):
+        tj_events[0, src_f, FRAME_OFFSET + 39] = 1.0
+        tj_events[0, src_f, VELOCITY_OFFSET + 39] = 0.73
+        tj_events[0, src_f, VELOCITY_MASK_OFFSET + 39] = 1.0
+    ts_tj = TransformSettings(tuning_jitter_probability=1.0, seed=2)
+    _, tj_out = modelutil.transform_events_and_audio(
+        tj_audio, tj_events, ts_tj.to_modelutils(), is_mono=[True], allow_stereo_augment_on_mono=False, sample_rate=16000
     )
-    for idx in range(2):
-        assert ev_np[idx, 5, VELOCITY_MASK_OFFSET + 42] == 1.0
-        assert ev_np[idx, 5, VELOCITY_OFFSET + 42] == pytest.approx(0.92, abs=1e-6)
-
-    if HAS_RUST_AUGS:
-        _, ev_r = modelutil.transform_events_and_audio(
-            audio, events, ts_mix.to_modelutils(), is_mono=[True, True], allow_stereo_augment_on_mono=False, sample_rate=16000
-        )
-        for idx in range(2):
-            assert ev_r[idx, 5, VELOCITY_MASK_OFFSET + 42] == 1.0
-            assert ev_r[idx, 5, VELOCITY_OFFSET + 42] == pytest.approx(0.92, abs=1e-6)
-
-        # 2. Tuning jitter with seed=2 on 313-frame clip must preserve isolated 1-frame velocity_mask attacks
-        tj_audio = np.full((1, 2, 8000), 0.3, dtype=np.float32)
-        tj_events = np.zeros((1, 313, MIDI_EVENT_VOCCAB_SIZE), dtype=np.float32)
-        for src_f in (30, 100, 156, 220):
-            tj_events[0, src_f, FRAME_OFFSET + 39] = 1.0
-            tj_events[0, src_f, VELOCITY_OFFSET + 39] = 0.73
-            tj_events[0, src_f, VELOCITY_MASK_OFFSET + 39] = 1.0
-        ts_tj = TransformSettings(tuning_jitter_probability=1.0, seed=2)
-        _, tj_out = modelutil.transform_events_and_audio(
-            tj_audio, tj_events, ts_tj.to_modelutils(), is_mono=[True], allow_stereo_augment_on_mono=False, sample_rate=16000
-        )
-        mask_frames = np.where(tj_out[0, :, VELOCITY_MASK_OFFSET + 39] > 0.5)[0]
-        assert len(mask_frames) == 4
-        np.testing.assert_allclose(tj_out[0, mask_frames, VELOCITY_OFFSET + 39], 0.73, atol=1e-6)
+    mask_frames = np.where(tj_out[0, :, VELOCITY_MASK_OFFSET + 39] > 0.5)[0]
+    assert len(mask_frames) == 4
+    np.testing.assert_allclose(tj_out[0, mask_frames, VELOCITY_OFFSET + 39], 0.73, atol=1e-6)
 
 
 def test_transform_settings_range_validation_rejects_nan_inf_and_invalid_bounds():

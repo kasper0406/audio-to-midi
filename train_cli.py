@@ -72,8 +72,6 @@ def build_transform_settings(
         pan_probability=0.15,
         channel_switch_probability=channel_switch_probability,
         mono_fold_probability=mono_fold_probability,
-        random_erasing_probability=0.0,
-        mixup_probability=0.0,
         gain_probability=0.4,
         noise_probability=0.25,
         label_smoothing_alpha=0.0,

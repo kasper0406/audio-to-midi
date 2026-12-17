@@ -801,11 +801,11 @@ def test_train_cli_phase1_presets_label_smoothing_and_lr_min_ratio(tmp_path):
     assert train_module.DEFAULT_MONO_FOLD_PROBABILITY == pytest.approx(0.25)
     assert train_module.DEFAULT_PHONE_MIC_PROBABILITY == pytest.approx(0.20)
 
-    # Default training augmentations: zero mixup/erasing/label_smoothing,
+    # Default training augmentations: mixup/erasing removed, zero label_smoothing,
     # stereo channel_switch=0.50 + mono_fold=0.25 + phone_mic=0.20 + mild audio ranges
     default_ts = train_module.build_transform_settings()
-    assert default_ts.mixup_probability == 0.0
-    assert default_ts.random_erasing_probability == 0.0
+    assert not hasattr(default_ts, "mixup_probability")
+    assert not hasattr(default_ts, "random_erasing_probability")
     assert default_ts.label_smoothing_alpha == 0.0
     assert default_ts.channel_switch_probability == pytest.approx(0.50)
     assert default_ts.mono_fold_probability == pytest.approx(0.25)

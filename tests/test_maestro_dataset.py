@@ -968,8 +968,6 @@ def test_maestro_augmentation_and_mono_stereo_gating(tmp_path):
     stereo_only_cfg = TransformSettings(
         pan_probability=1.0,
         channel_switch_probability=1.0,
-        random_erasing_probability=0.0,
-        mixup_probability=0.0,
         gain_probability=0.0,
         noise_probability=0.0,
         label_smoothing_alpha=0.02,
@@ -1035,8 +1033,6 @@ def test_maestro_augmentation_and_mono_stereo_gating(tmp_path):
     aug_cfg = TransformSettings(
         pan_probability=1.0,
         channel_switch_probability=1.0,
-        random_erasing_probability=0.0,
-        mixup_probability=0.0,
         gain_probability=1.0,
         noise_probability=0.0,
         label_smoothing_alpha=0.01,
