@@ -1,10 +1,7 @@
-import csv
-import glob
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import random
 import threading
-import time
 import types
 import numpy as np
 from functools import partial
@@ -41,17 +38,8 @@ MIDI_EVENT_VOCCAB_SIZE = PACKED_TARGET_DIM
 MODEL_AUDIO_LENGTH = 5.0
 AUDIO_EXTENSIONS = (".aac", ".aif", ".wav", ".flac")
 SOUNDFILE_EXTENSIONS = (".aif", ".wav", ".flac")
-ACTIVE_EVENT_SEPARATOR = 2
-BLANK_MIDI_EVENT = -1
-BLANK_VELOCITY = 0
-BLANK_DURATION = 0
 NUM_VELOCITY_CATEGORIES = 127
-
-SAMPLES_PER_FFT = 2 ** 12
-WINDOW_OVERLAP = 0.97
-COMPRESSION_FACTOR = None
 FREQUENCY_CUTOFF = 8_000
-LINEAR_SCALING = 180
 
 def get_data_prep_config():
     return {
@@ -63,67 +51,6 @@ def get_data_prep_config():
         "max_event_timestamp": MODEL_AUDIO_LENGTH,
         "num_velocity_categories": NUM_VELOCITY_CATEGORIES,
     }
-
-def next_power_of_2(x):
-    return 1 if x == 0 else 2 ** (x - 1).bit_length()
-
-class CalculatedFrameDurationInvalid(Exception):
-    def __init__(self, calculated, actual):
-        super().__init__("Duration per frame mismatch")
-        self.calculated_dpf = calculated
-        self.actual_dpf = actual
-
-# Overlap is in the percentage of the `window_size`` and should be in ]0;1[
-@partial(jax.jit, static_argnames=["window_size", "overlap"])
-def fft_audio(
-    signal: NDArray[jnp.float32], window_size: int, overlap: float = 0.5
-) -> NDArray[jnp.float32]:
-    """Computes the spectrogram of an audio signal.
-    """
-    if window_size != next_power_of_2(window_size):
-        raise ValueError("samples_per_fft must be a power of 2")
-    hop_size = int(window_size * (1 - overlap))
-
-    # Reshape the signal to match the expected input shape for conv_general_dilated_patches
-    # The function expects (batch, spatial_dims..., features), so we add extra dimensions to fit
-    signal = signal.reshape(1, -1, 1)  # Batch size = 1, 1 feature
-
-    # Window the input signal and apply a Hann window
-    # hann_window = jnp.hanning(window_size)
-    fun_window = jnp.arange(window_size) * (-0.001)
-    fun_window = jnp.exp(fun_window)
-
-    patches = jax.lax.conv_general_dilated_patches(
-        lhs=signal,
-        filter_shape=(window_size,),
-        window_strides=(hop_size,),
-        padding='VALID',
-        dimension_numbers=('NWC', 'WIO', 'NWC'),
-    )
-    windows = patches.squeeze(axis=(0,)) * fun_window
-
-    # Apply the FFT
-    @jax.jit
-    def complex_absolute_value(complex_numbers):
-        # It is pretty lol that coremltools does not currently implement the absolute value
-        # of a complex number, so we can not use jnp.absolute.
-        # However, it does support extracting the real and imaginary parts, so we calculate the
-        # absolute value ourselves
-        real = jnp.real(complex_numbers)
-        imaginary = jnp.imag(complex_numbers)
-        return jnp.sqrt(jnp.square(real) + jnp.square(imaginary))
-
-    fft = jax.vmap(jnp.fft.rfft)(windows)
-    absolute_values = jnp.transpose(complex_absolute_value(fft)) / LINEAR_SCALING
-
-    if COMPRESSION_FACTOR is not None:
-        # Do a logaritmic compression to emulate human hearing
-        absolute_values = (jnp.sign(absolute_values)
-            * jnp.log1p(COMPRESSION_FACTOR * jnp.abs(absolute_values))
-            / jnp.log1p(COMPRESSION_FACTOR)
-        )
-
-    return absolute_values
 
 
 class AudioToMidiDatasetLoader:
@@ -618,45 +545,6 @@ class AudioToMidiDatasetLoader:
         
         return windowed, MODEL_AUDIO_LENGTH
 
-
-    @classmethod
-    def load_audio_frames_from_sample_name(cls, dataset_dir: Path, sample_names: [str], sharding = None):
-        # HACK: Consider getting rid of this approach by qualifying the sample names
-        filenames = []
-        for sample in sample_names:
-            found = False
-            for extension in AUDIO_EXTENSIONS:
-                candidate = dataset_dir / f"{sample}{extension}"
-                if candidate.exists():
-                    filenames.append(candidate)
-                    found = True
-                    break
-            if not found:
-                raise ValueError(f"Did not find audio file for sample named {sample}")
-
-        return AudioToMidiDatasetLoader.load_audio_frames(filenames, sharding=sharding)
-
-    @jax.jit
-    def _convert_samples(samples: Float[Array, "count channel samples"]):
-        # Pad the signals with half the window size on each side to make sure the center of the Hann
-        # window hits the full signal.
-        padding_width = int(SAMPLES_PER_FFT)
-        padded_samples = jnp.pad(samples, ((0, 0), (0,0), (0, padding_width)), mode='constant', constant_values=0)
-        left_frames = jax.vmap(fft_audio, (0, None, None))(padded_samples[:, 0, ...], SAMPLES_PER_FFT, WINDOW_OVERLAP)
-        right_frames = jax.vmap(fft_audio, (0, None, None))(padded_samples[:, 1, ...], SAMPLES_PER_FFT, WINDOW_OVERLAP)
-
-        duration_per_frame = MODEL_AUDIO_LENGTH / left_frames.shape[2]
-
-        # Select only the lowest FREQUENCY_CUTOFF frequencies
-        frame_width_in_secs = SAMPLES_PER_FFT / AudioToMidiDatasetLoader.SAMPLE_RATE
-        cutoff_frame = int(FREQUENCY_CUTOFF * frame_width_in_secs)
-        left_frames = left_frames[:, 0:cutoff_frame, :]
-        right_frames = right_frames[:, 0:cutoff_frame, :]
-
-        # Make the frames on the form (batch, channel, temporal position, frequency)
-        frames = jnp.transpose(jnp.stack([left_frames, right_frames]), axes=(1, 0, 3, 2))
-        return frames, duration_per_frame, frame_width_in_secs
-
     @classmethod
     def load_sample_names(cls, dataset_dir: Path):
         dataset_root = Path(dataset_dir)
@@ -720,22 +608,6 @@ class AudioToMidiDatasetLoader:
 
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=AudioToMidiDatasetLoader._reset_decode_pools_after_fork)
-
-
-def plot_time_domain_audio(sample_rate: int, samples: NDArray[jnp.float32]):
-    time_indices = jnp.linspace(
-        0, float(samples.size) / float(sample_rate), samples.size
-    )
-
-    fig, ax = plt.subplots()
-    ax.plot(time_indices, samples)
-
-    ax.set(
-        xlabel="time (s)",
-        ylabel="amplitude",
-        title="Normalized audio signal in time-domain",
-    )
-    ax.grid()
 
 
 def plot_frequency_domain_audio(
@@ -803,74 +675,6 @@ def plot_output_probs(sample_name: str, duration_per_frame: float, events: Float
 
     return fig
 
-def plot_embedding(
-    sample_name: str, embeddings: Float[Array, "frame_count embedding_size"]
-):
-    fig, ax1 = plt.subplots()
-    X = jnp.arange(embeddings.shape[0]) + 1
-    Y = jnp.arange(embeddings.shape[1])
-    ax1.pcolor(X, Y, jnp.transpose(embeddings))
-
-    ax1.set(
-        xlabel="Frame",
-        ylabel="Embedding",
-        title=f"Audio frame embeddings\n{sample_name}",
-    )
-
-@jax.jit
-def calculate_bin(frame, note_frequency, width_in_fft_bin, fft_bandwidth):
-    fft_idx = note_frequency / fft_bandwidth
-    # start_idx = jnp.int16(fft_idx - width_in_fft_bin)
-    # length = jnp.int16(width_in_fft_bin * 2 + 1)
-    start_idx = fft_idx
-    length = 1
-    mask = (jnp.arange(frame.shape[0]) >= start_idx) & (jnp.arange(frame.shape[0]) <= start_idx + length)
-    return jnp.sum(frame * mask)
-
-@jax.jit
-def calculate_bins_for_frames(frames, note_frequencies, width_in_fft_bins, fft_bandwidth):
-    @jax.jit
-    def internal_calc(frame):
-        return jax.vmap(calculate_bin, (None, 0, 0, None))(frame, note_frequencies[:-1], width_in_fft_bins, fft_bandwidth)
-    return jax.vmap(internal_calc)(frames)
-
-@jax.jit
-def bin_audio_frames_to_notes(frames: Float[Array, "seq_len frame_size"]):
-    bins = jnp.arange(99) + 1
-    note_frequencies = jnp.power(2, (bins - 49) / 12) * 440
-    # print(f"Note frequencies: {note_frequencies}")
-    bin_widths = jnp.diff(note_frequencies) / 2
-    # print(f"Bin widths: {bin_widths}")
-
-    fft_bandwidth = FREQUENCY_CUTOFF / frames.shape[1]
-    width_in_fft_bins = bin_widths / fft_bandwidth
-    return calculate_bins_for_frames(frames, note_frequencies, width_in_fft_bins, fft_bandwidth)
-
-def plot_with_frequency_normalization_domain_audio(
-    sample_name: str, duration_per_frame: float, frame_width: float, frames: NDArray[jnp.float32]
-):
-    fig, ax1 = plt.subplots()
-
-    binned = bin_audio_frames_to_notes(frames)
-    X = jnp.linspace(0.0, duration_per_frame * frames.shape[0], frames.shape[0])
-    Y = jnp.arange(binned.shape[1])
-    ax1.pcolor(X, Y, jnp.transpose(binned))
-
-    ax1.set(
-        xlabel="Time [s]",
-        ylabel="Note",
-        title=f"Audio signal in frequency-domain\n{sample_name}",
-    )
-
-    ax2 = ax1.twiny()
-    ax2.set_xlim(0, frames.shape[0])
-    ax2.set_xlabel("Frame count")
-
-def _remove_zeros(arr: Integer[Array, "len 4"]):
-    blank_event = jnp.array([0, BLANK_MIDI_EVENT, BLANK_DURATION, BLANK_VELOCITY], jnp.int16)
-    mask = ~(jnp.all(arr == blank_event, axis=1))
-    return arr[mask]
-
 def visualize_sample(
     sample_name: str,
     samples: Float[Array, "num_samples"],
@@ -880,7 +684,6 @@ def visualize_sample(
     print("Samples shape:", samples.shape)
     print(f"Events shape: {events.shape}")
     plot_frequency_domain_audio(sample_name, samples, events=events)
-    # plot_with_frequency_normalization_domain_audio(sample_name, duration_per_frame_in_secs, frame_width, frames)
 
 if __name__ == "__main__":
     import argparse

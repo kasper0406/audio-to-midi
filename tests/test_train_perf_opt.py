@@ -32,13 +32,11 @@ import equinox as eqx
 import jax
 import jax.experimental.mesh_utils as mesh_utils
 import jax.numpy as jnp
-from jax.test_util import check_grads
 import modelutil
 import numpy as np
 import optax
 import pytest
 
-from freq_attention_pallas import pallas_biased_attention
 from infer import change_fp_precision
 from labels import (
     FRAME_OFFSET,
@@ -111,151 +109,33 @@ def test_normalize_remat_mode_and_resolvers_enforce_export_and_backend_safety():
 
     # Export / unroll ALWAYS forces "xla" even when explicit overrides are requested
     assert resolve_attention_implementation("cudnn", jnp.bfloat16, 32, unroll=True, backend="gpu") == "xla"
-    assert resolve_freq_attention_implementation("pallas", jnp.bfloat16, 32, 88, unroll=True, backend="gpu") == "xla"
     assert resolve_freq_attention_implementation("cudnn", jnp.bfloat16, 32, 88, unroll=True, backend="gpu") == "xla"
 
     # Explicit attention_implementation="xla" overrides freq_attention_implementation
     assert (
         resolve_freq_attention_implementation(
-            "pallas", jnp.bfloat16, 32, 88, unroll=False, attention_implementation="xla", backend="gpu"
+            "cudnn", jnp.bfloat16, 32, 88, unroll=False, attention_implementation="xla", backend="gpu"
         )
         == "xla"
     )
 
     # Non-CUDA backend forces "xla" for both general and biased resolvers
     assert resolve_attention_implementation("cudnn", jnp.bfloat16, 32, unroll=False, backend="cpu") == "xla"
-    assert resolve_freq_attention_implementation("pallas", jnp.bfloat16, 32, 88, backend="cpu") == "xla"
     assert resolve_freq_attention_implementation("cudnn", jnp.bfloat16, 32, 88, backend="cpu") == "xla"
 
     # FP16 stays on XLA (preserving FP16 -> FP32 attention promotion)
     assert resolve_freq_attention_implementation("cudnn", jnp.float16, 32, 88, backend="gpu") == "xla"
-    assert resolve_freq_attention_implementation("pallas", jnp.float16, 32, 88, backend="gpu") == "xla"
 
     # CUDA BF16 honors explicit candidates; "auto" defaults to "xla" (empirically fastest at mb=2)
     assert resolve_freq_attention_implementation("auto", jnp.bfloat16, 32, 88, backend="gpu") == "xla"
     assert resolve_freq_attention_implementation("cudnn", jnp.bfloat16, 32, 88, backend="gpu") == "cudnn"
-    assert resolve_freq_attention_implementation("pallas", jnp.bfloat16, 32, 88, backend="gpu") == "pallas"
-    # FP32 Pallas is allowed up to S<=64, D<=64; S>64 falls back to "xla" to avoid SM 12.0 SRAM overflow
-    assert resolve_freq_attention_implementation("pallas", jnp.float32, 64, 64, backend="gpu") == "pallas"
-    assert resolve_freq_attention_implementation("pallas", jnp.float32, 64, 88, backend="gpu") == "xla"
     # Odd seq_len is unsupported by cuDNN biased training -> falls back to "xla"
     assert resolve_freq_attention_implementation("cudnn", jnp.bfloat16, 32, 87, backend="gpu") == "xla"
 
     with pytest.raises(ValueError):
         resolve_freq_attention_implementation("bogus", jnp.bfloat16, 32, 88, backend="gpu")
-
-
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
-@pytest.mark.parametrize(
-    "seq_len,head_dim,batch_len,chunk_size,b_bias,h_bias",
-    [
-        (88, 32, 5, 2, 1, 4),   # non-divisible chunk, shared bias, production S=88 D=32
-        (88, 64, 4, 10, 1, 4),  # chunk > batch_len, Arm D head_dim=64
-        (64, 128, 3, 2, 1, 4),  # power-of-2 control, D=128
-        (88, 32, 3, 2, 3, 4),   # per-frame bias (B_b == B > 1)
-        (88, 32, 3, 2, 1, 1),   # broadcast head bias (H_b == 1)
-    ],
-)
-def test_pallas_biased_attention_forward_backward_parity_cpu(
-    dtype, seq_len, head_dim, batch_len, chunk_size, b_bias, h_bias
-):
-    keys = jax.random.split(
-        jax.random.PRNGKey(100 + seq_len + head_dim + batch_len + b_bias * 7 + h_bias * 13), 5
-    )
-    q = jax.random.normal(keys[0], (batch_len, seq_len, 4, head_dim), dtype=jnp.float32).astype(dtype)
-    k = jax.random.normal(keys[1], (batch_len, seq_len, 4, head_dim), dtype=jnp.float32).astype(dtype)
-    v = jax.random.normal(keys[2], (batch_len, seq_len, 4, head_dim), dtype=jnp.float32).astype(dtype)
-    b = (jax.random.normal(keys[3], (b_bias, h_bias, seq_len, seq_len), dtype=jnp.float32) * 0.25).astype(dtype)
-    dy = jax.random.normal(keys[4], (batch_len, seq_len, 4, head_dim), dtype=jnp.float32).astype(dtype)
-
-    def ref_fn(qq, kk, vv, bb):
-        return jax.nn.dot_product_attention(qq, kk, vv, bias=bb, is_causal=False, implementation="xla")
-
-    def pal_fn(qq, kk, vv, bb):
-        return pallas_biased_attention(qq, kk, vv, bb, chunk_size=chunk_size, interpret=True)
-
-    y_ref, vjp_ref = jax.vjp(ref_fn, q, k, v, b)
-    grads_ref = vjp_ref(dy)
-
-    y_pal, vjp_pal = jax.vjp(pal_fn, q, k, v, b)
-    grads_pal = vjp_pal(dy)
-
-    assert y_pal.shape == y_ref.shape and y_pal.dtype == y_ref.dtype
-    tol = 5e-6 if dtype == jnp.float32 else 2.5e-2
-    for name, a, r in zip(("y", "dq", "dk", "dv", "db"), (y_pal, *grads_pal), (y_ref, *grads_ref)):
-        assert a.shape == r.shape and a.dtype == r.dtype, f"{name} shape/dtype mismatch"
-        assert bool(jnp.all(jnp.isfinite(a))), f"{name} non-finite"
-        max_abs = float(jnp.max(jnp.abs(a.astype(jnp.float32) - r.astype(jnp.float32))))
-        assert max_abs <= tol, f"{dtype} {name} max_abs={max_abs} > {tol}"
-
-
-def test_pallas_biased_attention_vmap_topologies_and_check_grads():
-    # 1. Production topology: VJP of vmap(..., in_axes=(0,0,0,None)) with shared relative-bias gather
-    keys = jax.random.split(jax.random.PRNGKey(2026), 5)
-    mb, frames, seq_len, heads, dim = 2, 4, 88, 4, 32
-    q = jax.random.normal(keys[0], (mb, frames, seq_len, heads, dim), dtype=jnp.float32)
-    k = jax.random.normal(keys[1], (mb, frames, seq_len, heads, dim), dtype=jnp.float32)
-    v = jax.random.normal(keys[2], (mb, frames, seq_len, heads, dim), dtype=jnp.float32)
-    table = jax.random.normal(keys[3], (heads, 2 * seq_len - 1), dtype=jnp.float32) * 0.2
-    dy = jax.random.normal(keys[4], (mb, frames, seq_len, heads, dim), dtype=jnp.float32)
-    idx = jnp.arange(seq_len, dtype=jnp.int32)
-    rel_idx = idx[:, None] - idx[None, :] + (seq_len - 1)
-
-    def _run_vjp_of_vmap(use_pallas: bool):
-        def _one(qq, kk, vv, bb):
-            if use_pallas:
-                return pallas_biased_attention(qq, kk, vv, bb, chunk_size=2, interpret=True)
-            return jax.nn.dot_product_attention(qq, kk, vv, bias=bb, implementation="xla")
-
-        batched = jax.vmap(_one, in_axes=(0, 0, 0, None))
-
-        def _f(qq, kk, vv, tbl):
-            return batched(qq, kk, vv, tbl[:, rel_idx][None])
-
-        y, bwd = jax.vjp(_f, q, k, v, table)
-        return (y, *bwd(dy))
-
-    ref_vals = jax.jit(lambda: _run_vjp_of_vmap(False))()
-    pal_vals = jax.jit(lambda: _run_vjp_of_vmap(True))()
-    for name, a, r in zip(("y", "dq", "dk", "dv", "dtable"), pal_vals, ref_vals):
-        max_abs = float(jnp.max(jnp.abs(a - r)))
-        assert max_abs <= 1e-5, f"vjp(vmap) {name} max_abs={max_abs}"
-
-    # 2. vmap of independent VJPs (exposes shared-bias reduction bugs)
-    def _single_vjp(use_pallas: bool):
-        def _one(qq, kk, vv, bb):
-            if use_pallas:
-                return pallas_biased_attention(qq, kk, vv, bb, chunk_size=2, interpret=True)
-            return jax.nn.dot_product_attention(qq, kk, vv, bias=bb, implementation="xla")
-
-        def _per_sample(qq, kk, vv, cot, bb):
-            y, bwd = jax.vjp(_one, qq, kk, vv, bb)
-            return (y, *bwd(cot))
-
-        bias = table[:, rel_idx][None]
-        return jax.vmap(_per_sample, in_axes=(0, 0, 0, 0, None))(q, k, v, dy, bias)
-
-    ref_ind = _single_vjp(False)
-    pal_ind = _single_vjp(True)
-    for name, a, r in zip(("y", "dq", "dk", "dv", "db"), pal_ind, ref_ind):
-        max_abs = float(jnp.max(jnp.abs(a - r)))
-        assert max_abs <= 1e-5, f"vmap(vjp) {name} max_abs={max_abs}"
-
-    # 3. Finite-difference check_grads in FP32
-    gk = jax.random.split(jax.random.PRNGKey(77), 4)
-    qf = jax.random.normal(gk[0], (3, 12, 2, 16), dtype=jnp.float32)
-    kf = jax.random.normal(gk[1], (3, 12, 2, 16), dtype=jnp.float32)
-    vf = jax.random.normal(gk[2], (3, 12, 2, 16), dtype=jnp.float32)
-    bf = jax.random.normal(gk[3], (1, 2, 12, 12), dtype=jnp.float32)
-    check_grads(
-        lambda qq, kk, vv, bb: pallas_biased_attention(qq, kk, vv, bb, chunk_size=2, interpret=True),
-        (qf, kf, vf, bf),
-        order=1,
-        modes=["rev"],
-        eps=1e-3,
-        atol=2e-3,
-        rtol=2e-3,
-    )
+    with pytest.raises(ValueError):
+        resolve_freq_attention_implementation("pallas", jnp.bfloat16, 32, 88, backend="gpu")
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
@@ -377,12 +257,11 @@ def test_dual_axis_stack_sliced_attn_res_matches_unsliced_oracle():
         assert out_diff <= tol and grad_diff <= tol, f"{dtype}: out_diff={out_diff}, grad_diff={grad_diff}"
 
 
-@pytest.mark.parametrize("dual_axis_version", [1, 2])
-def test_coreml_export_transforms_work_for_both_dual_axis_versions(dual_axis_version):
-    """prepare_model_for_coreml_export executes cleanly with unroll_transformer=True for v1 and v2."""
+def test_coreml_export_transforms_work_for_dual_axis():
+    """prepare_model_for_coreml_export executes cleanly with unroll_transformer=True."""
     from export_transforms import prepare_model_for_coreml_export
 
-    cfg = _tiny_dual_axis_config(dual_axis_version=dual_axis_version)
+    cfg = _tiny_dual_axis_config()
     model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(55))
     model = eqx.nn.inference_mode(change_fp_precision(model, dtype=jnp.float16))
     export_model = prepare_model_for_coreml_export(model)
@@ -395,7 +274,7 @@ def test_coreml_export_transforms_work_for_both_dual_axis_versions(dual_axis_ver
         unroll_transformer=True,
         use_fft_stft=False,
         attention_implementation="xla",
-        freq_attention_implementation="pallas",  # must be safely ignored/forced to XLA
+        freq_attention_implementation="cudnn",  # must be safely ignored/forced to XLA
     )
     assert logits.onset.shape == (20, 88)
     assert bool(jnp.all(jnp.isfinite(probs.to_packed())))
@@ -882,9 +761,9 @@ def test_train_cli_flags_and_print_step_gated_rms_ratios():
     assert args_default.remat_mode is None
     assert args_default.freq_attention_impl == "auto"
 
-    args_custom = parse_args(["--remat-mode", "freq_only", "--freq-attention-impl", "pallas"])
+    args_custom = parse_args(["--remat-mode", "freq_only", "--freq-attention-impl", "cudnn"])
     assert args_custom.remat_mode == "freq_only"
-    assert args_custom.freq_attention_impl == "pallas"
+    assert args_custom.freq_attention_impl == "cudnn"
 
     # Run 3 training steps with print_every=2 to verify gated RMS ratio telemetry & scalar logging
     cfg = _tiny_dual_axis_config()

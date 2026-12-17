@@ -22,7 +22,6 @@ from dataclasses import dataclass
 import sys
 import argparse
 import matplotlib
-import optax
 
 from losses import compute_transcription_loss
 from model import (
@@ -30,11 +29,11 @@ from model import (
     TranscriptionHeads,
     disable_cudnn_inference_fallback,
     model_config,
+    resolve_config_attention_size,
     resolve_eval_attention_implementation,
 )
-from audio_to_midi_dataset import NUM_VELOCITY_CATEGORIES, MIDI_EVENT_VOCCAB_SIZE, plot_output_probs, AudioToMidiDatasetLoader, MODEL_AUDIO_LENGTH
+from audio_to_midi_dataset import plot_output_probs, AudioToMidiDatasetLoader, MODEL_AUDIO_LENGTH
 from labels import (
-    FINGER_RELEASE_DECODE_CONFIG,
     FRAME_SLICE,
     MIDI_KEY_MIN,
     NUM_PIANO_KEYS,
@@ -182,9 +181,9 @@ def prepare_model_for_eval(
 ) -> Tuple[Any, str]:
     """Cast model weights for evaluation precision while keeping STFT stem & outputs in FP32.
 
-    ``DFTStem`` and ``MultiResDFTStem`` compute the Hann-windowed STFT, ``log1p`` magnitude, and
-    log-frequency filterbank projection strictly in FP32 regardless of backbone weight dtype, then
-    cast only the backbone/transformer/decoder to BF16 when ``effective_precision == 'bf16'``.
+    ``HarmonicMultiResDFTStem`` computes the Hann-windowed STFT, harmonic filterbank projection,
+    and smooth-floor contrast strictly in FP32 regardless of backbone weight dtype, then casts
+    only the backbone/transformer/decoder to BF16 when ``effective_precision == 'bf16'``.
     """
     effective = resolve_eval_precision(
         precision, backend=backend, allow_cpu_bf16=allow_cpu_bf16
@@ -202,7 +201,7 @@ def get_model_attention_dtype_and_backend(model: Any) -> Tuple[jnp.dtype, str]:
     transformer = getattr(model, "transformer", None)
     layers = getattr(transformer, "layers", None)
     attn_weight = None
-    for attr in ("time_attn", "attention_block", "freq_attn"):
+    for attr in ("time_attn", "freq_attn"):
         attn = getattr(layers, attr, None)
         q_proj = getattr(attn, "query_proj", None)
         w = getattr(q_proj, "weight", None)
@@ -323,16 +322,13 @@ def get_model_attention_size(model, default: int | None = None) -> int:
     """Resolve the RoPE per-head time-attention dimension from a loaded model instance."""
     transformer = getattr(model, "transformer", None)
     layers = getattr(transformer, "layers", None)
-    # 1D TransformerLayer uses `attention_block`; DualAxisLayer uses `time_attn`
-    attn = getattr(layers, "attention_block", None)
-    if attn is None:
-        attn = getattr(layers, "time_attn", None)
+    attn = getattr(layers, "time_attn", None)
     head_dim = getattr(attn, "head_dim", None)
     if head_dim is not None:
         return int(head_dim)
     if default is not None:
         return int(default)
-    return int(model_config["attention_size"])
+    return resolve_config_attention_size(model_config)
 
 
 DEFAULT_INFERENCE_BATCH_SIZE = 8
@@ -729,18 +725,6 @@ def detailed_event_loss(
         mir_eval_metrics=mir_eval_metrics,
     )
 
-def plot_prob_dist(quantity: str, dist: Float[Array, "len"]):
-    fig, ax1 = plt.subplots()
-
-    X = jnp.arange(dist.shape[0])
-    ax1.plot(X, dist)
-
-    ax1.set(
-        xlabel=quantity,
-        ylabel="Probability",
-        title=f"Probability distribution for {quantity}",
-    )
-
 def checkpoint_has_item(checkpoint_path: Path, step: int, item_name: str) -> bool:
     """Return True if the Orbax checkpoint at ``step`` contains ``item_name``."""
     step_dir = Path(checkpoint_path) / str(step)
@@ -787,20 +771,38 @@ def infer_checkpoint_ensemble_size(
 
 
 def resolve_checkpoint_model_config(ckpt_metadata) -> dict:
-    """Read the architecture and translate the dimensions used by older DFT checkpoints."""
+    """Read and validate the model architecture config from checkpoint metadata.
+
+    Supports ``v0.5.0+`` checkpoints (``stem='dft-harmonic'``, ``backbone='dual-axis'``,
+    ``dual_axis_version=2``) and raises a clear ``ValueError`` if a pre-``v0.5.0``
+    checkpoint is passed.
+    """
     metadata = getattr(ckpt_metadata, "custom_metadata", ckpt_metadata) or {}
     saved = metadata.get("model", {})
-    config = {**model_config, **{key: saved[key] for key in model_config.keys() & saved.keys()}}
-    if "stem_mono" not in saved:
-        config["stem_mono"] = True
-    if saved.get("backbone") == "dual-axis" and "dual_axis_version" not in saved:
-        config["dual_axis_version"] = 1
-    if "dims" in saved:
-        if "transformer_hidden_dim" not in saved:
-            config["transformer_hidden_dim"] = saved["dims"][-1]
-        if config["dft_hop_length"] is None:
-            config["dft_hop_length"] = saved.get("raw_stem_kernel_size", 5) * 2 ** (len(saved["dims"]) - 1)
-    return config
+    if "dims" in saved and "stem" not in saved:
+        raise ValueError(
+            "Unsupported legacy pre-v0.5.0 raw-conv checkpoint ('dims' metadata): "
+            "v0.5.0+ checkpoints require stem='dft-harmonic' and backbone='dual-axis'."
+        )
+    saved_stem = saved.get("stem")
+    if saved_stem in ("dft", "dft-multires"):
+        raise ValueError(
+            f"Unsupported legacy pre-v0.5.0 checkpoint with stem={saved_stem!r}: "
+            "only stem='dft-harmonic' is supported (v0.5.0+)."
+        )
+    saved_backbone = saved.get("backbone")
+    if saved_backbone == "transformer":
+        raise ValueError(
+            "Unsupported legacy pre-v0.5.0 checkpoint with backbone='transformer': "
+            "only backbone='dual-axis' is supported (v0.5.0+)."
+        )
+    saved_version = saved.get("dual_axis_version")
+    if saved_version is not None and int(saved_version) == 1:
+        raise ValueError(
+            "Unsupported legacy pre-v0.5.0 checkpoint with dual_axis_version=1: "
+            "v0.5.0+ checkpoints require dual_axis_version=2."
+        )
+    return {**model_config, **{key: saved[key] for key in model_config.keys() & saved.keys()}}
 
 
 def restore_model_parameters(item_path: Path, target):
@@ -891,19 +893,9 @@ def load_newest_checkpoint(
     ckpt_metadata = checkpoint_manager.metadata()
     # orbax >= 0.11 returns a RootMetadata wrapping the dict passed at save time
     ckpt_metadata = getattr(ckpt_metadata, "custom_metadata", ckpt_metadata)
-    saved_raw = (ckpt_metadata or {}).get("model", {}) if isinstance(ckpt_metadata, dict) else {}
     saved_config = resolve_checkpoint_model_config(ckpt_metadata)
     if config is not None:
-        override = dict(config)
-        if "dims" in override:
-            if "transformer_hidden_dim" not in override:
-                override["transformer_hidden_dim"] = override["dims"][-1]
-            if override.get("dft_hop_length") is None:
-                raw_kernel = override.get(
-                    "raw_stem_kernel_size", saved_raw.get("raw_stem_kernel_size", 5)
-                )
-                override["dft_hop_length"] = raw_kernel * 2 ** (len(override["dims"]) - 1)
-        merged = {**saved_config, **override}
+        merged = {**saved_config, **dict(config)}
         active_config = resolve_checkpoint_model_config({"model": merged})
     else:
         active_config = saved_config

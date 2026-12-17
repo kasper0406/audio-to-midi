@@ -3,7 +3,7 @@
 Supports four modes:
 1. ``--mode core-parity``:
    Verifies forward + backward (y, dQ, dK, dV, dBias, dTable) parity in FP32 and BF16
-   for all frequency-attention candidates (``xla_remat``, ``cudnn``, ``pallas`` across chunk sizes)
+   for all frequency-attention candidates (``xla_remat``, ``cudnn``)
    against the ``xla`` reference under the exact production ``jax.vmap(..., in_axes=(0,0,0,None))``
    shared relative-bias gather topology. Exits non-zero on any error, non-finite value, or tolerance breach.
 
@@ -20,7 +20,7 @@ Supports four modes:
    verified RTX 5090 hardware), XLA compiled memory analysis, and live device peak VRAM.
 
 4. ``--mode cpu-smoke``:
-   CPU-only smoke validation of core-parity (Pallas ``interpret=True``), full-parity, and
+   CPU-only smoke validation of core-parity, full-parity, and
    full-step timing on a tiny Dual-Axis model. Safe while the RTX 5090 is occupied.
 
 Usage (once RTX 5090 training is finished):
@@ -48,7 +48,6 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 
-from freq_attention_pallas import pallas_biased_attention
 from infer import change_fp_precision
 from labels import (
     FRAME_SLICE,
@@ -257,7 +256,6 @@ def run_core_parity(
     head_dim: int,
     dtypes: List[str],
     impls: List[str],
-    pallas_chunks: List[int],
     interpret: bool = False,
 ) -> Tuple[Dict[str, Any], bool]:
     results: Dict[str, Any] = {}
@@ -279,12 +277,8 @@ def run_core_parity(
             jax.random.normal(keys[4], (num_heads, 2 * num_keys - 1), dtype=jnp.float32) * 0.2
         ).astype(dtype)
 
-        def _build_fn(impl_name: str, chunk: int = 10):
+        def _build_fn(impl_name: str):
             def _one(qq, kk, vv, bb):
-                if impl_name == "pallas":
-                    return pallas_biased_attention(
-                        qq, kk, vv, bb, chunk_size=chunk, interpret=interpret
-                    )
                 dpa_impl = "xla" if impl_name in ("xla", "xla_remat") else impl_name
                 return jax.nn.dot_product_attention(
                     qq, kk, vv, bias=bb, is_causal=False, implementation=dpa_impl
@@ -313,69 +307,62 @@ def run_core_parity(
             if impl_name == "cudnn" and (dtype == jnp.float32 or interpret):
                 dtype_res[impl_name] = {"skipped": "cudnn requires CUDA BF16"}
                 continue
-            if impl_name == "pallas" and dtype == jnp.float32 and not interpret and num_keys > 64:
-                dtype_res[impl_name] = {
-                    "skipped": "pallas FP32 S>64 exceeds SM 12.0 99 KiB SRAM (uses BF16 on CUDA)"
+            label = impl_name
+            try:
+                t0 = time.perf_counter()
+                fn = _build_fn(impl_name)
+                compiled = fn.lower(q, k, v, table, dy).compile()
+                compile_s = time.perf_counter() - t0
+                cand_out = [np.asarray(x) for x in jax.device_get(compiled(q, k, v, table, dy))]
+                metrics = {
+                    name: _compare_arrays(r, c)
+                    for name, r, c in zip(("y", "dq", "dk", "dv", "db", "dtable"), ref_out, cand_out)
                 }
-                continue
-            chunks_to_run = pallas_chunks if impl_name == "pallas" else [0]
-            for chunk in chunks_to_run:
-                label = f"pallas_c{chunk}" if impl_name == "pallas" else impl_name
-                try:
-                    t0 = time.perf_counter()
-                    fn = _build_fn(impl_name, chunk=chunk)
-                    compiled = fn.lower(q, k, v, table, dy).compile()
-                    compile_s = time.perf_counter() - t0
-                    cand_out = [np.asarray(x) for x in jax.device_get(compiled(q, k, v, table, dy))]
-                    metrics = {
-                        name: _compare_arrays(r, c)
-                        for name, r, c in zip(("y", "dq", "dk", "dv", "db", "dtable"), ref_out, cand_out)
-                    }
-                    if impl_name == "xla_remat":
-                        if interpret:
-                            passed = all(m["finite"] and m["exact_bits"] for m in metrics.values())
-                        elif dtype == jnp.float32:
-                            passed = (
-                                metrics["y"]["finite"]
-                                and metrics["y"]["exact_bits"]
-                                and all(m["finite"] and m["rel_l2"] <= 1e-4 for m in metrics.values())
-                            )
-                        else:
-                            # GPU BF16 scatter_add for dtable is non-associative across threadblocks;
-                            # forward y stays exact-bits and direct q/k/v/bias grads stay <= 1e-3.
-                            passed = (
-                                metrics["y"]["finite"]
-                                and metrics["y"]["exact_bits"]
-                                and all(
-                                    metrics[k]["finite"] and metrics[k]["rel_l2"] <= 1e-3
-                                    for k in ("dq", "dk", "dv", "db")
-                                )
-                                and metrics["dtable"]["finite"]
-                                and metrics["dtable"]["rel_l2"] <= 2.5e-2
-                            )
+                if impl_name == "xla_remat":
+                    if interpret:
+                        passed = all(m["finite"] and m["exact_bits"] for m in metrics.values())
                     elif dtype == jnp.float32:
-                        passed = all(m["finite"] and m["max_abs"] <= 2e-5 for m in metrics.values())
+                        passed = (
+                            metrics["y"]["finite"]
+                            and metrics["y"]["exact_bits"]
+                            and all(m["finite"] and m["rel_l2"] <= 1e-4 for m in metrics.values())
+                        )
                     else:
-                        passed = all(m["finite"] and m["rel_l2"] <= 2.5e-2 for m in metrics.values())
-                    if not passed:
-                        all_passed = False
-
-                    reps = 2 if interpret else 8
-                    durs = []
-                    for _ in range(reps):
-                        ts = time.perf_counter()
-                        jax.block_until_ready(compiled(q, k, v, table, dy))
-                        durs.append((time.perf_counter() - ts) * 1000.0)
-                    dtype_res[label] = {
-                        "passed": passed,
-                        "compile_s": round(compile_s, 3),
-                        "median_ms": round(statistics.median(durs), 3),
-                        "memory_analysis": _extract_memory_analysis(compiled),
-                        "parity": metrics,
-                    }
-                except Exception as exc:
+                        # GPU BF16 scatter_add for dtable is non-associative across threadblocks;
+                        # forward y stays exact-bits and direct q/k/v/bias grads stay <= 1e-3.
+                        passed = (
+                            metrics["y"]["finite"]
+                            and metrics["y"]["exact_bits"]
+                            and all(
+                                metrics[k]["finite"] and metrics[k]["rel_l2"] <= 1e-3
+                                for k in ("dq", "dk", "dv", "db")
+                            )
+                            and metrics["dtable"]["finite"]
+                            and metrics["dtable"]["rel_l2"] <= 2.5e-2
+                        )
+                elif dtype == jnp.float32:
+                    passed = all(m["finite"] and m["max_abs"] <= 2e-5 for m in metrics.values())
+                else:
+                    passed = all(m["finite"] and m["rel_l2"] <= 2.5e-2 for m in metrics.values())
+                if not passed:
                     all_passed = False
-                    dtype_res[label] = {"passed": False, "error": f"{type(exc).__name__}: {exc}"}
+
+                reps = 2 if interpret else 8
+                durs = []
+                for _ in range(reps):
+                    ts = time.perf_counter()
+                    jax.block_until_ready(compiled(q, k, v, table, dy))
+                    durs.append((time.perf_counter() - ts) * 1000.0)
+                dtype_res[label] = {
+                    "passed": passed,
+                    "compile_s": round(compile_s, 3),
+                    "median_ms": round(statistics.median(durs), 3),
+                    "memory_analysis": _extract_memory_analysis(compiled),
+                    "parity": metrics,
+                }
+            except Exception as exc:
+                all_passed = False
+                dtype_res[label] = {"passed": False, "error": f"{type(exc).__name__}: {exc}"}
 
         results[dtype_name] = dtype_res
     return results, all_passed
@@ -959,8 +946,7 @@ def main() -> int:
             frames=4,
             head_dim=32,
             dtypes=["fp32", "bf16"],
-            impls=["xla_remat", "pallas"],
-            pallas_chunks=[2],
+            impls=["xla_remat"],
             interpret=True,
         )
         parity, parity_ok = run_full_parity(
@@ -1007,8 +993,7 @@ def main() -> int:
             frames=args.frames,
             head_dim=args.head_dim,
             dtypes=["fp32", "bf16"],
-            impls=["xla_remat", "cudnn", "pallas"],
-            pallas_chunks=[1, 10, 25],
+            impls=["xla_remat", "cudnn"],
             interpret=False,
         )
         payload = {"passed": ok, "results": res}
@@ -1046,12 +1031,7 @@ def main() -> int:
             ("cudnn", "off", 4, ""),
             ("cudnn", "off", 8, ""),
             ("cudnn", "off", 16, ""),
-            ("pallas", "off", 2, ""),
-            ("pallas", "off", 4, ""),
-            ("pallas", "off", 8, ""),
-            ("pallas", "off", 16, ""),
             ("xla", "freq_only", 8, "--xla_gpu_enable_latency_hiding_scheduler=true"),
-            ("pallas", "off", 8, "--xla_gpu_enable_latency_hiding_scheduler=true"),
             ("cudnn", "off", 8, "--xla_gpu_enable_latency_hiding_scheduler=true"),
         ]
         rows: List[Dict[str, Any]] = []

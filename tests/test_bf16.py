@@ -14,7 +14,7 @@ import optax
 
 from infer import change_fp_precision
 from labels import PACKED_TARGET_DIM
-from model import OutputSequenceGenerator, model_config
+from model import OutputSequenceGenerator, model_config, resolve_config_attention_size
 from rope import precompute_frequencies
 import train as train_module
 
@@ -22,15 +22,16 @@ import train as train_module
 def _tiny_model_config():
     cfg = dict(model_config)
     cfg.update(
-        transformer_hidden_dim=4,
+        sample_rate=1600,
+        dft_fmax=800.0,
         dft_hop_length=5,
         dft_n_fft=64,
-        dft_n_bins=16,
+        dft_short_n_fft=32,
         dft_backbone_channels=[4, 8],
-        num_transformer_layers=1,
-        num_transformer_heads=2,
-        attention_size=8,
-        transformer_dropout_rate=0.0,
+        dual_axis_dim=16,
+        dual_axis_heads=2,
+        num_dual_axis_layers=1,
+        dual_axis_dropout_rate=0.0,
         sdd_rate=0.0,
     )
     return cfg
@@ -74,7 +75,7 @@ def test_bf16_dtype_constants():
 def test_bf16_forward_preserves_dynamic_range_and_fp32_softmax():
     """BF16 dynamic range + FP32 softmax must handle magnitudes that overflow FP16."""
     # Magnitudes around 1e5 overflow fp16 (max ~65504) but stay finite in bf16 (~3.4e38)
-    # (seq, heads, head_dim), the layout SelfAttention passes to jax.nn.dot_product_attention
+    # (seq, heads, head_dim), the layout BatchedSelfAttention passes to jax.nn.dot_product_attention
     q = jnp.full((8, 1, 8), 1e5, dtype=jnp.bfloat16)
     k = jnp.full((8, 1, 8), 1.0, dtype=jnp.bfloat16)
     v = jnp.ones((8, 1, 8), dtype=jnp.bfloat16)
@@ -86,7 +87,7 @@ def test_bf16_forward_preserves_dynamic_range_and_fp32_softmax():
     key = jax.random.PRNGKey(0)
     model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, key)
     bf16_model = change_fp_precision(model, dtype=jnp.bfloat16)
-    rope = precompute_frequencies(cfg["attention_size"], 300)
+    rope = precompute_frequencies(resolve_config_attention_size(cfg), 300)
 
     x = jax.random.normal(jax.random.PRNGKey(1), (2, 100), dtype=jnp.bfloat16)
     (logits, probs), _ = bf16_model(x, state, rope, key=jax.random.PRNGKey(2), enable_dropout=True)
@@ -102,7 +103,7 @@ def test_compute_loss_uses_bf16_compute_and_fp32_loss():
     key = jax.random.PRNGKey(10)
     model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, key)
     bf16_model = change_fp_precision(model, dtype=jnp.bfloat16)
-    rope = precompute_frequencies(cfg["attention_size"], 300)
+    rope = precompute_frequencies(resolve_config_attention_size(cfg), 300)
 
     audio = jax.random.normal(jax.random.PRNGKey(11), (2, 2, 100), dtype=jnp.float16)
     events = jnp.zeros((2, 20, PACKED_TARGET_DIM), dtype=jnp.float16)
@@ -121,7 +122,7 @@ def test_compute_loss_uses_bf16_compute_and_fp32_loss():
 def test_bf16_train_keeps_fp32_master_weights_and_opt_state():
     cfg = _tiny_model_config()
     key = jax.random.PRNGKey(20)
-    rope = precompute_frequencies(cfg["attention_size"], 300)
+    rope = precompute_frequencies(resolve_config_attention_size(cfg), 300)
     model_ens, state_ens = _make_single_ensemble(cfg, key)
 
     tx = optax.chain(optax.clip_by_global_norm(1.0), optax.adamw(learning_rate=1e-3))
@@ -178,7 +179,7 @@ def test_bf16_train_skips_only_single_nan_step_without_poisoning():
     """A NaN batch skips only that step without rolling back earlier steps or poisoning opt_state."""
     cfg = _tiny_model_config()
     key = jax.random.PRNGKey(30)
-    rope = precompute_frequencies(cfg["attention_size"], 300)
+    rope = precompute_frequencies(resolve_config_attention_size(cfg), 300)
 
     tx = optax.adamw(learning_rate=1e-2)
 

@@ -277,29 +277,6 @@ def test_scaling_arms_params_macs_forward_and_grad_finite(arm: str):
     assert float(jnp.linalg.norm(grads.decoder.key_offset_head.weight)) > 0.0
 
 
-def test_1d_transformer_conditioned_decoder_finger_release_head():
-    cfg = dict(model_config)
-    cfg.update(
-        stem="dft-harmonic",
-        backbone="transformer",
-        dft_backbone_channels=[16, 24, 32],
-        transformer_hidden_dim=64,
-        num_transformer_layers=1,
-        num_transformer_heads=2,
-        attention_size=32,
-        sdd_rate=0.0,
-        finger_release_head=True,
-    )
-    model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(3))
-    rope = precompute_frequencies(get_model_attention_size(model), 64)
-    audio = jnp.zeros((2, 16_000), dtype=jnp.float32)
-    (logits, probs), _ = model(audio, state, rope, enable_dropout=False, attention_implementation="xla")
-    assert logits.key_frame.shape == (50, NUM_PIANO_KEYS)
-    assert logits.key_offset.shape == (50, NUM_PIANO_KEYS)
-    assert probs.core_heads().key_frame is None
-    assert logits.to_packed().shape == (50, PACKED_HEAD_DIM)
-
-
 # ---------------------------------------------------------------------------
 # 2. WSD LR Schedule + Checkpoint Retention + Warmup Telemetry
 # ---------------------------------------------------------------------------
@@ -549,7 +526,7 @@ def test_checkpoint_roundtrip_ffn_expansion_4_and_finger_release_head(tmp_path: 
         assert np.allclose(np.asarray(a), np.asarray(b), atol=1e-6)
 
     # Explicit mismatch on resume must raise clearly
-    resolved_cfg, step = train_mod.resolve_training_model_config(ckpt_dir, stem="dft")
+    resolved_cfg, step = train_mod.resolve_training_model_config(ckpt_dir, stem="dft-harmonic")
     assert step == 1
     assert resolved_cfg["dual_axis_ffn_expansion"] == 4.0
     assert resolved_cfg["finger_release_head"] is True

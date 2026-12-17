@@ -42,23 +42,25 @@ from labels import (
     velocity_norm_to_midi,
 )
 from losses import compute_factored_loss_breakdown, compute_transcription_loss
-from model import OutputSequenceGenerator, TranscriptionHeads, model_config
+from model import OutputSequenceGenerator, TranscriptionHeads, model_config, resolve_config_attention_size
 from rope import precompute_frequencies
 
 
 def _small_model_config(**overrides):
     cfg = dict(model_config)
     cfg.update(
-        stem="dft",
-        transformer_hidden_dim=8,
+        stem="dft-harmonic",
+        backbone="dual-axis",
+        sample_rate=1600,
+        dft_fmax=800.0,
         dft_hop_length=10,
         dft_n_fft=64,
-        dft_n_bins=16,
+        dft_short_n_fft=32,
         dft_backbone_channels=[4, 8],
-        num_transformer_layers=2,
-        num_transformer_heads=2,
-        attention_size=8,
-        transformer_dropout_rate=0.0,
+        dual_axis_dim=16,
+        dual_axis_heads=2,
+        num_dual_axis_layers=1,
+        dual_axis_dropout_rate=0.0,
         sdd_rate=0.0,
     )
     cfg.update(overrides)
@@ -68,7 +70,7 @@ def _small_model_config(**overrides):
 def test_factored_model_head_shapes_and_packing():
     cfg = _small_model_config()
     model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(0))
-    rope = precompute_frequencies(cfg["attention_size"], 64)
+    rope = precompute_frequencies(resolve_config_attention_size(cfg), 64)
     audio = jax.random.normal(jax.random.PRNGKey(1), (2, 100), dtype=jnp.float32)
 
     (logits, probs), _ = model(audio, state, rope)
@@ -284,9 +286,9 @@ def test_factored_model_jax_export_emits_5_coreml_outputs():
     jax_exported, hlo_module = export_model_to_stablehlo(
         model,
         state,
-        sample_rate=100,
-        duration=1.0,
-        attention_size=cfg["attention_size"],
+        sample_rate=cfg["sample_rate"],
+        duration=100.0 / cfg["sample_rate"],
+        attention_size=resolve_config_attention_size(cfg),
         max_pos=64,
         dtype=jnp.float32,
     )
@@ -303,7 +305,7 @@ def test_pr3_cpu_smoke_train_factored_heads_loss_decreases():
     """Smoke-train all 5 factored heads on targets built from note + pedal events."""
     cfg = _small_model_config()
     model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(80))
-    rope = precompute_frequencies(cfg["attention_size"], 64)
+    rope = precompute_frequencies(resolve_config_attention_size(cfg), 64)
 
     # Build realistic factored targets for 2 synthetic clips of 20 frames (dpf = 0.02s -> 0.4s)
     dpf = 0.02

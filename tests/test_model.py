@@ -18,10 +18,10 @@ from losses import compute_transcription_loss
 import model as model_module
 from export import export_model_to_stablehlo
 from model import (
+    BatchedSelfAttention,
+    DualAxisLayer,
     OutputSequenceGenerator,
-    SelfAttention,
     TranscriptionHeads,
-    TransformerLayer,
     model_config,
 )
 from rope import calculate_rope, precompute_frequencies
@@ -29,24 +29,26 @@ import train as train_module
 from train import evolve_model_ensemble
 
 
-def _manual_bidirectional_mha(sa: SelfAttention, x: jnp.ndarray, rope):
-    """Manual full-rank bidirectional MHA with RoPE reference."""
-    seq_len = x.shape[0]
-    q = calculate_rope(jax.vmap(sa.query_proj)(x).reshape(seq_len, sa.num_heads, sa.head_dim), rope)
-    k = calculate_rope(jax.vmap(sa.key_proj)(x).reshape(seq_len, sa.num_heads, sa.head_dim), rope)
-    v = jax.vmap(sa.value_proj)(x).reshape(seq_len, sa.num_heads, sa.head_dim)
+def _manual_bidirectional_mha(sa: BatchedSelfAttention, x: jnp.ndarray, rope):
+    """Manual full-rank bidirectional MHA with RoPE reference on `(B, T, C)`."""
+    batch, seq_len, _ = x.shape
+    q = (x @ jnp.transpose(sa.query_proj.weight)).reshape(batch, seq_len, sa.num_heads, sa.head_dim)
+    k = (x @ jnp.transpose(sa.key_proj.weight)).reshape(batch, seq_len, sa.num_heads, sa.head_dim)
+    v = (x @ jnp.transpose(sa.value_proj.weight)).reshape(batch, seq_len, sa.num_heads, sa.head_dim)
+    q = jax.vmap(calculate_rope, in_axes=(0, None))(q, rope)
+    k = jax.vmap(calculate_rope, in_axes=(0, None))(k, rope)
 
     scale = 1.0 / jnp.sqrt(jnp.array(sa.head_dim, dtype=jnp.float32))
-    logits = jnp.einsum("tnh,snh->nts", q.astype(jnp.float32), k.astype(jnp.float32)) * scale
+    logits = jnp.einsum("btnh,bsnh->bnts", q.astype(jnp.float32), k.astype(jnp.float32)) * scale
     weights = jax.nn.softmax(logits, axis=-1).astype(x.dtype)
-    attn = jnp.einsum("nts,snh->tnh", weights, v).reshape(seq_len, sa.num_heads * sa.head_dim)
-    return jax.vmap(sa.output_proj)(attn)
+    attn = jnp.einsum("bnts,bsnh->btnh", weights, v).reshape(batch, seq_len, sa.num_heads * sa.head_dim)
+    return attn @ jnp.transpose(sa.output_proj.weight)
 
 
 @pytest.mark.parametrize("seq_len", [1, 16, 250, 500])
 def test_self_attention_matches_manual_reference(seq_len):
     key = jax.random.PRNGKey(7)
-    sa = SelfAttention(
+    sa = BatchedSelfAttention(
         input_size=16,
         output_size=16,
         num_heads=4,
@@ -55,12 +57,12 @@ def test_self_attention_matches_manual_reference(seq_len):
         key=key,
     )
     rope = precompute_frequencies(4, 512)
-    x = jax.random.normal(jax.random.PRNGKey(8), (seq_len, 16))
+    x = jax.random.normal(jax.random.PRNGKey(8), (2, seq_len, 16))
 
     out = sa(x, rope, enable_dropout=False)
     ref = _manual_bidirectional_mha(sa, x, rope)
 
-    assert out.shape == (seq_len, 16)
+    assert out.shape == (2, seq_len, 16)
     assert jnp.all(jnp.isfinite(out))
     assert jnp.allclose(out, ref, atol=1e-5), float(jnp.max(jnp.abs(out - ref)))
 
@@ -68,7 +70,7 @@ def test_self_attention_matches_manual_reference(seq_len):
 def test_self_attention_is_global_and_bidirectional():
     """Perturbing the last token affects the first token and vice versa across 300 frames."""
     seq_len = 300
-    sa = SelfAttention(
+    sa = BatchedSelfAttention(
         input_size=16,
         output_size=16,
         num_heads=4,
@@ -77,31 +79,38 @@ def test_self_attention_is_global_and_bidirectional():
         key=jax.random.PRNGKey(11),
     )
     rope = precompute_frequencies(4, 512)
-    x = jax.random.normal(jax.random.PRNGKey(12), (seq_len, 16))
+    x = jax.random.normal(jax.random.PRNGKey(12), (2, seq_len, 16))
     base_out = sa(x, rope)
 
     # Perturb last token -> must affect token 0 (non-causal, global)
-    x_end = x.at[-1].add(10.0)
+    x_end = x.at[:, -1].add(10.0)
     out_end = sa(x_end, rope)
-    assert float(jnp.linalg.norm(out_end[0] - base_out[0])) > 1e-4
+    assert float(jnp.linalg.norm(out_end[:, 0] - base_out[:, 0])) > 1e-4
 
     # Perturb first token -> must affect last token (global)
-    x_start = x.at[0].add(10.0)
+    x_start = x.at[:, 0].add(10.0)
     out_start = sa(x_start, rope)
-    assert float(jnp.linalg.norm(out_start[-1] - base_out[-1])) > 1e-4
+    assert float(jnp.linalg.norm(out_start[:, -1] - base_out[:, -1])) > 1e-4
 
 
-def test_removed_local_mla_and_causal_mixers():
-    """LocalSelfAttention, AlternatingLocalAndGlobalAttention, and MLA KV bottleneck must be removed."""
-    assert not hasattr(model_module, "LocalSelfAttention")
-    assert not hasattr(model_module, "AlternatingLocalAndGlobalAttention")
-    assert not hasattr(model_module, "GeometricMixer")
+def test_removed_legacy_1d_and_causal_mixers():
+    """Legacy 1D Transformer, local/MLA mixers, and pre-v0.5.0 shims must be removed."""
+    for removed in (
+        "LocalSelfAttention",
+        "AlternatingLocalAndGlobalAttention",
+        "GeometricMixer",
+        "SelfAttention",
+        "TransformerLayer",
+        "TransformerStack",
+        "ConditionedDecoder",
+        "FeedForwardBlock",
+    ):
+        assert not hasattr(model_module, removed)
     assert "compressed_attention_q_size" not in model_config
     assert "compressed_attention_kv_size" not in model_config
+    assert "dual_axis_single_ffn" not in model_config
 
-    sa = SelfAttention(input_size=32, output_size=32, num_heads=4, head_dim=8, key=jax.random.PRNGKey(0))
-    assert not hasattr(sa, "kv_down_proj")
-    assert not hasattr(sa, "query_down_proj")
+    sa = BatchedSelfAttention(input_size=32, output_size=32, num_heads=4, head_dim=8, key=jax.random.PRNGKey(0))
     assert sa.query_proj.weight.shape == (32, 32)
     assert sa.key_proj.weight.shape == (32, 32)
     assert sa.value_proj.weight.shape == (32, 32)
@@ -109,7 +118,7 @@ def test_removed_local_mla_and_causal_mixers():
 
 
 def test_self_attention_dropout_and_inference_mode():
-    sa = SelfAttention(
+    sa = BatchedSelfAttention(
         input_size=16,
         output_size=16,
         num_heads=2,
@@ -118,7 +127,7 @@ def test_self_attention_dropout_and_inference_mode():
         key=jax.random.PRNGKey(20),
     )
     rope = precompute_frequencies(8, 64)
-    x = jax.random.normal(jax.random.PRNGKey(21), (16, 16))
+    x = jax.random.normal(jax.random.PRNGKey(21), (2, 16, 16))
 
     det_1 = sa(x, rope, enable_dropout=False, key=jax.random.PRNGKey(1))
     det_2 = sa(x, rope, enable_dropout=False, key=jax.random.PRNGKey(2))
@@ -132,24 +141,27 @@ def test_self_attention_dropout_and_inference_mode():
     assert jnp.allclose(inf_out, det_1)
 
 
-def test_transformer_layer_keeps_pre_ln_rope_geglu():
-    layer = TransformerLayer(
-        input_size=16,
-        attention_size=8,
-        intermediate_size=32,
+def test_dual_axis_layer_keeps_pre_ln_rope_geglu():
+    layer = DualAxisLayer(
+        hidden_dim=16,
         num_heads=2,
+        head_dim=8,
+        intermediate_dim=32,
         dropout_rate=0.0,
+        num_keys=8,
         key=jax.random.PRNGKey(30),
     )
-    assert isinstance(layer.attention_norm, eqx.nn.LayerNorm)
-    assert isinstance(layer.feed_forward_norm, eqx.nn.LayerNorm)
+    assert isinstance(layer.freq_attn_norm, eqx.nn.LayerNorm)
+    assert isinstance(layer.freq_ffn_norm, eqx.nn.LayerNorm)
+    assert isinstance(layer.time_attn_norm, eqx.nn.LayerNorm)
+    assert isinstance(layer.time_ffn_norm, eqx.nn.LayerNorm)
     # GEGLU doubles the first projection to 2 * intermediate_size
-    assert layer.feed_forward_block.attention_to_intermediate_proj.weight.shape == (64, 16)
-    assert layer.feed_forward_block.intermediate_to_attention_proj.weight.shape == (16, 32)
+    assert layer.time_ffn.in_proj.weight.shape == (64, 16)
+    assert layer.time_ffn.out_proj.weight.shape == (16, 32)
 
     # RoPE makes identical content at different positions distinguishable
     rope = precompute_frequencies(8, 64)
-    x = jax.random.normal(jax.random.PRNGKey(31), (12, 16))
+    x = jax.random.normal(jax.random.PRNGKey(31), (12, 8, 16))
     out_orig = layer(x, rope)
     out_rev = layer(x[::-1], rope)[::-1]
     assert not jnp.allclose(out_orig, out_rev)
@@ -158,16 +170,22 @@ def test_transformer_layer_keeps_pre_ln_rope_geglu():
 def _small_model_config(**overrides):
     cfg = dict(model_config)
     cfg.update(
-        stem="dft",
-        transformer_hidden_dim=8,
+        stem="dft-harmonic",
+        backbone="dual-axis",
+        sample_rate=1600,
         dft_hop_length=10,
         dft_n_fft=64,
-        dft_n_bins=16,
+        dft_short_n_fft=32,
+        dft_fmin=27.5,
+        dft_fmax=800.0,
         dft_backbone_channels=[4, 8],
-        num_transformer_layers=1,
-        num_transformer_heads=2,
-        attention_size=8,
-        transformer_dropout_rate=0.0,
+        harmonic_bins_per_octave=12,
+        harmonic_base_bins=24,
+        dual_axis_dim=8,
+        dual_axis_heads=2,
+        num_dual_axis_layers=1,
+        dual_axis_ffn_expansion=2.0,
+        dual_axis_dropout_rate=0.0,
         sdd_rate=0.5,
     )
     cfg.update(overrides)
@@ -175,12 +193,11 @@ def _small_model_config(**overrides):
 
 
 def test_jax_export_produces_coreml_friendly_stablehlo():
-    """Exporting SelfAttention and OutputSequenceGenerator via jax.export must emit CoreML-friendly StableHLO."""
-    # SelfAttention itself must use only elementary StableHLO ops (no custom_call, scatter, dynamic_slice)
-    sa = SelfAttention(input_size=16, output_size=16, num_heads=4, head_dim=4, key=jax.random.PRNGKey(39))
+    """Exporting BatchedSelfAttention and OutputSequenceGenerator via jax.export must emit CoreML-friendly StableHLO."""
+    sa = BatchedSelfAttention(input_size=16, output_size=16, num_heads=4, head_dim=4, key=jax.random.PRNGKey(39))
     rope = precompute_frequencies(4, 64)
     sa_exported = jax.export.export(jax.jit(lambda x: sa(x, rope)), platforms=("cpu",))(
-        jnp.zeros((32, 16), dtype=jnp.float32)
+        jnp.zeros((2, 32, 16), dtype=jnp.float32)
     )
     sa_mlir = sa_exported.mlir_module()
     assert "stablehlo.custom_call" not in sa_mlir
@@ -188,9 +205,10 @@ def test_jax_export_produces_coreml_friendly_stablehlo():
     assert "stablehlo.scatter" not in sa_mlir
 
     # Full model export must succeed in both float32 and float16 with no custom_call or scatter
-    cfg = _small_model_config(transformer_hidden_dim=8, dft_hop_length=10, num_transformer_layers=2)
+    cfg = _small_model_config(dual_axis_dim=8, dft_hop_length=10, num_dual_axis_layers=2)
     model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(40))
     model = eqx.nn.inference_mode(model)
+    head_dim = cfg["dual_axis_dim"] // cfg["dual_axis_heads"]
 
     for dtype in (jnp.float32, jnp.float16):
         cast_model = jax.tree_util.tree_map(
@@ -202,9 +220,10 @@ def test_jax_export_produces_coreml_friendly_stablehlo():
             state,
             sample_rate=100,
             duration=1.0,
-            attention_size=cfg["attention_size"],
+            attention_size=head_dim,
             max_pos=64,
             dtype=dtype,
+            optimize=True,
         )
         mlir_text = jax_exported.mlir_module()
         assert hlo_module is not None
@@ -214,9 +233,9 @@ def test_jax_export_produces_coreml_friendly_stablehlo():
 
 def test_cpu_smoke_train_loss_decreases():
     """A few gradient steps on CPU with synthetic data must reduce the factored training loss."""
-    cfg = _small_model_config(transformer_hidden_dim=8, dft_hop_length=10, num_transformer_layers=2, sdd_rate=0.0)
+    cfg = _small_model_config(dual_axis_dim=8, dft_hop_length=10, num_dual_axis_layers=2, sdd_rate=0.0)
     model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(50))
-    rope = precompute_frequencies(cfg["attention_size"], 64)
+    rope = precompute_frequencies(cfg["dual_axis_dim"] // cfg["dual_axis_heads"], 64)
 
     # Synthetic batch: (B=2, C=2, S=100) -> 10 frames (DFT hop 10)
     x = jax.random.normal(jax.random.PRNGKey(51), (2, 2, 100), dtype=jnp.float32)
@@ -284,9 +303,9 @@ def test_stochastic_depth_p_is_static_and_not_weight_decayed():
 def test_stochastic_depth_propagates_enable_dropout_and_respects_inference_mode():
     """enable_dropout must reach Blocks into the acoustic backbone."""
     key = jax.random.PRNGKey(2)
-    cfg = _small_model_config(sdd_rate=1.0, transformer_dropout_rate=0.0)
+    cfg = _small_model_config(sdd_rate=1.0, dual_axis_dropout_rate=0.0)
     model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, key)
-    rope = precompute_frequencies(cfg["attention_size"], 300)
+    rope = precompute_frequencies(cfg["dual_axis_dim"] // cfg["dual_axis_heads"], 300)
     x = jax.random.normal(key, (2, 400))
 
     # enable_dropout=False: deterministic, no blocks dropped
@@ -335,8 +354,8 @@ def test_evolve_model_ensemble_replaces_bottom_half():
 def test_train_propagates_evolved_model_ensemble(monkeypatch):
     """train() must re-flatten the evolved model_ensemble into flat_model instead of discarding it."""
     key = jax.random.PRNGKey(6)
-    cfg = _small_model_config(transformer_hidden_dim=4, dft_hop_length=5, num_transformer_layers=1)
-    rope = precompute_frequencies(cfg["attention_size"], 300)
+    cfg = _small_model_config(dual_axis_dim=8, dft_hop_length=5, num_dual_axis_layers=1)
+    rope = precompute_frequencies(cfg["dual_axis_dim"] // cfg["dual_axis_heads"], 300)
 
     ens_keys = jax.random.split(key, 4)
 
@@ -360,7 +379,12 @@ def test_train_propagates_evolved_model_ensemble(monkeypatch):
     sentinel_value = 1234.5
 
     def fake_testset_loss(*args, **kwargs):
-        return jnp.array([0.1, 0.2, 5.0, 6.0]), jnp.array([0.9] * 4), jnp.array([0.1] * 4), []
+        return {
+            "loss": jnp.array([0.1, 0.2, 5.0, 6.0]),
+            "hit_rate": jnp.array([0.9] * 4),
+            "eventized_diff": jnp.array([0.1] * 4),
+            "visualizations": [],
+        }
 
     def fake_evolve(m, scores, k):
         return jax.tree_util.tree_map(

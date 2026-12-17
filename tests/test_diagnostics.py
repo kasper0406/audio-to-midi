@@ -213,20 +213,25 @@ def test_train_logs_diagnostics_without_changing_training_behaviour(monkeypatch)
     """Diagnostics must log to TensorBoard while leaving trained weights bit-for-bit identical."""
     cfg = dict(model_config)
     cfg.update(
-        transformer_hidden_dim=4,
+        stem="dft-harmonic",
+        backbone="dual-axis",
+        sample_rate=1600,
         dft_hop_length=5,
         dft_n_fft=64,
-        dft_n_bins=16,
+        dft_short_n_fft=32,
+        dft_fmin=27.5,
+        dft_fmax=800.0,
         dft_backbone_channels=[4, 8],
-        num_transformer_layers=1,
-        num_transformer_heads=2,
-        attention_size=8,
-        compressed_attention_q_size=8,
-        compressed_attention_kv_size=8,
-        transformer_dropout_rate=0.0,
+        harmonic_bins_per_octave=12,
+        harmonic_base_bins=24,
+        dual_axis_dim=8,
+        dual_axis_heads=2,
+        num_dual_axis_layers=1,
+        dual_axis_ffn_expansion=2.0,
+        dual_axis_dropout_rate=0.0,
         sdd_rate=0.0,
     )
-    rope = precompute_frequencies(cfg["attention_size"], 300)
+    rope = precompute_frequencies(cfg["dual_axis_dim"] // cfg["dual_axis_heads"], 300)
     tx = optax.adamw(learning_rate=1e-3)
 
     def make_init():
@@ -249,16 +254,15 @@ def test_train_logs_diagnostics_without_changing_training_behaviour(monkeypatch)
     ]
 
     def fake_testset_loss(*args, **kwargs):
-        if kwargs.get("return_detailed"):
-            return (
-                np.array([1.2]),
-                np.array([0.8]),
-                np.array([5.0]),
-                np.array([1.0]),
-                np.array([2.0]),
-                [],
-            )
-        return np.array([1.2]), np.array([0.8]), np.array([5.0]), []
+        return {
+            "loss": np.array([1.2]),
+            "hit_rate": np.array([0.8]),
+            "eventized_diff": np.array([5.0]),
+            "phantom_note_diff": np.array([1.0]),
+            "missed_note_diff": np.array([2.0]),
+            "visualizations": [],
+            "mir_eval": None,
+        }
 
     monkeypatch.setattr(train_module, "compute_testset_loss", fake_testset_loss)
 
@@ -338,20 +342,23 @@ def test_train_logs_diagnostics_without_changing_training_behaviour(monkeypatch)
 
 def test_train_logs_per_head_losses_for_multi_ensemble(capsys):
     """Per-head loss logging works for multi-member ensembles."""
+    from model import resolve_config_attention_size
+
     cfg = dict(model_config)
     cfg.update(
-        transformer_hidden_dim=4,
+        sample_rate=1600,
+        dft_fmax=800.0,
         dft_hop_length=5,
         dft_n_fft=64,
-        dft_n_bins=16,
+        dft_short_n_fft=32,
         dft_backbone_channels=[4, 8],
-        num_transformer_layers=1,
-        num_transformer_heads=2,
-        attention_size=8,
-        transformer_dropout_rate=0.0,
+        dual_axis_dim=16,
+        dual_axis_heads=2,
+        num_dual_axis_layers=1,
+        dual_axis_dropout_rate=0.0,
         sdd_rate=0.0,
     )
-    rope = precompute_frequencies(cfg["attention_size"], 300)
+    rope = precompute_frequencies(resolve_config_attention_size(cfg), 300)
     tx = optax.adamw(learning_rate=1e-3)
     mesh = jax.experimental.mesh_utils.create_device_mesh((len(jax.devices()),))
 

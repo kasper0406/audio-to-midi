@@ -25,10 +25,7 @@ from eval_metrics import (
     TranscriptionMetrics,
     aggregate_metrics,
     compute_frame_metrics,
-    evaluate_decoded_events,
     evaluate_notes,
-    events_to_notes,
-    extract_reference_events_from_frames,
     load_notes_from_csv,
 )
 from model import OutputSequenceGenerator, model_config
@@ -187,44 +184,6 @@ def test_frame_metrics_and_fragmentation_blind_spot():
     assert m_frag.note_onset_offset_f1 == pytest.approx(0.0)
 
 
-def test_decoder_events_and_frame_target_roundtrip():
-    # Two notes on key 39 (C4 = MIDI 60) with a zero-gap re-attack, plus unused vocab slot 88
-    dpf = 0.02  # 50 fps
-    # Frame targets matching rust-plugins convert_to_frame_events
-    targets = np.zeros((100, MIDI_EVENT_VOCCAB_SIZE), dtype=np.float32)
-    for t in range(10, 30):
-        targets[t, 39] = max(np.exp(-0.05 * (t - 10)), 0.6)
-    targets[29, 39] = 0.0  # blank before re-attack at frame 30
-    for t in range(30, 60):
-        targets[t, 39] = max(np.exp(-0.05 * (t - 30)), 0.6)
-
-    ref_events = extract_reference_events_from_frames(targets)
-    assert ref_events == [(10, 39, 19, 7), (30, 39, 30, 7)]
-
-    # Include an out-of-range vocab slot 88 which must be ignored
-    est_events = [(10, 39, 19, 7), (30, 39, 30, 7), (5, 88, 10, 7)]
-    notes = events_to_notes(est_events, dpf, include_velocity=False)
-    assert len(notes) == 2
-    assert notes.velocities is None
-
-    notes_vel = events_to_notes(est_events, dpf, include_velocity=True)
-    assert notes_vel.velocities is not None
-    assert notes_vel.velocities[0] == pytest.approx(0.7 * 127.0)
-
-    metrics = evaluate_decoded_events(
-        est_events,
-        duration_per_frame=dpf,
-        ref_frame_targets=targets,
-        est_frame_roll=targets > 0.0,
-        hit_rate=1.0,
-    )
-    assert metrics.note_onset_f1 == pytest.approx(1.0)
-    assert metrics.note_onset_offset_f1 == pytest.approx(1.0)
-    assert metrics.note_onset_offset_velocity_f1 is None
-    assert metrics.frame_f1 == pytest.approx(1.0)
-    assert metrics.hit_rate == pytest.approx(1.0)
-
-
 def test_load_notes_from_csv_and_aggregate(tmp_path):
     csv_file = tmp_path / "sample.csv"
     csv_file.write_text(
@@ -352,22 +311,24 @@ def test_evaluate_dataset_smoke_and_json_output(tmp_path, monkeypatch):
 def test_validation_loop_reports_mir_eval_and_hit_rate(monkeypatch):
     """Tiny CPU smoke test verifying train.compute_testset_loss and train() log mir_eval + hit_rate."""
     from labels import DecodedTranscription, NoteEvent, build_factored_targets
+    from model import resolve_config_attention_size
 
     key = jax.random.PRNGKey(0)
     cfg = dict(model_config)
     cfg.update(
-        transformer_hidden_dim=4,
+        sample_rate=1600,
+        dft_fmax=800.0,
         dft_hop_length=5,
         dft_n_fft=64,
-        dft_n_bins=16,
+        dft_short_n_fft=32,
         dft_backbone_channels=[4, 8],
-        num_transformer_layers=1,
-        num_transformer_heads=2,
-        attention_size=8,
-        transformer_dropout_rate=0.0,
+        dual_axis_dim=16,
+        dual_axis_heads=2,
+        num_dual_axis_layers=1,
+        dual_axis_dropout_rate=0.0,
         sdd_rate=0.0,
     )
-    rope = precompute_frequencies(cfg["attention_size"], 300)
+    rope = precompute_frequencies(resolve_config_attention_size(cfg), 300)
 
     @eqx.filter_vmap(out_axes=(eqx.if_array(0), eqx.if_array(0)))
     def make_ens(k):
@@ -866,15 +827,16 @@ def test_real_output_sequence_generator_fixed_batch_padding_parity(monkeypatch):
 
     cfg = dict(model_config)
     cfg.update(
-        transformer_hidden_dim=4,
+        sample_rate=1600,
+        dft_fmax=800.0,
         dft_hop_length=5,
         dft_n_fft=64,
-        dft_n_bins=16,
+        dft_short_n_fft=32,
         dft_backbone_channels=[4, 8],
-        num_transformer_layers=1,
-        num_transformer_heads=2,
-        attention_size=8,
-        transformer_dropout_rate=0.0,
+        dual_axis_dim=16,
+        dual_axis_heads=2,
+        num_dual_axis_layers=1,
+        dual_axis_dropout_rate=0.0,
         sdd_rate=0.0,
     )
     model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(123))
@@ -993,15 +955,16 @@ def test_subprocess_evaluate_py_spawned_workers_never_import_jax(tmp_path):
     # Save a tiny real OutputSequenceGenerator checkpoint so `python evaluate.py` runs end-to-end.
     cfg = dict(model_config)
     cfg.update(
-        transformer_hidden_dim=4,
+        sample_rate=16_000,
+        dft_fmax=8000.0,
         dft_hop_length=320,
         dft_n_fft=64,
-        dft_n_bins=16,
+        dft_short_n_fft=32,
         dft_backbone_channels=[4, 8],
-        num_transformer_layers=1,
-        num_transformer_heads=2,
-        attention_size=8,
-        transformer_dropout_rate=0.0,
+        dual_axis_dim=16,
+        dual_axis_heads=2,
+        num_dual_axis_layers=1,
+        dual_axis_dropout_rate=0.0,
         sdd_rate=0.0,
     )
 
@@ -1119,15 +1082,16 @@ def test_subprocess_evaluate_py_exits_promptly_when_prefetch_blocked_on_fifo(tmp
     # Save a tiny real checkpoint so `python evaluate.py` runs end-to-end as a CLI subprocess.
     cfg = dict(model_config)
     cfg.update(
-        transformer_hidden_dim=4,
+        sample_rate=16_000,
+        dft_fmax=8000.0,
         dft_hop_length=320,
         dft_n_fft=64,
-        dft_n_bins=16,
+        dft_short_n_fft=32,
         dft_backbone_channels=[4, 8],
-        num_transformer_layers=1,
-        num_transformer_heads=2,
-        attention_size=8,
-        transformer_dropout_rate=0.0,
+        dual_axis_dim=16,
+        dual_axis_heads=2,
+        num_dual_axis_layers=1,
+        dual_axis_dropout_rate=0.0,
         sdd_rate=0.0,
     )
 

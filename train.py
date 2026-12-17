@@ -1,4 +1,4 @@
-from functools import partial, lru_cache
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Dict, Mapping, Optional, Sequence
 import argparse
@@ -10,8 +10,6 @@ import os
 import queue
 import shutil
 import threading
-import time
-import sys
 
 import equinox as eqx
 import jax
@@ -22,21 +20,16 @@ import optax
 import orbax.checkpoint as ocp
 from orbax.checkpoint.checkpoint_managers import preservation_policy as ocp_preservation_policy
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
-from jaxtyping import Array, Float
-from functools import reduce
-from more_itertools import chunked
+from jaxtyping import Array
 import numpy as np
-from collections import defaultdict
 from dataclasses import dataclass, replace
 import einops
 
-from audio_to_midi_dataset import AudioToMidiDatasetLoader, visualize_sample, MODEL_AUDIO_LENGTH
+from audio_to_midi_dataset import AudioToMidiDatasetLoader, MODEL_AUDIO_LENGTH
 from eval_metrics import aggregate_metrics, load_notes_from_csv
 from labels import FRAME_SLICE
 from losses import (
     DEFAULT_FRAME_PRIOR,
-    DEFAULT_LOSS_OPTIONS,
-    DEFAULT_LOSS_WEIGHTS,
     DEFAULT_TRAIN_LOSS_OPTIONS,
     DEFAULT_TRAIN_LOSS_WEIGHTS,
     LOSS_HEAD_NAMES,
@@ -64,7 +57,6 @@ from model import (
 from stems import DEFAULT_HOP_LENGTH, VALID_STEMS
 from infer import (
     change_fp_precision,
-    checkpoint_has_item,
     restore_model_parameters,
     detailed_event_loss,
     get_model_attention_size,
@@ -73,7 +65,6 @@ from infer import (
     resolve_checkpoint_model_config,
 )
 from grain_loader import (
-    AudioToMidiSource,
     TransformSettings,
     create_dataset_loader,
     derive_deterministic_seed,
@@ -518,7 +509,6 @@ def resolve_training_model_config(
     dual_axis_heads: Optional[int] = None,
     num_dual_axis_layers: Optional[int] = None,
     dual_axis_ffn_expansion: Optional[float] = None,
-    dual_axis_single_ffn: Optional[bool] = None,
     finger_release_head: Optional[bool] = None,
     decoder_feedback_kernel_size: Optional[int] = None,
     finger_release_refine: Optional[bool] = None,
@@ -559,9 +549,6 @@ def resolve_training_model_config(
             raise ValueError(f"{name} must be an integer, got {val!r}")
         return int(val)
 
-    resolved_da_single_ffn = _require_optional_bool(
-        "dual_axis_single_ffn", dual_axis_single_ffn, model_config["dual_axis_single_ffn"]
-    )
     resolved_finger_release = _require_optional_bool(
         "finger_release_head", finger_release_head, model_config["finger_release_head"]
     )
@@ -617,7 +604,6 @@ def resolve_training_model_config(
         active_config["dual_axis_heads"] = resolved_da_heads
         active_config["num_dual_axis_layers"] = resolved_da_layers
         active_config["dual_axis_ffn_expansion"] = resolved_da_ffn_exp
-        active_config["dual_axis_single_ffn"] = resolved_da_single_ffn
         active_config["finger_release_head"] = resolved_finger_release
         active_config["decoder_feedback_kernel_size"] = resolved_fb_k
         active_config["finger_release_refine"] = resolved_fr_refine
@@ -667,14 +653,6 @@ def resolve_training_model_config(
             f"Cannot resume checkpoint at {ckpt_dir} (step {step_to_restore}) with "
             f"--dual-axis-ffn-expansion={resolved_da_ffn_exp}: checkpoint was saved with "
             f"dual_axis_ffn_expansion={resolved['dual_axis_ffn_expansion']}."
-        )
-    if "dual_axis_single_ffn" in explicit and resolved_da_single_ffn != bool(
-        resolved.get("dual_axis_single_ffn", False)
-    ):
-        raise ValueError(
-            f"Cannot resume checkpoint at {ckpt_dir} (step {step_to_restore}) with "
-            f"--dual-axis-single-ffn={resolved_da_single_ffn}: checkpoint was saved with "
-            f"dual_axis_single_ffn={bool(resolved.get('dual_axis_single_ffn', False))}."
         )
     if "finger_release_head" in explicit and resolved_finger_release != bool(
         resolved.get("finger_release_head", False)
@@ -1263,7 +1241,6 @@ def train(
     loss_options: Optional[LossOptions] = None,
     adam_learning_rate_schedule: Optional[Callable] = None,
 ):
-    start_time = time.time()
     if int(minibatch_size) < 1:
         raise ValueError(f"minibatch_size must be >= 1, got {minibatch_size}")
     minibatch_size = int(minibatch_size)
@@ -1305,10 +1282,6 @@ def train(
     logger = TrainingMetricsLogger(summary_writer)
     monitoring_config = MonitoringConfig()
     monitoring_state = MonitoringState.create()
-
-    testset_hitrates = {}
-    for name in testset_dirs.keys():
-        testset_hitrates[name] = sys.float_info.max
 
     if use_ema:
         ema_params_ensemble = (
@@ -2030,26 +2003,13 @@ def train(
                         batch_sharding,
                         **eval_kwargs,
                     )
-                    if isinstance(eval_result, dict):
-                        testset_loss = eval_result["loss"]
-                        hit_rate = eval_result["hit_rate"]
-                        eventized_diff = eval_result["eventized_diff"]
-                        phantom_note_diff = eval_result.get("phantom_note_diff", np.zeros_like(testset_loss))
-                        missed_note_diff = eval_result.get("missed_note_diff", np.zeros_like(testset_loss))
-                        visualizations = eval_result["visualizations"]
-                        mir_eval_list = eval_result.get("mir_eval")
-                    elif len(eval_result) == 6:
-                        testset_loss, hit_rate, eventized_diff, phantom_note_diff, missed_note_diff, visualizations = eval_result
-                        mir_eval_list = None
-                    elif len(eval_result) == 5:
-                        testset_loss, hit_rate, eventized_diff, visualizations, mir_eval_list = eval_result
-                        phantom_note_diff = np.zeros_like(testset_loss)
-                        missed_note_diff = np.zeros_like(testset_loss)
-                    else:
-                        testset_loss, hit_rate, eventized_diff, visualizations = eval_result
-                        phantom_note_diff = np.zeros_like(testset_loss)
-                        missed_note_diff = np.zeros_like(testset_loss)
-                        mir_eval_list = None
+                    testset_loss = eval_result["loss"]
+                    hit_rate = eval_result["hit_rate"]
+                    eventized_diff = eval_result["eventized_diff"]
+                    phantom_note_diff = eval_result.get("phantom_note_diff", np.zeros_like(testset_loss))
+                    missed_note_diff = eval_result.get("missed_note_diff", np.zeros_like(testset_loss))
+                    visualizations = eval_result["visualizations"]
+                    mir_eval_list = eval_result.get("mir_eval")
 
                     if mir_eval_list:
                         primary_metrics = mir_eval_list[0]
@@ -2256,10 +2216,6 @@ def create_learning_rate_schedule(
         schedules=[warmup_fn, cosine_fn],
         boundaries=[warmup_steps],
     )
-
-def score_by_checkpoint_metrics(metrics):
-    mean_score = float(np.mean(np.array(list(metrics.values()))))
-    return mean_score
 
 def get_recombination_replaced_indices(ensemble_scores) -> list[int]:
     """Return the losing ensemble member indices replaced by ``evolve_model_ensemble``."""
@@ -3022,9 +2978,8 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         default=DEFAULT_BATCH_SIZE,
         action=_TrackExplicitInt,
         help=(
-            f"Microbatch size per gradient accumulation step (default: {DEFAULT_BATCH_SIZE} for "
-            f"1D transformer, {DEFAULT_DUAL_AXIS_MINIBATCH_SIZE} for --backbone dual-axis). "
-            f"Must divide {DEFAULT_BATCH_SIZE}."
+            f"Microbatch size per gradient accumulation step "
+            f"(default: {DEFAULT_DUAL_AXIS_MINIBATCH_SIZE}). Must divide {DEFAULT_BATCH_SIZE}."
         ),
     )
     parser.add_argument(
@@ -3061,7 +3016,7 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         default="auto",
         help=(
             "Attention backend for biased Dual-Axis frequency attention: 'auto' (currently 'xla'), "
-            "'xla', 'cudnn', or 'pallas' (fused SRAM Pallas-Triton kernel with non-atomic dBias)."
+            "'xla', or 'cudnn'."
         ),
     )
     parser.add_argument(
@@ -3130,7 +3085,7 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         choices=VALID_BACKBONES,
         default=model_config["backbone"],
         action=_TrackExplicitInt,
-        help=f"Sequence mixer backbone: 'transformer' (1D) or 'dual-axis' (Freq+Time) (default: {model_config['backbone']}).",
+        help=f"Sequence mixer backbone (default: {model_config['backbone']}).",
     )
     parser.add_argument(
         "--dual-axis-dim",
@@ -3161,15 +3116,6 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         help=(
             "FFN intermediate expansion multiplier (> 0) for --backbone dual-axis "
             f"(default: {model_config['dual_axis_ffn_expansion']})."
-        ),
-    )
-    parser.add_argument(
-        "--dual-axis-single-ffn",
-        action=_TrackExplicitBooleanOptionalAction,
-        default=bool(model_config["dual_axis_single_ffn"]),
-        help=(
-            "Omit per-layer freq_ffn in Dual-Axis blocks (FreqAttn -> TimeAttn -> time_ffn) "
-            "uniformly across all layers (default: disabled)."
         ),
     )
     parser.add_argument(
@@ -3656,13 +3602,6 @@ def parse_args(
     if "finger_release_refine" in explicit_args and "finger_release_head" in explicit_args:
         if args.finger_release_refine and not args.finger_release_head:
             parser.error("--finger-release-refine requires --finger-release-head")
-    if "backbone" in explicit_args and args.backbone != "dual-axis":
-        if "dual_axis_single_ffn" in explicit_args and args.dual_axis_single_ffn:
-            parser.error("--dual-axis-single-ffn is only valid with --backbone dual-axis")
-        if "decoder_feedback_kernel_size" in explicit_args and args.decoder_feedback_kernel_size != 0:
-            parser.error("--decoder-feedback-kernel-size > 0 is only valid with --backbone dual-axis")
-        if "finger_release_refine" in explicit_args and args.finger_release_refine:
-            parser.error("--finger-release-refine is only valid with --backbone dual-axis")
 
     if not math.isfinite(args.lr_min_ratio) or not (0.0 <= args.lr_min_ratio <= 1.0):
         parser.error(f"--lr-min-ratio must be finite and in [0.0, 1.0], got {args.lr_min_ratio}")
@@ -3749,7 +3688,6 @@ def main():
         dual_axis_heads=int(args.dual_axis_heads),
         num_dual_axis_layers=int(args.dual_axis_layers),
         dual_axis_ffn_expansion=float(args.dual_axis_ffn_expansion),
-        dual_axis_single_ffn=bool(args.dual_axis_single_ffn),
         finger_release_head=bool(args.finger_release_head),
         decoder_feedback_kernel_size=int(args.decoder_feedback_kernel_size),
         finger_release_refine=bool(args.finger_release_refine),
@@ -3952,8 +3890,6 @@ def main():
     device_mesh = mesh_utils.create_device_mesh((num_devices,))
     _batch_mesh, replicate_everywhere, _batch_sharding = create_training_shardings(device_mesh)
 
-    sample_rate = AudioToMidiDatasetLoader.SAMPLE_RATE
-    audio_duration = MODEL_AUDIO_LENGTH
     num_model_output_frames = compute_model_output_frames(1, sample_rate, audio_duration, audio_to_midi_ensemble, model_states, rope_freqs)
     print(f"Model output frames: {num_model_output_frames}")
 
@@ -4124,7 +4060,6 @@ def main():
     print(
         f"Starting training with stem_mono={active_config['stem_mono']}, "
         f"dual_axis_ffn_expansion={active_config['dual_axis_ffn_expansion']}, "
-        f"dual_axis_single_ffn={active_config.get('dual_axis_single_ffn', False)}, "
         f"decoder_feedback_kernel_size={active_config.get('decoder_feedback_kernel_size', 0)}, "
         f"finger_release_head={include_finger_release}, "
         f"finger_release_refine={active_config.get('finger_release_refine', False)} "

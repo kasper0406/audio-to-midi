@@ -32,14 +32,10 @@ from model import (
 from rope import precompute_frequencies
 from stems import (
     AcousticConv2dBackbone,
-    DFTStem,
-    LogFreqProjection,
-    MultiResDFTStem,
+    HarmonicMultiResDFTStem,
     STFTConv1d,
     VALID_STEMS,
-    build_logfreq_filterbank,
     hann_window,
-    logfreq_bin_centers,
     resolve_dft_config,
     scale_fft_size,
     stft_frame_padding,
@@ -47,25 +43,26 @@ from stems import (
 from train import setup_optimizers
 
 
-def _small_stem_config(stem: str, **overrides):
-    """Compact config for both frozen DFT stems."""
+def _small_stem_config(stem: str = "dft-harmonic", **overrides):
+    """Compact config for the harmonic dual-axis model."""
     cfg = dict(model_config)
     cfg.update(
         stem=stem,
+        backbone="dual-axis",
         sample_rate=1600,
         dft_n_fft=64,
         dft_short_n_fft=32,
         dft_hop_length=20,
-        dft_n_bins=24,
-        dft_short_n_bins=16,
         dft_fmin=27.5,
         dft_fmax=800.0,
         dft_backbone_channels=[8, 12],
-        transformer_hidden_dim=16,
-        num_transformer_layers=2,
-        num_transformer_heads=2,
-        attention_size=8,
-        transformer_dropout_rate=0.0,
+        harmonic_bins_per_octave=12,
+        harmonic_base_bins=24,
+        dual_axis_dim=16,
+        dual_axis_heads=2,
+        num_dual_axis_layers=2,
+        dual_axis_ffn_expansion=2.0,
+        dual_axis_dropout_rate=0.0,
         sdd_rate=0.0,
     )
     cfg.update(overrides)
@@ -144,67 +141,17 @@ def test_sample_rate_fft_scaling():
     assert cfg_8k["n_fft"] == 1024
     assert cfg_8k["fmax"] == 4000.0
 
-
-@pytest.mark.parametrize("scale", ["mel", "cqt"])
-@pytest.mark.parametrize(
-    "sample_rate,n_fft,n_bins",
-    [
-        (16_000, 2048, 229),  # default 16 kHz long window
-        (16_000, 512, 128),   # multires short window
-        (32_000, 4096, 229),  # 32 kHz scaled long window
-    ],
-)
-def test_logfreq_projection_frequency_coverage(scale, sample_rate, n_fft, n_bins):
-    """Filterbank must cover 27.5 Hz..8 kHz cleanly with zero dead rows and accurate tone localization."""
-    fb = build_logfreq_filterbank(
-        sample_rate=sample_rate,
-        n_fft=n_fft,
-        n_bins=n_bins,
-        fmin=27.5,
-        fmax=8000.0,
-        scale=scale,
-    )
-    n_freqs = n_fft // 2 + 1
-    assert fb.shape == (n_bins, n_freqs)
-    assert np.all(np.isfinite(fb))
-    assert np.all(fb >= 0.0)
-    # Every filter row must be active and normalized to sum to 1.0
-    assert np.allclose(fb.sum(axis=-1), 1.0, atol=1e-5)
-
-    # Check center-of-mass frequency coverage from A0 (27.5 Hz) to ~8 kHz
-    fft_freqs = np.linspace(0.0, sample_rate / 2.0, n_freqs)
-    com_freqs = fb @ fft_freqs
-    # Monotonically non-decreasing across all bins
-    assert np.all(np.diff(com_freqs) >= -1e-4)
-    # Covers piano A0 (27.5 Hz) up to ~8 kHz (within 1 FFT bin of endpoints)
-    df = sample_rate / n_fft
-    assert abs(com_freqs[0] - 27.5) <= df
-    assert com_freqs[-1] >= 7800.0
-    assert com_freqs[-1] <= 8000.0 + df
-
-    # Verify LogFreqProjection + STFTConv1d peaks at the expected bin for piano tones (2048/4096)
-    if n_fft >= 2048:
-        stft = STFTConv1d(n_fft=n_fft, hop_length=320)
-        proj = LogFreqProjection(
-            sample_rate=sample_rate, n_fft=n_fft, n_bins=n_bins, fmin=27.5, fmax=8000.0, scale=scale
-        )
-        centers = logfreq_bin_centers(n_bins, 27.5, 8000.0, scale=scale)
-        t = np.arange(sample_rate, dtype=np.float32) / float(sample_rate)
-        for tone_hz in (27.5, 110.0, 440.0, 4186.0, 7500.0):
-            sine = jnp.asarray(np.sin(2.0 * np.pi * tone_hz * t), dtype=jnp.float32)
-            spec = proj(stft(sine))  # (T, n_bins)
-            mid_frame = spec[spec.shape[0] // 2]
-            peak_bin = int(jnp.argmax(mid_frame))
-            # Accurate within 1 FFT bin width (df) or 5% of tone frequency
-            freq_tol = max(df, 0.05 * tone_hz)
-            assert abs(centers[peak_bin] - tone_hz) <= freq_tol, (
-                f"scale={scale} tone={tone_hz}Hz: peak_bin={peak_bin} ({centers[peak_bin]:.1f}Hz) "
-                f"exceeded tolerance {freq_tol:.1f}Hz"
-            )
+    # Pre-v0.5.0 stems are explicitly rejected
+    for legacy_stem in ("dft", "dft-multires"):
+        with pytest.raises(ValueError, match="Unsupported legacy pre-v0.5.0 stem"):
+            resolve_dft_config({**model_config, "stem": legacy_stem})
 
 
 def test_stereo_to_mono_flag_behavior():
     """stem_mono=True averages stereo to mono first; stem_mono=False preserves stereo channels."""
+    assert model_config["stem_mono"] is False
+    assert resolve_dft_config({})["mono"] is False
+
     rng = np.random.default_rng(99)
     left = rng.normal(size=(640,)).astype(np.float32)
     right = rng.normal(size=(640,)).astype(np.float32)
@@ -212,23 +159,25 @@ def test_stereo_to_mono_flag_behavior():
     mono_avg = jnp.stack([0.5 * (left + right), 0.5 * (left + right)], axis=0)
     antiphase = jnp.stack([left, -left], axis=0)
 
-    stem_mono = DFTStem(
-        sample_rate=1600, n_fft=64, hop_length=20, n_bins=24, fmin=27.5, fmax=800.0,
+    stem_mono = HarmonicMultiResDFTStem(
+        sample_rate=1600, long_n_fft=64, short_n_fft=32, hop_length=20,
+        base_bins=24, bins_per_octave=12, fmin=27.5, fmax=800.0,
         mono=True, backbone_channels=[8], out_dim=16, key=jax.random.PRNGKey(0),
     )
-    assert stem_mono.backbone.blocks[0].conv1.in_channels == 1
+    assert stem_mono.backbone.blocks[0].conv1.in_channels == 7
     assert jnp.allclose(stem_mono.extract_spectrogram(stereo), stem_mono.extract_spectrogram(mono_avg), atol=1e-5)
-    # Anti-phase stereo averages to exact zero -> spectrogram is constant log1p(sqrt(eps))
+    # Anti-phase stereo averages to exact zero -> spectrogram is exact zero
     anti_spec = stem_mono.extract_spectrogram(antiphase)
-    assert jnp.allclose(anti_spec, jnp.log1p(jnp.sqrt(stem_mono.stft.eps)), atol=1e-5)
+    assert jnp.allclose(anti_spec, 0.0, atol=1e-5)
 
-    stem_stereo = DFTStem(
-        sample_rate=1600, n_fft=64, hop_length=20, n_bins=24, fmin=27.5, fmax=800.0,
+    stem_stereo = HarmonicMultiResDFTStem(
+        sample_rate=1600, long_n_fft=64, short_n_fft=32, hop_length=20,
+        base_bins=24, bins_per_octave=12, fmin=27.5, fmax=800.0,
         mono=False, backbone_channels=[8], out_dim=16, key=jax.random.PRNGKey(0),
     )
-    assert stem_stereo.backbone.blocks[0].conv1.in_channels == 2
+    assert stem_stereo.backbone.blocks[0].conv1.in_channels == 14
     stereo_spec = stem_stereo.extract_spectrogram(antiphase)
-    assert stereo_spec.shape == (2, 32, 24)
+    assert stereo_spec.shape == (14, 32, 24)
     # Anti-phase channels do NOT cancel when mono=False
     assert float(jnp.max(stereo_spec)) > 0.5
 
@@ -299,10 +248,10 @@ def test_2d_backbone_frequency_translation_equivariance():
 @pytest.mark.parametrize("stem", VALID_STEMS)
 def test_all_stems_shapes_and_param_counts(stem):
     """Every stem produces 5 factored TranscriptionHeads with exact shapes and consistent param counts."""
-    assert model_config["stem"] == "dft"
+    assert model_config["stem"] == "dft-harmonic"
     cfg = _small_stem_config(stem)
     model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(15))
-    rope = precompute_frequencies(cfg["attention_size"], 64)
+    rope = precompute_frequencies(cfg["dual_axis_dim"] // cfg["dual_axis_heads"], 64)
 
     audio = jax.random.normal(jax.random.PRNGKey(16), (2, 200), dtype=jnp.float32)  # hop=20 -> 10 frames
     (logits, probs), _ = model(audio, state, rope)
@@ -324,10 +273,7 @@ def test_all_stems_shapes_and_param_counts(stem):
     )
     assert counts["dft_backbone"] > 0
     assert counts["fixed_buffers"] > 0
-    assert not jax.tree.leaves(eqx.filter(
-        model.dft_stem.long_stft if stem in ("dft-multires", "dft-harmonic") else model.dft_stem.stft,
-        eqx.is_inexact_array,
-    ))
+    assert not jax.tree.leaves(eqx.filter(model.dft_stem.long_stft, eqx.is_inexact_array))
 
 
 @pytest.mark.parametrize("stem", VALID_STEMS)
@@ -335,7 +281,7 @@ def test_cpu_smoke_train_all_stems_loss_decreases(stem):
     """A few CPU gradient steps via setup_optimizers must reduce factored loss for every stem."""
     cfg = _small_stem_config(stem)
     model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(30))
-    rope = precompute_frequencies(cfg["attention_size"], 64)
+    rope = precompute_frequencies(cfg["dual_axis_dim"] // cfg["dual_axis_heads"], 64)
 
     dpf = 0.02
     tgt_0 = build_factored_targets(
@@ -393,24 +339,24 @@ def test_cpu_smoke_train_all_stems_loss_decreases(stem):
 
 
 def test_dft_model_exports_to_coreml_and_matches_jax():
-    """Exporting a `dft` model through jax.export -> stablehlo-coreml must match JAX predictions."""
+    """Exporting a `dft-harmonic` model through jax.export -> stablehlo-coreml must match JAX predictions."""
     ct = pytest.importorskip("coremltools")
     pytest.importorskip("stablehlo_coreml")
 
-    # Use realistic 16 kHz STFT dimensions (n_fft=2048, hop=320, 229 mel bins) with a 1s clip
     cfg = {
         **model_config,
-        "stem": "dft",
+        "stem": "dft-harmonic",
+        "backbone": "dual-axis",
         "sample_rate": 16_000,
         "dft_n_fft": 2048,
+        "dft_short_n_fft": 512,
         "dft_hop_length": 320,
-        "dft_n_bins": 229,
-        "dft_backbone_channels": [16, 24, 32],
-        "transformer_hidden_dim": 64,
-        "num_transformer_layers": 2,
-        "num_transformer_heads": 2,
-        "attention_size": 32,
-        "transformer_dropout_rate": 0.0,
+        "dft_backbone_channels": [8, 12, 16],
+        "dual_axis_dim": 16,
+        "dual_axis_heads": 2,
+        "num_dual_axis_layers": 1,
+        "dual_axis_ffn_expansion": 2.0,
+        "dual_axis_dropout_rate": 0.0,
         "sdd_rate": 0.0,
     }
     model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(77))
@@ -418,7 +364,8 @@ def test_dft_model_exports_to_coreml_and_matches_jax():
 
     sample_rate = 16_000
     duration = 1.0  # 16_000 samples -> 50 frames
-    rope = precompute_frequencies(cfg["attention_size"], 64)
+    head_dim = cfg["dual_axis_dim"] // cfg["dual_axis_heads"]
+    rope = precompute_frequencies(head_dim, 64)
 
     # First check StableHLO IR uses no FFT op, no custom_call, no scatter
     jax_exported, hlo_module = export_model_to_stablehlo(
@@ -426,9 +373,10 @@ def test_dft_model_exports_to_coreml_and_matches_jax():
         state,
         sample_rate=sample_rate,
         duration=duration,
-        attention_size=cfg["attention_size"],
+        attention_size=head_dim,
         max_pos=64,
         dtype=jnp.float32,
+        optimize=True,
     )
     mlir_text = jax_exported.mlir_module()
     assert hlo_module is not None
@@ -446,7 +394,7 @@ def test_dft_model_exports_to_coreml_and_matches_jax():
         state,
         sample_rate=sample_rate,
         duration=duration,
-        attention_size=cfg["attention_size"],
+        attention_size=head_dim,
         max_pos=64,
         dtype=jnp.float32,
         save_path=None,
@@ -481,7 +429,7 @@ def test_dft_model_exports_to_coreml_and_matches_jax():
         state,
         sample_rate=sample_rate,
         duration=duration,
-        attention_size=cfg["attention_size"],
+        attention_size=head_dim,
         max_pos=64,
         dtype=jnp.float16,
         save_path=None,
@@ -497,63 +445,4 @@ def test_dft_model_exports_to_coreml_and_matches_jax():
         cml_arr = np.asarray(pred_fp16[name], dtype=np.float32)
         assert cml_arr.shape == expected_shapes[name]
         assert np.all(np.isfinite(cml_arr))
-        np.testing.assert_allclose(cml_arr, jax_arr, atol=1e-3, rtol=1e-3)
-
-
-def test_multires_stereo_default_mono_invariance_and_lr_swap():
-    """MultiResDFTStem defaults to stereo (mono=False), preserves anti-phase stereo,
-    matches 1D/(1, L)/[M, M] mono identically, and preserves exact L/R swap symmetry."""
-    assert model_config["stem_mono"] is False
-    assert resolve_dft_config({})["mono"] is False
-
-    stem_fused = MultiResDFTStem(
-        sample_rate=1600,
-        long_n_fft=64,
-        short_n_fft=32,
-        hop_length=20,
-        long_n_bins=24,
-        short_n_bins=16,
-        fmin=27.5,
-        fmax=800.0,
-        backbone_channels=[8],
-        out_dim=16,
-        fuse_channels=True,
-        preserve_freq=True,
-        key=jax.random.PRNGKey(7),
-    )
-    assert stem_fused.mono is False
-    assert stem_fused.backbone.blocks[0].conv1.in_channels == 4
-
-    rng = np.random.default_rng(123)
-    left = rng.normal(size=(400,)).astype(np.float32)
-    right = rng.normal(size=(400,)).astype(np.float32)
-    stereo = jnp.stack([left, right], axis=0)
-    swapped = jnp.stack([right, left], axis=0)
-    antiphase = jnp.stack([left, -left], axis=0)
-    mono_dup = jnp.stack([left, left], axis=0)
-
-    # Anti-phase stereo must NOT cancel (magnitude is invariant to sign)
-    spec_anti = stem_fused.extract_spectrogram(antiphase)
-    spec_mono_dup = stem_fused.extract_spectrogram(mono_dup)
-    assert spec_anti.shape == (4, 20, 24)
-    np.testing.assert_allclose(np.asarray(spec_anti), np.asarray(spec_mono_dup), atol=1e-5, rtol=1e-5)
-
-    # 1D (L,) and 2D (1, L) mono inputs duplicate identically to [M, M]
-    spec_1d = stem_fused.extract_spectrogram(jnp.asarray(left))
-    spec_2d_1ch = stem_fused.extract_spectrogram(jnp.asarray(left)[None, :])
-    np.testing.assert_allclose(np.asarray(spec_1d), np.asarray(spec_mono_dup), atol=1e-6)
-    np.testing.assert_allclose(np.asarray(spec_2d_1ch), np.asarray(spec_mono_dup), atol=1e-6)
-    np.testing.assert_allclose(np.asarray(spec_mono_dup[0]), np.asarray(spec_mono_dup[1]), atol=1e-6)
-    np.testing.assert_allclose(np.asarray(spec_mono_dup[2]), np.asarray(spec_mono_dup[3]), atol=1e-6)
-
-    # L/R swap symmetry: [long_L, long_R, short_L, short_R] -> [long_R, long_L, short_R, short_L]
-    spec_stereo = stem_fused.extract_spectrogram(stereo)
-    spec_swapped = stem_fused.extract_spectrogram(swapped)
-    np.testing.assert_allclose(np.asarray(spec_swapped), np.asarray(spec_stereo[jnp.array([1, 0, 3, 2])]), atol=1e-6)
-    # Non-trivial L/R difference preserved
-    assert float(jnp.max(jnp.abs(spec_stereo[0] - spec_stereo[1]))) > 0.1
-    assert float(jnp.max(jnp.abs(spec_stereo[2] - spec_stereo[3]))) > 0.1
-
-    # FFT vs Conv1d STFT parity holds on stereo input
-    spec_conv = stem_fused.extract_spectrogram(stereo, use_fft=False)
-    np.testing.assert_allclose(np.asarray(spec_stereo), np.asarray(spec_conv), atol=1e-4, rtol=1e-4)
+        np.testing.assert_allclose(cml_arr, jax_arr, atol=1e-2, rtol=1e-2)

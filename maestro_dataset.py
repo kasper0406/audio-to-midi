@@ -53,12 +53,10 @@ from audio_to_midi_dataset import (
 from eval_metrics import NoteList, NUM_PIANO_KEYS, PIANO_MAX_MIDI, PIANO_MIN_MIDI
 from grain_loader import TransformSettings, create_dataset_loader, derive_deterministic_seed, rebatch_chunks
 from labels import (
-    FRAME_OFFSET,
     FRAME_SLICE,
     KEY_FRAME_SLICE,
     KEY_OFFSET_SLICE,
     OFFSET_SLICE,
-    ONSET_OFFSET,
     ONSET_SLICE,
     PACKED_HEAD_DIM,
     PACKED_TARGET_DIM,
@@ -68,7 +66,6 @@ from labels import (
     PEDAL_SLICE,
     VELOCITY_MASK_OFFSET,
     VELOCITY_MASK_SLICE,
-    VELOCITY_OFFSET,
     VELOCITY_SLICE,
     EventIntervalIndex,
     NoteEvent as LabelNoteEvent,

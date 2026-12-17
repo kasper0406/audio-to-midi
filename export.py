@@ -2,7 +2,6 @@ import argparse
 from pathlib import Path
 from typing import Optional, Sequence
 
-import equinox as eqx
 import jax
 import equinox.internal as eqxi
 from jax._src.lib.mlir import ir
@@ -146,22 +145,17 @@ def export_model_to_coreml(
     unroll_transformer: bool = True,
     optimize: bool = True,
     fp16_compute: bool | None = None,
-    remove_fp16_cast: bool | None = None,
     include_finger_release: bool = True,
 ):
-    """Export to Core ML. ``optimize=False`` reproduces the original (pre-optimisation) export.
+    """Export to Core ML. ``optimize=False`` skips the graph rewrites and fusion passes.
 
     By default, the optimised export computes in fp16 (STFT front end excepted) only
     for an fp16 export ``dtype``; a float32 export stays float32. Pass ``fp16_compute``
-    (or the legacy alias ``remove_fp16_cast=not fp16_compute``) to control the fp16
-    cast pass independently of the graph rewrites. Requesting ``fp16_compute=True``
-    requires ``dtype=jnp.float16`` so the stem emits the fp32->fp16 STFT boundary.
+    to control the fp16 cast pass independently of the graph rewrites. Requesting
+    ``fp16_compute=True`` requires ``dtype=jnp.float16`` so the stem emits the
+    fp32->fp16 STFT boundary.
     """
-    if fp16_compute is not None and remove_fp16_cast is not None:
-        raise ValueError("Pass at most one of fp16_compute and remove_fp16_cast")
-    if remove_fp16_cast is not None:
-        resolved_fp16_compute = not remove_fp16_cast
-    elif fp16_compute is not None:
+    if fp16_compute is not None:
         resolved_fp16_compute = bool(fp16_compute)
     else:
         resolved_fp16_compute = bool(optimize and jnp.dtype(dtype) == jnp.float16)
@@ -267,15 +261,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=False,
         help="Skip matplotlib visualization windows after export.",
     )
-    parser.add_argument(
-        "--legacy-export",
-        action="store_true",
-        default=False,
-        help=(
-            "Reproduce the original export for comparison: training-form attention/RoPE, "
-            "no fp16 compute pass (float32 regions stay float32), no layer-norm/linear fusion."
-        ),
-    )
     return parser
 
 
@@ -308,7 +293,6 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         attention_size=attention_size,
         dtype=export_dtype,
         save_path=args.output,
-        optimize=not args.legacy_export,
     )
 
     print("Done exporting model!")

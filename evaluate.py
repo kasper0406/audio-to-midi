@@ -71,7 +71,6 @@ if _IS_MAIN_PROCESS:
         get_model_attention_dtype_and_backend,
         get_model_attention_size,
         get_model_rope_length,
-        get_model_sample_rate,
         load_newest_checkpoint,
         prepare_model_for_eval,
         resolve_model_eval_attention_impl,
@@ -82,9 +81,7 @@ if _IS_MAIN_PROCESS:
         OutputSequenceGenerator,
         TranscriptionHeads,
         disable_cudnn_inference_fallback,
-        model_config,
     )
-    from rope import precompute_frequencies
     import modelutil
 
     DEFAULT_SAMPLE_RATE: int = AudioToMidiDatasetLoader.SAMPLE_RATE

@@ -50,34 +50,28 @@ from model import (
 from scripts import eval_phone_mic, eval_phone_noise, prepare_distractor_corpus, prepare_rir_corpus
 
 
-def _tiny_model_cfg(backbone: str = "dual-axis", *, sample_rate: int = 16000, hop: int = 320) -> dict:
+def _tiny_model_cfg(*, sample_rate: int = 16000, hop: int = 320) -> dict:
     cfg = dict(model_config)
     cfg.update(
-        stem="dft-multires",
-        backbone=backbone,
+        stem="dft-harmonic",
+        backbone="dual-axis",
         sample_rate=sample_rate,
+        dft_fmax=min(8000.0, sample_rate / 2.0),
         dft_hop_length=hop,
         dft_n_fft=64,
         dft_short_n_fft=32,
-        dft_n_bins=16,
-        dft_short_n_bins=16,
         dft_backbone_channels=[4, 8],
-        transformer_hidden_dim=8,
-        num_transformer_layers=1,
-        num_transformer_heads=2,
-        attention_size=8,
         dual_axis_dim=16,
         dual_axis_heads=2,
         num_dual_axis_layers=1,
-        transformer_dropout_rate=0.0,
         dual_axis_dropout_rate=0.0,
         sdd_rate=0.0,
     )
     return cfg
 
 
-def _make_tiny_model(backbone: str = "dual-axis", *, hop: int = 320, seed: int = 0):
-    cfg = _tiny_model_cfg(backbone=backbone, hop=hop)
+def _make_tiny_model(*, hop: int = 320, seed: int = 0):
+    cfg = _tiny_model_cfg(hop=hop)
     model, state = eqx.nn.make_with_state(OutputSequenceGenerator)(cfg, jax.random.PRNGKey(seed))
     model = eqx.nn.inference_mode(infer_module.change_fp_precision(model, jnp.float32))
     return model, state, cfg
@@ -165,13 +159,12 @@ def _make_mini_maestro(root: Path, *, num_pieces: int = 3, sr: int = 16000, dur_
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("backbone", ("transformer", "dual-axis"))
-def test_packed_window_predictor_bit_identical_to_per_clip(backbone):
-    """Cross-clip packing across short, empty, and multi-window clips must be 0.00e+00 identical."""
+def test_packed_window_predictor_bit_identical_to_per_clip():
+    """Cross-clip packing across short, empty, and multi-window clips must match per-clip inference."""
     sr = 1600
     win_dur = 0.25  # 400 samples/window -> 20 frames @ hop=20
     overlap = 0.05  # 80 samples -> step=320 samples
-    model, state, _cfg = _make_tiny_model(backbone=backbone, hop=20, seed=11)
+    model, state, _cfg = _make_tiny_model(hop=20, seed=11)
 
     rng = np.random.default_rng(2026)
     # Mix of 1-window short clips, empty clip, 2-window clip, and 5-window clip
@@ -229,12 +222,8 @@ def test_packed_window_predictor_bit_identical_to_per_clip(backbone):
         assert p_dpf == pytest.approx(r_dpf)
         assert p_stitched.shape == r_stitched.shape
         assert p_stitched.dtype == np.float32
-        max_diff = 0.0 if p_stitched.size == 0 else float(np.max(np.abs(p_stitched - r_stitched)))
-        if backbone == "transformer":
-            assert max_diff == 0.0, f"{backbone} {name}: expected 0.00e+00 diff, got {max_diff:.3e}"
-        else:
-            # Dual-axis tiled GEMMs can differ by ~1 float32 ULP across batch slots (~9e-8)
-            np.testing.assert_allclose(p_stitched, r_stitched, rtol=1e-6, atol=1e-6)
+        # Dual-axis tiled GEMMs can differ by ~1 float32 ULP across batch slots (~9e-8)
+        np.testing.assert_allclose(p_stitched, r_stitched, rtol=1e-6, atol=1e-6)
 
 
 def test_eval_phone_noise_packed_ghost_clips_bit_exact_and_minimal_batches(tmp_path, monkeypatch):
@@ -242,7 +231,7 @@ def test_eval_phone_noise_packed_ghost_clips_bit_exact_and_minimal_batches(tmp_p
     sr = 1600
     win_dur = 0.25  # 400 samples/window
     overlap = 0.05
-    model, state, _cfg = _make_tiny_model(backbone="transformer", hop=20, seed=5)
+    model, state, _cfg = _make_tiny_model(hop=20, seed=5)
 
     # Create 20 short 1-window distractor clips across 2 categories + 1 empty clip
     rng = np.random.default_rng(7)
@@ -377,10 +366,9 @@ def test_eval_precision_resolution_and_cpu_strict_fp32_fallback(capsys):
     assert resolve_eval_attention_implementation("auto", jnp.float32, 32, backend="gpu") == "xla"
 
 
-@pytest.mark.parametrize("backbone", ("transformer", "dual-axis"))
-def test_bf16_eval_keeps_fp32_stft_and_fp32_probs_with_tight_parity(backbone):
+def test_bf16_eval_keeps_fp32_stft_and_fp32_probs_with_tight_parity():
     """BF16 eval keeps STFT stem in FP32, backbone/transformer in BF16, and output probs in FP32."""
-    model_fp32, state, _cfg = _make_tiny_model(backbone=backbone, hop=20, seed=19)
+    model_fp32, state, _cfg = _make_tiny_model(hop=20, seed=19)
     model_bf16, eff = infer_module.prepare_model_for_eval(
         model_fp32, precision="bf16", allow_cpu_bf16=True
     )
@@ -534,7 +522,7 @@ def test_infer_predict_and_stitch_pads_short_clips_to_fixed_batch_size(monkeypat
 
     monkeypatch.setattr(infer_module, "_predict_window_batch", recording_batch)
 
-    model, state, _cfg = _make_tiny_model(backbone="transformer", hop=20, seed=13)
+    model, state, _cfg = _make_tiny_model(hop=20, seed=13)
     rng = np.random.default_rng(13)
     windows = rng.standard_normal((3, 2, 400)).astype(np.float32) * 0.2
     probs, stitched, dpf = infer_module.predict_and_stitch(
@@ -548,7 +536,7 @@ def test_infer_predict_and_stitch_pads_short_clips_to_fixed_batch_size(monkeypat
 
 def test_mixed_dtype_model_attention_resolver_uses_actual_attention_dtype():
     """A mixed model (BF16 stem + FP32 attention) must NOT select cuDNN from stem dtype."""
-    model_fp32, _state, _cfg = _make_tiny_model(backbone="dual-axis", hop=20, seed=21)
+    model_fp32, _state, _cfg = _make_tiny_model(hop=20, seed=21)
     # Cast only dft_stem to BF16 while leaving transformer attention in FP32
     mixed_model = eqx.tree_at(
         lambda m: m.dft_stem,
@@ -564,7 +552,7 @@ def test_mixed_dtype_model_attention_resolver_uses_actual_attention_dtype():
 
 def test_packed_window_predictor_does_not_retain_large_parent_array_view():
     """Partial leftover windows in PackedWindowPredictor must not pin the previous clip's full buffer."""
-    model, state, _cfg = _make_tiny_model(backbone="transformer", hop=20, seed=31)
+    model, state, _cfg = _make_tiny_model(hop=20, seed=31)
     packer = evaluate_module.PackedWindowPredictor(
         model, state, sample_rate=1600, window_duration=0.25, overlap=0.05, batch_size=4
     )
@@ -646,7 +634,7 @@ def test_eval_phone_mic_parallel_rir_and_aac_prefetch_exact_determinism(tmp_path
     rir_corpus = tmp_path / "rir_corpus"
     prepare_rir_corpus.prepare_rir_corpus(output_dir=rir_corpus, input_dirs=[raw_rirs], sample_rate=sr, seed=42)
 
-    model, state, _cfg = _make_tiny_model(backbone="transformer", hop=320, seed=3)
+    model, state, _cfg = _make_tiny_model(hop=320, seed=3)
 
     report_serial = eval_phone_mic.run_phone_mic_benchmark(
         model,
@@ -685,7 +673,7 @@ def test_subprocess_phone_mic_and_noise_workers_never_import_jax_and_log_progres
     """CLI runs of eval_phone_mic.py & eval_phone_noise.py with --eval-workers 2 never import JAX in workers."""
     repo_root = Path(__file__).resolve().parent.parent
     sr = 16000
-    _model, _state, cfg = _make_tiny_model(backbone="transformer", hop=320, seed=7)
+    _model, _state, cfg = _make_tiny_model(hop=320, seed=7)
     ckpt_dir = tmp_path / "ckpt"
     _save_tiny_checkpoint(ckpt_dir, cfg, seed=7)
 
