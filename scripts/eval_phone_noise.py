@@ -21,7 +21,6 @@ from __future__ import annotations
 import argparse
 from collections import OrderedDict, defaultdict, deque
 from concurrent.futures import ProcessPoolExecutor
-import hashlib
 import json
 import math
 import multiprocessing
@@ -45,11 +44,17 @@ from eval_metrics import (
     DEFAULT_ONSET_TOLERANCE,
     EvalProgress,
     TranscriptionMetrics,
+    add_decoder_cli_args,
+    add_ensemble_cli_args,
     aggregate_metrics,
     count_decoded_ghost_events,
     decode_packed_with_backend,
     init_prefetch_worker,
+    metrics_deltas as _metrics_deltas,
+    resolve_ensemble_cli_args,
     score_stitched_probs,
+    stable_seed as _stable_seed,
+    validate_decoder_cli_args,
 )
 from evaluate import (
     DEFAULT_CLI_EVAL_WORKERS,
@@ -70,7 +75,7 @@ from evaluate import (
     evaluate_audio_array,
     predict_stitched_audio_array,
 )
-from labels import DecodeConfig, VALID_VELOCITY_READOUTS, validate_decode_config
+from labels import DecodeConfig, validate_decode_config
 
 _IS_MAIN_PROCESS = multiprocessing.current_process().name == "MainProcess"
 
@@ -78,7 +83,13 @@ if _IS_MAIN_PROCESS:
     import jax
 
     from audio_to_midi_dataset import AudioToMidiDatasetLoader, MODEL_AUDIO_LENGTH
-    from infer import configure_jax_eval_cache, load_newest_checkpoint, prepare_model_for_eval
+    from infer import (
+        configure_jax_eval_cache,
+        get_ensemble_size,
+        load_checkpoint_for_inference,
+        load_newest_checkpoint,
+        prepare_model_for_eval,
+    )
     from maestro_dataset import load_maestro_metadata, parse_midi_file
 
     DEFAULT_SAMPLE_RATE: int = AudioToMidiDatasetLoader.SAMPLE_RATE
@@ -422,29 +433,6 @@ def mix_recording_at_snr(
         rng=rng,
     )
     return scale_and_mix_overlay_at_snr(piano_raw, overlay, active_mask, snr_db=snr_db)
-
-
-def _metrics_deltas(
-    noisy: TranscriptionMetrics,
-    clean: TranscriptionMetrics,
-) -> Dict[str, Optional[float]]:
-    oov_delta: Optional[float] = None
-    if (
-        noisy.note_onset_offset_velocity_f1 is not None
-        and clean.note_onset_offset_velocity_f1 is not None
-    ):
-        oov_delta = float(noisy.note_onset_offset_velocity_f1 - clean.note_onset_offset_velocity_f1)
-    return {
-        "onset_f1_delta": float(noisy.note_onset_f1 - clean.note_onset_f1),
-        "onset_offset_f1_delta": float(noisy.note_onset_offset_f1 - clean.note_onset_offset_f1),
-        "onset_offset_velocity_f1_delta": oov_delta,
-        "frame_f1_delta": float(noisy.frame_f1 - clean.frame_f1),
-    }
-
-
-def _stable_seed(*parts: object) -> int:
-    h = hashlib.sha256("|".join(str(p) for p in parts).encode("utf-8")).digest()
-    return int.from_bytes(h[:8], "little")
 
 
 def _estimate_decoded_stereo_bytes(audio_path: Path, target_sample_rate: int) -> int:
@@ -1410,75 +1398,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_OFFSET_MIN_TOLERANCE,
         help=f"mir_eval minimum offset tolerance in seconds (default: {DEFAULT_OFFSET_MIN_TOLERANCE}).",
     )
-    parser.add_argument(
-        "--onset-threshold",
-        type=float,
-        default=None,
-        help=f"Onset threshold in (0, 1) (default: {DecodeConfig.onset_threshold}).",
-    )
-    parser.add_argument(
-        "--offset-threshold",
-        type=float,
-        default=None,
-        help=f"Offset threshold in (0, 1) (default: {DecodeConfig.offset_threshold}).",
-    )
-    parser.add_argument(
-        "--frame-threshold",
-        type=float,
-        default=None,
-        help=f"Frame threshold in (0, 1) (default: {DecodeConfig.frame_threshold}).",
-    )
-    parser.add_argument(
-        "--min-gap-frames",
-        type=int,
-        default=None,
-        help=f"Consecutive below-threshold frames before note close (default: {DecodeConfig.min_gap_frames}).",
-    )
-    parser.add_argument(
-        "--velocity-readout",
-        choices=VALID_VELOCITY_READOUTS,
-        default=None,
-        help=f"Velocity readout mode (default: {DecodeConfig.velocity_readout}).",
-    )
-    pedal_ext_group = parser.add_mutually_exclusive_group()
-    pedal_ext_group.add_argument(
-        "--pedal-extend-threshold",
-        type=float,
-        default=None,
-        help=(
-            "Optional sustain-pedal frame threshold in (0, 1) to extend note offsets "
-            f"(default: {DecodeConfig.pedal_extend_threshold}; pass --no-pedal-extend to disable)."
-        ),
-    )
-    pedal_ext_group.add_argument(
-        "--no-pedal-extend",
-        action="store_true",
-        help="Disable sustain-pedal note offset extension (overrides default pedal_extend_threshold).",
-    )
-    parser.add_argument(
-        "--offset-confirm-frame-threshold",
-        type=float,
-        default=None,
-        help=(
-            "Frame-activity threshold in (0, 1) for offset-peak confirmation hysteresis "
-            f"(default: {DecodeConfig.offset_confirm_frame_threshold}; pass --offset-confirm-frames 0 to disable)."
-        ),
-    )
-    parser.add_argument(
-        "--offset-confirm-frames",
-        type=int,
-        default=None,
-        help=(
-            "Lookahead frames after an offset peak to confirm sustained frame activity "
-            f"(default: {DecodeConfig.offset_confirm_frames}; 0 disables offset hysteresis)."
-        ),
-    )
-    parser.add_argument(
-        "--decoder",
-        choices=VALID_DECODERS,
-        default="python",
-        help="Factored decoder backend (default: python).",
-    )
+    add_decoder_cli_args(parser, mutually_exclusive_pedal=True)
+    add_ensemble_cli_args(parser, default_mode="all")
     parser.add_argument(
         "--batch-size",
         type=int,
@@ -1536,6 +1457,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> None:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    validate_decoder_cli_args(args, parser)
+    resolve_ensemble_cli_args(args, parser)
     decode_config = build_decode_config(args)
 
     if args.batch_size <= 0:
@@ -1571,7 +1494,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         max_io_workers=max_io,
     ) as (io_pool, score_pool):
         jax.threefry_partitionable(True)
-        model, state = load_newest_checkpoint(args.checkpoint)
+        model, state = load_checkpoint_for_inference(
+            args.checkpoint,
+            ensemble_mode=args.ensemble_mode,
+            ensemble_member=args.ensemble_member,
+            loader=load_newest_checkpoint,
+        )
+        ensemble_size = get_ensemble_size(model)
         model, effective_precision = prepare_model_for_eval(model, precision=args.precision)
 
         report = run_phone_noise_benchmark(
@@ -1601,6 +1530,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             show_progress=not args.no_progress,
         )
     report["config"]["precision"] = effective_precision
+    report["config"]["ensemble_mode"] = args.ensemble_mode
+    report["config"]["ensemble_size"] = int(ensemble_size)
 
     print(format_markdown_summary(report))
     if args.output_json is not None:

@@ -38,50 +38,56 @@ from eval_metrics import (
     EvalProgress,
     NoteList,
     TranscriptionMetrics,
+    VALID_DECODERS,
+    VALID_ENSEMBLE_MODES,
+    add_decoder_cli_args,
+    add_ensemble_cli_args,
     aggregate_metrics,
+    coerce_stereo_audio_array,
     decode_packed_with_backend,
     init_prefetch_worker,
     load_full_audio_fallback as _load_full_audio_fallback,
     load_notes_from_csv,
     normalize_stereo_rms as _normalize_stereo_rms,
     pool_warmup_noop,
+    resolve_ensemble_cli_args,
     score_stitched_probs,
+    slice_audio_windows as _shared_slice_audio_windows,
+    validate_decoder_cli_args,
 )
 from labels import (
     DecodeConfig,
     DecodedTranscription,
     PACKED_HEAD_DIM,
-    VALID_VELOCITY_READOUTS,
     validate_decode_config,
 )
 
 _IS_MAIN_PROCESS = multiprocessing.current_process().name == "MainProcess"
 
 if _IS_MAIN_PROCESS:
-    import equinox as eqx
     import jax
     import jax.numpy as jnp
 
     from audio_to_midi_dataset import AudioToMidiDatasetLoader, MODEL_AUDIO_LENGTH
     from infer import (
         VALID_EVAL_PRECISIONS,
+        _predict_window_batch,
+        _stitch_window_probs as _infer_stitch_window_probs,
         compute_stitch_layout,
         configure_jax_eval_cache,
         get_cached_rope_freqs,
+        get_ensemble_size,
         get_model_attention_dtype_and_backend,
         get_model_attention_size,
         get_model_rope_length,
+        load_checkpoint_for_inference,
         load_newest_checkpoint,
+        predict_and_stitch as _infer_predict_and_stitch,
         prepare_model_for_eval,
         resolve_model_eval_attention_impl,
         stitch_output_probs,
     )
     from maestro_dataset import is_maestro_dir, load_maestro_metadata, parse_midi_file
-    from model import (
-        OutputSequenceGenerator,
-        TranscriptionHeads,
-        disable_cudnn_inference_fallback,
-    )
     import modelutil
 
     DEFAULT_SAMPLE_RATE: int = AudioToMidiDatasetLoader.SAMPLE_RATE
@@ -97,7 +103,6 @@ else:
 SUPPORTED_AUDIO_EXTENSIONS = (".aif", ".aac", ".wav", ".flac")
 DEFAULT_EVAL_BATCH_SIZE = 8
 DEFAULT_CLI_EVAL_WORKERS = 4
-VALID_DECODERS = ("python", "rust")
 
 
 def _validate_batch_size(batch_size: int) -> int:
@@ -118,46 +123,6 @@ def _validate_eval_workers(eval_workers: int) -> int:
     return val
 
 
-def _predict_window_batch_impl(model, state, windows, rope_freqs, attention_implementation):
-    def _run_one(sample):
-        if isinstance(model, OutputSequenceGenerator):
-            logits, _probs = model.predict(
-                state,
-                sample,
-                rope_freqs,
-                attention_implementation=attention_implementation,
-            )
-            packed_probs = jax.nn.sigmoid(logits.to_packed().astype(jnp.float32))
-            return logits, TranscriptionHeads.from_packed(packed_probs)
-        return model.predict(state, sample, rope_freqs)
-
-    return jax.vmap(_run_one)(windows)
-
-
-if _IS_MAIN_PROCESS:
-    _predict_window_batch_jit = eqx.filter_jit(_predict_window_batch_impl)
-
-
-def _predict_window_batch(model, state, windows, rope_freqs):
-    attn_impl = resolve_model_eval_attention_impl(model)
-    windows_f32 = jnp.asarray(windows, dtype=jnp.float32)
-    try:
-        return _predict_window_batch_jit(model, state, windows_f32, rope_freqs, attn_impl)
-    except Exception as exc:
-        if attn_impl != "cudnn":
-            raise
-        attn_dtype, backend = get_model_attention_dtype_and_backend(model)
-        head_dim = get_model_attention_size(model)
-        disable_cudnn_inference_fallback(head_dim, attn_dtype, backend=backend)
-        print(
-            f"WARNING: cuDNN FlashAttention inference failed on batch ({exc}); "
-            "caching XLA fallback for remaining inference.",
-            file=sys.stderr,
-            flush=True,
-        )
-        return _predict_window_batch_jit(model, state, windows_f32, rope_freqs, "xla")
-
-
 def _stitch_window_probs(
     probs: np.ndarray,
     window_duration: float,
@@ -169,42 +134,16 @@ def _stitch_window_probs(
     trim_tail: bool = False,
 ) -> Tuple[np.ndarray, float]:
     """Stitch per-window probabilities into a recording timeline and optionally trim tail frames."""
-    duration_per_frame = float(window_duration) / float(probs.shape[1])
-    if valid_samples is not None:
-        if window_samples is None:
-            raise ValueError("window_samples is required when valid_samples is provided")
-        sr = int(sample_rate) if sample_rate is not None else int(round(window_samples / window_duration))
-        overlap_samples = int(round(overlap * sr))
-        window_frame_starts, valid_frames = compute_stitch_layout(
-            num_windows=int(probs.shape[0]),
-            frames_per_window=int(probs.shape[1]),
-            window_samples=int(window_samples),
-            overlap_samples=overlap_samples,
-            valid_samples=int(valid_samples),
-        )
-        stitched = stitch_output_probs(
-            probs,
-            duration_per_frame,
-            overlap,
-            valid_frames=valid_frames,
-            window_frame_starts=window_frame_starts,
-        )
-    else:
-        stitched = stitch_output_probs(probs, duration_per_frame, overlap)
-
-    stitched_np = np.asarray(stitched, dtype=np.float32)
-    if trim_tail and valid_samples is not None and duration_per_frame > 0.0:
-        eff_sr = (
-            int(sample_rate)
-            if sample_rate is not None
-            else (int(round(window_samples / window_duration)) if window_samples is not None else 0)
-        )
-        if eff_sr > 0:
-            hop_samples = duration_per_frame * float(eff_sr)
-            trim_frames = max(1, int(math.floor(int(valid_samples) / hop_samples + 0.5)))
-            if stitched_np.shape[0] > trim_frames:
-                stitched_np = stitched_np[:trim_frames]
-    return stitched_np, duration_per_frame
+    return _infer_stitch_window_probs(
+        probs,
+        window_duration,
+        overlap,
+        valid_samples=valid_samples,
+        window_samples=window_samples,
+        sample_rate=sample_rate,
+        trim_tail=trim_tail,
+        stitch_fn=stitch_output_probs,
+    )
 
 
 def predict_and_stitch(
@@ -218,42 +157,23 @@ def predict_and_stitch(
     valid_samples: Optional[int] = None,
     sample_rate: Optional[int] = None,
 ):
-    """Batched variant of ``infer.predict_and_stitch`` returning ``(probs, stitched_probs, dpf)``.
-
-    Runs the model over fixed-size ``batch_size`` chunks of windows (zero-padding any partial
-    chunk — including short recordings with fewer than ``batch_size`` windows — and slicing
-    back to the valid window count) so XLA compiles a single batch shape across the entire
-    evaluation run while maintaining float32 numerical parity (tested to ``rtol=1e-5, atol=1e-5``)
-    across batch sizes.
-    """
-    if windows.shape[0] == 0:
-        raise ValueError("Expected at least one audio window")
+    """Batched variant of ``infer.predict_and_stitch`` returning ``(probs, stitched_probs, dpf)``."""
     chunk_size = _validate_batch_size(batch_size)
-    rope_len = get_model_rope_length(model, window_samples=int(windows.shape[-1]))
-    rope_freqs = get_cached_rope_freqs(get_model_attention_size(model), rope_len)
-    chunks = []
-    for start in range(0, windows.shape[0], chunk_size):
-        chunk = windows[start : start + chunk_size]
-        num_valid = chunk.shape[0]
-        if num_valid < chunk_size:
-            padding = np.zeros((chunk_size - num_valid, *chunk.shape[1:]), dtype=chunk.dtype)
-            chunk = np.concatenate([chunk, padding], axis=0)
-        _logits, probs = _predict_window_batch(
-            model, state, jnp.asarray(chunk, dtype=jnp.float32), rope_freqs
-        )
-        packed_probs = probs.to_packed()
-        chunks.append(np.asarray(packed_probs, dtype=np.float32)[:num_valid])
-    probs = np.concatenate(chunks, axis=0)
-    stitched, duration_per_frame = _stitch_window_probs(
-        probs,
+    return _infer_predict_and_stitch(
+        model,
+        state,
+        windows,
         window_duration,
-        overlap,
+        overlap=overlap,
         valid_samples=valid_samples,
-        window_samples=int(windows.shape[-1]),
         sample_rate=sample_rate,
+        batch_size=chunk_size,
+        include_finger_release=False,
         trim_tail=False,
+        verbose=False,
+        predict_batch_fn=_predict_window_batch,
+        stitch_fn=stitch_output_probs,
     )
-    return probs, stitched, duration_per_frame
 
 
 _DEFAULT_PREDICT_AND_STITCH = predict_and_stitch
@@ -501,20 +421,9 @@ def slice_audio_windows(
     overlap: float = 0.5,
 ) -> Tuple[np.ndarray, float]:
     """Slice ``(2, N)`` stereo audio into ``(num_windows, 2, window_samples)``."""
-    window_size = round(window_duration * sample_rate)
-    overlap_samples = round(overlap * sample_rate)
-    step = window_size - overlap_samples
-    if step <= 0:
-        raise ValueError(f"overlap ({overlap}s) must be smaller than window_duration ({window_duration}s)")
-
-    n_windows = max(1, math.ceil((audio_samples.shape[1] - overlap_samples) / step))
-    windows = []
-    for i in range(n_windows):
-        chunk = audio_samples[:, i * step : i * step + window_size]
-        if chunk.shape[1] < window_size:
-            chunk = np.pad(chunk, ((0, 0), (0, window_size - chunk.shape[1])), mode="constant")
-        windows.append(chunk)
-    return np.stack(windows, axis=0).astype(np.float32), window_duration
+    return _shared_slice_audio_windows(
+        audio_samples, sample_rate, window_duration=window_duration, overlap=overlap
+    )
 
 
 def _validate_decode_config(cfg: DecodeConfig) -> DecodeConfig:
@@ -539,26 +448,6 @@ def _runner_accepts_kwarg(fn: Callable, kwarg: str) -> bool:
             inspect.Parameter.KEYWORD_ONLY,
         )
     return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-
-
-def coerce_stereo_audio_array(
-    audio: np.ndarray,
-    *,
-    normalize: bool = False,
-) -> np.ndarray:
-    """Validate and coerce an in-memory audio array to ``(2, N)`` float32 stereo."""
-    arr = np.asarray(audio, dtype=np.float32)
-    if arr.ndim == 1:
-        stereo = np.stack([arr, arr], axis=0)
-    elif arr.ndim == 2 and arr.shape[0] == 1:
-        stereo = np.ascontiguousarray(np.concatenate([arr, arr], axis=0), dtype=np.float32)
-    elif arr.ndim == 2 and arr.shape[0] == 2:
-        stereo = np.ascontiguousarray(arr, dtype=np.float32)
-    else:
-        raise ValueError(f"Expected audio array of shape (N,), (1, N), or (2, N), got {arr.shape}")
-    if normalize:
-        return _normalize_stereo_rms(stereo)
-    return stereo
 
 
 def predict_stitched_audio_array(
@@ -1469,90 +1358,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_OFFSET_MIN_TOLERANCE,
         help="Minimum offset tolerance in seconds (default: 0.05).",
     )
-    parser.add_argument(
-        "--onset-threshold",
-        type=float,
-        default=None,
-        help=(
-            f"Onset probability threshold in (0, 1) for factored decoding "
-            f"(default: {DecodeConfig.onset_threshold})."
-        ),
-    )
-    parser.add_argument(
-        "--offset-threshold",
-        type=float,
-        default=None,
-        help=(
-            f"Offset probability threshold in (0, 1) for factored decoding "
-            f"(default: {DecodeConfig.offset_threshold})."
-        ),
-    )
-    parser.add_argument(
-        "--frame-threshold",
-        type=float,
-        default=None,
-        help=(
-            f"Frame probability threshold in (0, 1) for factored decoding "
-            f"(default: {DecodeConfig.frame_threshold})."
-        ),
-    )
-    parser.add_argument(
-        "--min-gap-frames",
-        type=int,
-        default=None,
-        help=(
-            f"Consecutive below-threshold frames required before closing a note via frame drop "
-            f"(default: {DecodeConfig.min_gap_frames})."
-        ),
-    )
-    parser.add_argument(
-        "--velocity-readout",
-        choices=VALID_VELOCITY_READOUTS,
-        default=None,
-        help=(
-            f"Velocity readout mode for factored decoding "
-            f"(default: {DecodeConfig.velocity_readout})."
-        ),
-    )
-    parser.add_argument(
-        "--pedal-extend-threshold",
-        type=float,
-        default=None,
-        help=(
-            "Optional sustain-pedal frame threshold in (0, 1) to extend note offsets "
-            f"ending inside a pedal hold to pedal release (default: {DecodeConfig.pedal_extend_threshold}; "
-            "pass --no-pedal-extend to disable)."
-        ),
-    )
-    parser.add_argument(
-        "--no-pedal-extend",
-        action="store_true",
-        help="Disable sustain-pedal note offset extension (overrides default pedal_extend_threshold).",
-    )
-    parser.add_argument(
-        "--offset-confirm-frame-threshold",
-        type=float,
-        default=None,
-        help=(
-            "Frame-activity threshold in (0, 1) for offset-peak confirmation hysteresis "
-            f"(default: {DecodeConfig.offset_confirm_frame_threshold}; pass --offset-confirm-frames 0 to disable)."
-        ),
-    )
-    parser.add_argument(
-        "--offset-confirm-frames",
-        type=int,
-        default=None,
-        help=(
-            "Lookahead frames after an offset peak to check for sustained frame activity "
-            f"(default: {DecodeConfig.offset_confirm_frames}; 0 disables offset hysteresis)."
-        ),
-    )
-    parser.add_argument(
-        "--decoder",
-        choices=VALID_DECODERS,
-        default="python",
-        help="Factored decoder backend to use (default: python; rust uses modelutil.decode_factored_events_rust).",
-    )
+    add_decoder_cli_args(parser)
+    add_ensemble_cli_args(parser, default_mode="all")
     parser.add_argument(
         "--precision",
         choices=VALID_EVAL_PRECISIONS,
@@ -1601,22 +1408,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
-    for flag, attr in (
-        ("--onset-threshold", "onset_threshold"),
-        ("--offset-threshold", "offset_threshold"),
-        ("--frame-threshold", "frame_threshold"),
-        ("--pedal-extend-threshold", "pedal_extend_threshold"),
-        ("--offset-confirm-frame-threshold", "offset_confirm_frame_threshold"),
-    ):
-        value = getattr(args, attr)
-        if value is not None and (not math.isfinite(value) or not (0.0 < value < 1.0)):
-            parser.error(f"{flag} must be finite and in (0.0, 1.0), got {value}")
-    if args.no_pedal_extend and args.pedal_extend_threshold is not None:
-        parser.error("--no-pedal-extend cannot be combined with --pedal-extend-threshold")
-    if args.min_gap_frames is not None and args.min_gap_frames < 0:
-        parser.error(f"--min-gap-frames must be >= 0, got {args.min_gap_frames}")
-    if args.offset_confirm_frames is not None and args.offset_confirm_frames < 0:
-        parser.error(f"--offset-confirm-frames must be >= 0, got {args.offset_confirm_frames}")
+    validate_decoder_cli_args(args, parser)
+    resolve_ensemble_cli_args(args, parser)
     if args.batch_size <= 0:
         parser.error(f"--batch-size must be >= 1, got {args.batch_size}")
     if args.eval_workers < 0:
@@ -1701,7 +1494,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     # ever runs while CUDA/XLA background threads are active.
     with eval_worker_pools(args.eval_workers, num_items=num_items) as (io_pool, score_pool):
         jax.threefry_partitionable(True)
-        model, state = load_newest_checkpoint(args.checkpoint)
+        model, state = load_checkpoint_for_inference(
+            args.checkpoint,
+            ensemble_mode=args.ensemble_mode,
+            ensemble_member=args.ensemble_member,
+            loader=load_newest_checkpoint,
+        )
+        ensemble_size = get_ensemble_size(model)
         model, effective_precision = prepare_model_for_eval(model, precision=args.precision)
 
         if use_maestro:
@@ -1769,6 +1568,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             "reference_offset_mode": "sustain_extended" if args.apply_sustain else "raw_note_off",
             "decoder": args.decoder,
             "precision": effective_precision,
+            "ensemble_mode": args.ensemble_mode,
+            "ensemble_size": int(ensemble_size),
             "batch_size": int(args.batch_size),
             "decode_config": {
                 "onset_threshold": decode_config.onset_threshold,

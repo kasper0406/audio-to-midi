@@ -1,9 +1,9 @@
 from functools import lru_cache
+import inspect
 from pathlib import Path
-import json
 import math
 import tempfile
-from typing import Any, List, Optional, Sequence, Tuple
+from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 import os
 import equinox as eqx
@@ -21,8 +21,15 @@ from mido import MidiFile, MidiTrack, Message, MetaMessage
 from dataclasses import dataclass
 import sys
 import argparse
-import matplotlib
 
+from checkpointing import (
+    _ensemble_size_from_tree,
+    checkpoint_has_item,
+    infer_checkpoint_ensemble_size,
+    make_sharded_restore_target,
+    resolve_checkpoint_model_config,
+    restore_model_parameters,
+)
 from losses import compute_transcription_loss
 from model import (
     OutputSequenceGenerator,
@@ -49,51 +56,157 @@ from labels import (
 from eval_metrics import (
     NoteList,
     TranscriptionMetrics,
+    VALID_ENSEMBLE_MODES,
+    add_ensemble_cli_args,
     aggregate_metrics,
     evaluate_notes,
     factored_notes_to_note_list,
     load_notes_from_csv,
+    resolve_ensemble_cli_args,
+    slice_audio_windows,
 )
 import modelutil
 from rope import precompute_frequencies, RopeFreqs
 
 VALID_EVAL_PRECISIONS: Tuple[str, ...] = ("auto", "bf16", "fp32")
+_ENSEMBLE_SELECT_UNSET = object()
+
+
+@dataclass(frozen=True)
+class EnsembleModel:
+    """Container holding ``M >= 2`` unstacked member models for probability-averaged inference."""
+
+    members: Tuple[Any, ...]
+
+    @property
+    def ensemble_size(self) -> int:
+        return len(self.members)
+
+    def __len__(self) -> int:
+        return len(self.members)
+
+
+@dataclass(frozen=True)
+class EnsembleState:
+    """Parallel container holding one state entry per member of an ``EnsembleModel``."""
+
+    states: Tuple[Any, ...]
+
+    def __len__(self) -> int:
+        return len(self.states)
+
+
+def get_ensemble_size(model: Any) -> int:
+    """Return the number of ensemble members represented by ``model`` (1 for plain single models)."""
+    return len(model.members) if isinstance(model, EnsembleModel) else 1
+
+
+def _primary_model(model: Any) -> Any:
+    """Return the first member of an ``EnsembleModel``, or ``model`` itself for single models."""
+    return model.members[0] if isinstance(model, EnsembleModel) else model
+
+
+def _member_states_for(model: EnsembleModel, state: Any) -> Tuple[Any, ...]:
+    """Return one state object per member of ``model`` (structurally via ``EnsembleState``)."""
+    if isinstance(state, EnsembleState):
+        if len(state.states) != len(model.members):
+            raise ValueError(
+                f"EnsembleState length ({len(state.states)}) does not match "
+                f"EnsembleModel size ({len(model.members)})"
+            )
+        return state.states
+    return (state,) * len(model.members)
+
+
+def _is_stacked_model(model: Any) -> bool:
+    """Return True if ``model`` is a leading-axis vmapped ``OutputSequenceGenerator`` ensemble."""
+    decoder = getattr(model, "decoder", None)
+    onset_head = getattr(decoder, "onset_head", None)
+    bias = getattr(onset_head, "bias", None)
+    if bias is not None and hasattr(bias, "ndim"):
+        # Unstacked single OutputSequenceGenerator has onset_head.bias shape (88,);
+        # vmapped ensemble has shape (M, 88).
+        return int(bias.ndim) >= 2
+    return False
+
+
+def _slice_ensemble_member(tree: Any, member_idx: int) -> Any:
+    return jax.tree.map(
+        lambda x: x[member_idx, ...] if eqx.is_array(x) else x,
+        tree,
+    )
+
+
+def unpack_stacked_ensemble(
+    stacked_model: Any,
+    stacked_state: Any,
+    ensemble_size: Optional[int] = None,
+) -> Tuple[Any, Any]:
+    """Unstack a leading-axis ensemble PyTree into a plain model (``M=1``) or ``EnsembleModel`` (``M>=2``)."""
+    count = _ensemble_size_from_tree(stacked_model) if ensemble_size is None else int(ensemble_size)
+    if count <= 1:
+        return _slice_ensemble_member(stacked_model, 0), _slice_ensemble_member(stacked_state, 0)
+    members = tuple(_slice_ensemble_member(stacked_model, i) for i in range(count))
+    states = tuple(_slice_ensemble_member(stacked_state, i) for i in range(count))
+    return EnsembleModel(members=members), EnsembleState(states=states)
 
 
 def change_fp_precision(model, dtype):
+    if isinstance(model, EnsembleModel):
+        return EnsembleModel(members=tuple(change_fp_precision(m, dtype) for m in model.members))
+
     def to_dtype(leaf):
         if eqx.is_inexact_array(leaf):
             return leaf.astype(dtype)
         return leaf
+
     return jax.tree_util.tree_map(to_dtype, model)
 
 
-def configure_jax_eval_cache(cache_dir: Optional[Path | str] = None) -> Optional[Path]:
-    """Configure JAX's persistent compilation cache for evaluation CLIs with graceful fallback.
+def _apply_jax_cache_config(resolved: Path) -> Path:
+    jax.config.update("jax_compilation_cache_dir", str(resolved))
+    jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
+    jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
+    jax.config.update(
+        "jax_persistent_cache_enable_xla_caches",
+        "xla_gpu_per_fusion_autotune_cache_dir",
+    )
+    return resolved
 
-    Resolution priority:
-      1. Explicit ``cache_dir`` argument (empty/whitespace disables the cache explicitly).
+
+def configure_jax_compilation_cache(
+    cache_dir: Optional[Path | str] = None,
+    *,
+    default_subdir: Optional[str] = None,
+    check_env: bool = False,
+    verify_writable: bool = False,
+) -> Optional[Path]:
+    """Configure JAX's persistent compilation cache.
+
+    When ``default_subdir`` is ``None`` and ``check_env=False`` (training mode), configures the
+    cache only when ``cache_dir`` is a non-empty path and returns ``None`` otherwise.
+    When ``check_env=True`` and ``default_subdir`` is set (eval mode), resolves in priority order:
+      1. Explicit ``cache_dir`` (empty/whitespace disables the cache explicitly).
       2. ``JAX_COMPILATION_CACHE_DIR`` environment variable (empty/whitespace disables).
-      3. ``$XDG_CACHE_HOME/audio_to_midi/jax_eval_cache`` (or ``~/.cache/audio_to_midi/jax_eval_cache``),
-         lazily falling back to ``<tempdir>/audio_to_midi_jax_cache`` only if the primary location
-         is unavailable or read-only.
+      3. ``$XDG_CACHE_HOME/audio_to_midi/<default_subdir>`` with temp-dir fallback if unwritable.
     """
+    if not check_env and default_subdir is None:
+        if cache_dir is None or str(cache_dir).strip() == "":
+            return None
+        resolved = Path(cache_dir).expanduser().resolve()
+        resolved.mkdir(parents=True, exist_ok=True)
+        return _apply_jax_cache_config(resolved)
+
     def _disable_cache() -> None:
         jax.config.update("jax_compilation_cache_dir", "")
 
     def _try_candidate(candidate: Path) -> Optional[Path]:
         resolved = candidate.expanduser().resolve()
         resolved.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryFile(dir=resolved):
-            pass
-        jax.config.update("jax_compilation_cache_dir", str(resolved))
-        jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
-        jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
-        jax.config.update(
-            "jax_persistent_cache_enable_xla_caches",
-            "xla_gpu_per_fusion_autotune_cache_dir",
-        )
-        return resolved
+        if verify_writable:
+            with tempfile.TemporaryFile(dir=resolved):
+                pass
+        return _apply_jax_cache_config(resolved)
 
     candidate_factories: List[Any] = []
     if cache_dir is not None:
@@ -102,23 +215,25 @@ def configure_jax_eval_cache(cache_dir: Optional[Path | str] = None) -> Optional
             _disable_cache()
             return None
         candidate_factories.append(lambda p=Path(raw): p)
-    elif "JAX_COMPILATION_CACHE_DIR" in os.environ:
+    elif check_env and "JAX_COMPILATION_CACHE_DIR" in os.environ:
         env_raw = os.environ["JAX_COMPILATION_CACHE_DIR"].strip()
         if not env_raw:
             _disable_cache()
             return None
         candidate_factories.append(lambda p=Path(env_raw): p)
-    else:
+    elif default_subdir is not None:
         def _primary_cache_path() -> Path:
             xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
             base_cache = Path(xdg) if xdg else (Path.home() / ".cache")
-            return base_cache / "audio_to_midi" / "jax_eval_cache"
+            return base_cache / "audio_to_midi" / default_subdir
 
         def _fallback_temp_cache_path() -> Path:
             return Path(tempfile.gettempdir()) / "audio_to_midi_jax_cache"
 
         candidate_factories.append(_primary_cache_path)
         candidate_factories.append(_fallback_temp_cache_path)
+    else:
+        return None
 
     last_exc: Optional[Exception] = None
     for make_candidate in candidate_factories:
@@ -137,6 +252,16 @@ def configure_jax_eval_cache(cache_dir: Optional[Path | str] = None) -> Optional
         flush=True,
     )
     return None
+
+
+def configure_jax_eval_cache(cache_dir: Optional[Path | str] = None) -> Optional[Path]:
+    """Configure JAX's persistent compilation cache for evaluation CLIs with graceful fallback."""
+    return configure_jax_compilation_cache(
+        cache_dir,
+        default_subdir="jax_eval_cache",
+        check_env=True,
+        verify_writable=True,
+    )
 
 
 def resolve_eval_precision(
@@ -190,6 +315,14 @@ def prepare_model_for_eval(
     )
     if model is None:
         return None, effective
+    if isinstance(model, EnsembleModel):
+        prepared_members = tuple(
+            prepare_model_for_eval(
+                m, precision, backend=backend, allow_cpu_bf16=allow_cpu_bf16
+            )[0]
+            for m in model.members
+        )
+        return EnsembleModel(members=prepared_members), effective
     target_dtype = jnp.bfloat16 if effective == "bf16" else jnp.float32
     prepared = change_fp_precision(model, dtype=target_dtype)
     prepared = eqx.nn.inference_mode(prepared)
@@ -198,6 +331,7 @@ def prepare_model_for_eval(
 
 def get_model_attention_dtype_and_backend(model: Any) -> Tuple[jnp.dtype, str]:
     """Return the actual attention projection dtype and execution backend of ``model``."""
+    model = _primary_model(model)
     transformer = getattr(model, "transformer", None)
     layers = getattr(transformer, "layers", None)
     attn_weight = None
@@ -229,6 +363,7 @@ def get_model_attention_dtype_and_backend(model: Any) -> Tuple[jnp.dtype, str]:
 
 def resolve_model_eval_attention_impl(model: Any) -> str:
     """Resolve safe inference attention implementation (``'cudnn'`` or ``'xla'``) for ``model``."""
+    model = _primary_model(model)
     if not isinstance(model, OutputSequenceGenerator):
         return "auto"
     attn_dtype, backend = get_model_attention_dtype_and_backend(model)
@@ -247,16 +382,6 @@ def get_cached_rope_freqs(attention_size: int, rope_len: int) -> RopeFreqs:
     """Return cached device-resident RoPE frequencies for ``(attention_size, rope_len)``."""
     return _cached_rope_freqs(int(attention_size), int(rope_len), str(jax.default_backend()))
 
-
-def make_sharded_restore_target(tree, sharding: NamedSharding):
-    """Build an abstract ShapeDtypeStruct PyTree with explicit target sharding for Orbax restore."""
-    def to_sharded_struct(leaf):
-        abstract = ocp.utils.to_shape_dtype_struct(leaf)
-        if isinstance(abstract, jax.ShapeDtypeStruct):
-            return abstract.update(sharding=sharding)
-        return abstract
-
-    return jax.tree_util.tree_map(to_sharded_struct, tree)
 
 def compute_stitch_layout(
     num_windows: int,
@@ -320,6 +445,7 @@ def stitch_output_probs(
 
 def get_model_attention_size(model, default: int | None = None) -> int:
     """Resolve the RoPE per-head time-attention dimension from a loaded model instance."""
+    model = _primary_model(model)
     transformer = getattr(model, "transformer", None)
     layers = getattr(transformer, "layers", None)
     attn = getattr(layers, "time_attn", None)
@@ -371,6 +497,8 @@ def _predict_window_batch_jit(
 
 def model_has_finger_release_head(model: Any) -> bool:
     """Return True if ``model`` includes the auxiliary ``key_frame`` and ``key_offset`` heads."""
+    if isinstance(model, EnsembleModel):
+        return bool(model.members) and all(model_has_finger_release_head(m) for m in model.members)
     decoder = getattr(model, "decoder", None)
     return (
         getattr(decoder, "key_frame_head", None) is not None
@@ -380,11 +508,51 @@ def model_has_finger_release_head(model: Any) -> bool:
 
 def require_finger_release_head(model: Any) -> None:
     """Raise a clear ValueError if a loaded ``OutputSequenceGenerator`` lacks finger-release heads."""
+    if isinstance(model, EnsembleModel):
+        for member in model.members:
+            require_finger_release_head(member)
+        return
     if isinstance(model, OutputSequenceGenerator) and not model_has_finger_release_head(model):
         raise ValueError(
             "--finger-release requires a checkpoint trained with --finger-release-head "
             "(key_frame and key_offset heads), but the loaded checkpoint only has the 5 core acoustic heads."
         )
+
+
+def _average_transcription_heads(heads_list: Sequence[Any]) -> Any:
+    """Average a sequence of ``TranscriptionHeads`` probability objects strictly in float32."""
+    if len(heads_list) == 1:
+        return heads_list[0]
+    first = heads_list[0]
+    if not isinstance(first, TranscriptionHeads):
+        return jax.tree_util.tree_map(
+            lambda *xs: sum(jnp.asarray(x, dtype=jnp.float32) for x in xs) / jnp.float32(len(xs)),
+            *heads_list,
+        )
+    scale = jnp.float32(1.0 / float(len(heads_list)))
+
+    def _avg_field(attr: str):
+        vals = [getattr(h, attr) for h in heads_list]
+        if all(v is None for v in vals):
+            return None
+        if any(v is None for v in vals):
+            raise ValueError(
+                f"Inconsistent ensemble member outputs for head {attr!r}: some members returned None"
+            )
+        acc = vals[0].astype(jnp.float32)
+        for v in vals[1:]:
+            acc = acc + v.astype(jnp.float32)
+        return acc * scale
+
+    return TranscriptionHeads(
+        onset=_avg_field("onset"),
+        offset=_avg_field("offset"),
+        frame=_avg_field("frame"),
+        velocity=_avg_field("velocity"),
+        pedal=_avg_field("pedal"),
+        key_frame=_avg_field("key_frame"),
+        key_offset=_avg_field("key_offset"),
+    )
 
 
 def _predict_window_batch(
@@ -395,6 +563,27 @@ def _predict_window_batch(
     *,
     include_finger_release: bool = False,
 ):
+    """Run a batch of audio windows through a single model or an ``EnsembleModel``.
+
+    Intentionally undecorated (not JIT-compiled) so ``EnsembleModel`` fans out to the
+    shared ``@eqx.filter_jit _predict_window_batch_jit`` per plain member without crossing
+    a JIT boundary. For ``EnsembleModel``, probabilities are averaged in FP32 and ``logits``
+    is returned as ``None`` (mean-of-logits is not semantically equivalent to ``logit(mean(p))``).
+    """
+    if isinstance(model, EnsembleModel):
+        states = _member_states_for(model, state)
+        probs_list = []
+        for member, member_state in zip(model.members, states):
+            _m_logits, m_probs = _predict_window_batch(
+                member,
+                member_state,
+                windows,
+                rope_freqs,
+                include_finger_release=include_finger_release,
+            )
+            probs_list.append(m_probs)
+        return None, _average_transcription_heads(probs_list)
+
     attn_impl = resolve_model_eval_attention_impl(model)
     windows_f32 = jnp.asarray(windows, dtype=jnp.float32)
     try:
@@ -420,6 +609,7 @@ def _predict_window_batch(
 
 def get_model_sample_rate(model, default: int = AudioToMidiDatasetLoader.SAMPLE_RATE) -> int:
     """Resolve the model's expected audio sample rate from its DFT stem when available."""
+    model = _primary_model(model)
     dft_stem = getattr(model, "dft_stem", None)
     sr = getattr(dft_stem, "sample_rate", None)
     if sr is not None and int(sr) > 0:
@@ -434,6 +624,7 @@ def get_model_rope_length(
     min_length: int = 512,
 ) -> int:
     """Compute a safe RoPE table length covering any configured stem hop length."""
+    model = _primary_model(model)
     target_len = int(min_length)
     dft_stem = getattr(model, "dft_stem", None)
     hop = None
@@ -451,6 +642,57 @@ def get_model_rope_length(
     return target_len
 
 
+def _stitch_window_probs(
+    probs: np.ndarray,
+    window_duration: float,
+    overlap: float,
+    *,
+    valid_samples: Optional[int] = None,
+    window_samples: Optional[int] = None,
+    sample_rate: Optional[int] = None,
+    trim_tail: bool = False,
+    stitch_fn: Optional[Callable] = None,
+) -> Tuple[np.ndarray, float]:
+    """Stitch per-window probabilities into a recording timeline and optionally trim tail frames."""
+    active_stitch = stitch_output_probs if stitch_fn is None else stitch_fn
+    duration_per_frame = float(window_duration) / float(probs.shape[1])
+    if valid_samples is not None:
+        if window_samples is None:
+            raise ValueError("window_samples is required when valid_samples is provided")
+        sr = int(sample_rate) if sample_rate is not None else int(round(window_samples / window_duration))
+        overlap_samples = int(round(overlap * sr))
+        window_frame_starts, valid_frames = compute_stitch_layout(
+            num_windows=int(probs.shape[0]),
+            frames_per_window=int(probs.shape[1]),
+            window_samples=int(window_samples),
+            overlap_samples=overlap_samples,
+            valid_samples=int(valid_samples),
+        )
+        stitched = active_stitch(
+            probs,
+            duration_per_frame,
+            overlap,
+            valid_frames=valid_frames,
+            window_frame_starts=window_frame_starts,
+        )
+    else:
+        stitched = active_stitch(probs, duration_per_frame, overlap)
+
+    stitched_np = np.asarray(stitched, dtype=np.float32)
+    if trim_tail and valid_samples is not None and duration_per_frame > 0.0:
+        eff_sr = (
+            int(sample_rate)
+            if sample_rate is not None
+            else (int(round(window_samples / window_duration)) if window_samples is not None else 0)
+        )
+        if eff_sr > 0:
+            hop_samples = duration_per_frame * float(eff_sr)
+            trim_frames = max(1, int(math.floor(int(valid_samples) / hop_samples + 0.5)))
+            if stitched_np.shape[0] > trim_frames:
+                stitched_np = stitched_np[:trim_frames]
+    return stitched_np, duration_per_frame
+
+
 def predict_and_stitch(
     model,
     state,
@@ -462,15 +704,20 @@ def predict_and_stitch(
     sample_rate: Optional[int] = None,
     batch_size: int = DEFAULT_INFERENCE_BATCH_SIZE,
     include_finger_release: bool = False,
+    trim_tail: bool = False,
+    verbose: bool = True,
+    predict_batch_fn: Optional[Callable] = None,
+    stitch_fn: Optional[Callable] = None,
 ):
     samples_arr = np.asarray(samples)
     if samples_arr.shape[0] == 0:
         raise ValueError("Expected at least one audio window")
-    if int(batch_size) < 1:
-        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+    if isinstance(batch_size, (bool, np.bool_)) or not isinstance(batch_size, (int, np.integer)) or int(batch_size) < 1:
+        raise ValueError(f"batch_size must be a positive int, got {batch_size!r}")
     if include_finger_release:
         require_finger_release_head(model)
 
+    active_predict = _predict_window_batch if predict_batch_fn is None else predict_batch_fn
     rope_len = get_model_rope_length(model, window_samples=int(samples_arr.shape[-1]))
     rope_freqs = get_cached_rope_freqs(get_model_attention_size(model), rope_len)
     chunk_size = int(batch_size)
@@ -482,7 +729,7 @@ def predict_and_stitch(
             padding = np.zeros((chunk_size - num_valid, *chunk.shape[1:]), dtype=chunk.dtype)
             chunk = np.concatenate([chunk, padding], axis=0)
         if include_finger_release:
-            _logits, probs = _predict_window_batch(
+            _logits, probs = active_predict(
                 model,
                 state,
                 jnp.asarray(chunk, dtype=jnp.float32),
@@ -502,34 +749,24 @@ def predict_and_stitch(
                     "(key_frame and key_offset heads), but the loaded checkpoint only produced the 5 core heads."
                 ) from exc
         else:
-            _logits, probs = _predict_window_batch(
+            _logits, probs = active_predict(
                 model, state, jnp.asarray(chunk, dtype=jnp.float32), rope_freqs
             )
             chunk_packed = probs.to_packed()
         chunks.append(np.asarray(chunk_packed, dtype=np.float32)[:num_valid])
     packed_probs = np.concatenate(chunks, axis=0)  # Convert probs to f32 for stitching/decoding
-    duration_per_frame = window_duration / packed_probs.shape[1]
-    print(f"Duration per frame: {duration_per_frame}")
-    if valid_samples is not None:
-        window_samples = int(samples_arr.shape[-1])
-        sr = int(sample_rate) if sample_rate is not None else int(round(window_samples / window_duration))
-        overlap_samples = int(round(overlap * sr))
-        window_frame_starts, valid_frames = compute_stitch_layout(
-            num_windows=int(packed_probs.shape[0]),
-            frames_per_window=int(packed_probs.shape[1]),
-            window_samples=window_samples,
-            overlap_samples=overlap_samples,
-            valid_samples=valid_samples,
-        )
-        stitched = stitch_output_probs(
-            packed_probs,
-            duration_per_frame,
-            overlap,
-            valid_frames=valid_frames,
-            window_frame_starts=window_frame_starts,
-        )
-    else:
-        stitched = stitch_output_probs(packed_probs, duration_per_frame, overlap)
+    stitched, duration_per_frame = _stitch_window_probs(
+        packed_probs,
+        window_duration,
+        overlap,
+        valid_samples=valid_samples,
+        window_samples=int(samples_arr.shape[-1]),
+        sample_rate=sample_rate,
+        trim_tail=trim_tail,
+        stitch_fn=stitch_fn,
+    )
+    if verbose:
+        print(f"Duration per frame: {duration_per_frame}")
     return packed_probs, stitched, duration_per_frame
 
 def write_midi_file(events, duration_per_frame: float, output_file: str, pedal_events=None):
@@ -725,123 +962,10 @@ def detailed_event_loss(
         mir_eval_metrics=mir_eval_metrics,
     )
 
-def checkpoint_has_item(checkpoint_path: Path, step: int, item_name: str) -> bool:
-    """Return True if the Orbax checkpoint at ``step`` contains ``item_name``."""
-    step_dir = Path(checkpoint_path) / str(step)
-    meta_file = step_dir / "_CHECKPOINT_METADATA"
-    if meta_file.is_file():
-        try:
-            meta = json.loads(meta_file.read_text(encoding="utf-8"))
-            item_handlers = meta.get("item_handlers")
-            if isinstance(item_handlers, dict):
-                return item_name in item_handlers
-        except Exception:
-            pass
-    return (step_dir / item_name).exists()
-
-
-def infer_checkpoint_ensemble_size(
-    checkpoint_path: Path,
-    step: int,
-    item_name: str = "params",
-) -> int:
-    """Infer the leading ensemble dimension from an Orbax checkpoint's saved parameter metadata."""
-    step_dir = Path(checkpoint_path) / str(step)
-    candidate_items = [item_name]
-    if item_name != "params":
-        candidate_items.append("params")
-
-    handler = ocp.StandardCheckpointHandler()
-    for name in candidate_items:
-        item_dir = step_dir / name
-        if not item_dir.exists():
-            continue
-        try:
-            tree_meta = handler.metadata(item_dir)
-            tree = getattr(tree_meta, "tree", tree_meta)
-            for leaf in jax.tree_util.tree_leaves(tree):
-                shape = getattr(leaf, "shape", None)
-                if shape is not None and len(shape) >= 1:
-                    size = int(shape[0])
-                    if size >= 1:
-                        return size
-        except Exception:
-            continue
-    return 1
-
-
-def resolve_checkpoint_model_config(ckpt_metadata) -> dict:
-    """Read and validate the model architecture config from checkpoint metadata.
-
-    Supports ``v0.5.0+`` checkpoints (``stem='dft-harmonic'``, ``backbone='dual-axis'``,
-    ``dual_axis_version=2``) and raises a clear ``ValueError`` if a pre-``v0.5.0``
-    checkpoint is passed.
-    """
-    metadata = getattr(ckpt_metadata, "custom_metadata", ckpt_metadata) or {}
-    saved = metadata.get("model", {})
-    if "dims" in saved and "stem" not in saved:
-        raise ValueError(
-            "Unsupported legacy pre-v0.5.0 raw-conv checkpoint ('dims' metadata): "
-            "v0.5.0+ checkpoints require stem='dft-harmonic' and backbone='dual-axis'."
-        )
-    saved_stem = saved.get("stem")
-    if saved_stem in ("dft", "dft-multires"):
-        raise ValueError(
-            f"Unsupported legacy pre-v0.5.0 checkpoint with stem={saved_stem!r}: "
-            "only stem='dft-harmonic' is supported (v0.5.0+)."
-        )
-    saved_backbone = saved.get("backbone")
-    if saved_backbone == "transformer":
-        raise ValueError(
-            "Unsupported legacy pre-v0.5.0 checkpoint with backbone='transformer': "
-            "only backbone='dual-axis' is supported (v0.5.0+)."
-        )
-    saved_version = saved.get("dual_axis_version")
-    if saved_version is not None and int(saved_version) == 1:
-        raise ValueError(
-            "Unsupported legacy pre-v0.5.0 checkpoint with dual_axis_version=1: "
-            "v0.5.0+ checkpoints require dual_axis_version=2."
-        )
-    return {**model_config, **{key: saved[key] for key in model_config.keys() & saved.keys()}}
-
-
-def restore_model_parameters(item_path: Path, target):
-    """Match saved array paths and shapes, ignoring Orbax's empty module entries."""
-    arrays = ocp.tree.serialize_tree(target)
-    target_shapes = {key: value.shape for key, value in ocp.tree.to_flat_dict(arrays).items()}
-    handler = ocp.PyTreeCheckpointHandler()
-    try:
-        saved = handler.metadata(item_path).tree
-        saved_shapes = {key: value.shape for key, value in ocp.tree.to_flat_dict(saved).items()}
-        if saved_shapes != target_shapes:
-            missing = target_shapes.keys() - saved_shapes.keys()
-            extra = saved_shapes.keys() - target_shapes.keys()
-            wrong_shape = {
-                key: (saved_shapes[key], target_shapes[key])
-                for key in target_shapes.keys() & saved_shapes.keys()
-                if saved_shapes[key] != target_shapes[key]
-            }
-            raise ValueError(
-                f"Checkpoint parameter mismatch in {item_path}: "
-                f"missing={sorted(missing)}, extra={sorted(extra)}, shapes={wrong_shape}"
-            )
-        restored = handler.restore(
-            item_path,
-            args=ocp.args.PyTreeRestore(
-                item=arrays,
-                restore_args=ocp.checkpoint_utils.construct_restore_args(arrays),
-                partial_restore=True,
-            ),
-        )
-    finally:
-        handler.close()
-    return ocp.tree.deserialize_tree(restored, target)
-
-
 def load_newest_checkpoint(
     checkpoint_path: Path,
     ensemble_size: int | None = None,
-    ensemble_select: int | None = 0,
+    ensemble_select: Any = _ENSEMBLE_SELECT_UNSET,
     model_replication=True,
     config: dict | None = None,
     use_ema: bool | None = None,
@@ -879,6 +1003,21 @@ def load_newest_checkpoint(
         if isinstance(ensemble_size, bool) or not isinstance(ensemble_size, (int, np.integer)) or int(ensemble_size) < 1:
             raise ValueError(f"ensemble_size must be a positive integer, got {ensemble_size!r}")
         ensemble_size = int(ensemble_size)
+
+    ensemble_select_defaulted = ensemble_select is _ENSEMBLE_SELECT_UNSET
+    if ensemble_select_defaulted:
+        ensemble_select = 0
+        if ensemble_size > 1:
+            print(
+                f"WARNING: Checkpoint at {checkpoint_path} (step {step_to_restore}) contains an "
+                f"M={ensemble_size} ensemble, but ensemble_select defaulted to 0 (discarding "
+                f"{ensemble_size - 1} member(s)). Pass ensemble_select=None / --ensemble-mode all "
+                f"to average all {ensemble_size} members, or pass ensemble_select=<idx> / "
+                f"--ensemble-member <0..{ensemble_size - 1}> explicitly to select a single member "
+                "and silence this warning.",
+                file=sys.stderr,
+                flush=True,
+            )
 
     if ensemble_select is not None:
         if isinstance(ensemble_select, bool) or not isinstance(ensemble_select, (int, np.integer)):
@@ -934,14 +1073,8 @@ def load_newest_checkpoint(
 
     # Select the ensemble member to use
     if ensemble_select is not None:
-        def ensemble_selector(path, x):
-            if not eqx.is_array(x):
-                return x
-
-            return x[ensemble_select, ...]
-
-        model_params = jax.tree.map_with_path(ensemble_selector, model_params)
-        state = jax.tree.map_with_path(ensemble_selector, state)
+        model_params = _slice_ensemble_member(model_params, ensemble_select)
+        state = _slice_ensemble_member(state, ensemble_select)
 
     audio_to_midi = eqx.combine(model_params, static_model)
 
@@ -958,6 +1091,75 @@ def load_newest_checkpoint(
     audio_to_midi = change_fp_precision(audio_to_midi, dtype=jnp.float32)
     audio_to_midi = eqx.nn.inference_mode(audio_to_midi)
     return audio_to_midi, state
+
+
+def _callable_accepts_kwarg(fn: Callable, kwarg: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if kwarg in params:
+        return params[kwarg].kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def load_checkpoint_for_inference(
+    checkpoint_path: Path,
+    *,
+    ensemble_mode: str = "all",
+    ensemble_member: Optional[int] = None,
+    model_replication: bool = True,
+    config: dict | None = None,
+    use_ema: bool | None = None,
+    loader: Optional[Callable] = None,
+) -> Tuple[Any, Any]:
+    """Load a checkpoint for inference/eval honoring ``--ensemble-mode`` and ``--ensemble-member``.
+
+    - For ``M=1`` checkpoints, always returns the plain unwrapped ``(model, state)`` with zero overhead.
+    - For ``M>=2`` checkpoints with ``ensemble_mode='all'``, unstacks all ``M`` members into an
+      ``EnsembleModel`` so downstream predictors average probabilities across all ``M`` members.
+    - For ``ensemble_mode='member'``, selects the single member ``ensemble_member`` (default ``0``)
+      and returns the plain unwrapped ``(model, state)``.
+    """
+    if ensemble_mode not in VALID_ENSEMBLE_MODES:
+        raise ValueError(f"ensemble_mode must be one of {VALID_ENSEMBLE_MODES}, got {ensemble_mode!r}")
+    if ensemble_member is not None and (
+        isinstance(ensemble_member, bool)
+        or not isinstance(ensemble_member, (int, np.integer))
+        or int(ensemble_member) < 0
+    ):
+        raise ValueError(f"ensemble_member must be a non-negative integer, got {ensemble_member!r}")
+
+    active_loader = load_newest_checkpoint if loader is None else loader
+    desired_select = (0 if ensemble_member is None else int(ensemble_member)) if ensemble_mode == "member" else None
+    candidate_kwargs = {
+        "ensemble_select": desired_select,
+        "model_replication": model_replication,
+        "config": config,
+        "use_ema": use_ema,
+    }
+    call_kwargs = {
+        k: v for k, v in candidate_kwargs.items() if _callable_accepts_kwarg(active_loader, k)
+    }
+    loaded_model, loaded_state = active_loader(checkpoint_path, **call_kwargs)
+
+    if ensemble_mode == "member" or loaded_model is None or isinstance(loaded_model, EnsembleModel):
+        return loaded_model, loaded_state
+
+    if not _is_stacked_model(loaded_model):
+        return loaded_model, loaded_state
+
+    ens_size = _ensemble_size_from_tree(loaded_model)
+    model, state = unpack_stacked_ensemble(loaded_model, loaded_state, ensemble_size=ens_size)
+    if ens_size > 1:
+        print(
+            f"Loaded M={ens_size} ensemble from {Path(checkpoint_path).resolve()} "
+            f"(averaging probabilities across all {ens_size} members)"
+        )
+    return model, state
 
 
 def load_test_set(testset_dir: Path, num_model_output_frames: int, apply_sustain: bool = True):
@@ -1012,15 +1214,31 @@ def compute_testset_loss(
 
     generate_visualizations = len(batches) < 30
 
-    inference_model = eqx.nn.inference_mode(model)
+    if isinstance(model, EnsembleModel):
+        inference_members = tuple(eqx.nn.inference_mode(m) for m in model.members)
+        member_states = _member_states_for(model, state)
+    else:
+        inference_members = (eqx.nn.inference_mode(model),)
+        member_states = (state,)
+
     loss_map = {}
     for sample_name, audios, midi_events in batches:
-        logits_all = []
         probs_all = []
         test_losses_all = []
         for audio, midi_event in zip(audios, midi_events):
-            logits, probs, test_losses = run_inference_single_model(inference_model, state, audio, midi_event)
-            logits_all.append(logits)
+            if len(inference_members) == 1:
+                _logits, probs, test_losses = run_inference_single_model(
+                    inference_members[0], member_states[0], audio, midi_event
+                )
+            else:
+                m_probs, m_losses = [], []
+                for inf_m, m_st in zip(inference_members, member_states):
+                    _lg, pr, ls = run_inference_single_model(inf_m, m_st, audio, midi_event)
+                    m_probs.append(pr)
+                    m_losses.append(ls)
+                scale = jnp.float32(1.0 / float(len(inference_members)))
+                probs = sum(x.astype(jnp.float32) for x in m_probs) * scale
+                test_losses = sum(x.astype(jnp.float32) for x in m_losses) * scale
             probs_all.append(probs)
             test_losses_all.append(test_losses)
 
@@ -1086,6 +1304,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--checkpoint", help="Path to the model checkpoints directory.", type=Path, default=default_checkpoint)
+    add_ensemble_cli_args(parser, default_mode="all")
     parser.add_argument("--validation", action="store_true", help="Instruct the CLI to expect a directory and calculate the validation loss", default=None)
     return parser
 
@@ -1093,13 +1312,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None):
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    ensemble_mode, ensemble_member = resolve_ensemble_cli_args(args, parser)
     if args.validation and args.finger_release:
         parser.error("--finger-release is only supported for audio-to-MIDI inference (cannot be combined with --validation).")
 
     # Access the input file path from the parsed arguments
     input_file = args.input_file
 
-    model, state = load_newest_checkpoint(args.checkpoint)
+    model, state = load_checkpoint_for_inference(
+        args.checkpoint,
+        ensemble_mode=ensemble_mode,
+        ensemble_member=ensemble_member,
+        loader=load_newest_checkpoint,
+    )
     if args.finger_release:
         require_finger_release_head(model)
 
@@ -1111,7 +1336,9 @@ def main(argv: Optional[Sequence[str]] = None):
             get_model_rope_length(model),
         )
         window_size = int(MODEL_AUDIO_LENGTH * AudioToMidiDatasetLoader.SAMPLE_RATE)
-        pred_probs = model.predict(state, jnp.zeros((2, window_size), jnp.float32), rope_freqs)[1]
+        primary_model = _primary_model(model)
+        primary_state = _member_states_for(model, state)[0] if isinstance(model, EnsembleModel) else state
+        pred_probs = primary_model.predict(primary_state, jnp.zeros((2, window_size), jnp.float32), rope_freqs)[1]
         num_model_output_frames = pred_probs.frame.shape[0]
         # print(f"Model output frames: {num_model_output_frames}")
         loss_map = compute_testset_loss(
@@ -1134,18 +1361,9 @@ def main(argv: Optional[Sequence[str]] = None):
     sample_rate = get_model_sample_rate(model)
     audio_samples = modelutil.load_full_audio(str(input_file), sample_rate)
     valid_samples = int(audio_samples.shape[1])
-    window_size = round(MODEL_AUDIO_LENGTH * sample_rate)
-    overlap_samples = round(overlap * sample_rate)
-    step = window_size - overlap_samples
-    n_windows = max(1, math.ceil((valid_samples - overlap_samples) / step))
-    windows = []
-    for i in range(n_windows):
-        chunk = audio_samples[:, i * step : i * step + window_size]
-        if chunk.shape[1] < window_size:
-            chunk = jnp.pad(chunk, ((0, 0), (0, window_size - chunk.shape[1])), constant_values=(0, 0))
-        windows.append(chunk)
-    windowed_samples = jnp.stack(windows)
-    window_duration = MODEL_AUDIO_LENGTH
+    windowed_samples, window_duration = slice_audio_windows(
+        audio_samples, sample_rate, window_duration=MODEL_AUDIO_LENGTH, overlap=overlap
+    )
     _probs, stitched_probs, duration_per_frame = predict_and_stitch(
         model,
         state,

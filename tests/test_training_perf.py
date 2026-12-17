@@ -1112,7 +1112,6 @@ def test_review_p1_3_all_invalid_step_skips_eval_and_recombination(tmp_path, mon
     ema_step_init = jnp.zeros((4,), dtype=jnp.int32)
 
     eval_calls = []
-    evolve_calls = []
 
     def fail_if_called_eval(*args, **kwargs):
         eval_calls.append(1)
@@ -1126,12 +1125,7 @@ def test_review_p1_3_all_invalid_step_skips_eval_and_recombination(tmp_path, mon
             "mir_eval": [None] * 4,
         }
 
-    def fail_if_called_evolve(m, scores, k):
-        evolve_calls.append(1)
-        return m
-
     monkeypatch.setattr(train_module, "compute_testset_loss", fail_if_called_eval)
-    monkeypatch.setattr(train_module, "evolve_model_ensemble", fail_if_called_evolve)
 
     tx = optax.sgd(0.05)
     opt_ens = eqx.filter_vmap(lambda m: tx.init(eqx.filter(m, eqx.is_inexact_array)))(model_ens)
@@ -1171,7 +1165,6 @@ def test_review_p1_3_all_invalid_step_skips_eval_and_recombination(tmp_path, mon
     ckpt_mgr.wait_until_finished()
 
     assert eval_calls == [], "Validation must be skipped on an all-invalid step"
-    assert evolve_calls == [], "Ensemble recombination must be skipped on an all-invalid step"
     assert ckpt_mgr.all_steps() == [], "Checkpoint save must be skipped on an all-invalid step"
     np.testing.assert_array_equal(np.asarray(trained_m.decoder.onset_head.bias), init_bias)
 

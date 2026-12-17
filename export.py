@@ -256,6 +256,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Output path for the exported CoreML .mlpackage (default: Audio2Midi.mlpackage).",
     )
     parser.add_argument(
+        "--ensemble-member",
+        type=int,
+        default=None,
+        help=(
+            "0-based ensemble member index to export for single-member Core ML export "
+            "(defaults to member 0 with a warning if the checkpoint has M>=2 stacked members)."
+        ),
+    )
+    parser.add_argument(
         "--no-plot",
         action="store_true",
         default=False,
@@ -265,14 +274,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
-    args = build_arg_parser().parse_args(argv)
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    if args.ensemble_member is not None and args.ensemble_member < 0:
+        parser.error(f"--ensemble-member must be >= 0, got {args.ensemble_member}")
     jax.config.update('jax_default_prng_impl', 'unsafe_rbg')
 
     export_dtype = jnp.float16
-    model, state = load_newest_checkpoint(
-        args.checkpoint,
-        model_replication=False,  # Disable model sharding as it is not supported by coremlutils
-    )
+    load_kwargs = {"model_replication": False}  # Disable model sharding as it is not supported by coremlutils
+    if args.ensemble_member is not None:
+        load_kwargs["ensemble_select"] = int(args.ensemble_member)
+    # When --ensemble-member is omitted on an M>=2 checkpoint, load_newest_checkpoint emits a loud
+    # stderr warning naming --ensemble-member and defaults safely to member 0 for single-member Core ML export.
+    model, state = load_newest_checkpoint(args.checkpoint, **load_kwargs)
     model = change_fp_precision(model, export_dtype)
     state = change_fp_precision(state, export_dtype)
 

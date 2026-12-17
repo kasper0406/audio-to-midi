@@ -686,14 +686,16 @@ def test_weighted_validation_loss_and_ensemble_ranking(monkeypatch):
     assert float(res_onset["loss"][0]) < float(res_onset["loss"][1])
     assert float(res_frame["loss"][1]) < float(res_frame["loss"][0])
 
-    # Confirm train() passes resolved loss_weights into compute_testset_loss and ranks via evolve_model_ensemble
-    seen_evolve_scores = []
+    # Confirm train() passes resolved loss_weights into compute_testset_loss
+    seen_eval_losses = []
+    real_compute_testset_loss = train_module.compute_testset_loss
 
-    def capture_evolve(m, scores, k):
-        seen_evolve_scores.append(np.asarray(scores, dtype=np.float32).copy())
-        return m
+    def capture_eval(*args, **kwargs):
+        res = real_compute_testset_loss(*args, **kwargs)
+        seen_eval_losses.append(np.asarray(res["loss"], dtype=np.float32).copy())
+        return res
 
-    monkeypatch.setattr(train_module, "evolve_model_ensemble", capture_evolve)
+    monkeypatch.setattr(train_module, "compute_testset_loss", capture_eval)
 
     class _Writer:
         def add_scalar(self, *a, **kw): pass
@@ -726,8 +728,8 @@ def test_weighted_validation_loss_and_ensemble_ranking(monkeypatch):
         key=jax.random.PRNGKey(0),
         loss_weights=onset_weights,
     )
-    assert len(seen_evolve_scores) == 1
-    assert float(seen_evolve_scores[0][0]) < float(seen_evolve_scores[0][1])
+    assert len(seen_eval_losses) == 1
+    assert float(seen_eval_losses[0][0]) < float(seen_eval_losses[0][1])
 
 
 def test_attack_velocity_masking():

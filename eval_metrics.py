@@ -12,7 +12,9 @@ Also preserves the repository's legacy ``hit_rate`` field for continuity.
 
 from __future__ import annotations
 
+import argparse
 from dataclasses import dataclass
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -706,20 +708,13 @@ def normalize_stereo_rms(stereo: np.ndarray) -> np.ndarray:
     return (stereo.astype(np.float64) * math.sqrt(1.0 / variance)).astype(np.float32)
 
 
-def load_full_audio_fallback(audio_path: Path, sample_rate: int) -> np.ndarray:
-    """Load stereo ``(2, N)`` float32 audio via ``modelutil`` or ``soundfile``/``wave`` (JAX-free)."""
-    try:
-        import modelutil
-    except ImportError:
-        modelutil = None  # type: ignore[assignment]
-    if modelutil is not None and hasattr(modelutil, "load_full_audio"):
-        try:
-            return np.asarray(modelutil.load_full_audio(str(audio_path), sample_rate), dtype=np.float32)
-        except Exception:
-            # Fall back to Python audio decoding when e.g. ffmpeg is unavailable for WAV/FLAC
-            if audio_path.suffix.lower() not in (".wav", ".flac", ".aif", ".aiff"):
-                raise
-
+def decode_audio_soundfile(
+    audio_path: Path,
+    sample_rate: int,
+    *,
+    normalize: bool = True,
+) -> np.ndarray:
+    """Decode audio via ``soundfile`` to ``(2, N)`` float32 stereo, resampling with ``resample_poly``."""
     try:
         import soundfile as sf  # type: ignore[import-untyped]
     except ImportError as exc:
@@ -749,4 +744,277 @@ def load_full_audio_fallback(audio_path: Path, sample_rate: int) -> np.ndarray:
         right = resample_poly(stereo[1], up, down)
         stereo = np.stack([left, right], axis=0).astype(np.float32)
 
-    return normalize_stereo_rms(stereo)
+    return normalize_stereo_rms(stereo) if normalize else np.ascontiguousarray(stereo, dtype=np.float32)
+
+
+def load_full_audio_fallback(audio_path: Path, sample_rate: int) -> np.ndarray:
+    """Load stereo ``(2, N)`` float32 audio via ``modelutil`` or ``soundfile``/``wave`` (JAX-free)."""
+    try:
+        import modelutil
+    except ImportError:
+        modelutil = None  # type: ignore[assignment]
+    if modelutil is not None and hasattr(modelutil, "load_full_audio"):
+        try:
+            return np.asarray(modelutil.load_full_audio(str(audio_path), sample_rate), dtype=np.float32)
+        except Exception:
+            # Fall back to Python audio decoding when e.g. ffmpeg is unavailable for WAV/FLAC
+            if audio_path.suffix.lower() not in (".wav", ".flac", ".aif", ".aiff"):
+                raise
+
+    return decode_audio_soundfile(audio_path, sample_rate, normalize=True)
+
+
+def coerce_stereo_audio_array(
+    audio: np.ndarray,
+    *,
+    normalize: bool = False,
+) -> np.ndarray:
+    """Validate and coerce an in-memory audio array to ``(2, N)`` float32 stereo."""
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.ndim == 1:
+        stereo = np.stack([arr, arr], axis=0)
+    elif arr.ndim == 2 and arr.shape[0] == 1:
+        stereo = np.ascontiguousarray(np.concatenate([arr, arr], axis=0), dtype=np.float32)
+    elif arr.ndim == 2 and arr.shape[0] == 2:
+        stereo = np.ascontiguousarray(arr, dtype=np.float32)
+    else:
+        raise ValueError(f"Expected audio array of shape (N,), (1, N), or (2, N), got {arr.shape}")
+    if normalize:
+        return normalize_stereo_rms(stereo)
+    return stereo
+
+
+def slice_audio_windows(
+    audio_samples: np.ndarray,
+    sample_rate: int,
+    window_duration: float = 5.0,
+    overlap: float = 0.5,
+) -> Tuple[np.ndarray, float]:
+    """Slice ``(2, N)`` stereo audio into ``(num_windows, 2, window_samples)`` float32 windows."""
+    arr = np.asarray(audio_samples, dtype=np.float32)
+    window_size = round(window_duration * sample_rate)
+    overlap_samples = round(overlap * sample_rate)
+    step = window_size - overlap_samples
+    if step <= 0:
+        raise ValueError(f"overlap ({overlap}s) must be smaller than window_duration ({window_duration}s)")
+
+    n_windows = max(1, math.ceil((arr.shape[1] - overlap_samples) / step))
+    windows = []
+    for i in range(n_windows):
+        chunk = arr[:, i * step : i * step + window_size]
+        if chunk.shape[1] < window_size:
+            chunk = np.pad(chunk, ((0, 0), (0, window_size - chunk.shape[1])), mode="constant")
+        windows.append(chunk)
+    return np.stack(windows, axis=0).astype(np.float32), float(window_duration)
+
+
+def stable_seed(*parts: object) -> int:
+    """Derive a deterministic 64-bit integer seed from arbitrary hashable stringifiable parts."""
+    h = hashlib.sha256("|".join(str(p) for p in parts).encode("utf-8")).digest()
+    return int.from_bytes(h[:8], "little")
+
+
+def metrics_deltas(
+    degraded: TranscriptionMetrics,
+    clean: TranscriptionMetrics,
+) -> Dict[str, Optional[float]]:
+    """Compute F1 deltas (degraded - clean) for phone-mic and phone-noise benchmark reports."""
+    oov_delta: Optional[float] = None
+    if (
+        degraded.note_onset_offset_velocity_f1 is not None
+        and clean.note_onset_offset_velocity_f1 is not None
+    ):
+        oov_delta = float(degraded.note_onset_offset_velocity_f1 - clean.note_onset_offset_velocity_f1)
+    return {
+        "onset_f1_delta": float(degraded.note_onset_f1 - clean.note_onset_f1),
+        "onset_offset_f1_delta": float(degraded.note_onset_offset_f1 - clean.note_onset_offset_f1),
+        "onset_offset_velocity_f1_delta": oov_delta,
+        "frame_f1_delta": float(degraded.frame_f1 - clean.frame_f1),
+    }
+
+
+VALID_DECODERS: Tuple[str, ...] = ("python", "rust")
+VALID_ENSEMBLE_MODES: Tuple[str, ...] = ("all", "member")
+
+
+def add_decoder_cli_args(
+    parser: argparse.ArgumentParser,
+    *,
+    mutually_exclusive_pedal: bool = False,
+) -> None:
+    """Add shared factored-decoder threshold & backend CLI arguments to ``parser``."""
+    # Function-local import keeps eval_metrics lightweight and JAX-free for spawned CPU workers.
+    from labels import DecodeConfig, VALID_VELOCITY_READOUTS
+
+    parser.add_argument(
+        "--onset-threshold",
+        type=float,
+        default=None,
+        help=(
+            f"Onset probability threshold in (0, 1) for factored decoding "
+            f"(default: {DecodeConfig.onset_threshold})."
+        ),
+    )
+    parser.add_argument(
+        "--offset-threshold",
+        type=float,
+        default=None,
+        help=(
+            f"Offset probability threshold in (0, 1) for factored decoding "
+            f"(default: {DecodeConfig.offset_threshold})."
+        ),
+    )
+    parser.add_argument(
+        "--frame-threshold",
+        type=float,
+        default=None,
+        help=(
+            f"Frame probability threshold in (0, 1) for factored decoding "
+            f"(default: {DecodeConfig.frame_threshold})."
+        ),
+    )
+    parser.add_argument(
+        "--min-gap-frames",
+        type=int,
+        default=None,
+        help=(
+            f"Consecutive below-threshold frames required before closing a note via frame drop "
+            f"(default: {DecodeConfig.min_gap_frames})."
+        ),
+    )
+    parser.add_argument(
+        "--velocity-readout",
+        choices=VALID_VELOCITY_READOUTS,
+        default=None,
+        help=(
+            f"Velocity readout mode for factored decoding "
+            f"(default: {DecodeConfig.velocity_readout})."
+        ),
+    )
+    pedal_target: Any = parser.add_mutually_exclusive_group() if mutually_exclusive_pedal else parser
+    pedal_target.add_argument(
+        "--pedal-extend-threshold",
+        type=float,
+        default=None,
+        help=(
+            "Optional sustain-pedal frame threshold in (0, 1) to extend note offsets "
+            f"ending inside a pedal hold to pedal release (default: {DecodeConfig.pedal_extend_threshold}; "
+            "pass --no-pedal-extend to disable)."
+        ),
+    )
+    pedal_target.add_argument(
+        "--no-pedal-extend",
+        action="store_true",
+        help="Disable sustain-pedal note offset extension (overrides default pedal_extend_threshold).",
+    )
+    parser.add_argument(
+        "--offset-confirm-frame-threshold",
+        type=float,
+        default=None,
+        help=(
+            "Frame-activity threshold in (0, 1) for offset-peak confirmation hysteresis "
+            f"(default: {DecodeConfig.offset_confirm_frame_threshold}; pass --offset-confirm-frames 0 to disable)."
+        ),
+    )
+    parser.add_argument(
+        "--offset-confirm-frames",
+        type=int,
+        default=None,
+        help=(
+            "Lookahead frames after an offset peak to check for sustained frame activity "
+            f"(default: {DecodeConfig.offset_confirm_frames}; 0 disables offset hysteresis)."
+        ),
+    )
+    parser.add_argument(
+        "--decoder",
+        choices=VALID_DECODERS,
+        default="python",
+        help="Factored decoder backend to use (default: python; rust uses modelutil.decode_factored_events_rust).",
+    )
+
+
+def validate_decoder_cli_args(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser,
+) -> None:
+    """Validate decoder threshold CLI flags parsed from ``add_decoder_cli_args``."""
+    for flag, attr in (
+        ("--onset-threshold", "onset_threshold"),
+        ("--offset-threshold", "offset_threshold"),
+        ("--frame-threshold", "frame_threshold"),
+        ("--pedal-extend-threshold", "pedal_extend_threshold"),
+        ("--offset-confirm-frame-threshold", "offset_confirm_frame_threshold"),
+    ):
+        value = getattr(args, attr, None)
+        if value is not None and (not math.isfinite(value) or not (0.0 < value < 1.0)):
+            parser.error(f"{flag} must be finite and in (0.0, 1.0), got {value}")
+    if getattr(args, "no_pedal_extend", False) and getattr(args, "pedal_extend_threshold", None) is not None:
+        parser.error("--no-pedal-extend cannot be combined with --pedal-extend-threshold")
+    min_gap = getattr(args, "min_gap_frames", None)
+    if min_gap is not None and min_gap < 0:
+        parser.error(f"--min-gap-frames must be >= 0, got {min_gap}")
+    ocf = getattr(args, "offset_confirm_frames", None)
+    if ocf is not None and ocf < 0:
+        parser.error(f"--offset-confirm-frames must be >= 0, got {ocf}")
+
+
+class _TrackExplicitEnsembleMode(argparse.Action):
+    """Store --ensemble-mode and record whether it was explicitly passed on the CLI."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "_ensemble_mode_explicit", True)
+
+
+def add_ensemble_cli_args(
+    parser: argparse.ArgumentParser,
+    *,
+    default_mode: str = "all",
+) -> None:
+    """Add ``--ensemble-mode`` and ``--ensemble-member`` CLI arguments to ``parser``."""
+    if default_mode not in VALID_ENSEMBLE_MODES:
+        raise ValueError(f"default_mode must be one of {VALID_ENSEMBLE_MODES}, got {default_mode!r}")
+    parser.add_argument(
+        "--ensemble-mode",
+        choices=VALID_ENSEMBLE_MODES,
+        default=default_mode,
+        action=_TrackExplicitEnsembleMode,
+        help=(
+            "How to run stacked M>=2 ensemble checkpoints: 'all' averages output probabilities "
+            "across all M members (zero overhead for M=1 checkpoints), 'member' runs a single "
+            f"member selected by --ensemble-member (default: {default_mode})."
+        ),
+    )
+    parser.add_argument(
+        "--ensemble-member",
+        type=int,
+        default=None,
+        help=(
+            "0-based ensemble member index to run when selecting a single member "
+            "(implies --ensemble-mode member when --ensemble-mode is not explicitly set)."
+        ),
+    )
+
+
+def resolve_ensemble_cli_args(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser,
+) -> Tuple[str, Optional[int]]:
+    """Validate and resolve ``(ensemble_mode, ensemble_member)`` parsed from ``add_ensemble_cli_args``."""
+    member = getattr(args, "ensemble_member", None)
+    mode = str(getattr(args, "ensemble_mode", "all"))
+    explicit_mode = bool(getattr(args, "_ensemble_mode_explicit", False))
+
+    if member is not None:
+        if member < 0:
+            parser.error(f"--ensemble-member must be >= 0, got {member}")
+        if explicit_mode and mode == "all":
+            parser.error("--ensemble-member cannot be combined with --ensemble-mode all")
+        mode = "member"
+        args.ensemble_mode = mode
+
+    if mode == "member":
+        resolved_member = 0 if member is None else int(member)
+        args.ensemble_member = resolved_member
+        return mode, resolved_member
+    return "all", None
