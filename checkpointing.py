@@ -19,6 +19,7 @@ from jaxtyping import Array
 from orbax.checkpoint.checkpoint_managers import preservation_policy as ocp_preservation_policy
 
 from model import get_model_metadata, model_config, validate_model_config
+from optim_utils import set_optimizer_schedule_count
 
 DEFAULT_MAX_CHECKPOINTS_TO_KEEP = 5
 DEFAULT_EMA_DECAY = 0.999
@@ -257,6 +258,44 @@ def clear_stale_root_metadata_if_empty(
     return removed
 
 
+def checkpoint_manager_supports_item(checkpoint_manager: object, item_name: str) -> bool:
+    """Return True if ``checkpoint_manager`` can save ``item_name`` under ``Composite`` args.
+
+    Orbax ``CompositeCheckpointHandler`` either:
+    - restricts dynamic items to an explicit ``item_names`` whitelist (stored in non-empty
+      ``_item_names_without_registered_handlers`` and/or explicit non-``metrics`` handler entries), or
+    - allows unrestricted deferred dynamic registration when ``CheckpointManager`` was created
+      without ``item_names``/``item_handlers`` (``_item_names_without_registered_handlers`` is empty
+      and ``_handler_registry`` contains at most Orbax's built-in ``'metrics'`` handler).
+    """
+    chk = getattr(checkpoint_manager, "_checkpointer", None)
+    handler = getattr(chk, "_handler", None)
+    if handler is None:
+        return True
+    no_reg = getattr(handler, "_item_names_without_registered_handlers", None)
+    if isinstance(no_reg, (set, frozenset, tuple, list)) and item_name in no_reg:
+        return True
+    deferred = getattr(handler, "_items_with_deferred_registration", None)
+    if isinstance(deferred, (set, frozenset, tuple, list)) and item_name in deferred:
+        return True
+    handler_reg = getattr(handler, "_handler_registry", None)
+    registered_non_metric_items: set[str] = set()
+    if handler_reg is not None and hasattr(handler_reg, "get_all_entries"):
+        try:
+            for key in handler_reg.get_all_entries().keys():
+                if isinstance(key, tuple) and len(key) >= 1 and isinstance(key[0], str):
+                    if key[0] == item_name:
+                        return True
+                    if key[0] != "metrics":
+                        registered_non_metric_items.add(key[0])
+        except Exception:
+            return True
+    has_explicit_whitelist = bool(no_reg) or bool(registered_non_metric_items)
+    if has_explicit_whitelist:
+        return False
+    return True
+
+
 def create_training_checkpoint_manager(
     checkpoint_path: Path,
     *,
@@ -271,10 +310,13 @@ def create_training_checkpoint_manager(
             checkpoint_path,
             step_prefix=getattr(options, "step_prefix", None),
         )
+    resolved_items = list(item_names)
+    if "params" in resolved_items and "opt_state" not in resolved_items:
+        resolved_items.append("opt_state")
     return ocp.CheckpointManager(
         checkpoint_path,
         options=options,
-        item_names=tuple(item_names),
+        item_names=tuple(dict.fromkeys(resolved_items)),
         metadata=get_model_metadata(dict(active_config)),
     )
 
@@ -424,6 +466,132 @@ def resolve_training_model_config(
     return resolved, step_to_restore
 
 
+def _place_tree_on_sharding(tree, sharding: Optional[NamedSharding]):
+    if sharding is None:
+        return tree
+    return jax.tree_util.tree_map(
+        lambda x: (
+            x
+            if (isinstance(x, jax.Array) and x.sharding == sharding)
+            else jax.device_put(x, sharding)
+        )
+        if eqx.is_array(x)
+        else x,
+        tree,
+    )
+
+
+def _opt_state_array_signature(tree) -> dict[tuple[str, ...], tuple[tuple[int, ...], str]]:
+    """Extract a canonical ``{key_path: (shape, dtype_name)}`` signature over all array leaves."""
+    flat = ocp.tree.to_flat_dict(tree, keep_empty_nodes=True)
+    sig: dict[tuple[str, ...], tuple[tuple[int, ...], str]] = {}
+    for key, val in flat.items():
+        shape = getattr(val, "shape", None)
+        dtype = getattr(val, "dtype", None)
+        if shape is not None and dtype is not None:
+            sig[tuple(str(k) for k in key)] = (
+                tuple(int(s) for s in shape),
+                jnp.dtype(dtype).name,
+            )
+    return sig
+
+
+def restore_optimizer_state(
+    checkpoint_manager: Optional[ocp.CheckpointManager],
+    checkpoint_path: Path,
+    step_to_restore: int,
+    opt_state_template,
+    sharding: Optional[NamedSharding],
+    *,
+    fallback_schedule_counts: Optional[int | Sequence[int]] = None,
+) -> tuple[object, bool]:
+    """Restore ``opt_state`` from an Orbax checkpoint when present and compatible.
+
+    Falls back gracefully to ``opt_state_template`` (with ``fallback_schedule_counts`` applied
+    to ``ScaleByScheduleState.count`` so LR schedules still resume cleanly) and logs a clear
+    warning whenever:
+    - Resuming a legacy checkpoint saved without an ``opt_state`` item, or
+    - Switching optimizers (e.g. ``muon`` -> ``normuon`` / ``adamw``) or PyTree/shape mismatch.
+
+    Returns ``(resolved_opt_state, restored_from_checkpoint)``.
+    """
+    def _make_fallback(reason: str):
+        sched_desc = (
+            f" (resuming LR schedule at update count {list(fallback_schedule_counts) if isinstance(fallback_schedule_counts, (list, tuple)) else fallback_schedule_counts})"
+            if fallback_schedule_counts is not None
+            else ""
+        )
+        print(
+            f"WARNING: {reason}; falling back to fresh optimizer state{sched_desc}."
+        )
+        fresh = opt_state_template
+        if fallback_schedule_counts is not None:
+            fresh = set_optimizer_schedule_count(fresh, fallback_schedule_counts)
+        return _place_tree_on_sharding(fresh, sharding), False
+
+    step_prefix = getattr(getattr(checkpoint_manager, "_options", None), "step_prefix", None)
+    step_name = f"{step_prefix}_{step_to_restore}" if step_prefix else str(step_to_restore)
+    step_dir = Path(checkpoint_path) / step_name
+    opt_state_dir = step_dir / "opt_state"
+
+    has_opt_item = opt_state_dir.is_dir() or (
+        step_prefix is None and checkpoint_has_item(Path(checkpoint_path), int(step_to_restore), "opt_state")
+        and opt_state_dir.exists()
+    )
+    if not has_opt_item:
+        return _make_fallback(f"Checkpoint at step {step_to_restore} has no 'opt_state' item")
+
+    expected_sig = _opt_state_array_signature(opt_state_template)
+    if not expected_sig:
+        return _place_tree_on_sharding(opt_state_template, sharding), True
+
+    handler = ocp.StandardCheckpointHandler()
+    try:
+        try:
+            saved_meta = handler.metadata(opt_state_dir)
+            saved_tree = getattr(saved_meta, "tree", saved_meta)
+            saved_sig = _opt_state_array_signature(saved_tree)
+        except Exception as exc:
+            return _make_fallback(
+                f"Could not read saved 'opt_state' metadata at step {step_to_restore} ({exc})"
+            )
+
+        if saved_sig != expected_sig:
+            missing = expected_sig.keys() - saved_sig.keys()
+            extra = saved_sig.keys() - expected_sig.keys()
+            mismatched = [
+                k for k in (expected_sig.keys() & saved_sig.keys()) if saved_sig[k] != expected_sig[k]
+            ]
+            return _make_fallback(
+                f"Saved 'opt_state' at step {step_to_restore} is incompatible with active optimizer "
+                f"(missing_leaves={len(missing)}, extra_leaves={len(extra)}, shape_or_dtype_mismatches={len(mismatched)})"
+            )
+
+        try:
+            restore_target = (
+                make_sharded_restore_target(opt_state_template, sharding)
+                if sharding is not None
+                else jax.tree_util.tree_map(ocp.utils.to_shape_dtype_struct, opt_state_template)
+            )
+            restored = handler.restore(
+                opt_state_dir,
+                args=ocp.args.StandardRestore(restore_target),
+            )
+        except Exception as exc:
+            return _make_fallback(
+                f"Saved 'opt_state' restore failed at step {step_to_restore} ({exc})"
+            )
+    finally:
+        handler.close()
+
+    if jax.tree_util.tree_structure(restored) != jax.tree_util.tree_structure(opt_state_template):
+        return _make_fallback(
+            f"Restored 'opt_state' PyTree structure at step {step_to_restore} does not match active optimizer"
+        )
+
+    return _place_tree_on_sharding(restored, sharding), True
+
+
 def restore_training_checkpoint(
     checkpoint_manager: ocp.CheckpointManager,
     checkpoint_path: Path,
@@ -433,12 +601,17 @@ def restore_training_checkpoint(
     sharding: NamedSharding,
     *,
     ema_decay: float = 0.0,
+    opt_state_template=None,
+    return_opt_state: bool = False,
+    fallback_schedule_counts: Optional[int | Sequence[int]] = None,
 ):
-    """Restore model params, state, and optional FP32 EMA state from an Orbax checkpoint.
+    """Restore model params, state, optional FP32 EMA state, and optional ``opt_state``.
 
     100% backward-compatible with legacy ``('params', 'state')``-only checkpoints: when
     ``ema_decay > 0.0`` and the checkpoint does not contain ``ema_params``, EMA weights are
-    initialized in FP32 from the restored ``params`` with ``ema_step = 0``.
+    initialized in FP32 from the restored ``params`` with ``ema_step = 0``. When
+    ``return_opt_state=True``, also restores ``opt_state`` (falling back gracefully to
+    ``opt_state_template`` if missing or optimizer-incompatible) and appends it as a 5th return item.
     """
     ema_decay = validate_ema_decay(ema_decay)
     use_ema = ema_decay > 0.0
@@ -468,9 +641,8 @@ def restore_training_checkpoint(
     restored_states = restored_map["state"] if "state" in restore_args else model_states
 
     if not use_ema:
-        return restored_model, restored_states, None, None
-
-    if has_ema_params:
+        ema_params_ensemble, ema_step_ensemble = None, None
+    elif has_ema_params:
         ema_target = make_sharded_restore_target(init_ema_params(filtered_model), sharding)
         ema_params_ensemble = restore_model_parameters(step_dir / "ema_params", ema_target)
         ema_step_list = None
@@ -491,7 +663,26 @@ def restore_training_checkpoint(
         ema_params_ensemble = init_ema_params(restored_model)
         ema_step_ensemble = jnp.zeros((ensemble_size,), dtype=jnp.int32)
 
-    return restored_model, restored_states, ema_params_ensemble, ema_step_ensemble
+    if not return_opt_state:
+        return restored_model, restored_states, ema_params_ensemble, ema_step_ensemble
+
+    restored_opt_state = None
+    if opt_state_template is not None:
+        restored_opt_state, _ = restore_optimizer_state(
+            checkpoint_manager,
+            checkpoint_path,
+            step_to_restore,
+            opt_state_template,
+            sharding,
+            fallback_schedule_counts=fallback_schedule_counts,
+        )
+    return (
+        restored_model,
+        restored_states,
+        ema_params_ensemble,
+        ema_step_ensemble,
+        restored_opt_state,
+    )
 
 
 def extract_checkpoint_schedule_counts(

@@ -8,7 +8,7 @@ import grain.python as grain
 import numpy as np
 import pprint
 
-from audio_to_midi_dataset import AudioToMidiDatasetLoader
+from audio_to_midi_dataset import AudioToMidiDatasetLoader, derive_crop_start_sample
 import modelutil
 from dataclasses import dataclass, replace
 
@@ -357,11 +357,20 @@ class AudioToMidiSource(grain.RandomAccessDataSource):
                 self.dataset_dir, self.all_sample_names
             )
 
-    def load_chunk(self, idx: int, *, seed_override: Optional[int] = None):
-        mini_batch_start_idx = idx * self.mini_batch_size
-        sample_names_slice = slice(mini_batch_start_idx, min(len(self.all_sample_names), mini_batch_start_idx + self.mini_batch_size))
-        samples_to_load = self.all_sample_names[sample_names_slice]
-        extra_kw = {"include_finger_release": True} if self.include_finger_release else {}
+    def load_samples_by_indices(
+        self,
+        sample_indices: Sequence[int],
+        *,
+        seed_override: Optional[int] = None,
+        random_crop_seed: Optional[int] = None,
+    ):
+        idx_list = [int(i) for i in sample_indices]
+        samples_to_load = [self.all_sample_names[i] for i in idx_list]
+        extra_kw: Dict[str, object] = (
+            {"include_finger_release": True} if self.include_finger_release else {}
+        )
+        if random_crop_seed is not None:
+            extra_kw["random_crop_seed"] = int(random_crop_seed)
 
         if self.transform_settings:
             settings = (
@@ -369,11 +378,11 @@ class AudioToMidiSource(grain.RandomAccessDataSource):
                 if seed_override is not None
                 else self.transform_settings
             )
-            if self.all_farfield_eligible is not None:
-                chunk_mask = self.all_farfield_eligible[sample_names_slice]
+            if self.all_farfield_eligible is not None and idx_list:
+                chunk_mask = self.all_farfield_eligible[np.asarray(idx_list, dtype=np.intp)]
                 if not bool(np.all(chunk_mask)):
                     extra_kw["farfield_positive_mask"] = chunk_mask
-            midi_events, audio, sample_names = AudioToMidiDatasetLoader.load_samples_with_transformations(
+            midi_events, audio, _sample_names = AudioToMidiDatasetLoader.load_samples_with_transformations(
                 self.dataset_dir,
                 self.output_divisions,
                 samples_to_load,
@@ -384,7 +393,7 @@ class AudioToMidiSource(grain.RandomAccessDataSource):
                 **extra_kw,
             )
         else:
-            midi_events, audio, sample_names = AudioToMidiDatasetLoader.load_samples(
+            midi_events, audio, _sample_names = AudioToMidiDatasetLoader.load_samples(
                 self.dataset_dir,
                 self.output_divisions,
                 samples_to_load,
@@ -395,7 +404,22 @@ class AudioToMidiSource(grain.RandomAccessDataSource):
             )
 
         # Notice the result may be larger than the mini-batch size
-        return midi_events.astype(np.float16), audio.astype(np.float16) # , sample_names
+        return midi_events.astype(np.float16), audio.astype(np.float16)
+
+    def load_chunk(
+        self,
+        idx: int,
+        *,
+        seed_override: Optional[int] = None,
+        random_crop_seed: Optional[int] = None,
+    ):
+        mini_batch_start_idx = idx * self.mini_batch_size
+        mini_batch_end_idx = min(len(self.all_sample_names), mini_batch_start_idx + self.mini_batch_size)
+        return self.load_samples_by_indices(
+            range(mini_batch_start_idx, mini_batch_end_idx),
+            seed_override=seed_override,
+            random_crop_seed=random_crop_seed,
+        )
 
     def __getitem__(self, idx):
         return self.load_chunk(idx)
@@ -405,15 +429,42 @@ class AudioToMidiSource(grain.RandomAccessDataSource):
 
 
 @dataclass(frozen=True)
-class _IndexedBouncerChunkLoader:
-    """Pickleable map_with_index transform deriving a deterministic per-visit Rust aug seed."""
+class _IndexedBouncerSampleBatchLoader:
+    """Pickleable map_with_index transform loading per-epoch shuffled clip mini-batches.
+
+    Also deterministically permutes windows across the loaded clips inside each worker mini-batch
+    so even long multi-minute clips interleave immediately before entering the reservoir pool.
+    """
 
     source: AudioToMidiSource
-    base_seed: int
+    aug_base_seed: Optional[int] = None
+    crop_base_seed: Optional[int] = None
+    perm_base_seed: Optional[int] = None
 
-    def __call__(self, global_idx: int, chunk_idx: int):
-        chunk_seed = derive_deterministic_seed(self.base_seed, int(global_idx))
-        return self.source.load_chunk(int(chunk_idx), seed_override=chunk_seed)
+    def __call__(self, global_idx: int, sample_indices):
+        chunk_seed = (
+            derive_deterministic_seed(self.aug_base_seed, int(global_idx))
+            if self.aug_base_seed is not None
+            else None
+        )
+        crop_seed = (
+            derive_deterministic_seed(self.crop_base_seed, int(global_idx))
+            if self.crop_base_seed is not None
+            else None
+        )
+        events, audio = self.source.load_samples_by_indices(
+            sample_indices,
+            seed_override=chunk_seed,
+            random_crop_seed=crop_seed,
+        )
+        if self.perm_base_seed is not None and events.shape[0] > 1:
+            perm_rng = np.random.default_rng(
+                derive_deterministic_seed(self.perm_base_seed, int(global_idx))
+            )
+            perm = perm_rng.permutation(events.shape[0])
+            events = events[perm]
+            audio = audio[perm]
+        return events, audio
 
 
 def rebatch_chunks(
@@ -466,6 +517,122 @@ def rebatch_chunks(
         yield events_cat, audio_cat
 
 
+def shuffle_and_rebatch_chunks(
+    chunk_iter: Iterator[Tuple[np.ndarray, np.ndarray]],
+    batch_size: int,
+    *,
+    seed: int = 42,
+    buffer_size: int = 512,
+    drop_remainder: bool = True,
+) -> Iterator[Tuple[np.ndarray, np.ndarray]]:
+    """Shuffle windows across multi-window clip chunks via a deterministic reservoir pool and emit fixed-size batches.
+
+    Every window from ``chunk_iter`` is emitted once (subject to ``drop_remainder`` at stream end),
+    breaking sequential within-clip window runs so batches mix windows across many distinct clips
+    while remaining 100% deterministic given ``seed`` and worker-count invariant.
+    """
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be positive, got {batch_size}")
+    if buffer_size <= 1:
+        yield from rebatch_chunks(chunk_iter, batch_size=batch_size, drop_remainder=drop_remainder)
+        return
+
+    eff_buf = max(int(batch_size), int(buffer_size))
+    rng = np.random.default_rng(int(seed) & ((1 << 64) - 1))
+    it = iter(chunk_iter)
+
+    events_pool: Optional[np.ndarray] = None
+    audio_pool: Optional[np.ndarray] = None
+    filled = 0
+
+    cur_ev: Optional[np.ndarray] = None
+    cur_au: Optional[np.ndarray] = None
+    cur_pos = 0
+    cur_len = 0
+    exhausted = False
+
+    def _advance_chunk() -> bool:
+        nonlocal cur_ev, cur_au, cur_pos, cur_len, exhausted, events_pool, audio_pool
+        while not exhausted:
+            try:
+                ev_chunk, au_chunk = next(it)
+            except StopIteration:
+                exhausted = True
+                cur_ev = None
+                cur_au = None
+                cur_pos = 0
+                cur_len = 0
+                return False
+            if ev_chunk.shape[0] != au_chunk.shape[0]:
+                raise ValueError(
+                    f"Mismatched window counts: events={ev_chunk.shape[0]}, audio={au_chunk.shape[0]}"
+                )
+            if ev_chunk.shape[0] == 0:
+                continue
+            if events_pool is None:
+                events_pool = np.empty((eff_buf,) + ev_chunk.shape[1:], dtype=ev_chunk.dtype)
+                audio_pool = np.empty((eff_buf,) + au_chunk.shape[1:], dtype=au_chunk.dtype)
+            else:
+                if ev_chunk.shape[1:] != events_pool.shape[1:]:
+                    raise ValueError(
+                        f"Mismatched event window shapes: expected {events_pool.shape[1:]}, got {ev_chunk.shape[1:]}"
+                    )
+                assert audio_pool is not None
+                if au_chunk.shape[1:] != audio_pool.shape[1:]:
+                    raise ValueError(
+                        f"Mismatched audio window shapes: expected {audio_pool.shape[1:]}, got {au_chunk.shape[1:]}"
+                    )
+            cur_ev = ev_chunk
+            cur_au = au_chunk
+            cur_pos = 0
+            cur_len = int(ev_chunk.shape[0])
+            return True
+        return False
+
+    while filled < eff_buf:
+        if cur_pos >= cur_len and not _advance_chunk():
+            break
+        assert events_pool is not None and audio_pool is not None
+        assert cur_ev is not None and cur_au is not None
+        take = min(eff_buf - filled, cur_len - cur_pos)
+        events_pool[filled : filled + take] = cur_ev[cur_pos : cur_pos + take]
+        audio_pool[filled : filled + take] = cur_au[cur_pos : cur_pos + take]
+        filled += take
+        cur_pos += take
+
+    if filled == 0 or events_pool is None or audio_pool is None:
+        return
+
+    ev_tail_shape = events_pool.shape[1:]
+    au_tail_shape = audio_pool.shape[1:]
+    ev_dtype = events_pool.dtype
+    au_dtype = audio_pool.dtype
+
+    while filled >= batch_size:
+        out_ev = np.empty((batch_size,) + ev_tail_shape, dtype=ev_dtype)
+        out_au = np.empty((batch_size,) + au_tail_shape, dtype=au_dtype)
+        for b in range(batch_size):
+            idx = int(rng.integers(0, filled))
+            out_ev[b] = events_pool[idx]
+            out_au[b] = audio_pool[idx]
+            if cur_pos < cur_len or _advance_chunk():
+                assert cur_ev is not None and cur_au is not None
+                events_pool[idx] = cur_ev[cur_pos]
+                audio_pool[idx] = cur_au[cur_pos]
+                cur_pos += 1
+            else:
+                last = filled - 1
+                if idx != last:
+                    events_pool[idx] = events_pool[last]
+                    audio_pool[idx] = audio_pool[last]
+                filled = last
+        yield out_ev, out_au
+
+    if not drop_remainder and filled > 0:
+        perm = rng.permutation(filled)
+        yield events_pool[perm].copy(), audio_pool[perm].copy()
+
+
 def create_dataset_loader(
     dataset_dir: Path,
     batch_size: int,
@@ -480,7 +647,13 @@ def create_dataset_loader(
     drop_remainder: bool = True,
     apply_sustain: bool = True,
     include_finger_release: bool = False,
+    *,
+    random_crop: bool = True,
+    window_shuffle_buffer_size: Optional[int] = None,
 ) -> Iterator[Tuple[np.ndarray, np.ndarray]]:
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be positive, got {batch_size}")
+
     source = AudioToMidiSource(
         dataset_dir,
         output_divisions=output_divisions,
@@ -491,21 +664,42 @@ def create_dataset_loader(
         apply_sustain=apply_sustain,
         include_finger_release=include_finger_release,
     )
-    if transform_settings is not None and transform_settings.seed is not None:
-        dataset = (
-            grain.MapDataset.range(len(source))
-            .seed(seed)
-            .shuffle()
-            .repeat(num_epochs)
-            .map_with_index(_IndexedBouncerChunkLoader(source, int(transform_settings.seed)))
+    num_clips = len(source.all_sample_names)
+    if num_clips == 0:
+        raise ValueError(f"No audio/CSV samples found in dataset_dir={dataset_dir}")
+    if num_epochs <= 0:
+        return iter(())
+
+    aug_base_seed = (
+        int(transform_settings.seed)
+        if (transform_settings is not None and transform_settings.seed is not None)
+        else None
+    )
+    crop_base_seed = (
+        derive_deterministic_seed(int(seed), 0xB004_C209)
+        if random_crop
+        else None
+    )
+    perm_base_seed = (
+        derive_deterministic_seed(int(seed), 0xC119_9E2B)
+        if (window_shuffle_buffer_size is None or int(window_shuffle_buffer_size) > 1)
+        else None
+    )
+    dataset = (
+        grain.MapDataset.range(num_clips)
+        .seed(seed)
+        .shuffle()
+        .repeat(num_epochs)
+        .batch(max(1, int(mini_batch_size)), drop_remainder=False)
+        .map_with_index(
+            _IndexedBouncerSampleBatchLoader(
+                source=source,
+                aug_base_seed=aug_base_seed,
+                crop_base_seed=crop_base_seed,
+                perm_base_seed=perm_base_seed,
+            )
         )
-    else:
-        dataset = (
-            grain.MapDataset.source(source)
-            .seed(seed)
-            .shuffle()
-            .repeat(num_epochs)
-        )
+    )
 
     iter_dataset = dataset.to_iter_dataset(grain.ReadOptions(
         num_threads=1,
@@ -517,7 +711,22 @@ def create_dataset_loader(
             # enable_profiling=True,
         ))
 
-    return rebatch_chunks(iter(iter_dataset), batch_size=batch_size, drop_remainder=drop_remainder)
+    if window_shuffle_buffer_size is None:
+        eff_window_buf = min(
+            max(int(batch_size) * 16, 512),
+            max(int(batch_size) * 4, num_clips * 8),
+        )
+    else:
+        eff_window_buf = int(window_shuffle_buffer_size)
+
+    shuffle_seed = derive_deterministic_seed(int(seed), 0x51F7_B0FF)
+    return shuffle_and_rebatch_chunks(
+        iter(iter_dataset),
+        batch_size=batch_size,
+        seed=shuffle_seed,
+        buffer_size=eff_window_buf,
+        drop_remainder=drop_remainder,
+    )
 
 
 if __name__ == "__main__":

@@ -28,6 +28,7 @@ from checkpointing import (
     _ensemble_size_from_tree,
     build_checkpoint_manager_options,
     checkpoint_has_item,
+    checkpoint_manager_supports_item,
     clear_stale_root_metadata_if_empty,
     compute_ema_effective_decay,
     create_training_checkpoint_manager,
@@ -40,6 +41,7 @@ from checkpointing import (
     resolve_checkpoint_model_config,
     resolve_training_model_config,
     restore_model_parameters,
+    restore_optimizer_state,
     restore_training_checkpoint,
     save_checkpoint_sidecar,
     update_ema_params,
@@ -574,9 +576,15 @@ def compute_testset_loss_individual(
         out_axes=(eqx.if_array(0), eqx.if_array(0), eqx.if_array(0))
     )
     def run_inference_single_model(inference_model, state, audio, midi_events):
-        # Compute the full batched model, even though we only compute one audio sample
-        pretend_batch_audio = jnp.zeros((1, *audio.shape), dtype=FORWARD_DTYPE)
-        pretend_batch_audio = pretend_batch_audio.at[0, ...].set(audio.astype(FORWARD_DTYPE))
+        # Compute the full batched model, even though we only compute one audio sample.
+        # Keep validation audio in float32 into the FP32 STFT frontend (matching training & inference).
+        audio_dtype = (
+            jnp.float32
+            if isinstance(inference_model, OutputSequenceGenerator)
+            else FORWARD_DTYPE
+        )
+        pretend_batch_audio = jnp.zeros((1, *audio.shape), dtype=audio_dtype)
+        pretend_batch_audio = pretend_batch_audio.at[0, ...].set(audio.astype(audio_dtype))
 
         pretend_batch_midi_events = jnp.zeros((1, *midi_events.shape), dtype=MODEL_DTYPE)
         pretend_batch_midi_events = pretend_batch_midi_events.at[0, ...].set(midi_events.astype(MODEL_DTYPE))
@@ -857,6 +865,22 @@ def train(
         if getattr(checkpoint_manager, "directory", None) is not None
         else None
     )
+    _ckpt_read_only = bool(
+        getattr(getattr(checkpoint_manager, "_options", None), "read_only", False)
+    )
+    _can_save_checkpoints = (
+        callable(getattr(checkpoint_manager, "save", None)) and not _ckpt_read_only
+    )
+    _save_opt_state = _can_save_checkpoints and checkpoint_manager_supports_item(
+        checkpoint_manager, "opt_state"
+    )
+    if _can_save_checkpoints and not _save_opt_state:
+        print(
+            "WARNING: CheckpointManager does not register 'opt_state'; "
+            "optimizer momentum will not be saved in checkpoints."
+        )
+    _total_valid_steps_before_reset = 0
+    _total_valid_steps_at_last_save = 0
 
     def _partition_update_weight_rms_ratios(updates_tree, params_tree):
         return compute_partition_update_weight_rms_ratios(
@@ -1162,7 +1186,11 @@ def train(
     try:
         for step, batch in zip(range(start_step, num_steps + 1), prefetched_loader):
             events, audio = batch
-            should_save = checkpoint_manager.should_save(step)
+            manager_should_save = bool(checkpoint_manager.should_save(step))
+            force_final_save = (
+                _can_save_checkpoints and (step == num_steps) and not manager_should_save
+            )
+            should_save = manager_should_save or force_final_save
             should_print = step % print_every == 0 and step != 0
             should_eval = step % testset_loss_every == 0
             compute_rms_ratios = jnp.bool_(should_print)
@@ -1235,19 +1263,32 @@ def train(
 
             if should_save:
                 is_pinned_step = step in _pinned_eval_steps
-                if last_step_any_valid or is_pinned_step:
+                total_valid_now = _total_valid_steps_before_reset + int(
+                    np.asarray(accumulators.valid_step_count)
+                )
+                has_unsaved_valid_progress = total_valid_now > _total_valid_steps_at_last_save
+                save_on_final_fallback = (step == num_steps) and has_unsaved_valid_progress
+                if last_step_any_valid or is_pinned_step or save_on_final_fallback:
                     if not last_step_any_valid:
+                        step_label = (
+                            f"pinned eval step {step}"
+                            if is_pinned_step
+                            else f"final step {step}"
+                        )
                         print(
-                            f"Encountered non-finite loss or gradients at pinned eval step {step}; "
+                            f"Encountered non-finite loss or gradients at {step_label}; "
                             "saving last valid model weights."
                         )
                     model_ensemble = jax.tree.unflatten(treedef_model, flat_model)
                     state_ensemble = jax.tree.unflatten(treedef_state, flat_state)
+                    opt_state_for_save = jax.tree.unflatten(treedef_opt_state, flat_opt_state)
                     filtered_model = eqx.filter(model_ensemble, eqx.is_inexact_array)
                     save_items = {
                         "params": ocp.args.StandardSave(filtered_model),
                         "state": ocp.args.StandardSave(state_ensemble),
                     }
+                    if _save_opt_state and bool(jax.tree_util.tree_leaves(opt_state_for_save)):
+                        save_items["opt_state"] = ocp.args.StandardSave(opt_state_for_save)
                     if use_ema:
                         ema_params_to_save = jax.tree.unflatten(treedef_ema_params, flat_ema_params)
                         save_items["ema_params"] = ocp.args.StandardSave(ema_params_to_save)
@@ -1257,7 +1298,6 @@ def train(
                                 "ema_step": [int(x) for x in np.asarray(ema_step_ensemble).reshape(-1)],
                             }
                         )
-                    opt_state_for_save = jax.tree.unflatten(treedef_opt_state, flat_opt_state)
                     sched_counts = [
                         extract_optimizer_update_count(opt_state_for_save, i)
                         for i in range(ensemble_size)
@@ -1268,25 +1308,31 @@ def train(
                         else None
                     )
                     save_kwargs = {"args": ocp.args.Composite(**save_items)}
-                    if valid_sched_counts is not None:
-                        try:
-                            save_params = inspect.signature(checkpoint_manager.save).parameters
-                            if "custom_metadata" in save_params or any(
-                                p.kind == inspect.Parameter.VAR_KEYWORD
-                                for p in save_params.values()
-                            ):
-                                save_kwargs["custom_metadata"] = {
-                                    "schedule_counts": valid_sched_counts,
-                                }
-                        except (TypeError, ValueError):
-                            pass
-                    checkpoint_manager.save(step, **save_kwargs)
-                    if _checkpoint_dir is not None and valid_sched_counts is not None:
-                        save_checkpoint_sidecar(
-                            _checkpoint_dir,
-                            schedule_step=step,
-                            schedule_counts=valid_sched_counts,
+                    try:
+                        save_params = inspect.signature(checkpoint_manager.save).parameters
+                        has_var_kw = any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in save_params.values()
                         )
+                        if force_final_save and ("force" in save_params or has_var_kw):
+                            save_kwargs["force"] = True
+                        if valid_sched_counts is not None and (
+                            "custom_metadata" in save_params or has_var_kw
+                        ):
+                            save_kwargs["custom_metadata"] = {
+                                "schedule_counts": valid_sched_counts,
+                            }
+                    except (TypeError, ValueError):
+                        pass
+                    did_save = checkpoint_manager.save(step, **save_kwargs)
+                    if did_save is not False:
+                        _total_valid_steps_at_last_save = total_valid_now
+                        if _checkpoint_dir is not None and valid_sched_counts is not None:
+                            save_checkpoint_sidecar(
+                                _checkpoint_dir,
+                                schedule_step=step,
+                                schedule_counts=valid_sched_counts,
+                            )
                 else:
                     print(
                         f"Encountered non-finite loss or gradients at step {step}; "
@@ -1298,6 +1344,7 @@ def train(
                 all_invalid_skips = int(acc_host.all_invalid_skip_count)
                 partial_skips = int(acc_host.partial_skip_count)
                 valid_steps = int(acc_host.valid_step_count)
+                _total_valid_steps_before_reset += valid_steps
                 if all_invalid_skips > 0:
                     print(
                         f"Encountered non-finite loss or gradients on {all_invalid_skips} step(s) "
@@ -1859,9 +1906,9 @@ def main():
         eval_save_steps=effective_eval_save_steps,
     )
     checkpoint_item_names = (
-        ('params', 'state', 'ema_params', 'ema_state')
+        ('params', 'state', 'opt_state', 'ema_params', 'ema_state')
         if args.ema_decay > 0.0
-        else ('params', 'state')
+        else ('params', 'state', 'opt_state')
     )
     checkpoint_manager = create_training_checkpoint_manager(
         checkpoint_path,
@@ -1987,11 +2034,23 @@ def main():
             ensemble_size=ensemble_size_restored,
             sidecar=persisted_sidecar,
         )
-        opt_state_ensemble = set_optimizer_schedule_count(opt_state_ensemble, resume_counts)
-        print(
-            f"Note: optimizer momentum state is reinitialized on checkpoint resume (step {step_to_restore}); "
-            f"LR schedule resumes at update count {resume_counts}."
+        opt_state_ensemble, restored_opt_ok = restore_optimizer_state(
+            checkpoint_manager,
+            checkpoint_path,
+            step_to_restore,
+            opt_state_ensemble,
+            replicate_everywhere,
+            fallback_schedule_counts=resume_counts,
         )
+        if restored_opt_ok:
+            restored_counts = [
+                extract_optimizer_update_count(opt_state_ensemble, i)
+                for i in range(ensemble_size_restored)
+            ]
+            print(
+                f"Restored optimizer state at step {step_to_restore} "
+                f"(schedule update count {restored_counts})."
+            )
     opt_state_ensemble = _place_replicated(opt_state_ensemble, replicate_everywhere)
     training_key = _place_replicated(training_key, replicate_everywhere)
 
@@ -2115,8 +2174,5 @@ if __name__ == "__main__":
     )
 
     # os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=2"
-    jax.threefry_partitionable(True)
-    jax.default_matmul_precision("BF16_BF16_BF16")
-
     # with jax.profiler.trace("/tmp/jax-trace"):
     main()

@@ -1,10 +1,10 @@
 use crate::common::{
-    build_factored_frame_targets_with_bounds, decode_packed_events,
-    normalize_velocity_f64, parse_events_csv_str,
+    build_factored_frame_targets_at_sample_grid, build_factored_frame_targets_with_bounds,
+    decode_packed_events, normalize_velocity_f64, parse_events_csv_str,
     try_stitch_probs_with_starts, DecodeConfig, FactoredTargetIndex, NoteEvent,
-    ParsedTrackEvents, PedalEvent, VelocityReadout, FRAME_OFFSET,
-    NUM_PIANO_KEYS, OFFSET_OFFSET, PACKED_HEAD_DIM,
-    PACKED_TARGET_DIM, PACKED_TARGET_WITH_KEY_RELEASE_DIM, PEDAL_MASK_INDEX, PEDAL_OFFSET,
+    ParsedTrackEvents, PedalEvent, SampleWindowGrid, VelocityReadout, FRAME_OFFSET,
+    NUM_PIANO_KEYS, OFFSET_OFFSET, PACKED_HEAD_DIM, PACKED_TARGET_DIM,
+    PACKED_TARGET_WITH_KEY_RELEASE_DIM, PEDAL_MASK_INDEX, PEDAL_OFFSET,
     VELOCITY_MASK_OFFSET, VELOCITY_OFFSET,
 };
 use crate::distractor::{
@@ -376,6 +376,90 @@ fn convert_notes_and_pedals_to_frame_events(
     )
 }
 
+fn convert_notes_and_pedals_to_frame_events_at_sample_grid(
+    notes: &[NoteEvent],
+    pedals: &[crate::common::PedalEvent],
+    has_pedal: bool,
+    model_output_size: i32,
+    start_sample: usize,
+    sample_rate: u32,
+    samples_per_window: usize,
+    num_frames_with_backing_samples: i32,
+    duration_per_frame: f64,
+) -> Vec<Vec<f32>> {
+    let num_frames = model_output_size.max(0) as usize;
+    let valid_frames = (num_frames_with_backing_samples.max(0) as usize).min(num_frames);
+    let grid = SampleWindowGrid {
+        start_sample,
+        sample_rate,
+        samples_per_window,
+        num_frames,
+    };
+    build_factored_frame_targets_at_sample_grid(
+        notes,
+        pedals,
+        has_pedal,
+        duration_per_frame,
+        valid_frames,
+        grid,
+    )
+}
+
+/// Deterministically sample a random training window `(start_sample, samples_to_copy)`
+/// from `(crop_seed, clip_idx, split_idx)` via SHA-256, matching Python
+/// `audio_to_midi_dataset.derive_crop_start_sample` bit-for-bit across thread counts.
+///
+/// Draws a signed offset uniformly from `[-half_window, +half_window]` around
+/// `anchor = min(split_idx * samples_per_window, total_samples - samples_per_window)`
+/// and clamps `anchor + offset` to `[0, total_samples - samples_per_window]` so:
+/// - interior splits remain 100% continuous uniform across `2 * half_window + 1` offsets, and
+/// - first/last splits visit exact clip-start (`0`) / clip-end (`max_start`) ~50% of visits and
+///   explore shifted offsets/STFT phases the other ~50%, preventing clip-edge starvation.
+fn derive_crop_start_sample(
+    crop_seed: u64,
+    clip_idx: usize,
+    split_idx: usize,
+    num_samples: usize,
+    samples_per_window: usize,
+) -> (usize, usize) {
+    if samples_per_window == 0 || num_samples <= samples_per_window {
+        return (0, num_samples);
+    }
+    let base_start = split_idx.saturating_mul(samples_per_window);
+    let max_start = num_samples - samples_per_window;
+    let half_window = samples_per_window / 2;
+    let anchor = base_start.min(max_start);
+    let span = (2 * half_window + 1) as u64;
+    if span <= 1 {
+        return (anchor.min(max_start), samples_per_window);
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(crop_seed.to_le_bytes());
+    hasher.update((clip_idx as u64).to_le_bytes());
+    hasher.update((split_idx as u64).to_le_bytes());
+    let digest = hasher.finalize();
+
+    let span_u128 = span as u128;
+    let limit = (1u128 << 64) - ((1u128 << 64) % span_u128);
+    let mut chosen_mod: Option<u64> = None;
+    for chunk in digest.chunks_exact(8) {
+        let word = u64::from_le_bytes(chunk.try_into().unwrap());
+        if (word as u128) < limit {
+            chosen_mod = Some(word % span);
+            break;
+        }
+    }
+    let raw_mod = chosen_mod.unwrap_or_else(|| {
+        let fallback = u64::from_le_bytes(digest[..8].try_into().unwrap());
+        fallback % span
+    });
+    let signed_offset = (raw_mod as i128) - (half_window as i128);
+    let shifted = (anchor as i128) + signed_offset;
+    let clamped = shifted.clamp(0, max_start as i128) as usize;
+    (clamped, samples_per_window)
+}
+
 #[cfg(test)]
 fn convert_to_frame_events(
     parsed: &ParsedTrackEvents,
@@ -408,6 +492,7 @@ fn get_events_from_file_sync(path: &str) -> Result<ParsedTrackEvents, std::io::E
     Ok(parse_events_csv_str(&contents, pedal_contents.as_deref()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_windowed_events_and_audio_with_clip_counts(
     sample_files: &[String],
     audio_samples: &[(Vec<f32>, Vec<f32>)],
@@ -417,6 +502,7 @@ fn build_windowed_events_and_audio_with_clip_counts(
     num_model_outputs: i32,
     apply_sustain: bool,
     include_finger_release: bool,
+    random_crop_seed: Option<u64>,
 ) -> (EventsAndAudio, Vec<usize>) {
     let duration_per_frame = model_duration / num_model_outputs as f64;
     let samples_per_model_call = (sample_rate as f64 * model_duration) as usize;
@@ -429,7 +515,8 @@ fn build_windowed_events_and_audio_with_clip_counts(
         .par_iter()
         .zip(audio_samples.par_iter())
         .zip(sample_files.par_iter())
-        .map(|((events, samples), sample_file_name)| {
+        .enumerate()
+        .map(|(clip_idx, ((events, samples), sample_file_name))| {
             // Apply sustain extension once across the full piece before slicing into windows,
             // matching `maestro_dataset.py::ParsedMidi.sustain_extended_label_notes()`.
             let extended_notes = if apply_sustain {
@@ -453,42 +540,86 @@ fn build_windowed_events_and_audio_with_clip_counts(
             let mut event_splits = Vec::with_capacity(num_splits);
             let mut sample_name_split = Vec::with_capacity(num_splits);
             for split in 0..num_splits {
-                let start_frame = (split as i32) * num_model_outputs;
-                let start_sample = split * samples_per_model_call;
-                let samples_to_copy = samples_per_model_call.min(num_samples - start_sample);
+                let base_start_sample = split * samples_per_model_call;
+                let base_samples_to_copy =
+                    samples_per_model_call.min(num_samples - base_start_sample);
                 // Only include it if we have more than half of the samples so we do not train on too much silence
-                if samples_to_copy <= samples_per_model_call / 2 {
+                if base_samples_to_copy <= samples_per_model_call / 2 {
                     continue;
                 }
-                let num_frames_with_backing_samples = ((samples_to_copy as f32
-                    / samples_per_model_call as f32)
-                    * (num_model_outputs as f32))
-                    .ceil() as i32;
+                let (start_sample, samples_to_copy) = match random_crop_seed {
+                    Some(crop_seed) => derive_crop_start_sample(
+                        crop_seed,
+                        clip_idx,
+                        split,
+                        num_samples,
+                        samples_per_model_call,
+                    ),
+                    None => (base_start_sample, base_samples_to_copy),
+                };
+                let num_frames_u128 = num_model_outputs.max(0) as u128;
+                let spw_u128 = samples_per_model_call as u128;
+                let num_frames_with_backing_samples = if samples_to_copy == 0 || spw_u128 == 0 {
+                    0
+                } else {
+                    (((samples_to_copy as u128) * num_frames_u128 + spw_u128 - 1) / spw_u128)
+                        .min(num_frames_u128) as i32
+                };
                 debug![
                     "Copying {} samples starting at {} for split {}",
                     samples_to_copy, start_sample, split
                 ];
 
-                let mut frame_events = convert_notes_and_pedals_to_frame_events(
-                    active_notes,
-                    &events.pedals,
-                    events.has_pedal,
-                    num_model_outputs,
-                    start_frame,
-                    num_frames_with_backing_samples,
-                    duration_per_frame,
-                );
+                let mut frame_events = if random_crop_seed.is_some() {
+                    convert_notes_and_pedals_to_frame_events_at_sample_grid(
+                        active_notes,
+                        &events.pedals,
+                        events.has_pedal,
+                        num_model_outputs,
+                        start_sample,
+                        sample_rate,
+                        samples_per_model_call,
+                        num_frames_with_backing_samples,
+                        duration_per_frame,
+                    )
+                } else {
+                    let start_frame = (split as i32) * num_model_outputs;
+                    convert_notes_and_pedals_to_frame_events(
+                        active_notes,
+                        &events.pedals,
+                        events.has_pedal,
+                        num_model_outputs,
+                        start_frame,
+                        num_frames_with_backing_samples,
+                        duration_per_frame,
+                    )
+                };
                 if include_finger_release {
                     if need_separate_raw {
-                        let raw_events = convert_notes_and_pedals_to_frame_events(
-                            &events.notes,
-                            &events.pedals,
-                            events.has_pedal,
-                            num_model_outputs,
-                            start_frame,
-                            num_frames_with_backing_samples,
-                            duration_per_frame,
-                        );
+                        let raw_events = if random_crop_seed.is_some() {
+                            convert_notes_and_pedals_to_frame_events_at_sample_grid(
+                                &events.notes,
+                                &events.pedals,
+                                events.has_pedal,
+                                num_model_outputs,
+                                start_sample,
+                                sample_rate,
+                                samples_per_model_call,
+                                num_frames_with_backing_samples,
+                                duration_per_frame,
+                            )
+                        } else {
+                            let start_frame = (split as i32) * num_model_outputs;
+                            convert_notes_and_pedals_to_frame_events(
+                                &events.notes,
+                                &events.pedals,
+                                events.has_pedal,
+                                num_model_outputs,
+                                start_frame,
+                                num_frames_with_backing_samples,
+                                duration_per_frame,
+                            )
+                        };
                         for (dst, raw) in frame_events.iter_mut().zip(raw_events.iter()) {
                             dst.reserve(2 * NUM_PIANO_KEYS);
                             dst.extend_from_slice(&raw[OFFSET_OFFSET..FRAME_OFFSET]);
@@ -561,6 +692,7 @@ fn build_windowed_events_and_audio(
         num_model_outputs,
         apply_sustain,
         include_finger_release,
+        None,
     )
     .0
 }
@@ -587,13 +719,14 @@ fn expand_clip_mask_to_windows(
     Ok(Some(expanded))
 }
 
-fn load_events_and_audio_rust(
+fn load_events_and_audio_rust_with_crop(
     sample_files: &[String],
     sample_rate: u32,
     model_duration: f64,
     num_model_outputs: i32,
     apply_sustain: bool,
     include_finger_release: bool,
+    random_crop_seed: Option<u64>,
 ) -> Result<(EventsAndAudio, Vec<usize>), String> {
     let pairs: Result<Vec<((Vec<f32>, Vec<f32>), ParsedTrackEvents)>, String> = sample_files
         .par_iter()
@@ -625,9 +758,31 @@ fn load_events_and_audio_rust(
         num_model_outputs,
         apply_sustain,
         include_finger_release,
+        random_crop_seed,
     ))
 }
 
+#[cfg(test)]
+fn load_events_and_audio_rust(
+    sample_files: &[String],
+    sample_rate: u32,
+    model_duration: f64,
+    num_model_outputs: i32,
+    apply_sustain: bool,
+    include_finger_release: bool,
+) -> Result<(EventsAndAudio, Vec<usize>), String> {
+    load_events_and_audio_rust_with_crop(
+        sample_files,
+        sample_rate,
+        model_duration,
+        num_model_outputs,
+        apply_sustain,
+        include_finger_release,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn load_events_and_preloaded_audio_rust(
     sample_files: &[String],
     raw_audio: Vec<(Vec<f32>, Vec<f32>)>,
@@ -636,6 +791,7 @@ fn load_events_and_preloaded_audio_rust(
     num_model_outputs: i32,
     apply_sustain: bool,
     include_finger_release: bool,
+    random_crop_seed: Option<u64>,
 ) -> Result<(EventsAndAudio, Vec<usize>), String> {
     if sample_files.len() != raw_audio.len() {
         return Err(format!(
@@ -678,6 +834,7 @@ fn load_events_and_preloaded_audio_rust(
         num_model_outputs,
         apply_sustain,
         include_finger_release,
+        random_crop_seed,
     ))
 }
 
@@ -5437,7 +5594,7 @@ fn extract_preloaded_audio_list(
 }
 
 #[pyfunction]
-#[pyo3(signature = (dataset_dir, sample_names, preloaded_audio, sample_rate, model_duration, num_model_outputs, apply_sustain=true, include_finger_release=false))]
+#[pyo3(signature = (dataset_dir, sample_names, preloaded_audio, sample_rate, model_duration, num_model_outputs, apply_sustain=true, include_finger_release=false, random_crop_seed=None))]
 #[allow(clippy::too_many_arguments)]
 fn load_events_and_preloaded_audio(
     py: Python<'_>,
@@ -5449,6 +5606,7 @@ fn load_events_and_preloaded_audio(
     num_model_outputs: i32,
     apply_sustain: bool,
     include_finger_release: bool,
+    random_crop_seed: Option<u64>,
 ) -> PyResult<(Py<PyArray3<f32>>, Py<PyArray3<f32>>, Py<PyList>)> {
     if sample_names.len() != preloaded_audio.len() {
         return Err(PyValueError::new_err(format!(
@@ -5477,6 +5635,7 @@ fn load_events_and_preloaded_audio(
                 num_model_outputs,
                 apply_sustain,
                 include_finger_release,
+                random_crop_seed,
             )?;
             let (audio_arr, events_arr) = pack_events_and_audio_arrays(
                 &events_and_audio,
@@ -5496,7 +5655,7 @@ fn load_events_and_preloaded_audio(
 }
 
 #[pyfunction]
-#[pyo3(signature = (dataset_dir, sample_names, preloaded_audio, sample_rate, model_duration, num_model_outputs, settings, apply_sustain=true, include_finger_release=false, farfield_positive_mask=None))]
+#[pyo3(signature = (dataset_dir, sample_names, preloaded_audio, sample_rate, model_duration, num_model_outputs, settings, apply_sustain=true, include_finger_release=false, farfield_positive_mask=None, random_crop_seed=None))]
 #[allow(clippy::too_many_arguments)]
 fn load_events_and_preloaded_audio_with_transformations(
     py: Python<'_>,
@@ -5510,6 +5669,7 @@ fn load_events_and_preloaded_audio_with_transformations(
     apply_sustain: bool,
     include_finger_release: bool,
     farfield_positive_mask: Option<&Bound<'_, PyAny>>,
+    random_crop_seed: Option<u64>,
 ) -> PyResult<(Py<PyArray3<f32>>, Py<PyArray3<f32>>, Py<PyList>)> {
     settings.validate()?;
     if sample_names.len() != preloaded_audio.len() {
@@ -5541,6 +5701,7 @@ fn load_events_and_preloaded_audio_with_transformations(
                 num_model_outputs,
                 apply_sustain,
                 include_finger_release,
+                random_crop_seed,
             )?;
             let window_ff_mask =
                 expand_clip_mask_to_windows(clip_ff_mask.as_deref(), &clip_window_counts)?;
@@ -5570,7 +5731,7 @@ fn load_events_and_preloaded_audio_with_transformations(
 }
 
 #[pyfunction]
-#[pyo3(signature = (dataset_dir, sample_names, sample_rate, model_duration, num_model_outputs, settings, skip_cache, apply_sustain=true, include_finger_release=false, farfield_positive_mask=None))]
+#[pyo3(signature = (dataset_dir, sample_names, sample_rate, model_duration, num_model_outputs, settings, skip_cache, apply_sustain=true, include_finger_release=false, farfield_positive_mask=None, random_crop_seed=None))]
 #[allow(clippy::too_many_arguments)]
 fn load_events_and_audio_with_transformations(
     py: Python,
@@ -5584,6 +5745,7 @@ fn load_events_and_audio_with_transformations(
     apply_sustain: bool,
     include_finger_release: bool,
     farfield_positive_mask: Option<&Bound<'_, PyAny>>,
+    random_crop_seed: Option<u64>,
 ) -> PyResult<(Py<PyList>, Py<PyList>, Py<PyList>)> {
     settings.validate()?;
     let clip_ff_mask =
@@ -5591,13 +5753,14 @@ fn load_events_and_audio_with_transformations(
     let sample_files = get_sample_files(py, dataset_dir, sample_names)?;
 
     let events_and_audio = py.detach(move || -> Result<EventsAndAudio, String> {
-        let (mut events_and_audio, clip_window_counts) = load_events_and_audio_rust(
+        let (mut events_and_audio, clip_window_counts) = load_events_and_audio_rust_with_crop(
             &sample_files,
             sample_rate,
             model_duration,
             num_model_outputs,
             apply_sustain,
             include_finger_release,
+            random_crop_seed,
         )?;
         let window_ff_mask =
             expand_clip_mask_to_windows(clip_ff_mask.as_deref(), &clip_window_counts)?;
@@ -5679,7 +5842,7 @@ fn apply_augmentations(
 }
 
 #[pyfunction]
-#[pyo3(signature = (dataset_dir, sample_names, sample_rate, model_duration, num_model_outputs, skip_cache, apply_sustain=true, include_finger_release=false))]
+#[pyo3(signature = (dataset_dir, sample_names, sample_rate, model_duration, num_model_outputs, skip_cache, apply_sustain=true, include_finger_release=false, random_crop_seed=None))]
 #[allow(clippy::too_many_arguments)]
 fn load_events_and_audio(
     py: Python,
@@ -5691,18 +5854,20 @@ fn load_events_and_audio(
     #[allow(unused_variables)] skip_cache: bool,
     apply_sustain: bool,
     include_finger_release: bool,
+    random_crop_seed: Option<u64>,
 ) -> PyResult<(Py<PyList>, Py<PyList>, Py<PyList>)> {
     let sample_files = get_sample_files(py, dataset_dir, sample_names)?;
 
     let (events_and_audio, _clip_window_counts) = py
         .detach(move || {
-            load_events_and_audio_rust(
+            load_events_and_audio_rust_with_crop(
                 &sample_files,
                 sample_rate,
                 model_duration,
                 num_model_outputs,
                 apply_sustain,
                 include_finger_release,
+                random_crop_seed,
             )
         })
         .map_err(PyValueError::new_err)?;
@@ -6147,7 +6312,8 @@ impl MaestroTargetIndex {
         })
     }
 
-    #[pyo3(signature = (num_frames, start_frame, duration_per_frame, num_frames_with_backing_samples=None, apply_sustain=false, include_finger_release=false))]
+    #[pyo3(signature = (num_frames, start_frame, duration_per_frame, num_frames_with_backing_samples=None, apply_sustain=false, include_finger_release=false, window_start_sec=None, sample_grid=None))]
+    #[allow(clippy::too_many_arguments)]
     fn to_frame_events(
         &self,
         py: Python<'_>,
@@ -6157,6 +6323,8 @@ impl MaestroTargetIndex {
         num_frames_with_backing_samples: Option<i64>,
         apply_sustain: bool,
         include_finger_release: bool,
+        window_start_sec: Option<f64>,
+        sample_grid: Option<(usize, u32, usize)>,
     ) -> PyResult<Py<PyArray2<f32>>> {
         if !duration_per_frame.is_finite() || duration_per_frame <= 0.0 {
             return Err(PyValueError::new_err(format!(
@@ -6168,15 +6336,53 @@ impl MaestroTargetIndex {
                 "num_frames must be non-negative, got {num_frames}"
             )));
         }
+        if let Some(sec) = window_start_sec {
+            if !sec.is_finite() {
+                return Err(PyValueError::new_err(format!(
+                    "window_start_sec must be finite, got {sec}"
+                )));
+            }
+        }
         let n_frames = num_frames as usize;
-        let (flat, target_dim) = self.inner.rasterize_window_flat(
-            n_frames,
-            start_frame,
-            duration_per_frame,
-            num_frames_with_backing_samples,
-            apply_sustain,
-            include_finger_release,
-        );
+        let resolved_grid = sample_grid.and_then(|(s0, sr, spw)| {
+            let g = SampleWindowGrid {
+                start_sample: s0,
+                sample_rate: sr,
+                samples_per_window: spw,
+                num_frames: n_frames,
+            };
+            g.is_valid().then_some(g)
+        });
+        let (flat, target_dim) = match (resolved_grid, window_start_sec) {
+            (Some(g), _) => {
+                let start_sec = (g.start_sample as f64) / (g.sample_rate as f64);
+                self.inner.rasterize_window_with_grid_flat(
+                    n_frames,
+                    start_sec,
+                    duration_per_frame,
+                    num_frames_with_backing_samples,
+                    apply_sustain,
+                    include_finger_release,
+                    Some(g),
+                )
+            }
+            (None, Some(sec)) => self.inner.rasterize_window_at_sec_flat(
+                n_frames,
+                sec,
+                duration_per_frame,
+                num_frames_with_backing_samples,
+                apply_sustain,
+                include_finger_release,
+            ),
+            (None, None) => self.inner.rasterize_window_flat(
+                n_frames,
+                start_frame,
+                duration_per_frame,
+                num_frames_with_backing_samples,
+                apply_sustain,
+                include_finger_release,
+            ),
+        };
         let arr = Array2::from_shape_vec((n_frames, target_dim), flat).map_err(|e| {
             PyValueError::new_err(format!("Failed to shape factored target array: {e}"))
         })?;
@@ -8837,5 +9043,137 @@ mod tests {
         assert_eq!(expanded, Some(vec![true, true, false, false, false, true]));
         assert!(expand_clip_mask_to_windows(Some(&[true]), &[2, 3]).is_err());
         assert_eq!(expand_clip_mask_to_windows(None, &[2, 3]).unwrap(), None);
+    }
+
+    #[test]
+    fn random_crop_windowing_shifts_audio_and_aligns_midi_targets_deterministically() {
+        // Cross-language SHA-256 golden test vectors shared with Python `tests/test_training_pipeline_fixes.py`:
+        let golden = [
+            ((42u64, 0usize, 0usize, 480_000usize, 80_000usize), (31_374usize, 80_000usize)),
+            ((42, 0, 1, 480_000, 80_000), (77_095, 80_000)),
+            ((42, 0, 5, 480_000, 80_000), (400_000, 80_000)),
+            ((137, 7, 2, 480_000, 80_000), (186_369, 80_000)),
+            ((999, 3, 5, 480_000, 80_000), (366_934, 80_000)),
+            ((12_345, 1, 0, 21_500, 8_000), (0, 8_000)),
+            ((12_345, 1, 2, 21_500, 8_000), (13_500, 8_000)),
+        ];
+        for ((seed, clip_i, split_i, total_s, win_s), expected) in golden {
+            assert_eq!(
+                derive_crop_start_sample(seed, clip_i, split_i, total_s, win_s),
+                expected
+            );
+        }
+
+        let sr = 1000u32;
+        let dur = 1.0f64;
+        let num_frames = 50i32; // dpf = 0.02s = 20 samples
+        let spw = 1000usize;
+        let total_samples = 3000usize; // 3.0s -> 3 windows
+
+        let left: Vec<f32> = (0..total_samples).map(|i| i as f32).collect();
+        let right: Vec<f32> = (0..total_samples).map(|i| (i as f32) + 0.5).collect();
+
+        // Note C4 (MIDI 60 -> key 39) from 1.230s to 1.630s, sustained by pedal [1.100s, 2.100s]
+        let parsed = parse_events_csv_str(
+            "time,duration,key,velocity\n1.230,0.400,60,100\n",
+            Some("time,duration,value\n1.100,1.000,1.0\n"),
+        );
+        let files = vec!["clip_a".to_string()];
+        let audio = vec![(left.clone(), right.clone())];
+        let events = vec![parsed.clone()];
+
+        // 1. Fixed grid (random_crop_seed = None) cuts exact multiples [0, 1000, 2000]
+        let (fixed, fixed_counts) = build_windowed_events_and_audio_with_clip_counts(
+            &files, &audio, &events, sr, dur, num_frames, true, true, None,
+        );
+        assert_eq!(fixed_counts, vec![3]);
+        assert_eq!(fixed.samples[0].0[0], 0.0);
+        assert_eq!(fixed.samples[1].0[0], 1000.0);
+        assert_eq!(fixed.samples[2].0[0], 2000.0);
+
+        // 2. Seeded random crops visit both exact clip-start/clip-end AND shifted offsets across seeds
+        let mut seen_starts = [
+            std::collections::HashSet::new(),
+            std::collections::HashSet::new(),
+            std::collections::HashSet::new(),
+        ];
+        let extended = parsed.sustain_extended_notes();
+        for seed in 1u64..=32u64 {
+            let (cropped, counts) = build_windowed_events_and_audio_with_clip_counts(
+                &files, &audio, &events, sr, dur, num_frames, true, true, Some(seed),
+            );
+            let (cropped_again, _) = build_windowed_events_and_audio_with_clip_counts(
+                &files, &audio, &events, sr, dur, num_frames, true, true, Some(seed),
+            );
+            assert_eq!(counts, vec![3]);
+            assert_eq!(cropped.samples, cropped_again.samples);
+            assert_eq!(cropped.events, cropped_again.events);
+
+            for split in 0..3 {
+                let (exp_start, exp_copy) =
+                    derive_crop_start_sample(seed, 0, split, total_samples, spw);
+                assert_eq!(exp_copy, spw);
+                assert!(exp_start + spw <= total_samples);
+                seen_starts[split].insert(exp_start);
+
+                assert_eq!(
+                    &cropped.samples[split].0[..],
+                    &left[exp_start..exp_start + spw]
+                );
+                assert_eq!(
+                    &cropped.samples[split].1[..],
+                    &right[exp_start..exp_start + spw]
+                );
+
+                let ref_primary = convert_notes_and_pedals_to_frame_events_at_sample_grid(
+                    &extended, &parsed.pedals, true, num_frames, exp_start, sr, spw, num_frames, 0.02,
+                );
+                let ref_raw = convert_notes_and_pedals_to_frame_events_at_sample_grid(
+                    &parsed.notes, &parsed.pedals, true, num_frames, exp_start, sr, spw, num_frames, 0.02,
+                );
+                for f in 0..(num_frames as usize) {
+                    assert_eq!(
+                        &cropped.events[split][f][..PACKED_TARGET_DIM],
+                        &ref_primary[f][..]
+                    );
+                    assert_eq!(
+                        &cropped.events[split][f][KEY_OFFSET_OFFSET..KEY_FRAME_OFFSET],
+                        &ref_raw[f][OFFSET_OFFSET..FRAME_OFFSET]
+                    );
+                    assert_eq!(
+                        &cropped.events[split][f]
+                            [KEY_FRAME_OFFSET..PACKED_TARGET_WITH_KEY_RELEASE_DIM],
+                        &ref_raw[f][FRAME_OFFSET..VELOCITY_OFFSET]
+                    );
+                }
+            }
+        }
+        assert!(seen_starts[0].contains(&0) && seen_starts[0].len() >= 10);
+        assert!(seen_starts[1].len() >= 20);
+        assert!(seen_starts[2].contains(&2000) && seen_starts[2].len() >= 10);
+
+        // 3. Exact integer backing-frame ceiling division on 40,640-sample short clip in 80,000-sample window
+        //    (40,640 * 250 / 80,000 == 127 exact -> frame 127 must remain zero-padded with pedal_mask=0 & velocity_mask=0!)
+        let short_l = vec![0.1f32; 40_640];
+        let short_r = vec![0.1f32; 40_640];
+        let short_parsed = parse_events_csv_str(
+            "time,duration,key,velocity,event_type\n2.540,0.100,60,100,note\n",
+            None,
+        );
+        let (short_res, short_counts) = build_windowed_events_and_audio_with_clip_counts(
+            &["short_clip".to_string()],
+            &[(short_l, short_r)],
+            &[short_parsed],
+            16_000,
+            5.0,
+            250,
+            true,
+            false,
+            Some(7),
+        );
+        assert_eq!(short_counts, vec![1]);
+        assert_eq!(short_res.events[0][126][PEDAL_MASK_INDEX], 1.0);
+        assert_eq!(short_res.events[0][127][PEDAL_MASK_INDEX], 0.0);
+        assert_eq!(short_res.events[0][127][VELOCITY_MASK_OFFSET + 39], 0.0);
     }
 }

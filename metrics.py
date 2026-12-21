@@ -165,7 +165,8 @@ def compute_pos_neg_diagnostic(model, state, audio, expected_outputs, rope_freqs
     """Run an inference-mode forward pass on a small batch and compute per-class loss diagnostics."""
     model = _cast_inexact_arrays(model, forward_dtype)
     model = eqx.nn.inference_mode(model)
-    audio = audio.astype(dtype=forward_dtype)
+    audio_dtype = jnp.float32 if hasattr(model, "dft_stem") else forward_dtype
+    audio = audio.astype(dtype=audio_dtype)
     (_logits, probs), _ = jax.vmap(
         model, in_axes=(0, None, None), out_axes=(0, None), axis_name="batch",
     )(audio, state, rope_freqs)
