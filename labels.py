@@ -491,13 +491,21 @@ def build_factored_targets(
     pedals: Optional[Sequence[PedalEvent]] = None,
     has_pedal: Optional[bool] = None,
     window_start_sec: float = 0.0,
+    window_end_sec: Optional[float] = None,
     valid_frames: Optional[int] = None,
     onset_radius_secs: float = DEFAULT_ONSET_RADIUS_SECS,
     offset_radius_secs: float = DEFAULT_OFFSET_RADIUS_SECS,
     pedal_radius_secs: float = DEFAULT_PEDAL_RADIUS_SECS,
     pre_sorted: bool = False,
+    sample_grid: Optional[Tuple[int, int, int]] = None,
 ) -> np.ndarray:
-    """Construct packed `(num_frames, 444)` factored training targets from note and pedal events."""
+    """Construct packed `(num_frames, 444)` factored training targets from note and pedal events.
+
+    When ``sample_grid=(start_sample, sample_rate, samples_per_window)`` is supplied (for
+    sample-level random training crops), frame positions and half-open attack bounds are evaluated
+    in exact integer-backed sample-frame coordinates ``(t * sr - start_sample) * num_frames / spw``
+    so millisecond/sample boundaries and half-frame ties never drift by 1 ULP in floating-point seconds.
+    """
     if duration_per_frame <= 0.0:
         raise ValueError(f"duration_per_frame must be positive, got {duration_per_frame}")
     if valid_frames is None:
@@ -507,6 +515,23 @@ def build_factored_targets(
     targets = np.zeros((num_frames, PACKED_TARGET_DIM), dtype=np.float32)
     if valid_frames <= 0:
         return targets
+
+    use_sample_grid = False
+    grid_start_s = 0
+    grid_sr_f = 0.0
+    grid_spw_f = 1.0
+    grid_nf_f = float(num_frames)
+    grid_start_scaled = 0.0
+    grid_end_scaled = 0.0
+    if sample_grid is not None:
+        g_start, g_sr, g_spw = int(sample_grid[0]), int(sample_grid[1]), int(sample_grid[2])
+        if g_sr > 0 and g_spw > 0 and num_frames > 0:
+            use_sample_grid = True
+            grid_start_s = g_start
+            grid_sr_f = float(g_sr)
+            grid_spw_f = float(g_spw)
+            grid_start_scaled = float(g_start * int(num_frames))
+            grid_end_scaled = float(g_start * int(num_frames) + int(valid_frames) * g_spw)
 
     onset = targets[:, ONSET_SLICE]
     offset = targets[:, OFFSET_SLICE]
@@ -518,7 +543,11 @@ def build_factored_targets(
     onset_radius_frames = max(1.0, onset_radius_secs / duration_per_frame)
     offset_radius_frames = max(1.0, offset_radius_secs / duration_per_frame)
     pedal_radius_frames = max(1.0, pedal_radius_secs / duration_per_frame)
-    window_end_sec = window_start_sec + valid_frames * duration_per_frame
+    resolved_window_end_sec = (
+        window_start_sec + valid_frames * duration_per_frame
+        if window_end_sec is None
+        else float(window_end_sec)
+    )
 
     sorted_notes = (
         notes
@@ -528,8 +557,14 @@ def build_factored_targets(
     for note in sorted_notes:
         if not (0 <= note.key < NUM_PIANO_KEYS):
             continue
-        onset_pos = (note.onset_sec - window_start_sec) / duration_per_frame
-        raw_offset_pos = (note.offset_sec - window_start_sec) / duration_per_frame
+        if use_sample_grid:
+            onset_pos = ((note.onset_sec * grid_sr_f - float(grid_start_s)) * grid_nf_f) / grid_spw_f
+            raw_offset_pos = (
+                (note.offset_sec * grid_sr_f - float(grid_start_s)) * grid_nf_f
+            ) / grid_spw_f
+        else:
+            onset_pos = (note.onset_sec - window_start_sec) / duration_per_frame
+            raw_offset_pos = (note.offset_sec - window_start_sec) / duration_per_frame
         offset_pos = max(raw_offset_pos, onset_pos + 1.0)
 
         frame_start = _round_half_up(onset_pos)
@@ -545,7 +580,12 @@ def build_factored_targets(
             frame[active_start:active_end, note.key] = 1.0
             velocity[active_start:active_end, note.key] = vel_norm
 
-        if valid_frames > 0 and window_start_sec <= note.onset_sec < window_end_sec:
+        if use_sample_grid:
+            onset_scaled = note.onset_sec * grid_sr_f * grid_nf_f
+            in_window = valid_frames > 0 and grid_start_scaled <= onset_scaled < grid_end_scaled
+        else:
+            in_window = valid_frames > 0 and window_start_sec <= note.onset_sec < resolved_window_end_sec
+        if in_window:
             onset_idx = min(max(frame_start, 0), valid_frames - 1)
             velocity_mask[onset_idx, note.key] = 1.0
             velocity[onset_idx, note.key] = vel_norm
@@ -564,8 +604,16 @@ def build_factored_targets(
             for ped in sorted_pedals:
                 if not pedal_value_is_sustained(ped.value):
                     continue
-                onset_pos = (ped.onset_sec - window_start_sec) / duration_per_frame
-                raw_offset_pos = (ped.offset_sec - window_start_sec) / duration_per_frame
+                if use_sample_grid:
+                    onset_pos = (
+                        (ped.onset_sec * grid_sr_f - float(grid_start_s)) * grid_nf_f
+                    ) / grid_spw_f
+                    raw_offset_pos = (
+                        (ped.offset_sec * grid_sr_f - float(grid_start_s)) * grid_nf_f
+                    ) / grid_spw_f
+                else:
+                    onset_pos = (ped.onset_sec - window_start_sec) / duration_per_frame
+                    raw_offset_pos = (ped.offset_sec - window_start_sec) / duration_per_frame
                 offset_pos = max(raw_offset_pos, onset_pos + 1.0)
 
                 frame_start = _round_half_up(onset_pos)

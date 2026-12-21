@@ -559,7 +559,54 @@ fn write_triangular_rows<B: TargetRowsMut + ?Sized>(
     }
 }
 
+/// Exact integer-backed sample-window coordinate grid avoiding ULP drift at shifted crop boundaries.
+#[derive(Debug, Clone, Copy)]
+pub struct SampleWindowGrid {
+    pub start_sample: usize,
+    pub sample_rate: u32,
+    pub samples_per_window: usize,
+    pub num_frames: usize,
+}
+
+impl SampleWindowGrid {
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        self.sample_rate > 0 && self.samples_per_window > 0 && self.num_frames > 0
+    }
+
+    #[inline]
+    pub fn time_to_frame_pos(&self, time_sec: f64) -> f64 {
+        ((time_sec * (self.sample_rate as f64) - (self.start_sample as f64))
+            * (self.num_frames as f64))
+            / (self.samples_per_window as f64)
+    }
+
+    #[inline]
+    pub fn contains_attack(&self, onset_sec: f64, valid_frames: usize) -> bool {
+        if valid_frames == 0 {
+            return false;
+        }
+        let onset_scaled = onset_sec * (self.sample_rate as f64) * (self.num_frames as f64);
+        let start_scaled = ((self.start_sample as u128) * (self.num_frames as u128)) as f64;
+        let end_scaled = ((self.start_sample as u128) * (self.num_frames as u128)
+            + (valid_frames as u128) * (self.samples_per_window as u128))
+            as f64;
+        onset_scaled >= start_scaled && onset_scaled < end_scaled
+    }
+
+    #[inline]
+    pub fn window_bounds_sec(&self, valid_frames: usize) -> (f64, f64) {
+        let start_sec = (self.start_sample as f64) / (self.sample_rate as f64);
+        let end_num = (self.start_sample as u128) * (self.num_frames as u128)
+            + (valid_frames as u128) * (self.samples_per_window as u128);
+        let end_den = (self.sample_rate as u128) * (self.num_frames as u128);
+        let end_sec = (end_num as f64) / (end_den as f64);
+        (start_sec, end_sec)
+    }
+}
+
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn rasterize_note_primary<B: TargetRowsMut + ?Sized>(
     buf: &mut B,
     note: &NoteEvent,
@@ -569,13 +616,22 @@ fn rasterize_note_primary<B: TargetRowsMut + ?Sized>(
     onset_radius_frames: f64,
     offset_radius_frames: f64,
     valid_frames: usize,
+    sample_grid: Option<SampleWindowGrid>,
 ) {
     let k = note.key as usize;
     if k >= NUM_PIANO_KEYS {
         return;
     }
-    let onset_pos = (note.onset_sec - window_start_sec) / duration_per_frame;
-    let raw_offset_pos = (note.offset_sec - window_start_sec) / duration_per_frame;
+    let (onset_pos, raw_offset_pos) = match sample_grid {
+        Some(g) if g.is_valid() => (
+            g.time_to_frame_pos(note.onset_sec),
+            g.time_to_frame_pos(note.offset_sec),
+        ),
+        _ => (
+            (note.onset_sec - window_start_sec) / duration_per_frame,
+            (note.offset_sec - window_start_sec) / duration_per_frame,
+        ),
+    };
     let offset_pos = raw_offset_pos.max(onset_pos + 1.0);
 
     let frame_start = round_half_up_i64(onset_pos);
@@ -593,7 +649,11 @@ fn rasterize_note_primary<B: TargetRowsMut + ?Sized>(
         row[VELOCITY_OFFSET + k] = vel_norm;
     }
 
-    if note.onset_sec >= window_start_sec && note.onset_sec < window_end_sec {
+    let in_window = match sample_grid {
+        Some(g) if g.is_valid() => g.contains_attack(note.onset_sec, valid_frames),
+        _ => note.onset_sec >= window_start_sec && note.onset_sec < window_end_sec,
+    };
+    if in_window {
         let onset_idx = frame_start.clamp(0, (valid_frames as i64) - 1) as usize;
         let row = buf.row_mut(onset_idx);
         row[VELOCITY_MASK_OFFSET + k] = 1.0;
@@ -609,13 +669,22 @@ fn rasterize_note_key_release<B: TargetRowsMut + ?Sized>(
     duration_per_frame: f64,
     offset_radius_frames: f64,
     valid_frames: usize,
+    sample_grid: Option<SampleWindowGrid>,
 ) {
     let k = note.key as usize;
     if k >= NUM_PIANO_KEYS {
         return;
     }
-    let onset_pos = (note.onset_sec - window_start_sec) / duration_per_frame;
-    let raw_offset_pos = (note.offset_sec - window_start_sec) / duration_per_frame;
+    let (onset_pos, raw_offset_pos) = match sample_grid {
+        Some(g) if g.is_valid() => (
+            g.time_to_frame_pos(note.onset_sec),
+            g.time_to_frame_pos(note.offset_sec),
+        ),
+        _ => (
+            (note.onset_sec - window_start_sec) / duration_per_frame,
+            (note.offset_sec - window_start_sec) / duration_per_frame,
+        ),
+    };
     let offset_pos = raw_offset_pos.max(onset_pos + 1.0);
 
     let frame_start = round_half_up_i64(onset_pos);
@@ -644,12 +713,21 @@ fn rasterize_pedal<B: TargetRowsMut + ?Sized>(
     duration_per_frame: f64,
     pedal_radius_frames: f64,
     valid_frames: usize,
+    sample_grid: Option<SampleWindowGrid>,
 ) {
     if !pedal_value_is_sustained(ped.value) {
         return;
     }
-    let onset_pos = (ped.onset_sec - window_start_sec) / duration_per_frame;
-    let raw_offset_pos = (ped.offset_sec - window_start_sec) / duration_per_frame;
+    let (onset_pos, raw_offset_pos) = match sample_grid {
+        Some(g) if g.is_valid() => (
+            g.time_to_frame_pos(ped.onset_sec),
+            g.time_to_frame_pos(ped.offset_sec),
+        ),
+        _ => (
+            (ped.onset_sec - window_start_sec) / duration_per_frame,
+            (ped.offset_sec - window_start_sec) / duration_per_frame,
+        ),
+    };
     let offset_pos = raw_offset_pos.max(onset_pos + 1.0);
 
     let frame_start = round_half_up_i64(onset_pos);
@@ -916,6 +994,48 @@ impl FactoredTargetIndex {
         apply_sustain: bool,
         include_finger_release: bool,
     ) -> (Vec<f32>, usize) {
+        let window_start_sec = (start_frame as f64) * duration_per_frame;
+        self.rasterize_window_at_sec_flat(
+            num_frames,
+            window_start_sec,
+            duration_per_frame,
+            num_frames_with_backing_samples,
+            apply_sustain,
+            include_finger_release,
+        )
+    }
+
+    pub fn rasterize_window_at_sec_flat(
+        &self,
+        num_frames: usize,
+        window_start_sec: f64,
+        duration_per_frame: f64,
+        num_frames_with_backing_samples: Option<i64>,
+        apply_sustain: bool,
+        include_finger_release: bool,
+    ) -> (Vec<f32>, usize) {
+        self.rasterize_window_with_grid_flat(
+            num_frames,
+            window_start_sec,
+            duration_per_frame,
+            num_frames_with_backing_samples,
+            apply_sustain,
+            include_finger_release,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rasterize_window_with_grid_flat(
+        &self,
+        num_frames: usize,
+        window_start_sec: f64,
+        duration_per_frame: f64,
+        num_frames_with_backing_samples: Option<i64>,
+        apply_sustain: bool,
+        include_finger_release: bool,
+        sample_grid: Option<SampleWindowGrid>,
+    ) -> (Vec<f32>, usize) {
         let target_dim = if include_finger_release {
             PACKED_TARGET_WITH_KEY_RELEASE_DIM
         } else {
@@ -926,12 +1046,17 @@ impl FactoredTargetIndex {
             None => num_frames,
             Some(v) => v.max(0).min(num_frames as i64) as usize,
         };
-        if valid_frames == 0 || duration_per_frame <= 0.0 {
+        if valid_frames == 0 || duration_per_frame <= 0.0 || !window_start_sec.is_finite() {
             return (flat, target_dim);
         }
 
-        let window_start_sec = (start_frame as f64) * duration_per_frame;
-        let window_end_sec = window_start_sec + (valid_frames as f64) * duration_per_frame;
+        let (eff_start_sec, window_end_sec) = match sample_grid {
+            Some(g) if g.is_valid() => g.window_bounds_sec(valid_frames),
+            _ => (
+                window_start_sec,
+                window_start_sec + (valid_frames as f64) * duration_per_frame,
+            ),
+        };
 
         let onset_radius_frames = (DEFAULT_ONSET_RADIUS_SECS / duration_per_frame).max(1.0);
         let offset_radius_frames = (DEFAULT_OFFSET_RADIUS_SECS / duration_per_frame).max(1.0);
@@ -939,9 +1064,9 @@ impl FactoredTargetIndex {
 
         let note_margin = (onset_radius_frames.max(offset_radius_frames) + 2.0) * duration_per_frame;
         let pedal_margin = (pedal_radius_frames + 2.0) * duration_per_frame;
-        let note_lo = window_start_sec - note_margin;
+        let note_lo = eff_start_sec - note_margin;
         let note_hi = window_end_sec + note_margin;
-        let pedal_lo = window_start_sec - pedal_margin;
+        let pedal_lo = eff_start_sec - pedal_margin;
         let pedal_hi = window_end_sec + pedal_margin;
 
         let use_sustain_index = apply_sustain && self.has_sustain_intervals;
@@ -960,12 +1085,13 @@ impl FactoredTargetIndex {
                 rasterize_note_primary(
                     &mut rows,
                     note,
-                    window_start_sec,
+                    eff_start_sec,
                     window_end_sec,
                     duration_per_frame,
                     onset_radius_frames,
                     offset_radius_frames,
                     valid_frames,
+                    sample_grid,
                 );
             });
 
@@ -977,10 +1103,11 @@ impl FactoredTargetIndex {
                     rasterize_pedal(
                         &mut rows,
                         ped,
-                        window_start_sec,
+                        eff_start_sec,
                         duration_per_frame,
                         pedal_radius_frames,
                         valid_frames,
+                        sample_grid,
                     );
                 });
             }
@@ -990,10 +1117,11 @@ impl FactoredTargetIndex {
                     rasterize_note_key_release(
                         &mut rows,
                         note,
-                        window_start_sec,
+                        eff_start_sec,
                         duration_per_frame,
                         offset_radius_frames,
                         valid_frames,
+                        sample_grid,
                     );
                 });
             }
@@ -1029,6 +1157,55 @@ pub fn build_factored_frame_targets_with_bounds(
     duration_per_frame: f64,
     valid_frames: usize,
 ) -> Vec<Vec<f32>> {
+    build_factored_frame_targets_with_bounds_and_grid(
+        notes,
+        pedals,
+        has_pedal,
+        num_frames,
+        window_start_sec,
+        window_end_sec,
+        duration_per_frame,
+        valid_frames,
+        None,
+    )
+}
+
+/// Construct packed `(num_frames, 444)` factored targets evaluated on an exact `SampleWindowGrid`.
+pub fn build_factored_frame_targets_at_sample_grid(
+    notes: &[NoteEvent],
+    pedals: &[PedalEvent],
+    has_pedal: bool,
+    duration_per_frame: f64,
+    valid_frames: usize,
+    grid: SampleWindowGrid,
+) -> Vec<Vec<f32>> {
+    let valid_clamped = valid_frames.min(grid.num_frames);
+    let (start_sec, end_sec) = grid.window_bounds_sec(valid_clamped);
+    build_factored_frame_targets_with_bounds_and_grid(
+        notes,
+        pedals,
+        has_pedal,
+        grid.num_frames,
+        start_sec,
+        end_sec,
+        duration_per_frame,
+        valid_clamped,
+        Some(grid),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_factored_frame_targets_with_bounds_and_grid(
+    notes: &[NoteEvent],
+    pedals: &[PedalEvent],
+    has_pedal: bool,
+    num_frames: usize,
+    window_start_sec: f64,
+    window_end_sec: f64,
+    duration_per_frame: f64,
+    valid_frames: usize,
+    sample_grid: Option<SampleWindowGrid>,
+) -> Vec<Vec<f32>> {
     let mut frames = vec![vec![0.0f32; PACKED_TARGET_DIM]; num_frames];
     let valid_frames = valid_frames.min(num_frames);
     if duration_per_frame <= 0.0 || valid_frames == 0 {
@@ -1057,6 +1234,7 @@ pub fn build_factored_frame_targets_with_bounds(
             onset_radius_frames,
             offset_radius_frames,
             valid_frames,
+            sample_grid,
         );
     }
 
@@ -1077,6 +1255,7 @@ pub fn build_factored_frame_targets_with_bounds(
                 duration_per_frame,
                 pedal_radius_frames,
                 valid_frames,
+                sample_grid,
             );
         }
     }
@@ -2814,5 +2993,93 @@ mod tests {
                 normalize_velocity(0.3).to_bits()
             );
         }
+
+        // Arbitrary sub-frame non-grid `window_start_sec` parity against `build_factored_frame_targets_with_bounds`.
+        for window_start_sec in [0.0085625, 1.373125, 3.9635625] {
+            let dpf = 0.02;
+            let num_frames = 125usize;
+            let window_end_sec = window_start_sec + (num_frames as f64) * dpf;
+            for apply_sustain in [false, true] {
+                let active = if apply_sustain { &sustain_notes } else { &raw_notes };
+                let ref_primary = build_factored_frame_targets_with_bounds(
+                    active, &pedals, true, num_frames, window_start_sec, window_end_sec, dpf, num_frames,
+                );
+                let ref_raw = build_factored_frame_targets_with_bounds(
+                    &raw_notes, &pedals, true, num_frames, window_start_sec, window_end_sec, dpf, num_frames,
+                );
+                let (flat_444, dim_444) = idx.rasterize_window_at_sec_flat(
+                    num_frames, window_start_sec, dpf, None, apply_sustain, false,
+                );
+                assert_eq!(dim_444, PACKED_TARGET_DIM);
+                let (flat_620, dim_620) = idx.rasterize_window_at_sec_flat(
+                    num_frames, window_start_sec, dpf, None, apply_sustain, true,
+                );
+                assert_eq!(dim_620, PACKED_TARGET_WITH_KEY_RELEASE_DIM);
+                for f in 0..num_frames {
+                    for c in 0..PACKED_TARGET_DIM {
+                        assert_eq!(flat_444[f * dim_444 + c].to_bits(), ref_primary[f][c].to_bits());
+                        assert_eq!(flat_620[f * dim_620 + c].to_bits(), ref_primary[f][c].to_bits());
+                    }
+                    for k in 0..NUM_PIANO_KEYS {
+                        let exp_ko = if apply_sustain { ref_raw[f][OFFSET_OFFSET + k] } else { ref_primary[f][OFFSET_OFFSET + k] };
+                        let exp_kf = if apply_sustain { ref_raw[f][FRAME_OFFSET + k] } else { ref_primary[f][FRAME_OFFSET + k] };
+                        assert_eq!(flat_620[f * dim_620 + KEY_OFFSET_OFFSET + k].to_bits(), exp_ko.to_bits());
+                        assert_eq!(flat_620[f * dim_620 + KEY_FRAME_OFFSET + k].to_bits(), exp_kf.to_bits());
+                    }
+                }
+            }
+        }
+
+        // Exact sample-grid boundary & half-frame tie tests (Astra M1 reproducers):
+        // 1) start_sample=2192 @ 16kHz (5s=80000 samples, 250 frames): onset at exact exclusive end 5.137s must be excluded!
+        let end_boundary_notes = vec![NoteEvent {
+            onset_sec: 5.137,
+            offset_sec: 5.400,
+            key: 39,
+            velocity: 0.8,
+        }];
+        let grid_end = SampleWindowGrid {
+            start_sample: 2192,
+            sample_rate: 16_000,
+            samples_per_window: 80_000,
+            num_frames: 250,
+        };
+        let end_targets = build_factored_frame_targets_at_sample_grid(
+            &end_boundary_notes,
+            &[],
+            false,
+            0.02,
+            250,
+            grid_end,
+        );
+        for f in 0..250 {
+            assert_eq!(end_targets[f][VELOCITY_MASK_OFFSET + 39], 0.0);
+        }
+
+        // 2) start_sample=16 @ 16kHz: onset at 0.011s is exact +160 samples = +0.5 frames -> half-up rounds to frame 1!
+        let half_tie_notes = vec![NoteEvent {
+            onset_sec: 0.011,
+            offset_sec: 0.200,
+            key: 39,
+            velocity: 0.8,
+        }];
+        let grid_tie = SampleWindowGrid {
+            start_sample: 16,
+            sample_rate: 16_000,
+            samples_per_window: 80_000,
+            num_frames: 250,
+        };
+        let tie_targets = build_factored_frame_targets_at_sample_grid(
+            &half_tie_notes,
+            &[],
+            false,
+            0.02,
+            250,
+            grid_tie,
+        );
+        assert_eq!(tie_targets[0][VELOCITY_MASK_OFFSET + 39], 0.0);
+        assert_eq!(tie_targets[1][VELOCITY_MASK_OFFSET + 39], 1.0);
+        assert_eq!(tie_targets[0][FRAME_OFFSET + 39], 0.0);
+        assert_eq!(tie_targets[1][FRAME_OFFSET + 39], 1.0);
     }
 }
