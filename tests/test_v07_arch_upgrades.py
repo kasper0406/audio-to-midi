@@ -29,6 +29,7 @@ from export import export_model_to_stablehlo
 from export_transforms import (
     ExportDualAxisLayer,
     ExportDualAxisTransformerStack,
+    ExportLayerNorm,
     ExportSelfAttention,
     _is_fp32_const_value,
     _trace_fp32_cast_origin,
@@ -873,7 +874,16 @@ def test_coreml_export_mirror_parity_across_adversarial_inputs(rope_layout: str)
     assert isinstance(transformed.transformer, ExportDualAxisTransformerStack)
     assert isinstance(transformed.transformer.layers, ExportDualAxisLayer)
     assert transformed.transformer.layers.freq_ffn is not None
-    assert transformed.transformer.layers.freq_ffn_norm is not None
+    assert isinstance(transformed.transformer.layers.freq_attn_norm, ExportLayerNorm)
+    assert isinstance(transformed.transformer.layers.freq_ffn_norm, ExportLayerNorm)
+    assert isinstance(transformed.transformer.layers.time_attn_norm, ExportLayerNorm)
+    assert isinstance(transformed.transformer.layers.time_ffn_norm, ExportLayerNorm)
+    assert isinstance(transformed.dft_stem.backbone.freq_to_key.out_norm, ExportLayerNorm)
+    assert isinstance(transformed.decoder.norm, ExportLayerNorm)
+    assert isinstance(transformed.decoder.pedal_norm, ExportLayerNorm)
+    # Arm B1 & Arm C pre-norm branch-sum LayerNorms remain raw eqx.nn.LayerNorm for FP32 island protection
+    assert isinstance(transformed.decoder.cond_norm, eqx.nn.LayerNorm)
+    assert isinstance(transformed.decoder.key_refine_norm, eqx.nn.LayerNorm)
     assert isinstance(transformed.transformer.layers.freq_attn, ExportSelfAttention)
     assert isinstance(transformed.transformer.layers.time_attn, ExportSelfAttention)
 

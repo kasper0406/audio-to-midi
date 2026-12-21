@@ -25,10 +25,14 @@ Two kinds of changes live here, and they are kept apart on purpose:
      stride-2 slices and the rank-5 stack/concat of the interleaved form.
    * Dual-Axis v2 relative-interval frequency bias (``freq_rel_bias``) is
      pre-materialized into its static ``(heads, keys, keys)`` table at export
-     time (removing runtime ``gather`` ops), and AttnRes depth RMSNorm logits
-     use an algebraically equivalent scale-invariant form (dividing by
+     time (removing runtime ``gather`` ops), AttnRes depth RMSNorm logits use
+     an algebraically equivalent scale-invariant form (dividing by
      ``max(max_c |v_c|, 1/16)``) so ``v^2`` never overflows float16 even on
-     trained checkpoints with ``|v| > 256``.
+     trained checkpoints with ``|v| > 256``, and every non-FP32-protected
+     ``LayerNorm`` is wrapped in :class:`ExportLayerNorm` (centered scale-invariant
+     pre-normalization into a fusible ``LayerNorm`` with normal float16 ``eps``)
+     so Core ML's fp16 ``layer_norm`` lowering never overflows ``(x - mean)^2``
+     on large activations or flushes subnormal ``eps`` to zero on silence.
 
 2. ``fp32_input_region_selector`` -- the precision policy, applied by Core ML's
    ``common::add_fp16_cast`` pass. Everything runs in fp16 except the island of
@@ -46,6 +50,7 @@ Two kinds of changes live here, and they are kept apart on purpose:
 
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 import equinox as eqx
@@ -55,6 +60,7 @@ import numpy as np
 
 from model import (
     BatchedSelfAttention,
+    DualAxisConditionedDecoder,
     DualAxisLayer,
     DualAxisTransformerStack,
     _attn_res_weighted_sum,
@@ -226,6 +232,259 @@ def attn_res_precompute_logits_fp16_safe(v: jax.Array, query_matrix: jax.Array) 
     return dots_scaled * inv_rms_scaled
 
 
+# Smallest positive normal IEEE-754 float16 value (2^-14) and default inner LayerNorm
+# epsilon (2^-9 = 32 * 2^-14, exact power of 2 in fp16 & fp32). Choosing 32x above the
+# fp16 normal threshold bounds worst-case ANE variance-flush FTZ error across ALL normal-fp16
+# vectors in R^128 (excluding entry subnormal flushing of |x_i| < 2^-14) analytically to
+# 2 - 8/sqrt(17) ~ 0.0597 (< 0.062 with fp16 intermediate rounding; < 0.080 even when
+# compounded with entry subnormal input flushing; <= 0.0027 on uniform small signals) before
+# affine weights, while keeping large-signal `r^2 * eff_eps / Var(x)` negligible (~9.7e-6
+# for Gaussian activations, <= 1.22e-4 worst-case 1-hot spike at C=128).
+FP16_MIN_NORMAL: float = float(2.0 ** -14)
+FP16_SAFE_LAYERNORM_EPS: float = float(2.0 ** -9)
+MAX_EXPORT_LAYERNORM_DIM: int = 2048
+_SENTINEL = object()
+
+
+def _resolve_fp16_layernorm_scales(dim: int) -> tuple[float, float, float]:
+    """Return exact power-of-two ``(mad_scale, max_scale, coarse_scale)`` for feature size ``dim``."""
+    if dim < 1 or dim > MAX_EXPORT_LAYERNORM_DIM:
+        raise ValueError(
+            f"ExportLayerNorm supports feature sizes in [1, {MAX_EXPORT_LAYERNORM_DIM}], got {dim}"
+        )
+    # 1) |sum_c z_{0,c}| <= dim / coarse_scale <= 32,768 < 65,504
+    coarse_z_pow2 = 32.0
+    while dim * coarse_z_pow2 > 32768.0 and coarse_z_pow2 > 1.0:
+        coarse_z_pow2 *= 0.5
+
+    # 2) sum_c z_c^2 <= (1 / max_scale) * (dim / mad_scale) <= 32,768 < 65,504
+    max_z_pow2 = 32.0
+    mad_inv_pow2 = 8.0
+    while dim * mad_inv_pow2 * max_z_pow2 > 32768.0 and mad_inv_pow2 > 0.5:
+        mad_inv_pow2 *= 0.5
+    while dim * mad_inv_pow2 * max_z_pow2 > 32768.0 and max_z_pow2 > 1.0:
+        max_z_pow2 *= 0.5
+
+    return 1.0 / mad_inv_pow2, 1.0 / max_z_pow2, 1.0 / coarse_z_pow2
+
+
+def _reduced_dim(shape: tuple[int, ...], axis: int | tuple[int, ...] | None) -> int:
+    if axis is None:
+        return max(1, int(math.prod(shape)))
+    axes = (axis,) if isinstance(axis, int) else tuple(axis)
+    ndim = len(shape)
+    norm_axes = tuple(a if a >= 0 else ndim + a for a in axes)
+    return max(1, int(math.prod(shape[a] for a in norm_axes)))
+
+
+def layer_norm_fp16_safe_input(
+    x: jax.Array,
+    *,
+    orig_eps: float = 1e-5,
+    eff_eps: float = FP16_SAFE_LAYERNORM_EPS,
+    mad_scale: Optional[float] = None,
+    max_scale: Optional[float] = None,
+    coarse_scale: Optional[float] = None,
+    axis: int | tuple[int, ...] | None = -1,
+    _quantize_fn=None,
+) -> jax.Array:
+    """Centered, scale-invariant pre-normalization safe under pure float16 & ANE-FTZ lowering.
+
+    For supported reduction widths ``1 <= C <= 2048``, produces a zero-mean rescaled tensor ``z``
+    such that ``LayerNorm(z; eps=eff_eps)`` closely reproduces ``LayerNorm(x; eps=orig_eps)`` while
+    keeping every intermediate sum, difference, and square inside normal float16 range across
+    ``[-65504, +65504]``:
+
+    1. **Exact power-of-two coarse rescale** ``z0 = x * inv_s0`` with
+       ``inv_s0 in {1, 2^-3, 2^-6, 2^-9, max_z0 / 65536}`` (all normal float16 powers of two
+       ``>= 2^-12``) shifts only the IEEE-754 exponent with **zero mantissa rounding error**,
+       preserving exact spacing of adjacent representable values with large common offsets
+       (e.g. ``[1536, 1537, 1537, 1538]``) while bounding ``|z0| <= max_z0`` and
+       ``|sum_c z_{0,c}| <= C * max_z0 <= 32,768 < 65,504`` before centering ``d0 = z0 - mean(z0)``.
+    2. **Centered L1 + L_inf rescale**
+       ``r = max(max(c0 * inv_s0, 2^-14), mad_scale * mean(|d0|), max_scale * max(|d0|))`` with
+       ``c0 = sqrt(orig_eps / eff_eps)`` and ``eff_eps >= 2^-9``:
+       - When ``d0`` is zero or small (``silence``, ``1e-6``, ``1e-4``, ``1e-3..5e-3`` uniform or
+         mixed-amplitude vectors around ``sqrt(orig_eps)``, or tiny deviations on a large offset),
+         ``r == c0 * inv_s0`` (floored at normal ``2^-14`` at ``C = 2048, |x| = 65504`` so ``0 / r == 0``
+         even under FTZ), giving exact ``Var(z) + eff_eps == (Var(x) + orig_eps) / c0^2`` while
+         amplifying deviations by ``1 / c0 ~ 14x`` so worst-case ANE variance-flush FTZ error over
+         normal-fp16 vectors in ``R^128`` (including double-flush mixed small+spike channels,
+         excluding entry subnormal flushing of ``|x_i| < 2^-14``) is analytically bounded by
+         ``2 - 8 / sqrt(17) ~ 0.0597`` (``< 0.062`` with float16 rounding; ``< 0.080`` when
+         compounded with entry subnormal input flushing) before affine weights.
+       - When ``d0`` is large, ``|z_c| <= 1 / max_scale`` and undivided
+         ``sum_c z_c^2 <= (1 / max_scale) * (C / mad_scale) <= 32,768 < 65,504``. Relative
+         denominator drift from ``r^2 * eff_eps`` is bounded by ``0.5 * mad_scale^2 * eff_eps``
+         when MAD dominates (``<= 1.53e-5`` at ``C <= 128``) and ``0.5 * C * max_scale^2 * eff_eps``
+         on a 1-hot spike (``<= 1.22e-4`` at ``C = 128``, ``<= 1.95e-3`` at ``C = 2048``).
+
+    ``_quantize_fn`` is an internal testing hook (``None`` in production, where ``q`` is the Python
+    identity function emitting zero extra StableHLO ops) so unit tests execute stepwise-quantized
+    pure-float16 / FTZ arithmetic through this single shared implementation.
+    """
+    if not (math.isfinite(orig_eps) and orig_eps > 0.0):
+        raise ValueError(f"layer_norm_fp16_safe_input requires positive orig_eps, got {orig_eps!r}")
+    if not (math.isfinite(eff_eps) and eff_eps > 0.0):
+        raise ValueError(f"layer_norm_fp16_safe_input requires positive eff_eps, got {eff_eps!r}")
+
+    dim = _reduced_dim(x.shape, axis)
+    if mad_scale is None or max_scale is None or coarse_scale is None:
+        def_mad, def_max, def_coarse = _resolve_fp16_layernorm_scales(dim)
+        if mad_scale is None:
+            mad_scale = def_mad
+        if max_scale is None:
+            max_scale = def_max
+        if coarse_scale is None:
+            coarse_scale = def_coarse
+
+    c0 = math.sqrt(float(orig_eps) / float(eff_eps))
+    max_z0 = 1.0 / float(coarse_scale)
+    min_inv_s0 = max_z0 / 65536.0  # 2^-11 for max_z0=32, 2^-12 for max_z0=16 (always >= 4 * 2^-14)
+
+    q = (lambda t: t) if _quantize_fn is None else _quantize_fn
+    xf = q(x)
+    dtype = xf.dtype
+
+    def _mean(t: jax.Array) -> jax.Array:
+        if _quantize_fn is None:
+            return jnp.mean(t, axis=axis, keepdims=True)
+        return q(q(jnp.sum(t, axis=axis, keepdims=True, dtype=dtype)) / jnp.asarray(dim, dtype=dtype))
+
+    max_abs_x = q(jnp.max(q(jnp.abs(xf)), axis=axis, keepdims=True))
+    inv_s0 = q(
+        jnp.where(
+            max_abs_x <= jnp.asarray(max_z0, dtype=dtype),
+            jnp.asarray(1.0, dtype=dtype),
+            jnp.where(
+                max_abs_x <= jnp.asarray(max_z0 * 8.0, dtype=dtype),
+                jnp.asarray(0.125, dtype=dtype),
+                jnp.where(
+                    max_abs_x <= jnp.asarray(max_z0 * 64.0, dtype=dtype),
+                    jnp.asarray(0.015625, dtype=dtype),
+                    jnp.where(
+                        max_abs_x <= jnp.asarray(max_z0 * 512.0, dtype=dtype),
+                        jnp.asarray(0.001953125, dtype=dtype),
+                        jnp.asarray(min_inv_s0, dtype=dtype),
+                    ),
+                ),
+            ),
+        )
+    )
+    z0 = q(xf * inv_s0)
+    d0 = q(z0 - _mean(z0))
+
+    abs_d0 = q(jnp.abs(d0))
+    mad_d0 = _mean(abs_d0)
+    max_d0 = q(jnp.max(abs_d0, axis=axis, keepdims=True))
+    r_floor = q(
+        jnp.maximum(
+            q(jnp.asarray(c0, dtype=dtype) * inv_s0),
+            jnp.asarray(FP16_MIN_NORMAL, dtype=dtype),
+        )
+    )
+    r = q(
+        jnp.maximum(
+            r_floor,
+            jnp.maximum(
+                q(jnp.asarray(mad_scale, dtype=dtype) * mad_d0),
+                q(jnp.asarray(max_scale, dtype=dtype) * max_d0),
+            ),
+        )
+    )
+    return q(d0 / r)
+
+
+class ExportLayerNorm(eqx.Module):
+    """FP16-overflow- and FTZ-safe stand-in for ``eqx.nn.LayerNorm`` that still fuses to Core ML ``layer_norm``.
+
+    Pre-normalizes its input via :func:`layer_norm_fp16_safe_input` and delegates the final
+    normalization + affine transform to an inner ``eqx.nn.LayerNorm`` with normal-fp16
+    ``eps = max(orig_eps, 2^-9)`` so ``stablehlo-coreml``'s ``common::fuse_layernorm`` pass
+    continues to fuse every LayerNorm into a native ANE ``layer_norm`` op with zero extra ``rsqrt``
+    or ``cast`` ops. Supports feature sizes ``1 <= prod(shape) <= 2048`` and both unstacked ``(C,)``
+    and ``filter_vmap`` layer-stacked ``(L, C)`` weight/bias arrays.
+    """
+
+    norm: eqx.nn.LayerNorm
+    orig_eps: float = eqx.field(static=True)
+    mad_scale: float = eqx.field(static=True)
+    max_scale: float = eqx.field(static=True)
+    coarse_scale: float = eqx.field(static=True)
+
+    def __init__(self, ln: eqx.nn.LayerNorm):
+        orig_eps = float(ln.eps)
+        if not (math.isfinite(orig_eps) and orig_eps > 0.0):
+            raise ValueError(f"ExportLayerNorm requires finite positive eps, got {ln.eps!r}")
+        dim = max(1, int(math.prod(ln.shape)))
+        mad_scale, max_scale, coarse_scale = _resolve_fp16_layernorm_scales(dim)
+        eff_eps = max(orig_eps, FP16_SAFE_LAYERNORM_EPS)
+
+        inner = eqx.nn.LayerNorm(
+            shape=ln.shape,
+            eps=eff_eps,
+            use_weight=ln.use_weight,
+            use_bias=ln.use_bias,
+        )
+        if ln.use_weight and ln.weight is not None:
+            inner = eqx.tree_at(lambda m: m.weight, inner, ln.weight)
+        if ln.use_bias and ln.bias is not None:
+            inner = eqx.tree_at(lambda m: m.bias, inner, ln.bias)
+
+        self.norm = inner
+        self.orig_eps = orig_eps
+        self.mad_scale = mad_scale
+        self.max_scale = max_scale
+        self.coarse_scale = coarse_scale
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return self.norm.shape
+
+    @property
+    def eps(self) -> float:
+        return self.norm.eps
+
+    @property
+    def use_weight(self) -> bool:
+        return self.norm.use_weight
+
+    @property
+    def use_bias(self) -> bool:
+        return self.norm.use_bias
+
+    @property
+    def weight(self) -> Optional[jax.Array]:
+        return self.norm.weight
+
+    @property
+    def bias(self) -> Optional[jax.Array]:
+        return self.norm.bias
+
+    def __call__(self, x: jax.Array, state=_SENTINEL, *, key=None):
+        if x.shape != self.norm.shape:
+            raise ValueError(
+                f"ExportLayerNorm({self.norm.shape})(x) requires x.shape == {self.norm.shape}, "
+                f"got {x.shape}"
+            )
+        orig_dtype = x.dtype
+        with jax.numpy_dtype_promotion("standard"):
+            dtype = jnp.result_type(x.dtype, jnp.float32)
+        z = layer_norm_fp16_safe_input(
+            x.astype(dtype),
+            orig_eps=self.orig_eps,
+            eff_eps=float(self.norm.eps),
+            mad_scale=self.mad_scale,
+            max_scale=self.max_scale,
+            coarse_scale=self.coarse_scale,
+            axis=None,
+        )
+        if state is _SENTINEL:
+            return self.norm(z, key=key).astype(orig_dtype)
+        out, state = self.norm(z, state, key=key)
+        return out.astype(orig_dtype), state
+
+
 class ExportDualAxisLayer(eqx.Module):
     """Inference-only stand-in for ``DualAxisLayer`` with pre-materialized ``freq_rel_bias``.
 
@@ -234,14 +493,14 @@ class ExportDualAxisLayer(eqx.Module):
     StableHLO / Core ML see a plain additive bias constant with zero ``gather`` ops.
     """
 
-    freq_attn_norm: eqx.nn.LayerNorm
+    freq_attn_norm: eqx.Module
     freq_attn: eqx.Module
     freq_bias_matrix: jax.Array
-    freq_ffn_norm: eqx.nn.LayerNorm
+    freq_ffn_norm: eqx.Module
     freq_ffn: eqx.Module
-    time_attn_norm: eqx.nn.LayerNorm
+    time_attn_norm: eqx.Module
     time_attn: eqx.Module
-    time_ffn_norm: eqx.nn.LayerNorm
+    time_ffn_norm: eqx.Module
     time_ffn: eqx.Module
     num_keys: int = eqx.field(static=True)
 
@@ -412,10 +671,13 @@ def prepare_model_for_coreml_export(model, *, rope_layout: str = "half"):
     """Return ``model`` rewritten for lean, fp16-safe Core ML export.
 
     Replaces every attention block with :class:`ExportSelfAttention`, pre-materializes
-    Dual-Axis ``freq_rel_bias`` tables via :class:`ExportDualAxisLayer`, and swaps
-    Dual-Axis AttnRes stacks to :class:`ExportDualAxisTransformerStack` (scale-invariant
-    fp16-safe RMSNorm). The input model is not modified. ``rope_layout="interleaved"``
-    keeps the original Q/K weights and RoPE and only switches attention to einsums.
+    Dual-Axis ``freq_rel_bias`` tables via :class:`ExportDualAxisLayer`, swaps Dual-Axis
+    AttnRes stacks to :class:`ExportDualAxisTransformerStack` (scale-invariant fp16-safe
+    RMSNorm), and wraps every non-FP32-protected ``eqx.nn.LayerNorm`` in
+    :class:`ExportLayerNorm` (preserving direct ``add -> layer_norm`` islands protected in
+    FP32 by :func:`fp32_prenorm_sum_region`). The input model is not modified.
+    ``rope_layout="interleaved"`` keeps the original Q/K weights and RoPE and only switches
+    attention to einsums.
     """
     if rope_layout not in ("half", "interleaved"):
         raise ValueError(f"Unknown rope_layout {rope_layout!r}")
@@ -444,6 +706,38 @@ def prepare_model_for_coreml_export(model, *, rope_layout: str = "half"):
     )
     transformed = jax.tree_util.tree_map(
         replace_dual_axis_stack, transformed, is_leaf=is_dual_axis_stack
+    )
+
+    # Keep decoder branch-addition LayerNorms (`cond_conv + fb_conv -> cond_norm` and
+    # `refine_h + refine_fb -> key_refine_norm`) as raw `eqx.nn.LayerNorm` so
+    # `fp32_prenorm_sum_region` sees the direct `add -> [layout ->] layer_norm` chain and
+    # keeps those islands in true FP32; wrap all FP16-lowered LayerNorms in ExportLayerNorm.
+    fp32_protected_norm_ids: set[int] = set()
+
+    def _collect_fp32_protected_norms(node):
+        if isinstance(node, DualAxisConditionedDecoder):
+            if node.fb_conv is not None and node.cond_norm is not None:
+                fp32_protected_norm_ids.add(id(node.cond_norm))
+            if node.key_refine_norm is not None:
+                fp32_protected_norm_ids.add(id(node.key_refine_norm))
+        return node
+
+    jax.tree_util.tree_map(
+        _collect_fp32_protected_norms,
+        transformed,
+        is_leaf=lambda n: isinstance(n, DualAxisConditionedDecoder),
+    )
+
+    def is_layer_norm_leaf(node) -> bool:
+        return isinstance(node, (eqx.nn.LayerNorm, ExportLayerNorm))
+
+    def replace_layer_norm(node):
+        if isinstance(node, eqx.nn.LayerNorm) and id(node) not in fp32_protected_norm_ids:
+            return ExportLayerNorm(node)
+        return node
+
+    transformed = jax.tree_util.tree_map(
+        replace_layer_norm, transformed, is_leaf=is_layer_norm_leaf
     )
     return transformed
 

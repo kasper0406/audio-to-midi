@@ -6,6 +6,7 @@ the model it was given (training and checkpoints are unaffected).
 """
 from __future__ import annotations
 
+from pathlib import Path
 import sys
 import types
 
@@ -22,16 +23,31 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from export import COREML_OUTPUT_NAMES, export_model_to_coreml, export_model_to_stablehlo
+from export import (
+    COREML_FINGER_RELEASE_OUTPUT_NAMES,
+    COREML_OUTPUT_NAMES,
+    build_verification_audio,
+    expected_coreml_output_names_for_model,
+    export_model_to_coreml,
+    export_model_to_stablehlo,
+    resolve_expected_coreml_outputs,
+    verify_coreml_io_before_rename,
+    verify_coreml_prediction_parity,
+)
 from export_transforms import (
+    FP16_MIN_NORMAL,
+    FP16_SAFE_LAYERNORM_EPS,
+    MAX_EXPORT_LAYERNORM_DIM,
     ExportDualAxisLayer,
     ExportDualAxisTransformerStack,
+    ExportLayerNorm,
     ExportSelfAttention,
     attn_res_precompute_logits_fp16_safe,
     calculate_rope_interleaved,
     calculate_rope_rotate_half,
     fp32_input_region,
     fp32_input_region_selector,
+    layer_norm_fp16_safe_input,
     prepare_model_for_coreml_export,
     rotate_half_permutation,
 )
@@ -230,6 +246,448 @@ def test_attn_res_fp16_safe_logits_matches_fp32_and_avoids_fp16_overflow():
     # Verify the naive formula genuinely overflows in pure fp16 at amp=500 (matching real v0.3.0).
     v_large_f16 = (base * 500.0).astype(jnp.float16)
     assert not bool(jnp.all(jnp.isfinite(jnp.square(v_large_f16))))
+
+
+def _stepwise_fp16_safe_layernorm(
+    x: jax.Array,
+    eln: ExportLayerNorm,
+    *,
+    ftz: bool,
+    axis: int = -1,
+) -> jax.Array:
+    """Step-by-step pure-FP16 (with optional subnormal FTZ) execution of ExportLayerNorm + fused layer_norm.
+
+    Delegates pre-normalization directly to the production `layer_norm_fp16_safe_input` via its
+    `_quantize_fn` hook (eliminating any duplicated scaling logic) and then runs the fused
+    `layer_norm` in pure float16 sum-then-divide arithmetic.
+    """
+
+    def q(a: jax.Array) -> jax.Array:
+        y = a.astype(jnp.float16)
+        if not ftz:
+            return y
+        return jnp.where(jnp.abs(y) < jnp.float16(FP16_MIN_NORMAL), jnp.float16(0.0), y)
+
+    zf = layer_norm_fp16_safe_input(
+        x,
+        orig_eps=eln.orig_eps,
+        eff_eps=float(eln.norm.eps),
+        mad_scale=eln.mad_scale,
+        max_scale=eln.max_scale,
+        coarse_scale=eln.coarse_scale,
+        axis=axis,
+        _quantize_fn=q,
+    )
+    return _stepwise_naive_fp16_fused_ln(
+        zf, eln.weight, eln.bias, float(eln.norm.eps), ftz=ftz, axis=axis
+    )
+
+
+def _stepwise_naive_fp16_fused_ln(
+    z: jax.Array,
+    weight: jax.Array | None,
+    bias: jax.Array | None,
+    eps: float,
+    *,
+    ftz: bool,
+    axis: int = -1,
+) -> jax.Array:
+    def q(a: jax.Array) -> jax.Array:
+        y = a.astype(jnp.float16)
+        if not ftz:
+            return y
+        return jnp.where(jnp.abs(y) < jnp.float16(FP16_MIN_NORMAL), jnp.float16(0.0), y)
+
+    zf = q(z)
+    n = jnp.float16(zf.shape[axis])
+    mean = q(q(jnp.sum(zf, axis=axis, keepdims=True, dtype=jnp.float16)) / n)
+    diff = q(zf - mean)
+    sq = q(diff * diff)
+    var = q(q(jnp.sum(sq, axis=axis, keepdims=True, dtype=jnp.float16)) / n)
+    inv = q(jax.lax.rsqrt(q(var + q(jnp.asarray(eps, dtype=jnp.float16)))))
+    out = q(diff * inv)
+    if weight is not None:
+        out = q(out * q(weight))
+    if bias is not None:
+        out = q(out + q(bias))
+    return out
+
+
+def test_export_layer_norm_fp32_parity_and_pure_fp16_overflow_and_ftz_safety():
+    """ExportLayerNorm matches eqx.nn.LayerNorm in FP32 and prevents BOTH high-magnitude
+    (RMS=500, max=4500, up to 65000) squaring/sum overflow, adjacent-ULP common-offset distortion,
+    AND small-signal (0, 1e-6, 1e-4, 1e-3..5e-3 transition band) subnormal underflow / ANE FTZ error."""
+    c = 128
+    ln = eqx.nn.LayerNorm(c, eps=1e-5)
+    ln = eqx.tree_at(
+        lambda m: (m.weight, m.bias),
+        ln,
+        (
+            1.0 + 0.2 * jax.random.normal(jax.random.PRNGKey(301), (c,), dtype=jnp.float32),
+            0.1 * jax.random.normal(jax.random.PRNGKey(302), (c,), dtype=jnp.float32),
+        ),
+    )
+    eln = ExportLayerNorm(ln)
+    assert eln.shape == (c,)
+    assert eln.eps == FP16_SAFE_LAYERNORM_EPS
+    assert eln.use_weight is True and eln.use_bias is True
+    np.testing.assert_array_equal(np.asarray(eln.weight), np.asarray(ln.weight))
+    np.testing.assert_array_equal(np.asarray(eln.bias), np.asarray(ln.bias))
+
+    base = jax.random.normal(jax.random.PRNGKey(303), (24, c), dtype=jnp.float32)
+    base_rms = float(jnp.sqrt(jnp.mean(base * base)))
+    extreme = (base * (500.0 / base_rms)).at[0, 0].set(4500.0).at[0, 1].set(-4500.0)
+
+    cases = [
+        ("zero_silence", jnp.zeros((4, c), dtype=jnp.float32)),
+        ("subnormal_1e-6", base * 1e-6),
+        ("tiny_1e-4", base * 1e-4),
+        ("ftz_band_1e-3", base * 1e-3),
+        ("ftz_band_2e-3", base * 2e-3),
+        ("ftz_band_3e-3", base * 3e-3),
+        ("ftz_band_5e-3", base * 5e-3),
+        ("alt_pm_3e-3", jnp.tile(jnp.array([0.003, -0.003], dtype=jnp.float32), (4, c // 2))),
+        ("alt_flush_cliff_1.1e-3", jnp.tile(jnp.array([0.0011, -0.0011], dtype=jnp.float32), (4, c // 2))),
+        (
+            "mixed_ftz_61x1.1e-3_3x5e-3",
+            jnp.tile(
+                jnp.concatenate(
+                    [
+                        jnp.tile(jnp.array([0.0011, -0.0011], dtype=jnp.float32), 61),
+                        jnp.tile(jnp.array([0.005, -0.005], dtype=jnp.float32), 3),
+                    ]
+                )[None, :],
+                (4, 1),
+            ),
+        ),
+        (
+            "mixed_ftz_63x5.5e-4_1x6e-3",
+            jnp.tile(
+                jnp.concatenate(
+                    [
+                        jnp.tile(jnp.array([0.00055, -0.00055], dtype=jnp.float32), 63),
+                        jnp.array([0.006, -0.006], dtype=jnp.float32),
+                    ]
+                )[None, :],
+                (4, 1),
+            ),
+        ),
+        (
+            "mixed_ftz_double_flush_cliff",
+            jnp.tile(
+                jnp.concatenate(
+                    [
+                        jnp.tile(jnp.array([0.00054931640625, -0.00054931640625], dtype=jnp.float32), 63),
+                        jnp.array([0.00439453125, -0.00439453125], dtype=jnp.float32),
+                    ]
+                )[None, :],
+                (4, 1),
+            ),
+        ),
+        (
+            "mixed_ftz_asymmetric_double_flush_supremum",
+            jnp.tile(
+                jnp.concatenate(
+                    [
+                        jnp.full((58,), 9.0 / 16384.0, dtype=jnp.float32),
+                        jnp.full((69,), -9.0 / 16384.0, dtype=jnp.float32),
+                        jnp.array([99.0 / 16384.0], dtype=jnp.float32),
+                    ]
+                )[None, :],
+                (4, 1),
+            ),
+        ),
+        ("faint_1e-2", base * 1e-2),
+        ("unit_1.0", base),
+        ("extreme_rms500_max4500", extreme),
+        ("near_fp16_max_60000", jnp.clip(base * 20000.0, -60000.0, 60000.0)),
+        ("const_4500", jnp.full((4, c), 4500.0, dtype=jnp.float32)),
+        ("const_65000", jnp.full((4, c), 65000.0, dtype=jnp.float32)),
+        ("adj_ulp_768", jnp.tile(jnp.array([768.0, 768.5, 768.5, 769.0], dtype=jnp.float32), (4, c // 4))),
+        ("adj_ulp_1536", jnp.tile(jnp.array([1536.0, 1537.0, 1537.0, 1538.0], dtype=jnp.float32), (4, c // 4))),
+        ("adj_ulp_3072", jnp.tile(jnp.array([3072.0, 3074.0, 3074.0, 3076.0], dtype=jnp.float32), (4, c // 4))),
+        ("large_mean_tiny_var_4096_4100", jnp.full((4, c), 4096.0, dtype=jnp.float32).at[:, 1].set(4100.0)),
+        ("one_hot_spike_4500", jnp.zeros((4, c), dtype=jnp.float32).at[:, 0].set(4500.0)),
+        ("alternating_pm4500", jnp.tile(jnp.array([4500.0, -4500.0], dtype=jnp.float32), (4, c // 2))),
+        ("hetero_500_to_1", jnp.ones((4, c), dtype=jnp.float32).at[:, 0].set(500.0)),
+    ]
+
+    for label, x in cases:
+        ref_f32 = jax.vmap(ln)(x)
+        got_f32 = jax.vmap(eln)(x)
+        np.testing.assert_allclose(
+            np.asarray(got_f32), np.asarray(ref_f32), rtol=3e-4, atol=3e-4, err_msg=f"FP32:{label}"
+        )
+
+        # Compare stepwise-quantized pure-FP16 & FTZ-FP16 against exact FP32 LayerNorm on FP16-quantized input
+        ref_q16 = jax.vmap(ln)(x.astype(jnp.float16).astype(jnp.float32))
+        got_f16 = _stepwise_fp16_safe_layernorm(x, eln, ftz=False)
+        got_ftz = _stepwise_fp16_safe_layernorm(x, eln, ftz=True)
+        assert bool(jnp.all(jnp.isfinite(got_f16))), f"non-finite pure-FP16 on {label}"
+        assert bool(jnp.all(jnp.isfinite(got_ftz))), f"non-finite FTZ-FP16 on {label}"
+        np.testing.assert_allclose(
+            np.asarray(got_f16, np.float32), np.asarray(ref_q16), rtol=2e-2, atol=2.5e-2, err_msg=f"FP16:{label}"
+        )
+        np.testing.assert_allclose(
+            np.asarray(got_ftz, np.float32), np.asarray(ref_q16), rtol=3e-2, atol=7.5e-2, err_msg=f"FTZ:{label}"
+        )
+
+        # Also exercise the direct float16 JAX helper `layer_norm_fp16_safe_input`
+        z_helper = layer_norm_fp16_safe_input(x.astype(jnp.float16))
+        assert z_helper.dtype == jnp.float16 and bool(jnp.all(jnp.isfinite(z_helper)))
+
+    # Strict pre-affine (use_weight=False, use_bias=False) checks:
+    # (1) Normal-fp16 double-flush variance FTZ supremum 2 - 8/sqrt(17) ~ 0.0597 (< 0.062 with fp16 rounding).
+    ln_pre_affine = eqx.nn.LayerNorm(c, eps=1e-5, use_weight=False, use_bias=False)
+    eln_pre_affine = ExportLayerNorm(ln_pre_affine)
+    a_cliff = 9.0 / 16384.0
+    asym_cliff = jnp.concatenate(
+        [
+            jnp.full((58,), a_cliff, dtype=jnp.float32),
+            jnp.full((69,), -a_cliff, dtype=jnp.float32),
+            jnp.array([11.0 * a_cliff], dtype=jnp.float32),
+        ]
+    )[None, :]
+    ref_pre = jax.vmap(ln_pre_affine)(asym_cliff.astype(jnp.float16).astype(jnp.float32))
+    got_pre_ftz = _stepwise_fp16_safe_layernorm(asym_cliff, eln_pre_affine, ftz=True)
+    assert float(jnp.max(jnp.abs(got_pre_ftz.astype(jnp.float32) - ref_pre))) < 0.062
+
+    # (2) Compounded entry-subnormal input FTZ (|x_i| < 2^-14 -> 0) + double-flush variance FTZ:
+    #     < 0.062 vs input-FTZ reference, and < 0.080 vs unflushed subnormal-fp16 reference (~0.0651).
+    compounded_cliff = jnp.concatenate(
+        [
+            jnp.full((58,), float(2.0 ** -14 - 2.0 ** -24), dtype=jnp.float32),
+            jnp.full((69,), -18.0 / 16384.0, dtype=jnp.float32),
+            jnp.array([90.0 / 16384.0], dtype=jnp.float32),
+        ]
+    )[None, :]
+    compounded_q16 = compounded_cliff.astype(jnp.float16)
+    compounded_q16_ftz = jnp.where(
+        jnp.abs(compounded_q16) < jnp.float16(FP16_MIN_NORMAL), jnp.float16(0.0), compounded_q16
+    )
+    ref_comp_unflushed = jax.vmap(ln_pre_affine)(compounded_q16.astype(jnp.float32))
+    ref_comp_input_ftz = jax.vmap(ln_pre_affine)(compounded_q16_ftz.astype(jnp.float32))
+    got_comp_ftz = _stepwise_fp16_safe_layernorm(compounded_cliff, eln_pre_affine, ftz=True)
+    assert float(jnp.max(jnp.abs(got_comp_ftz.astype(jnp.float32) - ref_comp_input_ftz))) < 0.062
+    assert float(jnp.max(jnp.abs(got_comp_ftz.astype(jnp.float32) - ref_comp_unflushed))) < 0.080
+
+    # Prove naive pure-FP16 LayerNorm silently collapses on extreme_rms500_max4500 and NaNs on FTZ silence & const_4500
+    naive_extreme = _stepwise_naive_fp16_fused_ln(extreme, ln.weight, ln.bias, ln.eps, ftz=False)
+    ref_extreme = jax.vmap(ln)(extreme.astype(jnp.float16).astype(jnp.float32))
+    assert float(jnp.max(jnp.abs(naive_extreme.astype(jnp.float32) - ref_extreme))) > 5.0
+    naive_ftz_silence = _stepwise_naive_fp16_fused_ln(jnp.zeros((2, c)), ln.weight, ln.bias, ln.eps, ftz=True)
+    assert not bool(jnp.all(jnp.isfinite(naive_ftz_silence)))
+    naive_const = _stepwise_naive_fp16_fused_ln(jnp.full((2, c), 4500.0), ln.weight, ln.bias, ln.eps, ftz=False)
+    assert not bool(jnp.all(jnp.isfinite(naive_const)))
+
+    # Contract checks: state passthrough, affine-free, multi-D shape, wide dim=2048 forward+FTZ, bounds
+    sentinel_state = {"tag": 1}
+    out_with_state, ret_state = eln(x[0], sentinel_state)
+    assert ret_state is sentinel_state
+    np.testing.assert_allclose(np.asarray(out_with_state), np.asarray(eln(x[0])), rtol=0.0, atol=0.0)
+
+    ln_2d_no_affine = eqx.nn.LayerNorm((4, 8), eps=1e-3, use_weight=False, use_bias=False)
+    eln_2d = prepare_model_for_coreml_export(ln_2d_no_affine)
+    assert isinstance(eln_2d, ExportLayerNorm)
+    eln_2d_twice = prepare_model_for_coreml_export(eln_2d)
+    assert isinstance(eln_2d_twice, ExportLayerNorm)
+    assert isinstance(eln_2d_twice.norm, eqx.nn.LayerNorm)
+    assert jax.tree_util.tree_structure(eln_2d_twice) == jax.tree_util.tree_structure(eln_2d)
+    x2d = jax.random.normal(jax.random.PRNGKey(304), (4, 8), dtype=jnp.float32) * 800.0
+    np.testing.assert_allclose(np.asarray(eln_2d(x2d)), np.asarray(ln_2d_no_affine(x2d)), rtol=1e-5, atol=1e-5)
+
+    # Actual forward normalization at max supported width (dim=2048), including spike & constant 65504 under FTZ
+    wide_ln = eqx.nn.LayerNorm(MAX_EXPORT_LAYERNORM_DIM)
+    wide_eln = ExportLayerNorm(wide_ln)
+    assert MAX_EXPORT_LAYERNORM_DIM * (1.0 / wide_eln.coarse_scale) <= 32768.0
+    assert (MAX_EXPORT_LAYERNORM_DIM / wide_eln.mad_scale) * (1.0 / wide_eln.max_scale) <= 32768.0
+    wide_spike = jnp.full((2, MAX_EXPORT_LAYERNORM_DIM), -1.0, dtype=jnp.float32).at[:, 0].set(2047.0)
+    np.testing.assert_allclose(
+        np.asarray(jax.vmap(wide_eln)(wide_spike)),
+        np.asarray(jax.vmap(wide_ln)(wide_spike)),
+        rtol=2.5e-3,
+        atol=2.5e-3,
+    )
+    wide_const_max = jnp.full((2, MAX_EXPORT_LAYERNORM_DIM), 65504.0, dtype=jnp.float32)
+    wide_ftz_out = _stepwise_fp16_safe_layernorm(wide_const_max, wide_eln, ftz=True)
+    assert bool(jnp.all(jnp.isfinite(wide_ftz_out)))
+    np.testing.assert_allclose(np.asarray(wide_ftz_out, np.float32), 0.0, atol=1e-3)
+    assert bool(jnp.all(jnp.isfinite(layer_norm_fp16_safe_input(wide_spike.astype(jnp.float16)))))
+
+    with pytest.raises(ValueError, match="supports feature sizes"):
+        ExportLayerNorm(eqx.nn.LayerNorm(MAX_EXPORT_LAYERNORM_DIM + 1))
+    with pytest.raises(ValueError, match="requires x.shape"):
+        eln(jnp.zeros((c + 1,), dtype=jnp.float32))
+    with pytest.raises(ValueError, match="positive eps"):
+        ExportLayerNorm(eqx.nn.LayerNorm(8, eps=0.0))
+
+
+def test_prepare_model_wraps_fp16_layernorms_and_survives_extreme_backbone_norms():
+    """All FP16-lowered LayerNorms (stem, transformer, decoder) become ExportLayerNorm while
+    B1/Arm C FP32 pre-norm branch-sum LayerNorms stay raw eqx.nn.LayerNorm; stepwise pure-FP16
+    + FTZ LayerNorm execution stays finite and accurate even when backbone activations exceed
+    RMS > 300, max > 2,500 with distinct per-layer stacked affine weights (where unwrapped
+    pure-FP16 LayerNorm catastrophically collapses)."""
+    # 1. Legacy 5-head config (no B1/Arm C): every LayerNorm in the model is wrapped
+    cfg_5 = _dual_axis_config(dual_axis_version=2)
+    m5, st5 = _make(cfg_5, 310)
+    m5 = _with_nonzero_v2_params(m5, seed=311)
+    t5 = prepare_model_for_coreml_export(m5)
+    assert isinstance(t5.dft_stem.backbone.blocks[0].norm1, ExportLayerNorm)
+    assert isinstance(t5.dft_stem.backbone.freq_to_key.out_norm, ExportLayerNorm)
+    assert isinstance(t5.transformer.layers.freq_attn_norm, ExportLayerNorm)
+    assert isinstance(t5.transformer.layers.freq_ffn_norm, ExportLayerNorm)
+    assert isinstance(t5.transformer.layers.time_attn_norm, ExportLayerNorm)
+    assert isinstance(t5.transformer.layers.time_ffn_norm, ExportLayerNorm)
+    assert isinstance(t5.decoder.norm, ExportLayerNorm)
+    assert isinstance(t5.decoder.pedal_norm, ExportLayerNorm)
+    assert isinstance(t5.decoder.cond_norm, ExportLayerNorm)
+
+    # 2. v0.7 7-head B1+C config with distinct per-layer LayerNorm weights/biases & inflated projections
+    cfg_7 = _dual_axis_config(
+        dual_axis_version=2,
+        decoder_feedback_kernel_size=7,
+        finger_release_head=True,
+        finger_release_refine=True,
+        finger_release_refine_dim=8,
+        finger_release_refine_kernel_size=5,
+    )
+    m7, st7 = _make(cfg_7, 312)
+    m7 = _with_nonzero_v2_params(m7, seed=313)
+    # Distinct per-layer stacked LayerNorm weights/biases to catch any layer broadcast/permutation bug
+    ln_keys = jax.random.split(jax.random.PRNGKey(314), 8)
+    l_shape = m7.transformer.layers.freq_attn_norm.weight.shape
+    m7 = eqx.tree_at(
+        lambda m: (
+            m.transformer.layers.freq_attn_norm.weight,
+            m.transformer.layers.freq_attn_norm.bias,
+            m.transformer.layers.freq_ffn_norm.weight,
+            m.transformer.layers.freq_ffn_norm.bias,
+            m.transformer.layers.time_attn_norm.weight,
+            m.transformer.layers.time_attn_norm.bias,
+            m.transformer.layers.time_ffn_norm.weight,
+            m.transformer.layers.time_ffn_norm.bias,
+            m.dft_stem.backbone.freq_to_key.out_proj.weight,
+            m.transformer.layers.time_ffn.out_proj.weight,
+        ),
+        m7,
+        (
+            0.8 + 0.5 * jax.random.uniform(ln_keys[0], l_shape),
+            0.2 * jax.random.normal(ln_keys[1], l_shape),
+            0.7 + 0.6 * jax.random.uniform(ln_keys[2], l_shape),
+            0.2 * jax.random.normal(ln_keys[3], l_shape),
+            0.9 + 0.4 * jax.random.uniform(ln_keys[4], l_shape),
+            0.2 * jax.random.normal(ln_keys[5], l_shape),
+            0.85 + 0.5 * jax.random.uniform(ln_keys[6], l_shape),
+            0.2 * jax.random.normal(ln_keys[7], l_shape),
+            m7.dft_stem.backbone.freq_to_key.out_proj.weight * 4500.0,
+            m7.transformer.layers.time_ffn.out_proj.weight * 4500.0,
+        ),
+    )
+    t7 = prepare_model_for_coreml_export(m7)
+    assert isinstance(t7.dft_stem.backbone.freq_to_key.out_norm, ExportLayerNorm)
+    assert isinstance(t7.transformer.layers.time_ffn_norm, ExportLayerNorm)
+    assert isinstance(t7.decoder.norm, ExportLayerNorm)
+    assert isinstance(t7.decoder.pedal_norm, ExportLayerNorm)
+    assert isinstance(t7.decoder.cond_norm, eqx.nn.LayerNorm)
+    assert isinstance(t7.decoder.key_refine_norm, eqx.nn.LayerNorm)
+
+    # Idempotence on full model
+    t7_twice = prepare_model_for_coreml_export(t7)
+    assert isinstance(t7_twice.decoder.norm, ExportLayerNorm)
+    assert not isinstance(t7_twice.decoder.norm.norm, ExportLayerNorm)
+
+    audio = build_verification_audio(sample_rate=cfg_7["sample_rate"], duration=0.25, dtype=np.float32)
+    rope = precompute_frequencies(get_model_attention_size(m7), 64)
+
+    # Measure actual pre-out_norm activation RMS & peak to prove extreme FP16-overflow regime (>256)
+    spec = m7.dft_stem.extract_spectrogram(jnp.asarray(audio), use_fft=False)
+    h_conv = spec
+    for blk in m7.dft_stem.backbone.blocks:
+        h_conv = blk(h_conv, enable_dropout=False)
+    f2k = m7.dft_stem.backbone.freq_to_key
+    hf = jax.nn.gelu(jnp.transpose(h_conv, (1, 2, 0)) @ jnp.transpose(f2k.in_proj.weight) + f2k.in_proj.bias)
+    h_ctk = jax.lax.dot_general(
+        jnp.transpose(hf, (2, 0, 1)),
+        jnp.transpose(f2k.freq_weight, (0, 2, 1)),
+        dimension_numbers=(((2,), (1,)), ((0,), (0,))),
+    )
+    pre_out_norm = (
+        jnp.transpose(h_ctk, (1, 2, 0)) + f2k.freq_bias[None, :, :]
+    ) @ jnp.transpose(f2k.out_proj.weight) + f2k.out_proj.bias
+    assert float(jnp.sqrt(jnp.mean(pre_out_norm ** 2))) > 300.0
+    assert float(jnp.max(jnp.abs(pre_out_norm))) > 1500.0
+
+    ref_probs = _predict(m7, st7, jnp.asarray(audio), rope)
+    got_f32_probs = _predict(t7, st7, jnp.asarray(audio), rope)
+    for head in COREML_FINGER_RELEASE_OUTPUT_NAMES:
+        np.testing.assert_allclose(
+            np.asarray(getattr(got_f32_probs, head)),
+            np.asarray(getattr(ref_probs, head)),
+            rtol=1e-4,
+            atol=1e-4,
+            err_msg=f"FP32:{head}",
+        )
+
+    # Simulate Core ML common::add_fp16_cast + ANE FTZ on every non-FP32-protected LayerNorm:
+    # 1) Unwrapped pure-FP16 LayerNorm MUST fail catastrophically;
+    # 2) Wrapped ExportLayerNorm MUST stay 100% finite and match FP32 closely!
+    class _SimSafeFP16LN(eqx.Module):
+        eln: ExportLayerNorm
+
+        def __call__(self, x, state=None, *, key=None):
+            del key
+            out = _stepwise_fp16_safe_layernorm(x, self.eln, ftz=True, axis=-1).astype(x.dtype)
+            return out if state is None else (out, state)
+
+    class _SimNaiveFP16LN(eqx.Module):
+        ln: eqx.nn.LayerNorm
+
+        def __call__(self, x, state=None, *, key=None):
+            del key
+            out = _stepwise_naive_fp16_fused_ln(
+                x, self.ln.weight, self.ln.bias, float(self.ln.eps), ftz=True, axis=-1
+            ).astype(x.dtype)
+            return out if state is None else (out, state)
+
+    t7_f16 = change_fp_precision(t7, jnp.float16)
+    st7_f16 = change_fp_precision(st7, jnp.float16)
+    is_eln = lambda n: isinstance(n, ExportLayerNorm)
+    sim_safe_model = jax.tree_util.tree_map(
+        lambda n: _SimSafeFP16LN(n) if is_eln(n) else n, t7_f16, is_leaf=is_eln
+    )
+    sim_naive_model = jax.tree_util.tree_map(
+        lambda n: _SimNaiveFP16LN(n.norm) if is_eln(n) else n, t7_f16, is_leaf=is_eln
+    )
+
+    audio_f16 = jnp.asarray(audio, dtype=jnp.float16)
+    safe_probs = _predict(sim_safe_model, st7_f16, audio_f16, rope)
+    naive_probs = _predict(sim_naive_model, st7_f16, audio_f16, rope)
+    worst_naive_diff = 0.0
+    for head in COREML_FINGER_RELEASE_OUTPUT_NAMES:
+        s_arr = np.asarray(getattr(safe_probs, head), dtype=np.float32)
+        n_arr = np.asarray(getattr(naive_probs, head), dtype=np.float32)
+        r_arr = np.asarray(getattr(ref_probs, head), dtype=np.float32)
+        assert np.all(np.isfinite(s_arr)), f"FTZ-FP16:{head}"
+        np.testing.assert_allclose(s_arr, r_arr, atol=4e-2, err_msg=f"FTZ-FP16:{head}")
+        assert float(np.mean(np.abs(s_arr - r_arr))) < 4e-3, f"FTZ-FP16:{head}"
+        if not np.all(np.isfinite(n_arr)):
+            worst_naive_diff = float("inf")
+        else:
+            worst_naive_diff = max(worst_naive_diff, float(np.max(np.abs(n_arr - r_arr))))
+    assert worst_naive_diff > 0.2, f"Expected naive pure-FP16 LayerNorm collapse, got max diff {worst_naive_diff}"
+
+    # Export to FP16 StableHLO and verify zero forbidden ops + tight parity
+    exp_hlo, _ = export_model_to_stablehlo(
+        m7, st7, sample_rate=cfg_7["sample_rate"], duration=0.25, max_pos=64, dtype=jnp.float16, optimize=True
+    )
+    got_hlo = exp_hlo.call(audio_f16)
+    for head in COREML_FINGER_RELEASE_OUTPUT_NAMES:
+        arr = np.asarray(getattr(got_hlo, head), dtype=np.float32)
+        ref_arr = np.asarray(getattr(ref_probs, head), dtype=np.float32)
+        assert np.all(np.isfinite(arr)), head
+        np.testing.assert_allclose(arr, ref_arr, atol=3e-2, err_msg=f"HLO:{head}")
+        assert float(np.mean(np.abs(arr - ref_arr))) < 2e-3, head
 
 
 # -- whole models -----------------------------------------------------------------
@@ -537,17 +995,36 @@ def test_cli_exports_optimised_by_default(monkeypatch):
     cfg = _dual_axis_config()
     model, state = _make(cfg, 20)
     calls = []
+    seen_inputs = []
 
     class _FakeCoreMLModel:
-        input_description = "samples"
+        input_description = ["samples"]
+        output_description = list(COREML_OUTPUT_NAMES)
+
+        def __init__(self, jax_exported):
+            self._jax_exported = jax_exported
 
         def predict(self, inputs):
-            return {"frame": np.zeros((2, 4, 88), np.float32)}
+            samples = np.asarray(inputs["samples"])
+            seen_inputs.append(samples.copy())
+            probs = self._jax_exported.call(jnp.asarray(samples, dtype=jnp.float16))
+            return {h: np.asarray(getattr(probs, h), np.float32) for h in COREML_OUTPUT_NAMES}
 
-    def fake_export(*args, **kwargs):
+    def fake_export(m, st, **kwargs):
         calls.append(kwargs)
-        return _FakeCoreMLModel()
+        je, _ = export_model_to_stablehlo(
+            m,
+            st,
+            sample_rate=kwargs["sample_rate"],
+            duration=kwargs["duration"],
+            attention_size=kwargs["attention_size"],
+            max_pos=kwargs.get("max_pos", 64),
+            dtype=kwargs["dtype"],
+            optimize=kwargs.get("optimize", True),
+        )
+        return _FakeCoreMLModel(je)
 
+    monkeypatch.setattr(export_module, "DURATION", 0.25)
     monkeypatch.setattr(export_module, "load_newest_checkpoint", lambda *a, **k: (model, state))
     monkeypatch.setattr(export_module, "export_model_to_coreml", fake_export)
     # main() switches the global PRNG implementation; keep that out of later tests.
@@ -558,6 +1035,220 @@ def test_cli_exports_optimised_by_default(monkeypatch):
         jax.config.update("jax_default_prng_impl", prng_impl)
     assert len(calls) == 1
     assert calls[0].get("optimize", True) is True
+    # main() now verifies BOTH loud dense multi-harmonic stereo audio AND silence
+    assert len(seen_inputs) == 2
+    loud_in, sil_in = seen_inputs
+    assert loud_in.shape == (2, int(0.25 * cfg["sample_rate"]))
+    assert float(np.max(np.abs(loud_in))) == pytest.approx(0.95, abs=1e-2)
+    assert float(np.sqrt(np.mean(loud_in.astype(np.float32) ** 2))) > 0.15
+    assert float(np.max(np.abs(loud_in[0].astype(np.float32) - loud_in[1].astype(np.float32)))) > 0.1
+    assert float(np.max(np.abs(sil_in))) == 0.0
+
+
+def test_export_io_assertions_and_parity_failure_detection(monkeypatch, tmp_path):
+    """Verify positional Core ML output count/order/shape validation before renaming, atomic
+    rollback of broken .mlpackage on parity failure, and parity rejection of NaNs, missing heads,
+    same-shape (T, 88) head permutations, and silent FP16 LayerNorm collapse."""
+    import export as export_module
+    from model import TranscriptionHeads
+
+    # 1. 5-head & 7-head StableHLO export output resolution + IO verification before renaming
+    cfg7 = _dual_axis_config(dual_axis_version=2, finger_release_head=True)
+    m7, st7 = _make(cfg7, 330)
+    je5, _ = export_model_to_stablehlo(
+        m7, st7, sample_rate=cfg7["sample_rate"], duration=0.25, max_pos=64, include_finger_release=False
+    )
+    je7, _ = export_model_to_stablehlo(
+        m7, st7, sample_rate=cfg7["sample_rate"], duration=0.25, max_pos=64, include_finger_release=True
+    )
+    assert expected_coreml_output_names_for_model(m7, include_finger_release=False) == COREML_OUTPUT_NAMES
+    assert expected_coreml_output_names_for_model(m7, include_finger_release=True) == COREML_FINGER_RELEASE_OUTPUT_NAMES
+
+    exp5 = resolve_expected_coreml_outputs(
+        je5, include_finger_release=False, expected_output_names=COREML_OUTPUT_NAMES
+    )
+    exp7 = resolve_expected_coreml_outputs(
+        je7, include_finger_release=True, expected_output_names=COREML_FINGER_RELEASE_OUTPUT_NAMES
+    )
+    assert [n for n, _ in exp5] == COREML_OUTPUT_NAMES
+    assert [n for n, _ in exp7] == COREML_FINGER_RELEASE_OUTPUT_NAMES
+    assert exp5[4] == ("pedal", (20, 3)) and exp5[0] == ("onset", (20, 88))
+    assert exp7[5] == ("key_frame", (20, 88)) and exp7[6] == ("key_offset", (20, 88))
+
+    # 7-head pytree with include_finger_release=False or truncated 5-head tree for 7-head model fails
+    with pytest.raises(ValueError, match="include_finger_release=False"):
+        resolve_expected_coreml_outputs(je7, include_finger_release=False)
+    with pytest.raises(ValueError, match="do not match source model expected heads"):
+        resolve_expected_coreml_outputs(
+            je5, include_finger_release=True, expected_output_names=COREML_FINGER_RELEASE_OUTPUT_NAMES
+        )
+
+    def _make_mock_spec(shapes):
+        outs = [
+            types.SimpleNamespace(type=types.SimpleNamespace(multiArrayType=types.SimpleNamespace(shape=s)))
+            for s in shapes
+        ]
+        return types.SimpleNamespace(description=types.SimpleNamespace(output=outs))
+
+    mock_cml7 = types.SimpleNamespace(
+        input_description=["var_0"],
+        output_description=[f"out_{i}" for i in range(7)],
+    )
+    spec7 = _make_mock_spec([s for _, s in exp7])
+    assert verify_coreml_io_before_rename(mock_cml7, spec7, exp7) == COREML_FINGER_RELEASE_OUTPUT_NAMES
+
+    # Wrong input count
+    with pytest.raises(ValueError, match="exactly 1 Core ML input"):
+        verify_coreml_io_before_rename(
+            types.SimpleNamespace(input_description=["a", "b"], output_description=mock_cml7.output_description),
+            spec7,
+            exp7,
+        )
+    # Wrong output count (e.g. 6 outputs or 5 outputs when 7 expected)
+    for bad_n in (5, 6, 8):
+        with pytest.raises(ValueError, match="output count"):
+            verify_coreml_io_before_rename(
+                types.SimpleNamespace(input_description=["x"], output_description=[f"o{i}" for i in range(bad_n)]),
+                spec7,
+                exp7,
+            )
+    # Swapped output order (pedal (20, 3) moved to index 2 where frame (20, 88) is expected!)
+    swapped_shapes = [s for _, s in exp7]
+    swapped_shapes[2], swapped_shapes[4] = swapped_shapes[4], swapped_shapes[2]
+    with pytest.raises(ValueError, match="spec shape"):
+        verify_coreml_io_before_rename(mock_cml7, _make_mock_spec(swapped_shapes), exp7)
+
+    # 2. verify_coreml_prediction_parity & same-shape (T, 88) head-swap detection
+    loud_audio = build_verification_audio(sample_rate=cfg7["sample_rate"], duration=0.25, dtype=np.float32)
+    rope7 = precompute_frequencies(get_model_attention_size(m7), 64)
+    real_ref7 = _predict(m7, st7, jnp.asarray(loud_audio), rope7)
+    real_pred7 = {h: np.asarray(getattr(real_ref7, h)).copy() for h in COREML_FINGER_RELEASE_OUTPUT_NAMES}
+    rep7 = verify_coreml_prediction_parity(
+        real_pred7, real_ref7, expected_output_names=COREML_FINGER_RELEASE_OUTPUT_NAMES
+    )
+    assert all(m["max_abs_diff"] == 0.0 and m["p99_abs_diff"] == 0.0 for m in rep7.values())
+
+    # Same-shape (20, 88) permutation: onset <-> frame and key_frame <-> key_offset caught!
+    for h_a, h_b in (("onset", "frame"), ("key_frame", "key_offset")):
+        perm_pred = dict(real_pred7)
+        perm_pred[h_a], perm_pred[h_b] = perm_pred[h_b], perm_pred[h_a]
+        with pytest.raises(RuntimeError, match="Core ML parity failed"):
+            verify_coreml_prediction_parity(
+                perm_pred, real_ref7, expected_output_names=COREML_FINGER_RELEASE_OUTPUT_NAMES
+            )
+
+    ref = TranscriptionHeads(
+        onset=jnp.full((20, 88), 0.1, dtype=jnp.float32),
+        offset=jnp.full((20, 88), 0.2, dtype=jnp.float32),
+        frame=jnp.full((20, 88), 0.6, dtype=jnp.float32),
+        velocity=jnp.full((20, 88), 0.5, dtype=jnp.float32),
+        pedal=jnp.full((20, 3), 0.3, dtype=jnp.float32),
+    )
+    good_pred = {h: np.asarray(getattr(ref, h)).copy() for h in COREML_OUTPUT_NAMES}
+
+    # Missing head
+    missing_pred = {k: v for k, v in good_pred.items() if k != "pedal"}
+    with pytest.raises(RuntimeError, match="prediction keys"):
+        verify_coreml_prediction_parity(missing_pred, ref, expected_output_names=COREML_OUTPUT_NAMES)
+
+    # Shape mismatch
+    bad_shape_pred = {**good_pred, "pedal": np.zeros((20, 88), dtype=np.float32)}
+    with pytest.raises(RuntimeError, match="shape"):
+        verify_coreml_prediction_parity(bad_shape_pred, ref, expected_output_names=COREML_OUTPUT_NAMES)
+
+    # NaN output
+    nan_pred = {**good_pred, "frame": good_pred["frame"].copy()}
+    nan_pred["frame"][0, 0] = np.nan
+    with pytest.raises(RuntimeError, match="non-finite"):
+        verify_coreml_prediction_parity(nan_pred, ref, expected_output_names=COREML_OUTPUT_NAMES)
+
+    # Silent overflow / collapsed probability drift (like unscaled pure-FP16 LayerNorm!)
+    collapsed_pred = {**good_pred, "frame": np.zeros_like(good_pred["frame"])}
+    with pytest.raises(RuntimeError, match="max_abs_diff"):
+        verify_coreml_prediction_parity(collapsed_pred, ref, expected_output_names=COREML_OUTPUT_NAMES)
+
+    # Isolated p99_abs_tol failure (max=0.10 <= 0.25, mean < 0.01, but 2% of elements shifted by 0.10 -> p99=0.10 > 0.05)
+    p99_fail_frame = good_pred["frame"].copy()
+    p99_fail_frame[0, :40] += 0.10  # 40 / 1760 = 2.27% of elements
+    with pytest.raises(RuntimeError, match="p99_abs_diff"):
+        verify_coreml_prediction_parity(
+            {**good_pred, "frame": p99_fail_frame}, ref, expected_output_names=COREML_OUTPUT_NAMES
+        )
+
+    # Isolated mean_abs_tol failure (max=0.02 <= 0.25, p99=0.02 <= 0.05, but mean=0.02 > 0.01)
+    mean_fail_frame = good_pred["frame"].copy() + 0.02
+    with pytest.raises(RuntimeError, match="mean_abs_diff"):
+        verify_coreml_prediction_parity(
+            {**good_pred, "frame": mean_fail_frame}, ref, expected_output_names=COREML_OUTPUT_NAMES
+        )
+
+    # End-to-end CLI main():
+    # (a) Mock exporter that writes nothing must NOT delete an existing valid .mlpackage!
+    cfg5 = _dual_axis_config()
+    m5, st5 = _make(cfg5, 331)
+    out_pkg = tmp_path / "Audio2Midi.mlpackage"
+    out_pkg.mkdir()
+    (out_pkg / "valid_marker.txt").write_text("previous_good_export")
+
+    class _NoWriteStubCoreML:
+        input_description = "samples"
+
+        def predict(self, _inputs):
+            return {"frame": np.zeros((20, 88), dtype=np.float32)}
+
+    monkeypatch.setattr(export_module, "DURATION", 0.25)
+    monkeypatch.setattr(export_module, "load_newest_checkpoint", lambda *a, **k: (m5, st5))
+    monkeypatch.setattr(export_module, "export_model_to_coreml", lambda *a, **k: _NoWriteStubCoreML())
+    prng_impl = jax.config.jax_default_prng_impl
+    try:
+        export_module.main(["--checkpoint", "unused", "--no-plot", "--output", str(out_pkg)])
+    finally:
+        jax.config.update("jax_default_prng_impl", prng_impl)
+    assert (out_pkg / "valid_marker.txt").read_text() == "previous_good_export"
+
+    # (b) Native sibling staging path preserves `.mlpackage` suffix required by Core ML MLModel.save
+    #     and atomically replaces target while preserving prior package on error
+    stage_pkg = export_module._build_sibling_staging_path(out_pkg)
+    assert stage_pkg.parent == out_pkg.parent
+    assert stage_pkg.suffix == ".mlpackage" and stage_pkg.name.startswith(".Audio2Midi.staging.")
+    stage_pkg.mkdir()
+    (stage_pkg / "new_marker.txt").write_text("verified_new_export")
+    export_module._atomic_publish_staged_package(stage_pkg, out_pkg)
+    assert not stage_pkg.exists()
+    assert (out_pkg / "new_marker.txt").read_text() == "verified_new_export"
+    (out_pkg / "valid_marker.txt").write_text("previous_good_export")
+
+    # (c) Broken export fails parity loudly and rolls back to previous valid export (unless --skip-verify)
+    class _BrokenCoreMLModel:
+        input_description = ["samples"]
+        output_description = list(COREML_OUTPUT_NAMES)
+
+        def predict(self, _inputs):
+            return {
+                h: np.full((20, 3 if h == "pedal" else 88), 0.99, dtype=np.float32)
+                for h in COREML_OUTPUT_NAMES
+            }
+
+    def _fake_broken_export(*_a, **kw):
+        sp = Path(kw["save_path"])
+        sp.mkdir(parents=True, exist_ok=True)
+        (sp / "broken_marker.txt").write_text("corrupted_export")
+        return _BrokenCoreMLModel()
+
+    monkeypatch.setattr(export_module, "export_model_to_coreml", _fake_broken_export)
+    try:
+        with pytest.raises(RuntimeError, match="Core ML parity failed"):
+            export_module.main(["--checkpoint", "unused", "--no-plot", "--output", str(out_pkg)])
+        assert (out_pkg / "valid_marker.txt").read_text() == "previous_good_export"
+        assert not (out_pkg / "broken_marker.txt").exists()
+
+        # --skip-verify explicitly bypasses runtime prediction check when requested
+        export_module.main(
+            ["--checkpoint", "unused", "--no-plot", "--skip-verify", "--output", str(out_pkg)]
+        )
+        assert (out_pkg / "broken_marker.txt").read_text() == "corrupted_export"
+    finally:
+        jax.config.update("jax_default_prng_impl", prng_impl)
 
 
 def test_pass_pipeline_and_fp16_compute_validation(monkeypatch, capsys):
