@@ -27,7 +27,7 @@ import signal
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -36,22 +36,28 @@ from eval_metrics import (
     DEFAULT_OFFSET_RATIO,
     DEFAULT_ONSET_TOLERANCE,
     EvalProgress,
+    EvaluationDiagnosticsReport,
     NoteList,
+    SampleDiagnostics,
     TranscriptionMetrics,
     VALID_DECODERS,
     VALID_ENSEMBLE_MODES,
     add_decoder_cli_args,
     add_ensemble_cli_args,
     aggregate_metrics,
+    aggregate_sample_diagnostics,
     coerce_stereo_audio_array,
     decode_packed_with_backend,
     init_prefetch_worker,
     load_full_audio_fallback as _load_full_audio_fallback,
+    load_midi_cc64_frames,
     load_notes_from_csv,
     normalize_stereo_rms as _normalize_stereo_rms,
+    pedal_events_to_cc64_frames,
     pool_warmup_noop,
     resolve_ensemble_cli_args,
     score_stitched_probs,
+    score_stitched_probs_with_diagnostics,
     slice_audio_windows as _shared_slice_audio_windows,
     validate_decoder_cli_args,
 )
@@ -59,6 +65,10 @@ from labels import (
     DecodeConfig,
     DecodedTranscription,
     PACKED_HEAD_DIM,
+    PACKED_HEAD_WITH_KEY_RELEASE_DIM,
+    PedalEvent as LabelPedalEvent,
+    parse_events_csv,
+    parse_midi_file as labels_parse_midi_file,
     validate_decode_config,
 )
 
@@ -82,6 +92,7 @@ if _IS_MAIN_PROCESS:
         get_model_rope_length,
         load_checkpoint_for_inference,
         load_newest_checkpoint,
+        model_has_finger_release_head,
         predict_and_stitch as _infer_predict_and_stitch,
         prepare_model_for_eval,
         resolve_model_eval_attention_impl,
@@ -156,6 +167,7 @@ def predict_and_stitch(
     *,
     valid_samples: Optional[int] = None,
     sample_rate: Optional[int] = None,
+    include_finger_release: bool = False,
 ):
     """Batched variant of ``infer.predict_and_stitch`` returning ``(probs, stitched_probs, dpf)``."""
     chunk_size = _validate_batch_size(batch_size)
@@ -168,7 +180,7 @@ def predict_and_stitch(
         valid_samples=valid_samples,
         sample_rate=sample_rate,
         batch_size=chunk_size,
-        include_finger_release=False,
+        include_finger_release=include_finger_release,
         trim_tail=False,
         verbose=False,
         predict_batch_fn=_predict_window_batch,
@@ -218,6 +230,7 @@ class PackedWindowPredictor:
         window_duration: float = DEFAULT_WINDOW_DURATION,
         overlap: float = 0.5,
         batch_size: int = DEFAULT_EVAL_BATCH_SIZE,
+        include_finger_release: bool = False,
     ) -> None:
         self.model = model
         self.state = state
@@ -225,6 +238,7 @@ class PackedWindowPredictor:
         self.window_duration = float(window_duration)
         self.overlap = float(overlap)
         self.batch_size = _validate_batch_size(batch_size)
+        self.include_finger_release = bool(include_finger_release)
         self._window_samples: Optional[int] = None
         self._rope_freqs: Any = None
         self._pending_windows: List[np.ndarray] = []
@@ -249,10 +263,15 @@ class PackedWindowPredictor:
             head = self._active_clips[0]
             if head.total_windows == 0:
                 self._active_clips.popleft()
+                out_dim = (
+                    PACKED_HEAD_WITH_KEY_RELEASE_DIM
+                    if self.include_finger_release
+                    else PACKED_HEAD_DIM
+                )
                 completed.append(
                     (
                         head.item,
-                        np.zeros((0, PACKED_HEAD_DIM), dtype=np.float32),
+                        np.zeros((0, out_dim), dtype=np.float32),
                         float(head.window_duration) / 250.0,
                         0,
                     )
@@ -298,10 +317,21 @@ class PackedWindowPredictor:
             self.padded_windows += pad_n
 
         rope_freqs = self._ensure_rope_freqs(int(batch.shape[-1]))
-        _logits, probs = _predict_window_batch(
-            self.model, self.state, jnp.asarray(batch, dtype=jnp.float32), rope_freqs
-        )
-        batch_probs = np.asarray(probs.to_packed(), dtype=np.float32)[:num_valid]
+        if self.include_finger_release:
+            _logits, probs = _predict_window_batch(
+                self.model,
+                self.state,
+                jnp.asarray(batch, dtype=jnp.float32),
+                rope_freqs,
+                include_finger_release=True,
+            )
+            packed_probs = probs.to_packed_with_key_release()
+        else:
+            _logits, probs = _predict_window_batch(
+                self.model, self.state, jnp.asarray(batch, dtype=jnp.float32), rope_freqs
+            )
+            packed_probs = probs.to_packed()
+        batch_probs = np.asarray(packed_probs, dtype=np.float32)[:num_valid]
         self.batches_executed += 1
         self.windows_processed += num_valid
 
@@ -461,6 +491,7 @@ def predict_stitched_audio_array(
     batch_size: int = DEFAULT_EVAL_BATCH_SIZE,
     predict_fn: Optional[Callable] = None,
     normalize_audio: bool = False,
+    include_finger_release: bool = False,
 ) -> Tuple[np.ndarray, float, int]:
     """Slice an in-memory audio array into windows, run inference, stitch, and trim tail padding.
 
@@ -470,20 +501,25 @@ def predict_stitched_audio_array(
     stereo = coerce_stereo_audio_array(audio, normalize=normalize_audio)
     valid_samples = int(stereo.shape[1])
     if valid_samples == 0:
-        return np.zeros((0, PACKED_HEAD_DIM), dtype=np.float32), float(window_duration) / 250.0, 0
+        out_dim = (
+            PACKED_HEAD_WITH_KEY_RELEASE_DIM if include_finger_release else PACKED_HEAD_DIM
+        )
+        return np.zeros((0, out_dim), dtype=np.float32), float(window_duration) / 250.0, 0
 
     windows, win_dur = slice_audio_windows(
         stereo, sample_rate, window_duration=window_duration, overlap=overlap
     )
 
     runner = predict_fn or predict_and_stitch
-    extra_kwargs = {}
+    extra_kwargs: Dict[str, Any] = {}
     if _runner_accepts_kwarg(runner, "valid_samples"):
         extra_kwargs["valid_samples"] = valid_samples
     if _runner_accepts_kwarg(runner, "sample_rate"):
         extra_kwargs["sample_rate"] = sample_rate
     if _runner_accepts_kwarg(runner, "batch_size"):
         extra_kwargs["batch_size"] = batch_size_int
+    if include_finger_release and _runner_accepts_kwarg(runner, "include_finger_release"):
+        extra_kwargs["include_finger_release"] = True
     _individual_probs, stitched_probs, duration_per_frame = runner(
         model, state, windows, win_dur, overlap=overlap, **extra_kwargs
     )
@@ -878,6 +914,53 @@ def eval_worker_pools(
                 score_pool.shutdown(wait=True)
 
 
+@dataclass(frozen=True)
+class _PedalDiagnosticGroundTruth:
+    cc64_frames: np.ndarray
+    pedal_events: Tuple[LabelPedalEvent, ...]
+    cc64_source: str
+
+
+def _load_csv_pedal_gt_if_present(
+    csv_path: Path,
+    num_frames: int,
+    duration_per_frame: float,
+) -> Optional[_PedalDiagnosticGroundTruth]:
+    """Return center-sampled CC64 frames + exact CSV `PedalEvent` intervals when `csv_path` has pedal labels."""
+    _notes, pedals, has_pedal = parse_events_csv(csv_path)
+    if not has_pedal:
+        return None
+    cc64 = pedal_events_to_cc64_frames(
+        pedals,
+        num_frames=num_frames,
+        duration_per_frame=duration_per_frame,
+    )
+    return _PedalDiagnosticGroundTruth(
+        cc64_frames=cc64,
+        pedal_events=tuple(pedals),
+        cc64_source="intervals",
+    )
+
+
+def _load_midi_pedal_gt(
+    midi_path: Path,
+    num_frames: int,
+    duration_per_frame: float,
+) -> _PedalDiagnosticGroundTruth:
+    """Return center-sampled continuous MIDI CC64 frames + exact MIDI `PedalEvent` intervals."""
+    cc64 = load_midi_cc64_frames(
+        midi_path,
+        num_frames=num_frames,
+        duration_per_frame=duration_per_frame,
+    )
+    _notes, pedals, _has_pedal = labels_parse_midi_file(midi_path)
+    return _PedalDiagnosticGroundTruth(
+        cc64_frames=cc64,
+        pedal_events=tuple(pedals),
+        cc64_source="continuous",
+    )
+
+
 def _evaluate_items(
     model,
     state,
@@ -889,6 +972,7 @@ def _evaluate_items(
     batch_size: int = DEFAULT_EVAL_BATCH_SIZE,
     eval_workers: int = 0,
     include_velocity: bool = False,
+    apply_sustain: bool = True,
     onset_tolerance: float = DEFAULT_ONSET_TOLERANCE,
     offset_ratio: float = DEFAULT_OFFSET_RATIO,
     offset_min_tolerance: float = DEFAULT_OFFSET_MIN_TOLERANCE,
@@ -899,13 +983,18 @@ def _evaluate_items(
     score_pool: Optional[ProcessPoolExecutor] = None,
     show_progress: bool = False,
     progress_label: str = "eval",
-) -> Tuple[TranscriptionMetrics, Dict[str, TranscriptionMetrics]]:
+    pedal_gt_loaders: Optional[
+        Mapping[str, Callable[[int, float], Optional[_PedalDiagnosticGroundTruth]]]
+    ] = None,
+    return_diagnostics: bool = False,
+):
     """Evaluate ordered ``(sample_name, audio_path, ref_loader)`` items.
 
     At matched ``batch_size``, ``eval_workers > 0`` produces bit-exact ``TranscriptionMetrics``
     and identical ``per_sample`` ordering to ``eval_workers == 0``. When using the default
     model path (``predict_fn is None``), windows are packed across clips into full fixed-shape
     ``batch_size`` batches so short-clip datasets incur at most one trailing padded batch.
+    When ``return_diagnostics=True``, returns ``(summary, per_sample, diagnostics_report)``.
     """
     active_decode_config = _validate_decode_config(
         decode_config if decode_config is not None else DecodeConfig()
@@ -914,9 +1003,32 @@ def _evaluate_items(
     batch_size_int = _validate_batch_size(batch_size)
     workers_int = _validate_eval_workers(eval_workers)
     use_packed = _can_use_packed_predictor(model, predict_fn)
+    want_finger_release = bool(
+        return_diagnostics
+        and model is not None
+        and _IS_MAIN_PROCESS
+        and model_has_finger_release_head(model)
+    )
     progress = EvalProgress(len(items), label=progress_label, enabled=show_progress)
 
+    def _resolve_pedal_gt(
+        sample_name: str, num_frames: int, dpf: float
+    ) -> Optional[_PedalDiagnosticGroundTruth]:
+        if not return_diagnostics or pedal_gt_loaders is None:
+            return None
+        loader = pedal_gt_loaders.get(sample_name)
+        return None if loader is None else loader(int(num_frames), float(dpf))
+
+    def _diag_kwargs_for(pedal_gt: Optional[_PedalDiagnosticGroundTruth]) -> Dict[str, Any]:
+        return {
+            "cc64_frames": None if pedal_gt is None else pedal_gt.cc64_frames,
+            "true_pedal_events": None if pedal_gt is None else pedal_gt.pedal_events,
+            "cc64_source": "continuous" if pedal_gt is None else pedal_gt.cc64_source,
+            "apply_sustain": bool(apply_sustain),
+        }
+
     per_sample: Dict[str, TranscriptionMetrics] = {}
+    per_sample_diag: Dict[str, SampleDiagnostics] = {}
     if workers_int == 0 or len(items) == 0:
         if use_packed and len(items) > 0:
             packer = PackedWindowPredictor(
@@ -926,21 +1038,41 @@ def _evaluate_items(
                 window_duration=window_duration,
                 overlap=overlap,
                 batch_size=batch_size_int,
+                include_finger_release=want_finger_release,
             )
 
             def _score_completed(completed_list):
                 for (done_name, done_ref_notes), stitched_np, dpf, _valid_samples in completed_list:
-                    per_sample[done_name] = score_stitched_probs(
-                        stitched_np,
-                        dpf,
-                        done_ref_notes,
-                        decode_config=active_decode_config,
-                        decoder=active_decoder,
-                        include_velocity=include_velocity,
-                        onset_tolerance=onset_tolerance,
-                        offset_ratio=offset_ratio,
-                        offset_min_tolerance=offset_min_tolerance,
-                    )
+                    if return_diagnostics:
+                        pedal_gt = _resolve_pedal_gt(
+                            done_name, int(stitched_np.shape[0]), float(dpf)
+                        )
+                        m_res, d_res = score_stitched_probs_with_diagnostics(
+                            stitched_np,
+                            dpf,
+                            done_ref_notes,
+                            decode_config=active_decode_config,
+                            decoder=active_decoder,
+                            include_velocity=include_velocity,
+                            onset_tolerance=onset_tolerance,
+                            offset_ratio=offset_ratio,
+                            offset_min_tolerance=offset_min_tolerance,
+                            **_diag_kwargs_for(pedal_gt),
+                        )
+                        per_sample[done_name] = m_res
+                        per_sample_diag[done_name] = d_res
+                    else:
+                        per_sample[done_name] = score_stitched_probs(
+                            stitched_np,
+                            dpf,
+                            done_ref_notes,
+                            decode_config=active_decode_config,
+                            decoder=active_decoder,
+                            include_velocity=include_velocity,
+                            onset_tolerance=onset_tolerance,
+                            offset_ratio=offset_ratio,
+                            offset_min_tolerance=offset_min_tolerance,
+                        )
                     progress.update()
 
             for sample_name, audio_path, ref_loader in items:
@@ -950,30 +1082,69 @@ def _evaluate_items(
                 del audio
                 _score_completed(completed)
             _score_completed(packer.flush())
-            return aggregate_metrics(list(per_sample.values())), per_sample
+            summary_out = aggregate_metrics(list(per_sample.values()))
+            if return_diagnostics:
+                return summary_out, per_sample, aggregate_sample_diagnostics(per_sample_diag)
+            return summary_out, per_sample
 
         for sample_name, audio_path, ref_loader in items:
             ref_notes = ref_loader()
-            metrics = evaluate_sample(
-                model,
-                state,
-                audio_path,
-                ref_notes,
-                sample_rate=sample_rate,
-                window_duration=window_duration,
-                overlap=overlap,
-                batch_size=batch_size_int,
-                include_velocity=include_velocity,
-                onset_tolerance=onset_tolerance,
-                offset_ratio=offset_ratio,
-                offset_min_tolerance=offset_min_tolerance,
-                decode_config=active_decode_config,
-                decoder=active_decoder,
-                predict_fn=predict_fn,
-            )
-            per_sample[sample_name] = metrics
+            if return_diagnostics:
+                audio = _load_full_audio_fallback(audio_path, sample_rate)
+                stitched_np, dpf, _valid_samples = predict_stitched_audio_array(
+                    model,
+                    state,
+                    audio,
+                    sample_rate=sample_rate,
+                    window_duration=window_duration,
+                    overlap=overlap,
+                    batch_size=batch_size_int,
+                    predict_fn=predict_fn,
+                    normalize_audio=False,
+                    include_finger_release=want_finger_release,
+                )
+                del audio
+                pedal_gt = _resolve_pedal_gt(
+                    sample_name, int(stitched_np.shape[0]), float(dpf)
+                )
+                metrics, diag = score_stitched_probs_with_diagnostics(
+                    stitched_np,
+                    dpf,
+                    ref_notes,
+                    decode_config=active_decode_config,
+                    decoder=active_decoder,
+                    include_velocity=include_velocity,
+                    onset_tolerance=onset_tolerance,
+                    offset_ratio=offset_ratio,
+                    offset_min_tolerance=offset_min_tolerance,
+                    **_diag_kwargs_for(pedal_gt),
+                )
+                per_sample[sample_name] = metrics
+                per_sample_diag[sample_name] = diag
+            else:
+                metrics = evaluate_sample(
+                    model,
+                    state,
+                    audio_path,
+                    ref_notes,
+                    sample_rate=sample_rate,
+                    window_duration=window_duration,
+                    overlap=overlap,
+                    batch_size=batch_size_int,
+                    include_velocity=include_velocity,
+                    onset_tolerance=onset_tolerance,
+                    offset_ratio=offset_ratio,
+                    offset_min_tolerance=offset_min_tolerance,
+                    decode_config=active_decode_config,
+                    decoder=active_decoder,
+                    predict_fn=predict_fn,
+                )
+                per_sample[sample_name] = metrics
             progress.update()
-        return aggregate_metrics(list(per_sample.values())), per_sample
+        summary_out = aggregate_metrics(list(per_sample.values()))
+        if return_diagnostics:
+            return summary_out, per_sample, aggregate_sample_diagnostics(per_sample_diag)
+        return summary_out, per_sample
 
     if active_decoder == "rust" and not hasattr(modelutil, "decode_factored_events_rust"):
         raise RuntimeError(
@@ -1018,6 +1189,7 @@ def _evaluate_items(
             window_duration=window_duration,
             overlap=overlap,
             batch_size=batch_size_int,
+            include_finger_release=want_finger_release,
         )
         if use_packed
         else None
@@ -1028,30 +1200,55 @@ def _evaluate_items(
     next_to_submit = 0
     failed = False
 
+    def _record_done_score(done_name: str, res: Any) -> None:
+        if return_diagnostics:
+            m_res, d_res = res
+            per_sample[done_name] = m_res
+            per_sample_diag[done_name] = d_res
+        else:
+            per_sample[done_name] = res
+        progress.update()
+
     def _submit_score(s_name: str, stitched_np: np.ndarray, dpf: float, r_notes: NoteList) -> None:
         probs_snapshot = np.array(stitched_np, dtype=np.float32, copy=True)
-        score_fut = score_pool.submit(
-            score_stitched_probs,
-            probs_snapshot,
-            dpf,
-            r_notes,
-            decode_config=active_decode_config,
-            decoder=active_decoder,
-            include_velocity=include_velocity,
-            onset_tolerance=onset_tolerance,
-            offset_ratio=offset_ratio,
-            offset_min_tolerance=offset_min_tolerance,
-        )
+        if return_diagnostics:
+            pedal_gt = _resolve_pedal_gt(s_name, int(probs_snapshot.shape[0]), float(dpf))
+            score_fut = score_pool.submit(
+                score_stitched_probs_with_diagnostics,
+                probs_snapshot,
+                dpf,
+                r_notes,
+                decode_config=active_decode_config,
+                decoder=active_decoder,
+                include_velocity=include_velocity,
+                onset_tolerance=onset_tolerance,
+                offset_ratio=offset_ratio,
+                offset_min_tolerance=offset_min_tolerance,
+                **_diag_kwargs_for(pedal_gt),
+            )
+        else:
+            score_fut = score_pool.submit(
+                score_stitched_probs,
+                probs_snapshot,
+                dpf,
+                r_notes,
+                decode_config=active_decode_config,
+                decoder=active_decoder,
+                include_velocity=include_velocity,
+                onset_tolerance=onset_tolerance,
+                offset_ratio=offset_ratio,
+                offset_min_tolerance=offset_min_tolerance,
+            )
         pending_scores.append((s_name, score_fut))
         del probs_snapshot
         while len(pending_scores) >= max_in_flight_scores:
             done_name, done_fut = pending_scores.popleft()
-            per_sample[done_name] = _await_future_with_peers(
+            done_res = _await_future_with_peers(
                 done_fut,
                 [f for _, _, f in io_queue] + [f for _, f in pending_scores],
                 pools=(io_pool, score_pool),
             )
-            progress.update()
+            _record_done_score(done_name, done_res)
 
     try:
         while next_to_submit < len(items) and len(io_queue) < prefetch_limit:
@@ -1093,6 +1290,7 @@ def _evaluate_items(
                     batch_size=batch_size_int,
                     predict_fn=predict_fn,
                     normalize_audio=False,
+                    include_finger_release=want_finger_release,
                 )
                 del audio
                 _submit_score(sample_name, stitched_probs_np, dpf, ref_notes)
@@ -1104,12 +1302,12 @@ def _evaluate_items(
 
         while pending_scores:
             done_name, done_fut = pending_scores.popleft()
-            per_sample[done_name] = _await_future_with_peers(
+            done_res = _await_future_with_peers(
                 done_fut,
                 [f for _, _, f in io_queue] + [f for _, f in pending_scores],
                 pools=(io_pool, score_pool),
             )
-            progress.update()
+            _record_done_score(done_name, done_res)
     except BaseException:
         failed = True
         for _, _, fut in io_queue:
@@ -1130,6 +1328,8 @@ def _evaluate_items(
                 score_pool.shutdown(wait=True)
 
     summary = aggregate_metrics(list(per_sample.values()))
+    if return_diagnostics:
+        return summary, per_sample, aggregate_sample_diagnostics(per_sample_diag)
     return summary, per_sample
 
 
@@ -1153,7 +1353,8 @@ def evaluate_dataset(
     io_pool: Optional[ProcessPoolExecutor] = None,
     score_pool: Optional[ProcessPoolExecutor] = None,
     show_progress: bool = False,
-) -> Tuple[TranscriptionMetrics, Dict[str, TranscriptionMetrics]]:
+    return_diagnostics: bool = False,
+):
     """Evaluate a checkpoint over a SwiftMidiBouncer-layout dataset directory.
 
     By default ``apply_sustain=True``, extending reference note offsets using inline pedal
@@ -1180,6 +1381,16 @@ def evaluate_dataset(
         )
         for sample_name, audio_path, csv_path in samples
     ]
+    pedal_gt_loaders = (
+        {
+            sample_name: (
+                lambda nf, dpf, p=csv_path: _load_csv_pedal_gt_if_present(p, nf, dpf)
+            )
+            for sample_name, _audio_path, csv_path in samples
+        }
+        if return_diagnostics
+        else None
+    )
     return _evaluate_items(
         model,
         state,
@@ -1188,6 +1399,7 @@ def evaluate_dataset(
         batch_size=batch_size,
         eval_workers=eval_workers,
         include_velocity=include_velocity,
+        apply_sustain=apply_sustain,
         onset_tolerance=onset_tolerance,
         offset_ratio=offset_ratio,
         offset_min_tolerance=offset_min_tolerance,
@@ -1197,6 +1409,8 @@ def evaluate_dataset(
         io_pool=io_pool,
         score_pool=score_pool,
         show_progress=show_progress,
+        pedal_gt_loaders=pedal_gt_loaders,
+        return_diagnostics=return_diagnostics,
     )
 
 
@@ -1222,7 +1436,8 @@ def evaluate_maestro_split(
     io_pool: Optional[ProcessPoolExecutor] = None,
     score_pool: Optional[ProcessPoolExecutor] = None,
     show_progress: bool = False,
-) -> Tuple[TranscriptionMetrics, Dict[str, TranscriptionMetrics]]:
+    return_diagnostics: bool = False,
+):
     """Evaluate a checkpoint over a MAESTRO v3.0.0 split (default: ``test``).
 
     By default ``apply_sustain=True``, extending reference note offsets while the sustain pedal
@@ -1251,6 +1466,16 @@ def evaluate_maestro_split(
         )
         for entry in entries
     ]
+    pedal_gt_loaders = (
+        {
+            entry.entry_id: (
+                lambda nf, dpf, p=entry.midi_path: _load_midi_pedal_gt(p, nf, dpf)
+            )
+            for entry in entries
+        }
+        if return_diagnostics
+        else None
+    )
     return _evaluate_items(
         model,
         state,
@@ -1259,6 +1484,7 @@ def evaluate_maestro_split(
         batch_size=batch_size,
         eval_workers=eval_workers,
         include_velocity=include_velocity,
+        apply_sustain=apply_sustain,
         onset_tolerance=onset_tolerance,
         offset_ratio=offset_ratio,
         offset_min_tolerance=offset_min_tolerance,
@@ -1268,6 +1494,8 @@ def evaluate_maestro_split(
         io_pool=io_pool,
         score_pool=score_pool,
         show_progress=show_progress,
+        pedal_gt_loaders=pedal_gt_loaders,
+        return_diagnostics=return_diagnostics,
     )
 
 
@@ -1397,6 +1625,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Print per-piece mir_eval metrics.",
     )
     parser.add_argument(
+        "--diagnostics",
+        action="store_true",
+        default=False,
+        help=(
+            "Compute and report Issue #98 masked soft-note onset recall diagnostics and "
+            "Issue #99 continuous-CC64 pedal frame error & 4-row onset+offset F1 oracle table."
+        ),
+    )
+    parser.add_argument(
         "--json-out",
         type=Path,
         default=None,
@@ -1503,8 +1740,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         ensemble_size = get_ensemble_size(model)
         model, effective_precision = prepare_model_for_eval(model, precision=args.precision)
 
+        diag_report: Optional[EvaluationDiagnosticsReport] = None
         if use_maestro:
-            summary, per_sample = evaluate_maestro_split(
+            eval_res = evaluate_maestro_split(
                 model,
                 state,
                 args.dataset_dir,
@@ -1523,9 +1761,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 io_pool=io_pool,
                 score_pool=score_pool,
                 show_progress=not args.no_progress,
+                return_diagnostics=bool(args.diagnostics),
             )
         else:
-            summary, per_sample = evaluate_dataset(
+            eval_res = evaluate_dataset(
                 model,
                 state,
                 args.dataset_dir,
@@ -1543,7 +1782,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 io_pool=io_pool,
                 score_pool=score_pool,
                 show_progress=not args.no_progress,
+                return_diagnostics=bool(args.diagnostics),
             )
+        if args.diagnostics:
+            summary, per_sample, diag_report = eval_res
+        else:
+            summary, per_sample = eval_res
 
     if args.individual:
         for name, metrics in per_sample.items():
@@ -1558,9 +1802,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         label = f"{args.dataset_dir} (reference_offsets={offset_mode_desc})"
     print(f"Evaluated {len(per_sample)} sample(s) from {label}")
     print(summary.format_summary(prefix="Summary:"))
+    if diag_report is not None:
+        print()
+        print(diag_report.format_summary())
 
     if args.json_out is not None:
-        payload = {
+        payload: Dict[str, Any] = {
             "dataset_dir": str(args.dataset_dir),
             "dataset_format": "maestro" if use_maestro else "bouncer",
             "split": args.split if use_maestro else None,
@@ -1585,6 +1832,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             "summary": summary.to_dict(),
             "per_sample": {name: m.to_dict() for name, m in per_sample.items()},
         }
+        if diag_report is not None:
+            payload["diagnostics"] = diag_report.to_dict(include_per_sample=True)
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         print(f"Wrote JSON report to {args.json_out}")
