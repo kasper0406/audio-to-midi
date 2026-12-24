@@ -22,32 +22,43 @@ from labels import (
     FRAME_SLICE,
     NUM_PEDAL_CHANNELS,
     NUM_PIANO_KEYS,
+    NoteEvent,
     OFFSET_SLICE,
+    ONSET_OFFSET,
     ONSET_SLICE,
     PACKED_HEAD_DIM,
     PACKED_TARGET_DIM,
+    PACKED_TARGET_WITH_KEY_RELEASE_DIM,
     PEDAL_MASK_INDEX,
+    PEDAL_OFFSET,
     PEDAL_SLICE,
+    PedalEvent,
     VELOCITY_MASK_OFFSET,
     VELOCITY_MASK_SLICE,
     VELOCITY_OFFSET,
     VELOCITY_SLICE,
+    build_factored_targets,
 )
 from losses import (
     DEFAULT_FRAME_PRIOR,
+    DEFAULT_LOSS_OPTIONS,
     DEFAULT_LOSS_WEIGHTS,
     DEFAULT_OFFSET_PRIOR,
     DEFAULT_ONSET_PRIOR,
     DEFAULT_PEDAL_FRAME_PRIOR,
     DEFAULT_PEDAL_OFFSET_PRIOR,
     DEFAULT_PEDAL_ONSET_PRIOR,
+    DEFAULT_TRAIN_LOSS_OPTIONS,
     DEFAULT_TRAIN_LOSS_WEIGHTS,
     LOSS_HEAD_NAMES,
+    MAX_LOSS_OPTION_WEIGHT,
+    LossOptions,
     compute_factored_loss_breakdown,
     compute_transcription_loss,
     estimate_class_prior,
     prior_to_bias,
     unpack_packed_targets,
+    validate_loss_options,
     validate_loss_weights,
 )
 from model import (
@@ -869,3 +880,901 @@ def test_train_cli_phase1_presets_label_smoothing_and_lr_min_ratio(tmp_path):
         train_module.create_learning_rate_schedule(1e-4, 10, 100, lr_min_ratio=-0.1)
     with pytest.raises(ValueError):
         train_module.create_learning_rate_schedule(1e-4, 10, 100, lr_min_ratio=1.5)
+
+
+def test_arms_pv_zero_default_bit_exact_parity():
+    """When pedal_frame_edge_boost=0.0 and masked_soft_onset_boost=0.0, loss and grads are bit-exact."""
+    rng = np.random.default_rng(2026)
+    dt = 0.02
+    notes = [
+        NoteEvent(onset_sec=0.10, offset_sec=0.30, key=20, velocity=100.0 / 127.0),
+        NoteEvent(onset_sec=0.14, offset_sec=0.34, key=45, velocity=35.0 / 127.0),
+    ]
+    pedals = [PedalEvent(onset_sec=0.08, offset_sec=0.32)]
+    tgt_444 = build_factored_targets(notes, num_frames=24, duration_per_frame=dt, pedals=pedals, has_pedal=True)
+    tgt_620 = np.zeros((24, PACKED_TARGET_WITH_KEY_RELEASE_DIM), dtype=np.float32)
+    tgt_620[:, :PACKED_TARGET_DIM] = tgt_444
+    tgt_620[:, PACKED_TARGET_DIM : PACKED_TARGET_DIM + NUM_PIANO_KEYS] = tgt_444[:, OFFSET_SLICE]
+    tgt_620[:, PACKED_TARGET_DIM + NUM_PIANO_KEYS :] = tgt_444[:, FRAME_SLICE]
+
+    for batch_shape in ((), (2,)):
+        logits_5 = TranscriptionHeads.from_packed(
+            jnp.asarray(rng.normal(size=(*batch_shape, 24, PACKED_HEAD_DIM)).astype(np.float32))
+        )
+        targets_444 = jnp.broadcast_to(
+            jnp.asarray(tgt_444), (*batch_shape, 24, PACKED_TARGET_DIM)
+        )
+
+        # 1. None vs DEFAULT_LOSS_OPTIONS vs explicit zero boosts (even with different max_weight)
+        b_none = compute_factored_loss_breakdown(logits_5, targets_444, loss_options=None)
+        b_def = compute_factored_loss_breakdown(logits_5, targets_444, loss_options=DEFAULT_LOSS_OPTIONS)
+        b_zero = compute_factored_loss_breakdown(
+            logits_5,
+            targets_444,
+            loss_options=LossOptions(
+                pedal_frame_edge_boost=0.0,
+                masked_soft_onset_boost=0.0,
+                masked_soft_onset_max_weight=5.0,
+            ),
+        )
+        for field in ("total", "onset", "offset", "frame", "velocity", "pedal", "key_release"):
+            assert np.array_equal(np.asarray(getattr(b_none, field)), np.asarray(getattr(b_def, field)))
+            assert np.array_equal(np.asarray(getattr(b_none, field)), np.asarray(getattr(b_zero, field)))
+
+        g_none = jax.grad(lambda l: compute_transcription_loss(l, targets_444, loss_options=None))(logits_5)
+        g_zero = jax.grad(
+            lambda l: compute_transcription_loss(
+                l,
+                targets_444,
+                loss_options=LossOptions(
+                    pedal_frame_edge_boost=0.0,
+                    masked_soft_onset_boost=0.0,
+                    masked_soft_onset_max_weight=5.0,
+                ),
+            )
+        )(logits_5)
+        for head in ("onset", "offset", "frame", "velocity", "pedal"):
+            assert np.array_equal(np.asarray(getattr(g_none, head)), np.asarray(getattr(g_zero, head)))
+
+        # 2. DEFAULT_TRAIN_LOSS_OPTIONS with 7-head (620-ch) targets is unaffected by max_weight when boost=0
+        logits_7 = TranscriptionHeads(
+            onset=logits_5.onset,
+            offset=logits_5.offset,
+            frame=logits_5.frame,
+            velocity=logits_5.velocity,
+            pedal=logits_5.pedal,
+            key_offset=jnp.asarray(rng.normal(size=(*batch_shape, 24, NUM_PIANO_KEYS)).astype(np.float32)),
+            key_frame=jnp.asarray(rng.normal(size=(*batch_shape, 24, NUM_PIANO_KEYS)).astype(np.float32)),
+        )
+        targets_620 = jnp.broadcast_to(
+            jnp.asarray(tgt_620), (*batch_shape, 24, PACKED_TARGET_WITH_KEY_RELEASE_DIM)
+        )
+        opts_train_alt_cap = LossOptions(
+            **{
+                **DEFAULT_TRAIN_LOSS_OPTIONS.__dict__,
+                "pedal_frame_edge_boost": 0.0,
+                "masked_soft_onset_boost": 0.0,
+                "masked_soft_onset_max_weight": 10.0,
+            }
+        )
+        b_train_a = compute_factored_loss_breakdown(
+            logits_7, targets_620, weights=DEFAULT_TRAIN_LOSS_WEIGHTS, loss_options=DEFAULT_TRAIN_LOSS_OPTIONS
+        )
+        b_train_b = compute_factored_loss_breakdown(
+            logits_7, targets_620, weights=DEFAULT_TRAIN_LOSS_WEIGHTS, loss_options=opts_train_alt_cap
+        )
+        for field in ("total", "onset", "offset", "frame", "velocity", "pedal", "key_release"):
+            assert np.array_equal(np.asarray(getattr(b_train_a, field)), np.asarray(getattr(b_train_b, field)))
+        g_train_a = jax.grad(
+            lambda l: compute_transcription_loss(
+                l, targets_620, weights=DEFAULT_TRAIN_LOSS_WEIGHTS, loss_options=DEFAULT_TRAIN_LOSS_OPTIONS
+            )
+        )(logits_7)
+        g_train_b = jax.grad(
+            lambda l: compute_transcription_loss(
+                l, targets_620, weights=DEFAULT_TRAIN_LOSS_WEIGHTS, loss_options=opts_train_alt_cap
+            )
+        )(logits_7)
+        for head in ("onset", "offset", "frame", "velocity", "pedal", "key_offset", "key_frame"):
+            assert np.array_equal(np.asarray(getattr(g_train_a, head)), np.asarray(getattr(g_train_b, head)))
+
+
+def test_arm_p_pedal_frame_edge_boost_scaling_mask_smoothing_and_validation():
+    """Arm P (#99.1): pedal_frame scales by 1 + boost * max(ped_on, ped_off), respects mask & label smoothing."""
+    # Validation: negative, NaN, inf, >1e6, and bool rejected; 0.0 and positive accepted
+    assert validate_loss_options(LossOptions(pedal_frame_edge_boost=0.0)).pedal_frame_edge_boost == 0.0
+    assert validate_loss_options(LossOptions(pedal_frame_edge_boost=2.0)).pedal_frame_edge_boost == 2.0
+    for bad in (-0.01, -1.0, float("nan"), float("inf"), float("-inf"), MAX_LOSS_OPTION_WEIGHT + 1.0, True, False):
+        with pytest.raises(ValueError):
+            validate_loss_options(LossOptions(pedal_frame_edge_boost=bad))
+
+    # Build window with sub-frame & exact-frame pedal transitions + an overlapping re-pedal + unannotated tail
+    T = 20
+    rng = np.random.default_rng(991)
+    logits = jnp.asarray((-0.4 + 0.5 * rng.normal(size=(T, PACKED_HEAD_DIM))).astype(np.float32))
+
+    pedals = [PedalEvent(onset_sec=0.08, offset_sec=0.24)]  # frames 4.0 .. 12.0 @ 50 fps (20 ms)
+    targets = build_factored_targets([], num_frames=T, duration_per_frame=0.02, pedals=pedals, has_pedal=True)
+    # Add closely spaced overlapping transition at frame 15 (ped_on=0.7, ped_off=0.9 -> max=0.9, not 1.6!)
+    targets[15, PEDAL_OFFSET + 0] = 0.7
+    targets[15, PEDAL_OFFSET + 1] = 0.9
+    targets[15, PEDAL_OFFSET + 2] = 1.0
+    # Mark frames 17..19 unannotated (pedal_mask=0) with non-zero pedal targets to verify strict masking
+    targets[17:, PEDAL_MASK_INDEX] = 0.0
+    targets[18, PEDAL_OFFSET + 0] = 1.0
+    targets[18, PEDAL_OFFSET + 2] = 1.0
+    targets_j = jnp.asarray(targets)
+
+    edge_w = 2.5
+    boost = 3.0
+    pedal_head_w = 2.5
+    weights = {**DEFAULT_LOSS_WEIGHTS, "pedal": pedal_head_w}
+    opts_base = LossOptions(pedal_edge_weight=edge_w, pedal_frame_edge_boost=0.0)
+    opts_boost = LossOptions(pedal_edge_weight=edge_w, pedal_frame_edge_boost=boost)
+
+    g_base = jax.grad(
+        lambda l: compute_transcription_loss(l, targets_j, weights=weights, loss_options=opts_base)
+    )(logits)
+    g_boost = jax.grad(
+        lambda l: compute_transcription_loss(l, targets_j, weights=weights, loss_options=opts_boost)
+    )(logits)
+
+    ped_g_base = np.asarray(g_base[:, PEDAL_SLICE])
+    ped_g_boost = np.asarray(g_boost[:, PEDAL_SLICE])
+
+    # Channels 0 & 1 (pedal_onset, pedal_offset) remain at pedal_edge_weight=2.5 completely untouched
+    np.testing.assert_allclose(ped_g_boost[:17, 0], ped_g_base[:17, 0], rtol=1e-6, atol=1e-7)
+    np.testing.assert_allclose(ped_g_boost[:17, 1], ped_g_base[:17, 1], rtol=1e-6, atol=1e-7)
+
+    # Channel 2 (pedal_frame) scales frame-by-frame by 1.0 + boost * max(ped_on, ped_off) on annotated frames
+    expected_e_t = np.maximum(targets[:17, PEDAL_OFFSET + 0], targets[:17, PEDAL_OFFSET + 1])
+    expected_w_frame = 1.0 + boost * expected_e_t
+    # Exact peak transitions (frames 4 and 12): e_t == 1.0 -> weight == 4.0
+    assert expected_w_frame[4] == pytest.approx(1.0 + boost)
+    assert expected_w_frame[12] == pytest.approx(1.0 + boost)
+    # Tapered triangle neighbors (frames 2,3,5,6 and 10,11,13,14): 0 < e_t < 1
+    assert expected_w_frame[3] == pytest.approx(1.0 + 0.6 * boost)
+    assert expected_w_frame[2] == pytest.approx(1.0 + 0.2 * boost)
+    # Interior sustained pedal (frame 8) & off-pedal (frame 0): e_t == 0.0 -> weight == 1.0
+    assert expected_w_frame[8] == pytest.approx(1.0)
+    assert expected_w_frame[0] == pytest.approx(1.0)
+    # Overlapping re-pedal (frame 15): max(0.7, 0.9) == 0.9 (no double counting)
+    assert expected_w_frame[15] == pytest.approx(1.0 + 0.9 * boost)
+    np.testing.assert_allclose(ped_g_boost[:17, 2], expected_w_frame * ped_g_base[:17, 2], rtol=1e-5, atol=1e-7)
+
+    # Unannotated tail (pedal_mask == 0): exact zero gradient across all 3 channels
+    assert np.all(ped_g_boost[17:, :] == 0.0)
+
+    # Exact scalar pedal loss breakdown check (preserving valid_frames * NUM_PIANO_KEYS normalization & outer weight)
+    pred_ped = logits[:17, PEDAL_SLICE]
+    tgt_ped = targets_j[:17, PEDAL_SLICE]
+    raw_bce = np.asarray(optax.losses.sigmoid_binary_cross_entropy(pred_ped, tgt_ped))
+    ch_weights = np.stack(
+        [np.full(17, edge_w), np.full(17, edge_w), expected_w_frame], axis=-1
+    )
+    expected_loss_pedal = float(np.sum(raw_bce * ch_weights) / (17.0 * NUM_PIANO_KEYS))
+    bd_boost = compute_factored_loss_breakdown(
+        logits, targets_j, weights=weights, loss_options=opts_boost
+    )
+    bd_base = compute_factored_loss_breakdown(
+        logits, targets_j, weights=weights, loss_options=opts_base
+    )
+    assert float(bd_boost.pedal) == pytest.approx(expected_loss_pedal, rel=1e-5, abs=1e-7)
+    assert float(bd_boost.total - bd_base.total) == pytest.approx(
+        pedal_head_w * float(bd_boost.pedal - bd_base.pedal), rel=1e-5, abs=1e-7
+    )
+
+    # Extreme unannotated logits + max boost must never produce NaN
+    extreme_logits = logits.at[17:, PEDAL_SLICE].set(1e35)
+    bd_ext = compute_factored_loss_breakdown(
+        extreme_logits,
+        targets_j,
+        loss_options=LossOptions(pedal_frame_edge_boost=MAX_LOSS_OPTION_WEIGHT),
+    )
+    assert np.isfinite(float(bd_ext.pedal))
+    g_ext = jax.grad(
+        lambda l: compute_transcription_loss(
+            l, targets_j, loss_options=LossOptions(pedal_frame_edge_boost=MAX_LOSS_OPTION_WEIGHT)
+        )
+    )(extreme_logits)
+    assert bool(jnp.all(jnp.isfinite(g_ext)))
+    assert bool(jnp.all(g_ext[17:, PEDAL_SLICE] == 0.0))
+
+    # Label smoothing + FP16 target storage (grain_loader.py): python.rs::label_smoothing_sample
+    # & maestro_dataset.py clamp to [alpha, 1 - alpha], leaving intermediate ramp values (0.2, 0.6) unchanged!
+    alpha = 0.10
+    targets_ls = targets.copy()
+    targets_ls[:, PEDAL_SLICE] = np.clip(targets_ls[:, PEDAL_SLICE], alpha, 1.0 - alpha)
+    targets_ls = targets_ls.astype(np.float16).astype(np.float32)
+    targets_ls_j = jnp.asarray(targets_ls)
+
+    g_ls_base = jax.grad(
+        lambda l: compute_factored_loss_breakdown(
+            l,
+            targets_ls_j,
+            loss_options=LossOptions(
+                pedal_edge_weight=edge_w, pedal_frame_edge_boost=0.0, label_smoothing_alpha=alpha
+            ),
+        ).pedal
+    )(logits)
+    g_ls_boost = jax.grad(
+        lambda l: compute_factored_loss_breakdown(
+            l,
+            targets_ls_j,
+            loss_options=LossOptions(
+                pedal_edge_weight=edge_w, pedal_frame_edge_boost=boost, label_smoothing_alpha=alpha
+            ),
+        ).pedal
+    )(logits)
+
+    # Away from transitions (frames 0 and 8, smoothed ped_on=ped_off=alpha): smoothing floor cleanly removed -> 1.0x
+    assert float(g_ls_boost[0, PEDAL_OFFSET + 2]) == pytest.approx(
+        float(g_ls_base[0, PEDAL_OFFSET + 2]), rel=1e-6
+    )
+    assert float(g_ls_boost[8, PEDAL_OFFSET + 2]) == pytest.approx(
+        float(g_ls_base[8, PEDAL_OFFSET + 2]), rel=1e-6
+    )
+    # Intermediate ramp frames (frame 2 -> 0.2, frame 3 -> 0.6) preserved under clamping + FP16 storage!
+    assert float(g_ls_boost[2, PEDAL_OFFSET + 2]) == pytest.approx(
+        (1.0 + float(np.float16(0.2)) * boost) * float(g_ls_base[2, PEDAL_OFFSET + 2]), rel=1e-5
+    )
+    assert float(g_ls_boost[3, PEDAL_OFFSET + 2]) == pytest.approx(
+        (1.0 + float(np.float16(0.6)) * boost) * float(g_ls_base[3, PEDAL_OFFSET + 2]), rel=1e-5
+    )
+    # Peak transitions (frames 4 and 12, smoothed ped_on/off = 1 - alpha): inverted to exact 1.0 -> (1 + boost)x
+    assert float(g_ls_boost[4, PEDAL_OFFSET + 2]) == pytest.approx(
+        (1.0 + boost) * float(g_ls_base[4, PEDAL_OFFSET + 2]), rel=1e-5
+    )
+    assert float(g_ls_boost[12, PEDAL_OFFSET + 2]) == pytest.approx(
+        (1.0 + boost) * float(g_ls_base[12, PEDAL_OFFSET + 2]), rel=1e-5
+    )
+
+    # Float16-quantized smoothed floor (matching grain_loader.py float16 target storage) must stay exact 1.0x even at max boost
+    for q_alpha in (0.02, 0.15):
+        tgt_fp16_floor = (
+            jnp.zeros((T, PACKED_TARGET_DIM), dtype=jnp.float32)
+            .at[:, PEDAL_MASK_INDEX]
+            .set(1.0)
+            .at[:, PEDAL_SLICE]
+            .set(q_alpha)
+            .astype(jnp.float16)
+            .astype(jnp.float32)
+        )
+        g_q_base = jax.grad(
+            lambda l: compute_factored_loss_breakdown(
+                l,
+                tgt_fp16_floor,
+                loss_options=LossOptions(pedal_frame_edge_boost=0.0, label_smoothing_alpha=q_alpha),
+            ).pedal
+        )(logits)
+        g_q_max = jax.grad(
+            lambda l: compute_factored_loss_breakdown(
+                l,
+                tgt_fp16_floor,
+                loss_options=LossOptions(
+                    pedal_frame_edge_boost=MAX_LOSS_OPTION_WEIGHT,
+                    label_smoothing_alpha=q_alpha,
+                ),
+            ).pedal
+        )(logits)
+        np.testing.assert_allclose(
+            np.asarray(g_q_max[:, PEDAL_OFFSET + 2]),
+            np.asarray(g_q_base[:, PEDAL_OFFSET + 2]),
+            rtol=1e-6,
+            atol=1e-7,
+        )
+
+
+def test_arm_v_masked_soft_onset_validation_solo_distance_and_no_wraparound():
+    """Arm V (#98): validation, solo loud/soft 0-extra-weight, +/-5 frame window, >=6 cutoff, no circular wrap."""
+    # Validation checks
+    assert validate_loss_options(LossOptions(masked_soft_onset_boost=0.0)).masked_soft_onset_boost == 0.0
+    assert validate_loss_options(LossOptions(masked_soft_onset_boost=2.0)).masked_soft_onset_boost == 2.0
+    assert validate_loss_options(LossOptions(masked_soft_onset_max_weight=1.0)).masked_soft_onset_max_weight == 1.0
+    assert validate_loss_options(LossOptions(masked_soft_onset_max_weight=3.0)).masked_soft_onset_max_weight == 3.0
+    for bad_boost in (-0.01, -1.0, float("nan"), float("inf"), float("-inf"), MAX_LOSS_OPTION_WEIGHT + 1.0, True):
+        with pytest.raises(ValueError):
+            validate_loss_options(LossOptions(masked_soft_onset_boost=bad_boost))
+    for bad_max in (0.99, 0.5, 0.0, -1.0, float("nan"), float("inf"), float("-inf"), MAX_LOSS_OPTION_WEIGHT + 1.0, True):
+        with pytest.raises(ValueError):
+            validate_loss_options(LossOptions(masked_soft_onset_max_weight=bad_max))
+
+    T = 24
+    dt = 0.02
+    rng = np.random.default_rng(9801)
+    logits = jnp.asarray((-1.2 + 0.4 * rng.normal(size=(T, PACKED_HEAD_DIM))).astype(np.float32))
+    opts_base = LossOptions(held_key_onset_weight=2.5, soft_onset_boost=0.0, masked_soft_onset_boost=0.0)
+    opts_arm_v = LossOptions(
+        held_key_onset_weight=2.5,
+        soft_onset_boost=0.0,
+        masked_soft_onset_boost=2.0,
+        masked_soft_onset_max_weight=4.0,
+    )
+
+    # 1. Loud solo note (vel=100 at frame 10 -> pre-attack triangle frames 8, 9 have tgt_velocity == 0!):
+    #    MUST receive 0 extra weight across ALL frames including pre-attack triangle frames!
+    tgt_loud_solo = build_factored_targets(
+        [NoteEvent(onset_sec=10 * dt, offset_sec=16 * dt, key=30, velocity=100.0 / 127.0)],
+        num_frames=T,
+        duration_per_frame=dt,
+    )
+    assert tgt_loud_solo[8, ONSET_OFFSET + 30] > 0.1 and tgt_loud_solo[8, VELOCITY_OFFSET + 30] == 0.0
+    assert tgt_loud_solo[9, ONSET_OFFSET + 30] > 0.5 and tgt_loud_solo[9, VELOCITY_OFFSET + 30] == 0.0
+    tgt_loud_j = jnp.asarray(tgt_loud_solo)
+    bd_loud_base = compute_factored_loss_breakdown(logits, tgt_loud_j, loss_options=opts_base)
+    bd_loud_v = compute_factored_loss_breakdown(logits, tgt_loud_j, loss_options=opts_arm_v)
+    assert float(bd_loud_v.onset) == float(bd_loud_base.onset)
+    g_loud_base = jax.grad(lambda l: compute_factored_loss_breakdown(l, tgt_loud_j, loss_options=opts_base).onset)(logits)
+    g_loud_v = jax.grad(lambda l: compute_factored_loss_breakdown(l, tgt_loud_j, loss_options=opts_arm_v).onset)(logits)
+    assert np.array_equal(np.asarray(g_loud_v), np.asarray(g_loud_base))
+
+    # 2. Soft solo note (vel=35 at frame 10, no loud note within +/-5 frames): MUST receive 0 extra weight!
+    tgt_soft_solo = build_factored_targets(
+        [NoteEvent(onset_sec=10 * dt, offset_sec=16 * dt, key=15, velocity=35.0 / 127.0)],
+        num_frames=T,
+        duration_per_frame=dt,
+    )
+    tgt_soft_j = jnp.asarray(tgt_soft_solo)
+    bd_soft_base = compute_factored_loss_breakdown(logits, tgt_soft_j, loss_options=opts_base)
+    bd_soft_v = compute_factored_loss_breakdown(logits, tgt_soft_j, loss_options=opts_arm_v)
+    assert float(bd_soft_v.onset) == float(bd_soft_base.onset)
+    g_soft_base = jax.grad(lambda l: compute_factored_loss_breakdown(l, tgt_soft_j, loss_options=opts_base).onset)(logits)
+    g_soft_v = jax.grad(lambda l: compute_factored_loss_breakdown(l, tgt_soft_j, loss_options=opts_arm_v).onset)(logits)
+    assert np.array_equal(np.asarray(g_soft_v), np.asarray(g_soft_base))
+
+    # 3. Soft note >= 6 frames away from loud note (both +6 and -6): MUST receive 0 extra weight!
+    for loud_frame in (4, 16):  # soft note at frame 10 -> |10 - loud_frame| == 6
+        tgt_far = jnp.asarray(
+            build_factored_targets(
+                [
+                    NoteEvent(onset_sec=10 * dt, offset_sec=15 * dt, key=15, velocity=35.0 / 127.0),
+                    NoteEvent(onset_sec=loud_frame * dt, offset_sec=(loud_frame + 4) * dt, key=50, velocity=100.0 / 127.0),
+                ],
+                num_frames=T,
+                duration_per_frame=dt,
+            )
+        )
+        g_far_base = jax.grad(lambda l: compute_factored_loss_breakdown(l, tgt_far, loss_options=opts_base).onset)(logits)
+        g_far_v = jax.grad(lambda l: compute_factored_loss_breakdown(l, tgt_far, loss_options=opts_arm_v).onset)(logits)
+        assert np.array_equal(np.asarray(g_far_v), np.asarray(g_far_base))
+
+    # 4. Boundary contrast & softness thresholds: Delta v <= 25 (e.g. 60 vs 35) or soft vel >= 65 (e.g. 115 vs 65) -> 0 extra weight
+    for vel_soft, vel_loud in ((35.0, 60.0), (65.0, 120.0)):
+        tgt_thresh = jnp.asarray(
+            build_factored_targets(
+                [
+                    NoteEvent(onset_sec=10 * dt, offset_sec=15 * dt, key=15, velocity=vel_soft / 127.0),
+                    NoteEvent(onset_sec=10 * dt, offset_sec=15 * dt, key=50, velocity=vel_loud / 127.0),
+                ],
+                num_frames=T,
+                duration_per_frame=dt,
+            )
+        )
+        g_thr_base = jax.grad(lambda l: compute_factored_loss_breakdown(l, tgt_thresh, loss_options=opts_base).onset)(logits)
+        g_thr_v = jax.grad(lambda l: compute_factored_loss_breakdown(l, tgt_thresh, loss_options=opts_arm_v).onset)(logits)
+        assert np.array_equal(np.asarray(g_thr_v), np.asarray(g_thr_base))
+
+    # 5. No circular wraparound between frame 0 and frame T-1 (in either direction)
+    for soft_frame, loud_frame in ((0, T - 1), (T - 1, 0), (1, T - 2), (T - 2, 1)):
+        tgt_edge = jnp.asarray(
+            build_factored_targets(
+                [
+                    NoteEvent(onset_sec=soft_frame * dt, offset_sec=(soft_frame + 2) * dt, key=12, velocity=35.0 / 127.0),
+                    NoteEvent(onset_sec=loud_frame * dt, offset_sec=(loud_frame + 2) * dt, key=60, velocity=100.0 / 127.0),
+                ],
+                num_frames=T,
+                duration_per_frame=dt,
+            )
+        )
+        g_edge_base = jax.grad(lambda l: compute_factored_loss_breakdown(l, tgt_edge, loss_options=opts_base).onset)(logits)
+        g_edge_v = jax.grad(lambda l: compute_factored_loss_breakdown(l, tgt_edge, loss_options=opts_arm_v).onset)(logits)
+        assert np.array_equal(np.asarray(g_edge_v), np.asarray(g_edge_base))
+
+
+def test_arm_v_triangle_propagation_capping_held_keys_restrike_and_batched_jit():
+    """Arm V (#98): boosts entire +/-2 onset triangle, caps combined weight, preserves held_key_onset_weight, handles FP16/re-strikes & batched JIT."""
+    T = 24
+    dt = 0.02
+    rng = np.random.default_rng(9802)
+    logits = jnp.asarray((-1.0 + 0.35 * rng.normal(size=(T, PACKED_HEAD_DIM))).astype(np.float32))
+
+    # Soft note (vel=35) at frame 10 (held 10..18) on key 15 + loud note (vel=100) at frame 5 (+5 boundary) on key 50 (held 5..18)
+    # Contrast = clip((65 - 25)/25, 0, 1) = 1.0; soft_gate = clip((65 - 35)/20, 0, 1) = 1.0 -> bonus = boost
+    tgt_np = build_factored_targets(
+        [
+            NoteEvent(onset_sec=10 * dt, offset_sec=18 * dt, key=15, velocity=35.0 / 127.0),
+            NoteEvent(onset_sec=5 * dt, offset_sec=18 * dt, key=50, velocity=100.0 / 127.0),
+        ],
+        num_frames=T,
+        duration_per_frame=dt,
+    )
+    # Pass velocity column through float16 quantization to verify clean MIDI-bin snapping
+    tgt_np[:, VELOCITY_SLICE] = tgt_np[:, VELOCITY_SLICE].astype(np.float16).astype(np.float32)
+    tgt_j = jnp.asarray(tgt_np)
+
+    # Verify all 5 Kong triangle frames (8, 9, 10, 11, 12) around frame 10 have tgt_onset > 0.055
+    assert np.all(tgt_np[8:13, ONSET_OFFSET + 15] > 0.15)
+    assert tgt_np[7, ONSET_OFFSET + 15] == 0.0 and tgt_np[13, ONSET_OFFSET + 15] == 0.0
+
+    # A. Exact triangle boost without hitting cap (soft_onset_boost=0.0, boost=1.5, max_weight=3.0 -> 2.5x on all 5 frames)
+    held_w = 2.5
+    boost = 1.5
+    opts_no_v = LossOptions(held_key_onset_weight=held_w, soft_onset_boost=0.0, masked_soft_onset_boost=0.0)
+    opts_with_v = LossOptions(
+        held_key_onset_weight=held_w,
+        soft_onset_boost=0.0,
+        masked_soft_onset_boost=boost,
+        masked_soft_onset_max_weight=3.0,
+    )
+    g_no_v = np.asarray(
+        jax.grad(lambda l: compute_factored_loss_breakdown(l, tgt_j, loss_options=opts_no_v).onset)(logits)
+    )
+    g_with_v = np.asarray(
+        jax.grad(lambda l: compute_factored_loss_breakdown(l, tgt_j, loss_options=opts_with_v).onset)(logits)
+    )
+
+    # Entire +/-2 onset triangle (including pre-attack frames 8 & 9 where tgt_velocity == 0!) gets (1 + boost) = 2.5x
+    np.testing.assert_allclose(
+        g_with_v[8:13, ONSET_OFFSET + 15],
+        (1.0 + boost) * g_no_v[8:13, ONSET_OFFSET + 15],
+        rtol=1e-5,
+        atol=1e-7,
+    )
+    # Non-attack held frames on BOTH soft key (frames 13..17) and loud key (frames 8..17) stay 100% untouched at held_key_onset_weight=2.5!
+    g_unit = np.asarray(jax.grad(lambda l: compute_factored_loss_breakdown(l, tgt_j).onset)(logits))
+    np.testing.assert_allclose(g_with_v[13:18, ONSET_OFFSET + 15], g_no_v[13:18, ONSET_OFFSET + 15], rtol=1e-6)
+    np.testing.assert_allclose(g_with_v[13:18, ONSET_OFFSET + 15], held_w * g_unit[13:18, ONSET_OFFSET + 15], rtol=1e-5)
+    np.testing.assert_allclose(g_with_v[:, ONSET_OFFSET + 50], g_no_v[:, ONSET_OFFSET + 50], rtol=1e-6)
+    np.testing.assert_allclose(g_with_v[8:18, ONSET_OFFSET + 50], held_w * g_unit[8:18, ONSET_OFFSET + 50], rtol=1e-5)
+
+    # B. Intermediate contrast (Delta v = 45 -> 0.8) & soft_gate (vel = 60 -> 0.25) math check:
+    #    soft vel=60, loud vel=105 at frame 10 -> bonus = boost * 0.8 * 0.25 = 0.2 * boost
+    tgt_mid = jnp.asarray(
+        build_factored_targets(
+            [
+                NoteEvent(onset_sec=10 * dt, offset_sec=16 * dt, key=15, velocity=60.0 / 127.0),
+                NoteEvent(onset_sec=12 * dt, offset_sec=16 * dt, key=50, velocity=105.0 / 127.0),
+            ],
+            num_frames=T,
+            duration_per_frame=dt,
+        )
+    )
+    g_mid_base = np.asarray(
+        jax.grad(lambda l: compute_factored_loss_breakdown(l, tgt_mid, loss_options=opts_no_v).onset)(logits)
+    )
+    g_mid_v = np.asarray(
+        jax.grad(lambda l: compute_factored_loss_breakdown(l, tgt_mid, loss_options=opts_with_v).onset)(logits)
+    )
+    np.testing.assert_allclose(
+        g_mid_v[8:13, ONSET_OFFSET + 15],
+        (1.0 + 0.2 * boost) * g_mid_base[8:13, ONSET_OFFSET + 15],
+        rtol=1e-5,
+        atol=1e-7,
+    )
+
+    # C. Capping with soft_onset_boost=1.0 + masked_soft_onset_boost=2.5 and max_weight=3.0
+    max_w = 3.0
+    opts_capped = LossOptions(
+        held_key_onset_weight=held_w,
+        soft_onset_boost=1.0,
+        masked_soft_onset_boost=2.5,
+        masked_soft_onset_max_weight=max_w,
+    )
+    g_capped = np.asarray(
+        jax.grad(lambda l: compute_factored_loss_breakdown(l, tgt_j, loss_options=opts_capped).onset)(logits)
+    )
+    # Every frame in the 5-frame positive triangle (both attack frame 10 with soft_onset_boost and side frames 8,9,11,12) caps at 3.0x unit weight
+    np.testing.assert_allclose(
+        g_capped[8:13, ONSET_OFFSET + 15],
+        max_w * g_unit[8:13, ONSET_OFFSET + 15],
+        rtol=1e-5,
+        atol=1e-7,
+    )
+
+    # Small max_weight below existing soft_onset_boost weight must NEVER reduce existing onset_weight
+    opts_small_cap = LossOptions(
+        held_key_onset_weight=held_w,
+        soft_onset_boost=1.0,
+        masked_soft_onset_boost=0.05,
+        masked_soft_onset_max_weight=1.1,
+    )
+    opts_soft_only = LossOptions(held_key_onset_weight=held_w, soft_onset_boost=1.0)
+    g_soft_only = np.asarray(
+        jax.grad(lambda l: compute_factored_loss_breakdown(l, tgt_j, loss_options=opts_soft_only).onset)(logits)
+    )
+    g_small_cap = np.asarray(
+        jax.grad(lambda l: compute_factored_loss_breakdown(l, tgt_j, loss_options=opts_small_cap).onset)(logits)
+    )
+    # At attack frame 10, soft_onset_boost=1.0 already gave weight ~1.4488 > 1.1 -> preserved!
+    assert abs(g_small_cap[10, ONSET_OFFSET + 15]) == pytest.approx(
+        abs(g_soft_only[10, ONSET_OFFSET + 15]), rel=1e-6
+    )
+
+    # D. Complete BCE calibration: at Bayes-optimal logit = log(y / (1 - y)) on sub-frame ramp y=0.6, gradient is exact 0.0!
+    y_ramp = float(tgt_np[9, ONSET_OFFSET + 15])
+    assert 0.5 < y_ramp < 0.7
+    cal_logits = logits.at[9, ONSET_OFFSET + 15].set(math.log(y_ramp / (1.0 - y_ramp)))
+    g_cal = jax.grad(lambda l: compute_factored_loss_breakdown(l, tgt_j, loss_options=opts_capped).onset)(
+        cal_logits
+    )
+    assert float(g_cal[9, ONSET_OFFSET + 15]) == pytest.approx(0.0, abs=1e-6)
+
+    # E. Same-key re-strike trap: loud note (vel=100) active frames 2..10 on key 15, soft re-strike (vel=35) at frame 10
+    #    while key 50 strikes loud (vel=100) at frame 10 -> pre-attack frames 8,9 on key 15 hold vel=100/127,
+    #    yet attack-only contrast propagation still boosts frames 8..12 on key 15!
+    tgt_restrike = jnp.asarray(
+        build_factored_targets(
+            [
+                NoteEvent(onset_sec=2 * dt, offset_sec=10 * dt, key=15, velocity=100.0 / 127.0),
+                NoteEvent(onset_sec=10 * dt, offset_sec=18 * dt, key=15, velocity=35.0 / 127.0),
+                NoteEvent(onset_sec=10 * dt, offset_sec=18 * dt, key=50, velocity=100.0 / 127.0),
+            ],
+            num_frames=T,
+            duration_per_frame=dt,
+        )
+    )
+    assert float(tgt_restrike[8, VELOCITY_OFFSET + 15]) == pytest.approx(100.0 / 127.0, abs=1e-5)
+    assert float(tgt_restrike[9, VELOCITY_OFFSET + 15]) == pytest.approx(100.0 / 127.0, abs=1e-5)
+    g_rs_base = np.asarray(
+        jax.grad(lambda l: compute_factored_loss_breakdown(l, tgt_restrike, loss_options=opts_no_v).onset)(logits)
+    )
+    g_rs_v = np.asarray(
+        jax.grad(lambda l: compute_factored_loss_breakdown(l, tgt_restrike, loss_options=opts_with_v).onset)(logits)
+    )
+    np.testing.assert_allclose(
+        g_rs_v[8:13, ONSET_OFFSET + 15],
+        (1.0 + boost) * g_rs_base[8:13, ONSET_OFFSET + 15],
+        rtol=1e-5,
+        atol=1e-7,
+    )
+
+    # Close same-key re-strikes: verify nearest-attack shoulder ownership for 1-frame and 3-frame gaps
+    # in BOTH directions (soft->loud and loud->soft), plus fractional-frame 0.04 tail support and half-up rounding!
+    #
+    # (i) 3-frame gap soft (t=9) -> loud (t=12) on key 15 (with loud companion at t=10 on key 50):
+    #     frames 7,8,9,10 belong to soft attack at 9 -> (1 + boost)x; frames 11,12,13,14 belong to loud attack at 12 -> 1.0x!
+    tgt_gap3_sl = jnp.asarray(
+        build_factored_targets(
+            [
+                NoteEvent(onset_sec=9 * dt, offset_sec=11 * dt, key=15, velocity=35.0 / 127.0),
+                NoteEvent(onset_sec=12 * dt, offset_sec=18 * dt, key=15, velocity=100.0 / 127.0),
+                NoteEvent(onset_sec=10 * dt, offset_sec=18 * dt, key=50, velocity=100.0 / 127.0),
+            ],
+            num_frames=T,
+            duration_per_frame=dt,
+        )
+    )
+    assert float(tgt_gap3_sl[10, ONSET_OFFSET + 15]) > 0.1 and float(tgt_gap3_sl[11, ONSET_OFFSET + 15]) > 0.1
+    g_g3_sl_base = np.asarray(
+        jax.grad(lambda l: compute_factored_loss_breakdown(l, tgt_gap3_sl, loss_options=opts_no_v).onset)(logits)
+    )
+    g_g3_sl_v = np.asarray(
+        jax.grad(lambda l: compute_factored_loss_breakdown(l, tgt_gap3_sl, loss_options=opts_with_v).onset)(logits)
+    )
+    np.testing.assert_allclose(
+        g_g3_sl_v[7:11, ONSET_OFFSET + 15],
+        (1.0 + boost) * g_g3_sl_base[7:11, ONSET_OFFSET + 15],
+        rtol=1e-5,
+    )
+    np.testing.assert_allclose(
+        g_g3_sl_v[11:15, ONSET_OFFSET + 15],
+        g_g3_sl_base[11:15, ONSET_OFFSET + 15],
+        rtol=1e-6,
+    )
+
+    # (ii) 3-frame gap loud (t=9) -> soft (t=12) on key 15:
+    #      frames 7,8,9,10 belong to loud attack at 9 -> 1.0x; frames 11,12,13,14 belong to soft attack at 12 -> (1 + boost)x!
+    tgt_gap3_ls = jnp.asarray(
+        build_factored_targets(
+            [
+                NoteEvent(onset_sec=9 * dt, offset_sec=11 * dt, key=15, velocity=100.0 / 127.0),
+                NoteEvent(onset_sec=12 * dt, offset_sec=18 * dt, key=15, velocity=35.0 / 127.0),
+                NoteEvent(onset_sec=10 * dt, offset_sec=18 * dt, key=50, velocity=100.0 / 127.0),
+            ],
+            num_frames=T,
+            duration_per_frame=dt,
+        )
+    )
+    g_g3_ls_base = np.asarray(
+        jax.grad(lambda l: compute_factored_loss_breakdown(l, tgt_gap3_ls, loss_options=opts_no_v).onset)(logits)
+    )
+    g_g3_ls_v = np.asarray(
+        jax.grad(lambda l: compute_factored_loss_breakdown(l, tgt_gap3_ls, loss_options=opts_with_v).onset)(logits)
+    )
+    np.testing.assert_allclose(
+        g_g3_ls_v[7:11, ONSET_OFFSET + 15],
+        g_g3_ls_base[7:11, ONSET_OFFSET + 15],
+        rtol=1e-6,
+    )
+    np.testing.assert_allclose(
+        g_g3_ls_v[11:15, ONSET_OFFSET + 15],
+        (1.0 + boost) * g_g3_ls_base[11:15, ONSET_OFFSET + 15],
+        rtol=1e-5,
+    )
+
+    # (iii) 1-frame gap soft (t=9) -> loud (t=10) on key 15:
+    #       frames 7,8,9 belong to soft attack at 9 -> (1 + boost)x; frames 10,11,12 belong to loud attack at 10 -> 1.0x!
+    tgt_gap1_sl = jnp.asarray(
+        build_factored_targets(
+            [
+                NoteEvent(onset_sec=9 * dt, offset_sec=10 * dt, key=15, velocity=35.0 / 127.0),
+                NoteEvent(onset_sec=10 * dt, offset_sec=18 * dt, key=15, velocity=100.0 / 127.0),
+            ],
+            num_frames=T,
+            duration_per_frame=dt,
+        )
+    )
+    g_g1_sl_base = np.asarray(
+        jax.grad(lambda l: compute_factored_loss_breakdown(l, tgt_gap1_sl, loss_options=opts_no_v).onset)(logits)
+    )
+    g_g1_sl_v = np.asarray(
+        jax.grad(lambda l: compute_factored_loss_breakdown(l, tgt_gap1_sl, loss_options=opts_with_v).onset)(logits)
+    )
+    np.testing.assert_allclose(
+        g_g1_sl_v[7:10, ONSET_OFFSET + 15],
+        (1.0 + boost) * g_g1_sl_base[7:10, ONSET_OFFSET + 15],
+        rtol=1e-5,
+    )
+    np.testing.assert_allclose(
+        g_g1_sl_v[10:13, ONSET_OFFSET + 15],
+        g_g1_sl_base[10:13, ONSET_OFFSET + 15],
+        rtol=1e-6,
+    )
+
+    # (iv) 1-frame gap loud (t=9) -> soft (t=10) on key 15:
+    #      frames 7,8,9 belong to loud attack at 9 -> 1.0x; frames 10,11,12 belong to soft attack at 10 -> (1 + boost)x!
+    tgt_gap1_ls = jnp.asarray(
+        build_factored_targets(
+            [
+                NoteEvent(onset_sec=9 * dt, offset_sec=10 * dt, key=15, velocity=100.0 / 127.0),
+                NoteEvent(onset_sec=10 * dt, offset_sec=18 * dt, key=15, velocity=35.0 / 127.0),
+            ],
+            num_frames=T,
+            duration_per_frame=dt,
+        )
+    )
+    g_g1_ls_base = np.asarray(
+        jax.grad(lambda l: compute_factored_loss_breakdown(l, tgt_gap1_ls, loss_options=opts_no_v).onset)(logits)
+    )
+    g_g1_ls_v = np.asarray(
+        jax.grad(lambda l: compute_factored_loss_breakdown(l, tgt_gap1_ls, loss_options=opts_with_v).onset)(logits)
+    )
+    np.testing.assert_allclose(
+        g_g1_ls_v[7:10, ONSET_OFFSET + 15],
+        g_g1_ls_base[7:10, ONSET_OFFSET + 15],
+        rtol=1e-6,
+    )
+    np.testing.assert_allclose(
+        g_g1_ls_v[10:13, ONSET_OFFSET + 15],
+        (1.0 + boost) * g_g1_ls_base[10:13, ONSET_OFFSET + 15],
+        rtol=1e-5,
+    )
+
+    # (v) Fractional-frame onset at 10.4 frames (tgt_onset[8] == 0.04 <= 0.055) + half-up rounding (64.5/127 -> 65 -> 0 bonus):
+    tgt_frac = jnp.asarray(
+        build_factored_targets(
+            [
+                NoteEvent(onset_sec=10.4 * dt, offset_sec=16 * dt, key=15, velocity=35.0 / 127.0),
+                NoteEvent(onset_sec=10 * dt, offset_sec=16 * dt, key=50, velocity=100.0 / 127.0),
+                # Half-up tie 64.5 / 127.0 rounds UP to MIDI 65 (matching labels.py:235), so soft_gate == 0.0!
+                NoteEvent(onset_sec=10 * dt, offset_sec=16 * dt, key=25, velocity=64.5 / 127.0),
+            ],
+            num_frames=T,
+            duration_per_frame=dt,
+        )
+    )
+    assert float(tgt_frac[8, ONSET_OFFSET + 15]) == pytest.approx(0.04, abs=1e-5)
+    g_frac_base = np.asarray(
+        jax.grad(lambda l: compute_factored_loss_breakdown(l, tgt_frac, loss_options=opts_no_v).onset)(logits)
+    )
+    g_frac_v = np.asarray(
+        jax.grad(lambda l: compute_factored_loss_breakdown(l, tgt_frac, loss_options=opts_with_v).onset)(logits)
+    )
+    # All positive triangle frames 8..12 (including the 0.04 fractional tail at frame 8!) get (1 + boost)x
+    np.testing.assert_allclose(
+        g_frac_v[8:13, ONSET_OFFSET + 15],
+        (1.0 + boost) * g_frac_base[8:13, ONSET_OFFSET + 15],
+        rtol=1e-5,
+    )
+    # Half-up rounded 64.5 -> 65 on key 25 receives exact 0 bonus (1.0x)
+    np.testing.assert_allclose(
+        g_frac_v[:, ONSET_OFFSET + 25],
+        g_frac_base[:, ONSET_OFFSET + 25],
+        rtol=1e-6,
+    )
+
+    # F. Batched (B, T, 88) vs unbatched (T, 88) parity + zero cross-batch bleed under jax.jit + jax.value_and_grad
+    tgt_with_pedal = jnp.asarray(
+        build_factored_targets(
+            [
+                NoteEvent(onset_sec=10 * dt, offset_sec=18 * dt, key=15, velocity=35.0 / 127.0),
+                NoteEvent(onset_sec=5 * dt, offset_sec=18 * dt, key=50, velocity=100.0 / 127.0),
+            ],
+            num_frames=T,
+            duration_per_frame=dt,
+            pedals=[PedalEvent(onset_sec=4 * dt, offset_sec=16 * dt)],
+            has_pedal=True,
+        )
+    )
+    tgt_solo_soft = jnp.asarray(
+        build_factored_targets(
+            [NoteEvent(onset_sec=10 * dt, offset_sec=18 * dt, key=15, velocity=35.0 / 127.0)],
+            num_frames=T,
+            duration_per_frame=dt,
+            has_pedal=True,
+        )
+    )
+    tgt_empty = jnp.zeros((T, PACKED_TARGET_DIM), dtype=jnp.float32).at[:, PEDAL_MASK_INDEX].set(1.0)
+    batched_targets = jnp.stack([tgt_with_pedal, tgt_solo_soft, tgt_empty], axis=0)
+    batched_logits = jnp.asarray(rng.normal(size=(3, T, PACKED_HEAD_DIM)).astype(np.float32))
+
+    opts_both = LossOptions(
+        held_key_onset_weight=2.5,
+        soft_onset_boost=1.0,
+        pedal_edge_weight=2.5,
+        pedal_frame_edge_boost=2.0,
+        masked_soft_onset_boost=1.5,
+        masked_soft_onset_max_weight=3.0,
+    )
+    # Test full total loss + grads under jax.jit + jax.value_and_grad
+    jit_total_vg = jax.jit(
+        jax.value_and_grad(
+            lambda l, y: compute_transcription_loss(
+                l, y, weights=DEFAULT_TRAIN_LOSS_WEIGHTS, loss_options=opts_both
+            )
+        )
+    )
+    total_b, total_grad_b = jit_total_vg(batched_logits, batched_targets)
+    assert jnp.isfinite(total_b) and bool(jnp.all(jnp.isfinite(total_grad_b)))
+
+    # On BCE heads (onset, offset, frame, pedal), batched (B, T, ...) matches exact mean of unbatched (T, ...)
+    bce_weights = {**DEFAULT_TRAIN_LOSS_WEIGHTS, "velocity": 0.0}
+    jit_bce_vg = jax.jit(
+        jax.value_and_grad(
+            lambda l, y: compute_transcription_loss(
+                l, y, weights=bce_weights, loss_options=opts_both
+            )
+        )
+    )
+    loss_batched, grad_batched = jit_bce_vg(batched_logits, batched_targets)
+    indiv = [jit_bce_vg(batched_logits[b], batched_targets[b]) for b in range(3)]
+    expected_mean_loss = float(np.mean([float(v) for v, _ in indiv]))
+    assert float(loss_batched) == pytest.approx(expected_mean_loss, rel=1e-5, abs=1e-6)
+    for b in range(3):
+        np.testing.assert_allclose(
+            np.asarray(grad_batched[b]),
+            np.asarray(indiv[b][1]) / 3.0,
+            rtol=1e-5,
+            atol=1e-6,
+        )
+
+
+def test_train_cli_arms_pv_flags_and_vmap_620ch_mixed_pedal_jit():
+    """CLI flags parse/validate cleanly and jit(value_and_grad(mean(vmap(...)))) handles mixed pedal validity & 620-ch targets."""
+    defaults = train_module.parse_args([])
+    assert defaults.pedal_frame_edge_boost == 0.0
+    assert defaults.masked_soft_onset_boost == 0.0
+    assert defaults.masked_soft_onset_max_weight == pytest.approx(3.0)
+
+    parsed = train_module.parse_args(
+        [
+            "--pedal-frame-edge-boost",
+            "2.0",
+            "--masked-soft-onset-boost",
+            "1.5",
+            "--masked-soft-onset-max-weight",
+            "3.5",
+        ]
+    )
+    assert parsed.pedal_frame_edge_boost == pytest.approx(2.0)
+    assert parsed.masked_soft_onset_boost == pytest.approx(1.5)
+    assert parsed.masked_soft_onset_max_weight == pytest.approx(3.5)
+
+    for bad_argv in (
+        ["--pedal-frame-edge-boost", "-0.1"],
+        ["--pedal-frame-edge-boost", "nan"],
+        ["--pedal-frame-edge-boost", "inf"],
+        ["--pedal-frame-edge-boost", "2e6"],
+        ["--masked-soft-onset-boost", "-0.1"],
+        ["--masked-soft-onset-boost", "nan"],
+        ["--masked-soft-onset-boost", "inf"],
+        ["--masked-soft-onset-boost", "2e6"],
+        ["--masked-soft-onset-max-weight", "0.99"],
+        ["--masked-soft-onset-max-weight", "0.0"],
+        ["--masked-soft-onset-max-weight", "-1.0"],
+        ["--masked-soft-onset-max-weight", "nan"],
+        ["--masked-soft-onset-max-weight", "inf"],
+    ):
+        with pytest.raises(SystemExit):
+            train_module.parse_args(bad_argv)
+
+    # Training-loop path: jax.jit(jax.value_and_grad(mean(jax.vmap(...)))) over 7-head 620-ch targets
+    # with mixed pedal validity (annotated, partially annotated, and unannotated windows)
+    rng = np.random.default_rng(2070)
+    T = 20
+    dt = 0.02
+    w0_444 = build_factored_targets(
+        [
+            NoteEvent(onset_sec=8 * dt, offset_sec=16 * dt, key=20, velocity=35.0 / 127.0),
+            NoteEvent(onset_sec=9 * dt, offset_sec=16 * dt, key=55, velocity=105.0 / 127.0),
+        ],
+        num_frames=T,
+        duration_per_frame=dt,
+        pedals=[PedalEvent(onset_sec=6 * dt, offset_sec=15 * dt)],
+        has_pedal=True,
+    )
+    w1_444 = build_factored_targets(
+        [NoteEvent(onset_sec=10 * dt, offset_sec=15 * dt, key=32, velocity=40.0 / 127.0)],
+        num_frames=T,
+        duration_per_frame=dt,
+        pedals=[PedalEvent(onset_sec=4 * dt, offset_sec=12 * dt)],
+        has_pedal=True,
+    )
+    w1_444[14:, PEDAL_MASK_INDEX] = 0.0  # partial pedal validity
+    w2_444 = build_factored_targets(
+        [NoteEvent(onset_sec=6 * dt, offset_sec=14 * dt, key=40, velocity=90.0 / 127.0)],
+        num_frames=T,
+        duration_per_frame=dt,
+        has_pedal=False,  # completely unannotated pedal window
+    )
+
+    batch_620 = np.zeros((3, T, PACKED_TARGET_WITH_KEY_RELEASE_DIM), dtype=np.float32)
+    for b, w444 in enumerate((w0_444, w1_444, w2_444)):
+        batch_620[b, :, :PACKED_TARGET_DIM] = w444
+        batch_620[b, :, PACKED_TARGET_DIM : PACKED_TARGET_DIM + NUM_PIANO_KEYS] = w444[:, OFFSET_SLICE]
+        batch_620[b, :, PACKED_TARGET_DIM + NUM_PIANO_KEYS :] = w444[:, FRAME_SLICE]
+    targets_620 = jnp.asarray(batch_620)
+
+    logits_7 = TranscriptionHeads(
+        onset=jnp.asarray(rng.normal(size=(3, T, NUM_PIANO_KEYS)).astype(np.float32)),
+        offset=jnp.asarray(rng.normal(size=(3, T, NUM_PIANO_KEYS)).astype(np.float32)),
+        frame=jnp.asarray(rng.normal(size=(3, T, NUM_PIANO_KEYS)).astype(np.float32)),
+        velocity=jnp.asarray(rng.normal(size=(3, T, NUM_PIANO_KEYS)).astype(np.float32)),
+        pedal=jnp.asarray(rng.normal(size=(3, T, NUM_PEDAL_CHANNELS)).astype(np.float32)),
+        key_offset=jnp.asarray(rng.normal(size=(3, T, NUM_PIANO_KEYS)).astype(np.float32)),
+        key_frame=jnp.asarray(rng.normal(size=(3, T, NUM_PIANO_KEYS)).astype(np.float32)),
+    )
+    opts_pv = LossOptions(
+        **{
+            **DEFAULT_TRAIN_LOSS_OPTIONS.__dict__,
+            "pedal_frame_edge_boost": 2.0,
+            "masked_soft_onset_boost": 1.5,
+            "masked_soft_onset_max_weight": 3.0,
+        }
+    )
+
+    def _per_sample(lg, y):
+        return compute_transcription_loss(
+            lg, y, weights=DEFAULT_TRAIN_LOSS_WEIGHTS, loss_options=opts_pv
+        )
+
+    jit_vmap_vg = jax.jit(
+        jax.value_and_grad(lambda lg, y: jnp.mean(jax.vmap(_per_sample)(lg, y)))
+    )
+    vmap_loss, vmap_grads = jit_vmap_vg(logits_7, targets_620)
+    assert jnp.isfinite(vmap_loss)
+    for head in ("onset", "offset", "frame", "velocity", "pedal", "key_offset", "key_frame"):
+        g_h = getattr(vmap_grads, head)
+        assert bool(jnp.all(jnp.isfinite(g_h)))
+
+    # Match per-window individual value_and_grad exactly and verify zero pedal grad where pedal_mask==0
+    indiv_vg = [
+        jax.value_and_grad(_per_sample)(
+            jax.tree_util.tree_map(lambda x, idx=b: x[idx], logits_7),
+            targets_620[b],
+        )
+        for b in range(3)
+    ]
+    assert float(vmap_loss) == pytest.approx(
+        float(np.mean([float(lv) for lv, _ in indiv_vg])), rel=1e-5, abs=1e-6
+    )
+    assert bool(jnp.all(vmap_grads.pedal[1, 14:, :] == 0.0))
+    assert bool(jnp.all(vmap_grads.pedal[2, :, :] == 0.0))
+    for b in range(3):
+        for head in ("onset", "offset", "frame", "velocity", "pedal", "key_offset", "key_frame"):
+            np.testing.assert_allclose(
+                np.asarray(getattr(vmap_grads, head)[b]),
+                np.asarray(getattr(indiv_vg[b][1], head)) / 3.0,
+                rtol=1e-5,
+                atol=1e-6,
+            )

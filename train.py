@@ -1812,6 +1812,9 @@ def main():
             label_smoothing_alpha=float(transform_settings.label_smoothing_alpha),
             active_offset_neg_weight=args.active_offset_neg_weight,
             finger_release_weight=args.finger_release_weight,
+            pedal_frame_edge_boost=args.pedal_frame_edge_boost,
+            masked_soft_onset_boost=args.masked_soft_onset_boost,
+            masked_soft_onset_max_weight=args.masked_soft_onset_max_weight,
         )
     )
 
@@ -1869,6 +1872,9 @@ def main():
     h_params["train/active_offset_neg_weight"] = float(loss_options.active_offset_neg_weight)
     h_params["train/pedal_edge_weight"] = float(loss_options.pedal_edge_weight)
     h_params["train/finger_release_weight"] = float(loss_options.finger_release_weight)
+    h_params["train/pedal_frame_edge_boost"] = float(loss_options.pedal_frame_edge_boost)
+    h_params["train/masked_soft_onset_boost"] = float(loss_options.masked_soft_onset_boost)
+    h_params["train/masked_soft_onset_max_weight"] = float(loss_options.masked_soft_onset_max_weight)
     summary_writer.add_hparams(h_params, {})
 
     sample_rate = AudioToMidiDatasetLoader.SAMPLE_RATE

@@ -623,6 +623,35 @@ def build_arg_parser(current_directory: Optional[Path] = None) -> argparse.Argum
         ),
     )
     parser.add_argument(
+        "--pedal-frame-edge-boost",
+        type=float,
+        default=DEFAULT_TRAIN_LOSS_OPTIONS.pedal_frame_edge_boost,
+        help=(
+            "Transition-neighborhood boost >= 0.0 for pedal_frame BCE around pedal onset/offset "
+            f"triangles (1 + boost * max(ped_on, ped_off); default: {DEFAULT_TRAIN_LOSS_OPTIONS.pedal_frame_edge_boost})."
+        ),
+    )
+    parser.add_argument(
+        "--masked-soft-onset-boost",
+        type=float,
+        default=DEFAULT_TRAIN_LOSS_OPTIONS.masked_soft_onset_boost,
+        help=(
+            "Relative-velocity-contrast onset BCE boost >= 0.0 across +/-2-frame onset triangles "
+            "of soft notes (MIDI vel < 65) within +/-5 frames of a louder attack (Delta vel > 25; "
+            f"default: {DEFAULT_TRAIN_LOSS_OPTIONS.masked_soft_onset_boost})."
+        ),
+    )
+    parser.add_argument(
+        "--masked-soft-onset-max-weight",
+        type=float,
+        default=DEFAULT_TRAIN_LOSS_OPTIONS.masked_soft_onset_max_weight,
+        help=(
+            "Upper cap >= 1.0 on onset_weight after adding --masked-soft-onset-boost on positive "
+            "onset triangles (never lowers an already-larger onset_weight; excludes --onset-pos-weight; "
+            f"default: {DEFAULT_TRAIN_LOSS_OPTIONS.masked_soft_onset_max_weight})."
+        ),
+    )
+    parser.add_argument(
         "--rir-dir",
         type=Path,
         default=None,
@@ -866,6 +895,9 @@ def parse_args(
                 label_smoothing_alpha=0.0,
                 active_offset_neg_weight=args.active_offset_neg_weight,
                 finger_release_weight=args.finger_release_weight,
+                pedal_frame_edge_boost=args.pedal_frame_edge_boost,
+                masked_soft_onset_boost=args.masked_soft_onset_boost,
+                masked_soft_onset_max_weight=args.masked_soft_onset_max_weight,
             )
         )
     except ValueError as exc:

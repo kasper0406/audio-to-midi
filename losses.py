@@ -100,14 +100,17 @@ MAX_LABEL_SMOOTHING_ALPHA: float = 0.25
 
 @dataclass(frozen=True)
 class LossOptions:
-    velocity_corr_weight: float = 0.0      # >= 0.0, <= 1e6 (train default: 0.02)
-    held_key_onset_weight: float = 1.0     # > 0.0, <= 1e6 (train default: 2.5)
-    soft_onset_boost: float = 0.0          # >= 0.0, <= 1e6 (train default: 1.0)
-    pedal_edge_weight: float = 1.0         # > 0.0, <= 1e6 (train default: 2.5)
-    label_smoothing_alpha: float = 0.0     # in [0.0, 0.25]
-    active_offset_neg_weight: float = 1.0  # > 0.0, <= 1e6 (train default: 2.0)
-    onset_pos_weight: float = 1.0          # > 0.0, <= 1e6 (train default: 1.0)
-    finger_release_weight: float = 0.5     # >= 0.0, <= 1e6 (train default: 0.5)
+    velocity_corr_weight: float = 0.0           # >= 0.0, <= 1e6 (train default: 0.02)
+    held_key_onset_weight: float = 1.0          # > 0.0, <= 1e6 (train default: 2.5)
+    soft_onset_boost: float = 0.0               # >= 0.0, <= 1e6 (train default: 1.0)
+    pedal_edge_weight: float = 1.0              # > 0.0, <= 1e6 (train default: 2.5)
+    label_smoothing_alpha: float = 0.0          # in [0.0, 0.25]
+    active_offset_neg_weight: float = 1.0       # > 0.0, <= 1e6 (train default: 2.0)
+    onset_pos_weight: float = 1.0               # > 0.0, <= 1e6 (train default: 1.0)
+    finger_release_weight: float = 0.5          # >= 0.0, <= 1e6 (train default: 0.5)
+    pedal_frame_edge_boost: float = 0.0         # >= 0.0, <= 1e6 (train default: 0.0)
+    masked_soft_onset_boost: float = 0.0        # >= 0.0, <= 1e6 (train default: 0.0)
+    masked_soft_onset_max_weight: float = 3.0   # >= 1.0, <= 1e6 (train default: 3.0)
 
 
 DEFAULT_LOSS_OPTIONS: LossOptions = LossOptions()
@@ -120,6 +123,9 @@ DEFAULT_TRAIN_LOSS_OPTIONS: LossOptions = LossOptions(
     active_offset_neg_weight=2.0,
     onset_pos_weight=1.0,
     finger_release_weight=0.5,
+    pedal_frame_edge_boost=0.0,
+    masked_soft_onset_boost=0.0,
+    masked_soft_onset_max_weight=3.0,
 )
 
 
@@ -128,14 +134,20 @@ def _validate_loss_option_float(
     raw_value,
     *,
     strictly_positive: bool,
+    min_value: float = 0.0,
     max_value: float = MAX_LOSS_OPTION_WEIGHT,
 ) -> float:
-    bound_desc = f"(0.0, {max_value:g}]" if strictly_positive else f"[0.0, {max_value:g}]"
+    min_desc = f"{min_value:.1f}" if min_value == int(min_value) else f"{min_value:g}"
+    bound_desc = f"({min_desc}, {max_value:g}]" if strictly_positive else f"[{min_desc}, {max_value:g}]"
     error = f"LossOptions.{name} must be finite in float32 and in {bound_desc}, got {raw_value!r}"
     if _is_bool(raw_value):
         raise ValueError(error)
     value = float(raw_value)
-    if not 0.0 <= value <= max_value or (strictly_positive and np.float32(value) <= 0.0):
+    if (
+        not min_value <= value <= max_value
+        or (strictly_positive and np.float32(value) <= np.float32(min_value))
+        or (not strictly_positive and np.float32(value) < np.float32(min_value))
+    ):
         raise ValueError(error)
     return value
 
@@ -179,6 +191,22 @@ def validate_loss_options(options: Optional[LossOptions]) -> LossOptions:
             "finger_release_weight",
             options.finger_release_weight,
             strictly_positive=False,
+        ),
+        pedal_frame_edge_boost=_validate_loss_option_float(
+            "pedal_frame_edge_boost",
+            options.pedal_frame_edge_boost,
+            strictly_positive=False,
+        ),
+        masked_soft_onset_boost=_validate_loss_option_float(
+            "masked_soft_onset_boost",
+            options.masked_soft_onset_boost,
+            strictly_positive=False,
+        ),
+        masked_soft_onset_max_weight=_validate_loss_option_float(
+            "masked_soft_onset_max_weight",
+            options.masked_soft_onset_max_weight,
+            strictly_positive=False,
+            min_value=1.0,
         ),
     )
 
@@ -265,6 +293,26 @@ def _dilate_time_mask(mask: Array, *, before: int, after: int) -> Array:
     return out
 
 
+def _max_pool_time(x: Array, radius: int) -> Array:
+    """Zero-padded symmetric 1D max-pool of half-width ``radius`` along time axis ``-2``."""
+    if radius < 0:
+        raise ValueError(f"radius must be >= 0, got {radius}")
+    num_frames = int(x.shape[-2])
+    if num_frames == 0 or radius == 0:
+        return x
+    pad_width = [(0, 0)] * x.ndim
+    pad_width[-2] = (radius, radius)
+    zero = jnp.array(0.0, dtype=x.dtype)
+    padded = jnp.pad(x, pad_width, mode="constant", constant_values=zero)
+    out = padded[..., radius : radius + num_frames, :]
+    for shift in range(-radius, radius + 1):
+        if shift == 0:
+            continue
+        start = radius - shift
+        out = jnp.maximum(out, padded[..., start : start + num_frames, :])
+    return out
+
+
 def compute_factored_loss_breakdown(
     logits,
     expected_output,
@@ -279,12 +327,14 @@ def compute_factored_loss_breakdown(
     under default weights `1.0` each (preventing the 3-channel pedal head from being weighted
     ~29.3x per element relative to the 88-channel key heads):
     - onset, offset: unweighted mean BCE over `(..., T, 88)` against Kong-style triangular targets
-      (with optional held-key negative weighting and soft-attack boosting via `loss_options`)
+      (with optional held-key negative weighting, soft-attack boosting, and 50 fps / 20 ms-frame
+      relative-velocity-contrast masked soft-onset boosting via `loss_options`)
     - frame: unweighted mean BCE over `(..., T, 88)` against binary active-key targets
     - velocity: masked MSE on `sigmoid(velocity_logits)` over labeled attack frames,
       plus optional within-window Pearson correlation term via `loss_options.velocity_corr_weight`
     - pedal: masked BCE over `[pedal_onset, pedal_offset, pedal_frame]` weighted by `pedal_mask`
-      (and optional edge channel weight via `loss_options.pedal_edge_weight`) and normalized by
+      (and optional edge channel weight via `loss_options.pedal_edge_weight` plus transition-
+      neighborhood `pedal_frame` boost via `loss_options.pedal_frame_edge_boost`) and normalized by
       `(valid_frames * NUM_PIANO_KEYS)` (zero loss & gradient when unannotated)
     """
     w = validate_loss_weights(weights)
@@ -321,7 +371,11 @@ def compute_factored_loss_breakdown(
         )
     else:
         onset_bce = optax.losses.sigmoid_binary_cross_entropy(pred_onset, tgt_onset)
-    if opts.held_key_onset_weight != 1.0 or opts.soft_onset_boost > 0.0:
+    if (
+        opts.held_key_onset_weight != 1.0
+        or opts.soft_onset_boost > 0.0
+        or opts.masked_soft_onset_boost > 0.0
+    ):
         onset_weight = jnp.ones_like(onset_bce)
         onset_neg_thresh = jnp.float32(max(0.055, float(opts.label_smoothing_alpha) + 0.005))
         if opts.held_key_onset_weight != 1.0:
@@ -338,6 +392,63 @@ def compute_factored_loss_breakdown(
                 jnp.float32(opts.soft_onset_boost)
                 * softness
                 * soft_pos_mask.astype(jnp.float32)
+            )
+        if opts.masked_soft_onset_boost > 0.0:
+            # Compute contrast strictly at attack frames (tgt_velocity_mask > 0.5), since
+            # tgt_velocity is 0 on pre-attack triangle frames or holds the previous note's
+            # velocity on a re-strike, then propagate across the Kong onset triangle.
+            # Frame radii assume the canonical 50 fps (20 ms/frame) target grid:
+            #   - radius=5 -> +/-100 ms local loud-note masking context
+            #   - radius=2 -> +/-40 ms frame centers covering Kong's +/-50 ms (2.5-frame) triangle
+            atk_mask = tgt_velocity_mask > 0.5
+            atk_vel_midi = jnp.where(
+                atk_mask,
+                jnp.clip(
+                    jnp.floor(tgt_velocity * jnp.float32(127.0) + jnp.float32(0.5)),
+                    1.0,
+                    127.0,
+                ),
+                jnp.float32(0.0),
+            )
+            m_t = jnp.max(atk_vel_midi, axis=-1, keepdims=True)
+            c_t = _max_pool_time(m_t, radius=5)
+            contrast = jnp.clip(
+                ((c_t - atk_vel_midi) - jnp.float32(25.0)) / jnp.float32(25.0),
+                0.0,
+                1.0,
+            )
+            soft_gate = jnp.clip(
+                (jnp.float32(65.0) - atk_vel_midi) / jnp.float32(20.0),
+                0.0,
+                1.0,
+            )
+            atk_bonus = jnp.where(
+                atk_mask,
+                jnp.float32(opts.masked_soft_onset_boost) * contrast * soft_gate,
+                jnp.float32(0.0),
+            )
+            # Nearest-attack precedence across +/-2-frame Kong triangles so rapid same-key
+            # re-strikes assign overlapping shoulder frames to the closer attack.
+            near = _max_pool_time(atk_mask.astype(jnp.float32), radius=1) > 0.5
+            tri_bonus = jnp.where(
+                atk_mask,
+                atk_bonus,
+                jnp.where(near, _max_pool_time(atk_bonus, 1), _max_pool_time(atk_bonus, 2)),
+            )
+            arm_v_pos_thresh = jnp.float32(
+                float(opts.label_smoothing_alpha) + 1e-3
+                if opts.label_smoothing_alpha > 0.0
+                else 1e-3
+            )
+            pos_onset_mask = tgt_onset > arm_v_pos_thresh
+            boosted = jnp.minimum(
+                onset_weight + tri_bonus,
+                jnp.float32(opts.masked_soft_onset_max_weight),
+            )
+            onset_weight = jnp.where(
+                pos_onset_mask,
+                jnp.maximum(onset_weight, boosted),
+                onset_weight,
             )
         loss_onset = jnp.mean(onset_bce * onset_weight)
     else:
@@ -403,7 +514,46 @@ def compute_factored_loss_breakdown(
     pedal_bce = optax.losses.sigmoid_binary_cross_entropy(pred_pedal, tgt_pedal)
     pedal_weight = jnp.broadcast_to(pedal_mask, pedal_bce.shape)
     valid_pedal_frames = jnp.sum(pedal_mask)
-    if opts.pedal_edge_weight != 1.0:
+    if opts.pedal_frame_edge_boost > 0.0:
+        ped_on = tgt_pedal[..., 0]
+        ped_off = tgt_pedal[..., 1]
+        if opts.label_smoothing_alpha > 0.0:
+            # Binary label smoothing in python.rs::label_smoothing_sample & maestro_dataset.py
+            # clamps targets to [alpha, 1.0 - alpha], leaving intermediate ramp values unchanged,
+            # while grain_loader stores targets in float16 (~1.2e-4 floor / ~2.5e-4 ceiling rounding).
+            alpha = float(opts.label_smoothing_alpha)
+            floor_tol = jnp.float32(alpha + 1e-3)
+            ceil_tol = jnp.float32(1.0 - alpha - 1e-3)
+            ped_on_clean = jnp.clip(
+                jnp.where(
+                    ped_on <= floor_tol,
+                    jnp.float32(0.0),
+                    jnp.where(ped_on >= ceil_tol, jnp.float32(1.0), ped_on),
+                ),
+                0.0,
+                1.0,
+            )
+            ped_off_clean = jnp.clip(
+                jnp.where(
+                    ped_off <= floor_tol,
+                    jnp.float32(0.0),
+                    jnp.where(ped_off >= ceil_tol, jnp.float32(1.0), ped_off),
+                ),
+                0.0,
+                1.0,
+            )
+        else:
+            ped_on_clean = jnp.clip(ped_on, 0.0, 1.0)
+            ped_off_clean = jnp.clip(ped_off, 0.0, 1.0)
+        e_t = jnp.maximum(ped_on_clean, ped_off_clean)
+        w_frame = jnp.float32(1.0) + jnp.float32(opts.pedal_frame_edge_boost) * e_t
+        w_edge = jnp.full_like(w_frame, jnp.float32(opts.pedal_edge_weight))
+        pedal_ch_weight = jnp.stack([w_edge, w_edge, w_frame], axis=-1)
+        masked_pedal_bce = jnp.where(pedal_weight > 0.5, pedal_bce, jnp.float32(0.0))
+        loss_pedal = jnp.sum(masked_pedal_bce * pedal_weight * pedal_ch_weight) / jnp.maximum(
+            valid_pedal_frames * NUM_PIANO_KEYS, 1.0
+        )
+    elif opts.pedal_edge_weight != 1.0:
         pedal_ch_weight = jnp.array(
             [opts.pedal_edge_weight, opts.pedal_edge_weight, 1.0], dtype=jnp.float32
         )
