@@ -559,26 +559,78 @@ fn write_triangular_rows<B: TargetRowsMut + ?Sized>(
     }
 }
 
-/// Exact integer-backed sample-window coordinate grid avoiding ULP drift at shifted crop boundaries.
+/// Exact integer-backed sample-window coordinate grid avoiding ULP drift at shifted crop boundaries,
+/// generalized with optional `ratio` (`1.0` = unjittered bit-exact identity; `!= 1.0` = resampling
+/// pitch-shift ratio where output sample `i` reads source position `start_sample + i * ratio`) and
+/// optional `source_end_sample` (enforcing actual source audio EOF for attack membership on short clips).
 #[derive(Debug, Clone, Copy)]
 pub struct SampleWindowGrid {
     pub start_sample: usize,
     pub sample_rate: u32,
     pub samples_per_window: usize,
     pub num_frames: usize,
+    pub ratio: f64,
+    pub source_end_sample: Option<usize>,
 }
 
 impl SampleWindowGrid {
     #[inline]
+    pub const fn new(
+        start_sample: usize,
+        sample_rate: u32,
+        samples_per_window: usize,
+        num_frames: usize,
+    ) -> Self {
+        Self {
+            start_sample,
+            sample_rate,
+            samples_per_window,
+            num_frames,
+            ratio: 1.0,
+            source_end_sample: None,
+        }
+    }
+
+    #[inline]
+    pub const fn with_tuning_jitter(
+        mut self,
+        ratio: f64,
+        source_end_sample: Option<usize>,
+    ) -> Self {
+        self.ratio = ratio;
+        self.source_end_sample = source_end_sample;
+        self
+    }
+
+    #[inline]
     pub fn is_valid(&self) -> bool {
-        self.sample_rate > 0 && self.samples_per_window > 0 && self.num_frames > 0
+        self.sample_rate > 0
+            && self.samples_per_window > 0
+            && self.num_frames > 0
+            && self.ratio.is_finite()
+            && self.ratio > 0.0
     }
 
     #[inline]
     pub fn time_to_frame_pos(&self, time_sec: f64) -> f64 {
-        ((time_sec * (self.sample_rate as f64) - (self.start_sample as f64))
-            * (self.num_frames as f64))
-            / (self.samples_per_window as f64)
+        let num = (time_sec * (self.sample_rate as f64) - (self.start_sample as f64))
+            * (self.num_frames as f64);
+        let den = if self.ratio == 1.0 {
+            self.samples_per_window as f64
+        } else {
+            (self.samples_per_window as f64) * self.ratio
+        };
+        num / den
+    }
+
+    #[inline]
+    pub fn is_at_or_past_source_end(&self, time_sec: f64) -> bool {
+        let Some(end_s) = self.source_end_sample else {
+            return false;
+        };
+        let sr_f = self.sample_rate as f64;
+        let end_f = end_s as f64;
+        time_sec >= (end_f / sr_f) || (time_sec * sr_f) >= (end_f - 1e-9)
     }
 
     #[inline]
@@ -586,21 +638,42 @@ impl SampleWindowGrid {
         if valid_frames == 0 {
             return false;
         }
-        let onset_scaled = onset_sec * (self.sample_rate as f64) * (self.num_frames as f64);
+        if self.ratio == 1.0 && self.source_end_sample.is_none() {
+            let onset_scaled = onset_sec * (self.sample_rate as f64) * (self.num_frames as f64);
+            let start_scaled = ((self.start_sample as u128) * (self.num_frames as u128)) as f64;
+            let end_scaled = ((self.start_sample as u128) * (self.num_frames as u128)
+                + (valid_frames as u128) * (self.samples_per_window as u128))
+                as f64;
+            return onset_scaled >= start_scaled && onset_scaled < end_scaled;
+        }
+        if self.is_at_or_past_source_end(onset_sec) {
+            return false;
+        }
+        let onset_samples = onset_sec * (self.sample_rate as f64);
+        let onset_scaled = onset_samples * (self.num_frames as f64);
         let start_scaled = ((self.start_sample as u128) * (self.num_frames as u128)) as f64;
-        let end_scaled = ((self.start_sample as u128) * (self.num_frames as u128)
-            + (valid_frames as u128) * (self.samples_per_window as u128))
-            as f64;
+        let end_scaled = if self.ratio == 1.0 {
+            ((self.start_sample as u128) * (self.num_frames as u128)
+                + (valid_frames as u128) * (self.samples_per_window as u128)) as f64
+        } else {
+            start_scaled
+                + (((valid_frames as u128) * (self.samples_per_window as u128)) as f64) * self.ratio
+        };
         onset_scaled >= start_scaled && onset_scaled < end_scaled
     }
 
     #[inline]
     pub fn window_bounds_sec(&self, valid_frames: usize) -> (f64, f64) {
         let start_sec = (self.start_sample as f64) / (self.sample_rate as f64);
-        let end_num = (self.start_sample as u128) * (self.num_frames as u128)
-            + (valid_frames as u128) * (self.samples_per_window as u128);
-        let end_den = (self.sample_rate as u128) * (self.num_frames as u128);
-        let end_sec = (end_num as f64) / (end_den as f64);
+        let end_den = ((self.sample_rate as u128) * (self.num_frames as u128)) as f64;
+        let end_num = if self.ratio == 1.0 {
+            ((self.start_sample as u128) * (self.num_frames as u128)
+                + (valid_frames as u128) * (self.samples_per_window as u128)) as f64
+        } else {
+            (((self.start_sample as u128) * (self.num_frames as u128)) as f64)
+                + (((valid_frames as u128) * (self.samples_per_window as u128)) as f64) * self.ratio
+        };
+        let end_sec = end_num / end_den;
         (start_sec, end_sec)
     }
 }
@@ -621,6 +694,11 @@ fn rasterize_note_primary<B: TargetRowsMut + ?Sized>(
     let k = note.key as usize;
     if k >= NUM_PIANO_KEYS {
         return;
+    }
+    if let Some(g) = sample_grid {
+        if g.is_valid() && g.is_at_or_past_source_end(note.onset_sec) {
+            return;
+        }
     }
     let (onset_pos, raw_offset_pos) = match sample_grid {
         Some(g) if g.is_valid() => (
@@ -675,6 +753,11 @@ fn rasterize_note_key_release<B: TargetRowsMut + ?Sized>(
     if k >= NUM_PIANO_KEYS {
         return;
     }
+    if let Some(g) = sample_grid {
+        if g.is_valid() && g.is_at_or_past_source_end(note.onset_sec) {
+            return;
+        }
+    }
     let (onset_pos, raw_offset_pos) = match sample_grid {
         Some(g) if g.is_valid() => (
             g.time_to_frame_pos(note.onset_sec),
@@ -717,6 +800,11 @@ fn rasterize_pedal<B: TargetRowsMut + ?Sized>(
 ) {
     if !pedal_value_is_sustained(ped.value) {
         return;
+    }
+    if let Some(g) = sample_grid {
+        if g.is_valid() && g.is_at_or_past_source_end(ped.onset_sec) {
+            return;
+        }
     }
     let (onset_pos, raw_offset_pos) = match sample_grid {
         Some(g) if g.is_valid() => (
@@ -1062,8 +1150,17 @@ impl FactoredTargetIndex {
         let offset_radius_frames = (DEFAULT_OFFSET_RADIUS_SECS / duration_per_frame).max(1.0);
         let pedal_radius_frames = (DEFAULT_PEDAL_RADIUS_SECS / duration_per_frame).max(1.0);
 
-        let note_margin = (onset_radius_frames.max(offset_radius_frames) + 2.0) * duration_per_frame;
-        let pedal_margin = (pedal_radius_frames + 2.0) * duration_per_frame;
+        let ratio_scale = match sample_grid {
+            Some(g) if g.is_valid() => g.ratio,
+            _ => 1.0,
+        };
+        let note_margin_base = (onset_radius_frames.max(offset_radius_frames) + 2.0) * duration_per_frame;
+        let pedal_margin_base = (pedal_radius_frames + 2.0) * duration_per_frame;
+        let (note_margin, pedal_margin) = if ratio_scale == 1.0 {
+            (note_margin_base, pedal_margin_base)
+        } else {
+            (note_margin_base * ratio_scale, pedal_margin_base * ratio_scale)
+        };
         let note_lo = eff_start_sec - note_margin;
         let note_hi = window_end_sec + note_margin;
         let pedal_lo = eff_start_sec - pedal_margin;
@@ -3038,12 +3135,7 @@ mod tests {
             key: 39,
             velocity: 0.8,
         }];
-        let grid_end = SampleWindowGrid {
-            start_sample: 2192,
-            sample_rate: 16_000,
-            samples_per_window: 80_000,
-            num_frames: 250,
-        };
+        let grid_end = SampleWindowGrid::new(2192, 16_000, 80_000, 250);
         let end_targets = build_factored_frame_targets_at_sample_grid(
             &end_boundary_notes,
             &[],
@@ -3063,12 +3155,7 @@ mod tests {
             key: 39,
             velocity: 0.8,
         }];
-        let grid_tie = SampleWindowGrid {
-            start_sample: 16,
-            sample_rate: 16_000,
-            samples_per_window: 80_000,
-            num_frames: 250,
-        };
+        let grid_tie = SampleWindowGrid::new(16, 16_000, 80_000, 250);
         let tie_targets = build_factored_frame_targets_at_sample_grid(
             &half_tie_notes,
             &[],

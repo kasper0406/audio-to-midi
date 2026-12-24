@@ -169,6 +169,7 @@ class TransformSettings:
     def __post_init__(self):
         for name, val in (
             ("channel_switch_probability", self.channel_switch_probability),
+            ("tuning_jitter_probability", self.tuning_jitter_probability),
             ("gain_max_db", self.gain_max_db),
             ("eq_max_db", self.eq_max_db),
             ("reverb_min_wet", self.reverb_min_wet),
@@ -186,6 +187,10 @@ class TransformSettings:
         if not (0.0 <= self.channel_switch_probability <= 1.0):
             raise ValueError(
                 f"channel_switch_probability must be in [0.0, 1.0], got {self.channel_switch_probability}"
+            )
+        if not (0.0 <= self.tuning_jitter_probability <= 1.0):
+            raise ValueError(
+                f"tuning_jitter_probability must be in [0.0, 1.0], got {self.tuning_jitter_probability}"
             )
         if not (0.0 <= self.phone_mic_probability <= 1.0):
             raise ValueError(

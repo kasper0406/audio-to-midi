@@ -24,11 +24,12 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 import csv
+import hashlib
 import math
 import numbers
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -456,6 +457,169 @@ class EventIntervalIndex:
         return result
 
 
+TUNING_JITTER_DEFAULT_MAX_CENTS: float = 30.0
+_TUNING_JITTER_DOMAIN_TAG: bytes = b"a2m_tuning_jitter_v1"
+
+SampleGridSpec = Union[
+    Tuple[int, int, int],
+    Tuple[int, int, int, float],
+    Tuple[int, int, int, float, Optional[int]],
+    Sequence[object],
+]
+
+
+def sample_tuning_jitter_ratio(
+    jitter_seed: int,
+    probability: float,
+    max_cents: float = TUNING_JITTER_DEFAULT_MAX_CENTS,
+) -> Optional[float]:
+    """Deterministically draw an optional pitch-shift resampling ``ratio = 2**(cents / 1200)``.
+
+    Matches Rust ``python.rs::sample_tuning_jitter_ratio_from_seed`` bit-for-bit via SHA-256:
+    returns ``None`` when disabled (``probability <= 0``), not triggered, or within ``1e-9`` of ``1.0``.
+    """
+    if isinstance(probability, (bool, np.bool_)) or isinstance(max_cents, (bool, np.bool_)):
+        raise ValueError("probability and max_cents must be real numbers, not bool")
+    p = float(probability)
+    mc = float(max_cents)
+    if not math.isfinite(p) or not (0.0 <= p <= 1.0):
+        raise ValueError(f"probability must be finite and in [0.0, 1.0], got {probability!r}")
+    if not math.isfinite(mc) or mc < 0.0:
+        raise ValueError(f"max_cents must be finite and >= 0.0, got {max_cents!r}")
+    if p <= 0.0 or mc <= 0.0:
+        return None
+
+    seed_u64 = int(jitter_seed) & ((1 << 64) - 1)
+    h = hashlib.sha256()
+    h.update(_TUNING_JITTER_DOMAIN_TAG)
+    h.update(seed_u64.to_bytes(8, "little"))
+    digest = h.digest()
+
+    w0 = int.from_bytes(digest[0:8], "little")
+    u_prob = float(w0 >> 11) * (1.0 / float(1 << 53))
+    if u_prob >= p:
+        return None
+
+    w1 = int.from_bytes(digest[8:16], "little")
+    u_unit = float(w1 >> 11) * (1.0 / float((1 << 53) - 1))
+    cents_clamped = min(mc, 49.0)
+    cents = -cents_clamped + (2.0 * cents_clamped) * u_unit
+    ratio = math.pow(2.0, cents / 1200.0)
+    if not math.isfinite(ratio) or ratio <= 0.0 or abs(ratio - 1.0) < 1e-9:
+        return None
+    return ratio
+
+
+def compute_jittered_backing_frames(
+    avail_src: int,
+    samples_per_window: int,
+    num_frames: int,
+    ratio: float = 1.0,
+) -> int:
+    """Compute valid output frames ``V = min(T, ceil(A * T / (r * N)))`` from actual source samples ``A``.
+
+    Excludes sinc filter context taps, preserves exact integer arithmetic when ``ratio == 1.0``,
+    and enforces the resampler's exact source-position inequality ``(f * N / T) * r < A`` against
+    floating-point ceiling overshoot (e.g. ``A=65928, N=80000, T=250, r=1.005`` -> ``205``).
+    """
+    a = int(avail_src)
+    spw = int(samples_per_window)
+    nf = int(num_frames)
+    if a <= 0 or spw <= 0 or nf <= 0:
+        return 0
+    if isinstance(ratio, (bool, np.bool_)):
+        raise ValueError("ratio must be a finite positive float, not bool")
+    r = float(ratio)
+    if not math.isfinite(r) or r <= 0.0:
+        raise ValueError(f"ratio must be finite and positive, got {ratio!r}")
+    if r == 1.0:
+        return min(nf, (a * nf + spw - 1) // spw)
+    a_f = float(a)
+    nf_f = float(nf)
+    exact_frames = float(a * nf) / (float(spw) * r)
+    v = min(nf, int(math.ceil(exact_frames)))
+    while v > 0 and (float((v - 1) * spw) / nf_f) * r >= a_f:
+        v -= 1
+    while v < nf and (float(v * spw) / nf_f) * r < a_f:
+        v += 1
+    return v
+
+
+def resolve_jittered_window_bounds(
+    raw_start_sample: int,
+    total_samples: int,
+    samples_per_window: int,
+    num_frames: int,
+    ratio: float,
+    sinc_half_width: int = 4,
+) -> Tuple[int, int, int, int, int]:
+    """Resolve ``(eff_start_sample, avail_src, valid_frames, pre_offset, read_after)`` for a jittered window."""
+    raw_s = int(raw_start_sample)
+    total_s = max(0, int(total_samples))
+    spw = int(samples_per_window)
+    nf = int(num_frames)
+    r = float(ratio)
+    needed_span = int(math.ceil(float(spw) * r))
+    if r > 1.0 and raw_s + spw <= total_s and raw_s + needed_span > total_s:
+        eff_start = min(raw_s, total_s - needed_span) if total_s >= needed_span else 0
+    else:
+        eff_start = raw_s
+    avail_src = max(0, total_s - eff_start)
+    valid_frames = compute_jittered_backing_frames(avail_src, spw, nf, r)
+    pre_offset = min(eff_start, max(0, int(sinc_half_width) - 1))
+    post_with_guard = (
+        0
+        if spw <= 0
+        else int(math.floor(float(spw - 1) * r)) + 1 + int(sinc_half_width)
+    )
+    read_after = min(avail_src, post_with_guard)
+    return eff_start, avail_src, valid_frames, pre_offset, read_after
+
+
+def parse_sample_window_grid(
+    sample_grid: SampleGridSpec,
+) -> Tuple[int, int, int, float, Optional[int]]:
+    """Normalize a 3-, 4-, or 5-element ``sample_grid`` tuple to ``(start, sr, spw, ratio, source_end)``."""
+    n = len(sample_grid)
+    if not (3 <= n <= 5):
+        raise ValueError(f"sample_grid must have 3, 4, or 5 elements, got {n}")
+    g_start = int(sample_grid[0])
+    g_sr = int(sample_grid[1])
+    g_spw = int(sample_grid[2])
+    if n >= 4 and sample_grid[3] is not None:
+        raw_r = sample_grid[3]
+        if isinstance(raw_r, (bool, np.bool_)):
+            raise ValueError("sample_grid ratio must be a finite positive float, not bool")
+        g_ratio = float(raw_r)
+        if not math.isfinite(g_ratio) or g_ratio <= 0.0:
+            raise ValueError(f"sample_grid ratio must be finite and positive, got {raw_r!r}")
+    else:
+        g_ratio = 1.0
+    g_src_end: Optional[int] = None
+    if n == 5 and sample_grid[4] is not None:
+        g_src_end = int(sample_grid[4])
+    return g_start, g_sr, g_spw, g_ratio, g_src_end
+
+
+def sample_window_grid_bounds_sec(
+    start_sample: int,
+    sample_rate: int,
+    samples_per_window: int,
+    num_frames: int,
+    valid_frames: int,
+    ratio: float = 1.0,
+) -> Tuple[float, float]:
+    """Match Rust ``common.rs::SampleWindowGrid::window_bounds_sec`` bit-for-bit."""
+    start_sec = float(start_sample) / float(sample_rate)
+    end_den = float(int(sample_rate) * int(num_frames))
+    r = float(ratio)
+    if r == 1.0:
+        end_num = float(int(start_sample) * int(num_frames) + int(valid_frames) * int(samples_per_window))
+    else:
+        end_num = float(int(start_sample) * int(num_frames)) + float(int(valid_frames) * int(samples_per_window)) * r
+    return start_sec, end_num / end_den
+
+
 def window_event_query_bounds(
     window_start_sec: float,
     valid_frames: int,
@@ -464,22 +628,35 @@ def window_event_query_bounds(
     onset_radius_secs: float = DEFAULT_ONSET_RADIUS_SECS,
     offset_radius_secs: float = DEFAULT_OFFSET_RADIUS_SECS,
     pedal_radius_secs: float = DEFAULT_PEDAL_RADIUS_SECS,
+    window_end_sec: Optional[float] = None,
+    ratio: float = 1.0,
 ) -> Tuple[Tuple[float, float], Tuple[float, float]]:
     """Return conservative ``((note_lo, note_hi), (pedal_lo, pedal_hi))`` query intervals in seconds.
 
     Every NoteEvent/PedalEvent that can affect any frame in ``[0, valid_frames)`` of
-    ``build_factored_targets`` is guaranteed to overlap its returned interval.
+    ``build_factored_targets`` is guaranteed to overlap its returned interval (scaling both the
+    window span and triangle skirt margins by ``ratio`` when ``ratio != 1.0``).
     """
-    window_end_sec = window_start_sec + valid_frames * duration_per_frame
+    r = float(ratio)
+    if not math.isfinite(r) or r <= 0.0:
+        raise ValueError(f"ratio must be finite and positive, got {ratio!r}")
+    if window_end_sec is None:
+        span_sec = valid_frames * duration_per_frame
+        resolved_end_sec = window_start_sec + (span_sec if r == 1.0 else span_sec * r)
+    else:
+        resolved_end_sec = float(window_end_sec)
     onset_radius_frames = max(1.0, onset_radius_secs / duration_per_frame)
     offset_radius_frames = max(1.0, offset_radius_secs / duration_per_frame)
     pedal_radius_frames = max(1.0, pedal_radius_secs / duration_per_frame)
 
     note_margin = (max(onset_radius_frames, offset_radius_frames) + 2.0) * duration_per_frame
     pedal_margin = (pedal_radius_frames + 2.0) * duration_per_frame
+    if r != 1.0:
+        note_margin *= r
+        pedal_margin *= r
     return (
-        (window_start_sec - note_margin, window_end_sec + note_margin),
-        (window_start_sec - pedal_margin, window_end_sec + pedal_margin),
+        (window_start_sec - note_margin, resolved_end_sec + note_margin),
+        (window_start_sec - pedal_margin, resolved_end_sec + pedal_margin),
     )
 
 
@@ -497,14 +674,14 @@ def build_factored_targets(
     offset_radius_secs: float = DEFAULT_OFFSET_RADIUS_SECS,
     pedal_radius_secs: float = DEFAULT_PEDAL_RADIUS_SECS,
     pre_sorted: bool = False,
-    sample_grid: Optional[Tuple[int, int, int]] = None,
+    sample_grid: Optional[SampleGridSpec] = None,
 ) -> np.ndarray:
     """Construct packed `(num_frames, 444)` factored training targets from note and pedal events.
 
-    When ``sample_grid=(start_sample, sample_rate, samples_per_window)`` is supplied (for
-    sample-level random training crops), frame positions and half-open attack bounds are evaluated
-    in exact integer-backed sample-frame coordinates ``(t * sr - start_sample) * num_frames / spw``
-    so millisecond/sample boundaries and half-frame ties never drift by 1 ULP in floating-point seconds.
+    When ``sample_grid=(start_sample, sample_rate, samples_per_window[, ratio[, source_end_sample]])``
+    is supplied, frame positions and half-open attack bounds are evaluated in exact integer-backed
+    sample-frame coordinates ``(t * sr - start_sample) * num_frames / (spw * ratio)`` matching
+    Rust ``common.rs::SampleWindowGrid`` bit-for-bit.
     """
     if duration_per_frame <= 0.0:
         raise ValueError(f"duration_per_frame must be positive, got {duration_per_frame}")
@@ -520,18 +697,28 @@ def build_factored_targets(
     grid_start_s = 0
     grid_sr_f = 0.0
     grid_spw_f = 1.0
+    grid_den_f = 1.0
     grid_nf_f = float(num_frames)
+    grid_ratio_f = 1.0
+    grid_src_end_f: Optional[float] = None
     grid_start_scaled = 0.0
     grid_end_scaled = 0.0
     if sample_grid is not None:
-        g_start, g_sr, g_spw = int(sample_grid[0]), int(sample_grid[1]), int(sample_grid[2])
+        g_start, g_sr, g_spw, g_ratio, g_src_end = parse_sample_window_grid(sample_grid)
         if g_sr > 0 and g_spw > 0 and num_frames > 0:
             use_sample_grid = True
             grid_start_s = g_start
             grid_sr_f = float(g_sr)
             grid_spw_f = float(g_spw)
+            grid_ratio_f = g_ratio
+            grid_den_f = grid_spw_f if g_ratio == 1.0 else (grid_spw_f * g_ratio)
+            if g_src_end is not None:
+                grid_src_end_f = float(g_src_end)
             grid_start_scaled = float(g_start * int(num_frames))
-            grid_end_scaled = float(g_start * int(num_frames) + int(valid_frames) * g_spw)
+            if g_ratio == 1.0:
+                grid_end_scaled = float(g_start * int(num_frames) + int(valid_frames) * g_spw)
+            else:
+                grid_end_scaled = grid_start_scaled + float(int(valid_frames) * g_spw) * g_ratio
 
     onset = targets[:, ONSET_SLICE]
     offset = targets[:, OFFSET_SLICE]
@@ -557,11 +744,20 @@ def build_factored_targets(
     for note in sorted_notes:
         if not (0 <= note.key < NUM_PIANO_KEYS):
             continue
+        if (
+            use_sample_grid
+            and grid_src_end_f is not None
+            and (
+                note.onset_sec >= (grid_src_end_f / grid_sr_f)
+                or (note.onset_sec * grid_sr_f) >= (grid_src_end_f - 1e-9)
+            )
+        ):
+            continue
         if use_sample_grid:
-            onset_pos = ((note.onset_sec * grid_sr_f - float(grid_start_s)) * grid_nf_f) / grid_spw_f
+            onset_pos = ((note.onset_sec * grid_sr_f - float(grid_start_s)) * grid_nf_f) / grid_den_f
             raw_offset_pos = (
                 (note.offset_sec * grid_sr_f - float(grid_start_s)) * grid_nf_f
-            ) / grid_spw_f
+            ) / grid_den_f
         else:
             onset_pos = (note.onset_sec - window_start_sec) / duration_per_frame
             raw_offset_pos = (note.offset_sec - window_start_sec) / duration_per_frame
@@ -581,8 +777,18 @@ def build_factored_targets(
             velocity[active_start:active_end, note.key] = vel_norm
 
         if use_sample_grid:
-            onset_scaled = note.onset_sec * grid_sr_f * grid_nf_f
-            in_window = valid_frames > 0 and grid_start_scaled <= onset_scaled < grid_end_scaled
+            if grid_ratio_f == 1.0 and grid_src_end_f is None:
+                onset_scaled = note.onset_sec * grid_sr_f * grid_nf_f
+                in_window = valid_frames > 0 and grid_start_scaled <= onset_scaled < grid_end_scaled
+            else:
+                if grid_src_end_f is not None and (
+                    note.onset_sec >= (grid_src_end_f / grid_sr_f)
+                    or (note.onset_sec * grid_sr_f) >= (grid_src_end_f - 1e-9)
+                ):
+                    in_window = False
+                else:
+                    onset_scaled = note.onset_sec * grid_sr_f * grid_nf_f
+                    in_window = valid_frames > 0 and grid_start_scaled <= onset_scaled < grid_end_scaled
         else:
             in_window = valid_frames > 0 and window_start_sec <= note.onset_sec < resolved_window_end_sec
         if in_window:
@@ -604,13 +810,22 @@ def build_factored_targets(
             for ped in sorted_pedals:
                 if not pedal_value_is_sustained(ped.value):
                     continue
+                if (
+                    use_sample_grid
+                    and grid_src_end_f is not None
+                    and (
+                        ped.onset_sec >= (grid_src_end_f / grid_sr_f)
+                        or (ped.onset_sec * grid_sr_f) >= (grid_src_end_f - 1e-9)
+                    )
+                ):
+                    continue
                 if use_sample_grid:
                     onset_pos = (
                         (ped.onset_sec * grid_sr_f - float(grid_start_s)) * grid_nf_f
-                    ) / grid_spw_f
+                    ) / grid_den_f
                     raw_offset_pos = (
                         (ped.offset_sec * grid_sr_f - float(grid_start_s)) * grid_nf_f
-                    ) / grid_spw_f
+                    ) / grid_den_f
                 else:
                     onset_pos = (ped.onset_sec - window_start_sec) / duration_per_frame
                     raw_offset_pos = (ped.offset_sec - window_start_sec) / duration_per_frame

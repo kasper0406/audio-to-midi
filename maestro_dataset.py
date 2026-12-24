@@ -50,6 +50,8 @@ from audio_to_midi_dataset import (
     AudioToMidiDatasetLoader,
     MIDI_EVENT_VOCCAB_SIZE,
     MODEL_AUDIO_LENGTH,
+    SINC_HALF_WIDTH,
+    resample_tuning_jitter_window_stereo,
 )
 from eval_metrics import NoteList, NUM_PIANO_KEYS, PIANO_MAX_MIDI, PIANO_MIN_MIDI
 from grain_loader import (
@@ -71,15 +73,22 @@ from labels import (
     PEDAL_MASK_INDEX,
     PEDAL_OFFSET,
     PEDAL_SLICE,
+    TUNING_JITTER_DEFAULT_MAX_CENTS,
     VELOCITY_MASK_OFFSET,
     VELOCITY_MASK_SLICE,
     VELOCITY_SLICE,
     EventIntervalIndex,
     NoteEvent as LabelNoteEvent,
     PedalEvent as LabelPedalEvent,
+    SampleGridSpec,
     build_factored_targets,
+    compute_jittered_backing_frames,
     normalize_velocity,
     parse_midi_file as labels_parse_midi_file,
+    parse_sample_window_grid,
+    resolve_jittered_window_bounds,
+    sample_tuning_jitter_ratio,
+    sample_window_grid_bounds_sec,
     window_event_query_bounds,
 )
 
@@ -90,7 +99,9 @@ DEFAULT_RMS_CHUNK_SAMPLES = 65_536
 RMS_CACHE_SCHEMA_VERSION = 2
 MIDI_CACHE_SCHEMA_VERSION = 2
 _RUST_TARGET_INDEX_GRID_MODE: Optional[str] = None
+_RUST_TARGET_INDEX_JITTER_GRID_SUPPORTED: Optional[bool] = None
 _WARNED_LEGACY_MAESTRO_TARGET_INDEX = False
+_WARNED_LEGACY_MAESTRO_JITTER_GRID = False
 
 
 def _file_fingerprint(file_path: Path) -> Optional[Tuple[str, int, int]]:
@@ -489,7 +500,7 @@ class ParsedMidi:
         apply_sustain: bool = False,
         include_finger_release: bool = False,
         window_start_sec: Optional[float] = None,
-        sample_grid: Optional[Tuple[int, int, int]] = None,
+        sample_grid: Optional[SampleGridSpec] = None,
     ) -> np.ndarray:
         """Pure-Python reference rasterizer via ``EventIntervalIndex`` + ``build_factored_targets``."""
         if duration_per_frame <= 0:
@@ -497,6 +508,9 @@ class ParsedMidi:
 
         target_dim = (
             PACKED_TARGET_WITH_KEY_RELEASE_DIM if include_finger_release else PACKED_TARGET_DIM
+        )
+        parsed_grid = (
+            parse_sample_window_grid(sample_grid) if sample_grid is not None else None
         )
         valid_frames = (
             num_frames
@@ -506,13 +520,20 @@ class ParsedMidi:
         if valid_frames <= 0:
             return np.zeros((num_frames, target_dim), dtype=np.float32)
 
-        resolved_start_sec = (
-            float(sample_grid[0]) / float(sample_grid[1])
-            if (sample_grid is not None and int(sample_grid[1]) > 0)
-            else float(start_frame) * float(duration_per_frame)
-            if window_start_sec is None
-            else float(window_start_sec)
-        )
+        resolved_end_sec: Optional[float] = None
+        query_ratio = 1.0
+        if parsed_grid is not None and parsed_grid[1] > 0 and parsed_grid[2] > 0 and num_frames > 0:
+            g_start, g_sr, g_spw, g_ratio, _g_src_end = parsed_grid
+            resolved_start_sec, resolved_end_sec = sample_window_grid_bounds_sec(
+                g_start, g_sr, g_spw, num_frames, valid_frames, g_ratio
+            )
+            query_ratio = g_ratio
+        elif parsed_grid is not None and parsed_grid[1] > 0:
+            resolved_start_sec = float(parsed_grid[0]) / float(parsed_grid[1])
+        elif window_start_sec is None:
+            resolved_start_sec = float(start_frame) * float(duration_per_frame)
+        else:
+            resolved_start_sec = float(window_start_sec)
         if not math.isfinite(resolved_start_sec):
             raise ValueError(f"window_start_sec must be finite, got {window_start_sec}")
 
@@ -520,6 +541,8 @@ class ParsedMidi:
             resolved_start_sec,
             valid_frames,
             duration_per_frame,
+            window_end_sec=resolved_end_sec,
+            ratio=query_ratio,
         )
         window_notes = self._get_note_index(apply_sustain=apply_sustain).query(note_lo, note_hi)
         window_pedals = self._get_pedal_index().query(pedal_lo, pedal_hi)
@@ -568,7 +591,7 @@ class ParsedMidi:
         apply_sustain: bool = False,
         include_finger_release: bool = False,
         window_start_sec: Optional[float] = None,
-        sample_grid: Optional[Tuple[int, int, int]] = None,
+        sample_grid: Optional[SampleGridSpec] = None,
     ) -> np.ndarray:
         """Convert parsed notes and sustain pedal into packed ``(num_frames, 444)`` factored targets
         (or ``(num_frames, 620)`` when ``include_finger_release=True``, appending raw un-extended
@@ -578,12 +601,16 @@ class ParsedMidi:
         transparently to ``_to_frame_events_python`` with a one-time warning when ``modelutil``
         is absent/stubbed or predates ``window_start_sec``/``sample_grid``).
         """
-        global _RUST_TARGET_INDEX_GRID_MODE, _WARNED_LEGACY_MAESTRO_TARGET_INDEX
+        global _RUST_TARGET_INDEX_GRID_MODE, _RUST_TARGET_INDEX_JITTER_GRID_SUPPORTED
+        global _WARNED_LEGACY_MAESTRO_TARGET_INDEX, _WARNED_LEGACY_MAESTRO_JITTER_GRID
         if duration_per_frame <= 0:
             raise ValueError(f"duration_per_frame must be positive, got {duration_per_frame}")
         if window_start_sec is not None and not math.isfinite(float(window_start_sec)):
             raise ValueError(f"window_start_sec must be finite, got {window_start_sec}")
 
+        parsed_grid = (
+            parse_sample_window_grid(sample_grid) if sample_grid is not None else None
+        )
         rust_idx = self._get_rust_target_index()
         if rust_idx is not None:
             backing_arg = (
@@ -591,7 +618,7 @@ class ParsedMidi:
                 if num_frames_with_backing_samples is None
                 else int(num_frames_with_backing_samples)
             )
-            if window_start_sec is None and sample_grid is None:
+            if window_start_sec is None and parsed_grid is None:
                 return rust_idx.to_frame_events(
                     int(num_frames),
                     int(start_frame),
@@ -602,31 +629,60 @@ class ParsedMidi:
                 )
             if _RUST_TARGET_INDEX_GRID_MODE != "legacy":
                 sec_arg = (
-                    float(sample_grid[0]) / float(sample_grid[1])
-                    if (window_start_sec is None and sample_grid is not None and int(sample_grid[1]) > 0)
+                    float(parsed_grid[0]) / float(parsed_grid[1])
+                    if (window_start_sec is None and parsed_grid is not None and parsed_grid[1] > 0)
                     else None if window_start_sec is None else float(window_start_sec)
                 )
-                grid_arg = (
-                    None
-                    if sample_grid is None
-                    else (int(sample_grid[0]), int(sample_grid[1]), int(sample_grid[2]))
-                )
+                is_jitter_grid = False
+                if parsed_grid is None:
+                    grid_arg: Optional[Tuple[object, ...]] = None
+                else:
+                    g_start, g_sr, g_spw, g_ratio, g_src_end = parsed_grid
+                    if g_ratio == 1.0 and g_src_end is None:
+                        grid_arg = (g_start, g_sr, g_spw)
+                    elif g_src_end is None:
+                        grid_arg = (g_start, g_sr, g_spw, g_ratio)
+                        is_jitter_grid = True
+                    else:
+                        grid_arg = (g_start, g_sr, g_spw, g_ratio, g_src_end)
+                        is_jitter_grid = True
+
                 if grid_arg is not None and _RUST_TARGET_INDEX_GRID_MODE in (None, "grid"):
-                    try:
-                        out = rust_idx.to_frame_events(
-                            int(num_frames),
-                            int(start_frame),
-                            float(duration_per_frame),
-                            backing_arg,
-                            bool(apply_sustain),
-                            bool(include_finger_release),
-                            sec_arg,
-                            grid_arg,
-                        )
-                        _RUST_TARGET_INDEX_GRID_MODE = "grid"
-                        return out
-                    except TypeError:
-                        _RUST_TARGET_INDEX_GRID_MODE = "legacy"
+                    if not is_jitter_grid or _RUST_TARGET_INDEX_JITTER_GRID_SUPPORTED is not False:
+                        try:
+                            out = rust_idx.to_frame_events(
+                                int(num_frames),
+                                int(start_frame),
+                                float(duration_per_frame),
+                                backing_arg,
+                                bool(apply_sustain),
+                                bool(include_finger_release),
+                                sec_arg,
+                                grid_arg,
+                            )
+                            _RUST_TARGET_INDEX_GRID_MODE = "grid"
+                            if is_jitter_grid:
+                                _RUST_TARGET_INDEX_JITTER_GRID_SUPPORTED = True
+                            return out
+                        except (TypeError, ValueError) as exc:
+                            if is_jitter_grid and (
+                                isinstance(exc, TypeError)
+                                or "expected tuple of length" in str(exc)
+                            ):
+                                _RUST_TARGET_INDEX_JITTER_GRID_SUPPORTED = False
+                                if not _WARNED_LEGACY_MAESTRO_JITTER_GRID:
+                                    _WARNED_LEGACY_MAESTRO_JITTER_GRID = True
+                                    warnings.warn(
+                                        "Installed 'modelutil.MaestroTargetIndex' predates tuning-jitter "
+                                        "sample_grid ratio tuple; using Python EventIntervalIndex target "
+                                        "rasterizer for jittered windows (rebuild rust-plugins via maturin).",
+                                        RuntimeWarning,
+                                        stacklevel=2,
+                                    )
+                            elif isinstance(exc, TypeError) and not is_jitter_grid:
+                                _RUST_TARGET_INDEX_GRID_MODE = "legacy"
+                            else:
+                                raise
                 elif grid_arg is None and sec_arg is not None and _RUST_TARGET_INDEX_GRID_MODE != "legacy":
                     try:
                         out = rust_idx.to_frame_events(
@@ -674,6 +730,7 @@ class ParsedMidi:
         num_frames_with_backing_samples: Optional[int] = None,
         binary: bool = False,
         window_start_sec: Optional[float] = None,
+        ratio: float = 1.0,
     ) -> np.ndarray:
         """Rasterize sustain pedal (CC64) onto ``(num_frames,)`` float32 in ``[0, 1]``.
 
@@ -684,6 +741,11 @@ class ParsedMidi:
             raise ValueError(f"duration_per_frame must be positive, got {duration_per_frame}")
         if window_start_sec is not None and not math.isfinite(float(window_start_sec)):
             raise ValueError(f"window_start_sec must be finite, got {window_start_sec}")
+        if isinstance(ratio, (bool, np.bool_)):
+            raise ValueError("ratio must be a finite positive float, not bool")
+        r = float(ratio)
+        if not math.isfinite(r) or r <= 0.0:
+            raise ValueError(f"ratio must be finite and positive, got {ratio!r}")
 
         backing_limit = (
             num_frames if num_frames_with_backing_samples is None else int(num_frames_with_backing_samples)
@@ -696,14 +758,25 @@ class ParsedMidi:
         event_times = np.array([ev.time_sec for ev in self.pedal_events], dtype=np.float64)
         event_vals = np.array([ev.value for ev in self.pedal_events], dtype=np.float32)
 
-        if window_start_sec is None:
-            frame_times = (
-                np.arange(active_limit, dtype=np.float64) + float(start_frame)
-            ) * duration_per_frame
+        if r == 1.0:
+            if window_start_sec is None:
+                frame_times = (
+                    np.arange(active_limit, dtype=np.float64) + float(start_frame)
+                ) * duration_per_frame
+            else:
+                frame_times = (
+                    float(window_start_sec)
+                    + np.arange(active_limit, dtype=np.float64) * duration_per_frame
+                )
         else:
+            eff_start_sec = (
+                float(start_frame) * duration_per_frame
+                if window_start_sec is None
+                else float(window_start_sec)
+            )
             frame_times = (
-                float(window_start_sec)
-                + np.arange(active_limit, dtype=np.float64) * duration_per_frame
+                eff_start_sec
+                + np.arange(active_limit, dtype=np.float64) * (duration_per_frame * r)
             )
         # Latest CC64 event at or before each frame timestamp
         indices = np.searchsorted(event_times, frame_times, side="right") - 1
@@ -1587,6 +1660,7 @@ def load_maestro_window(
     mono_downmix_before_resample: bool = False,
     include_finger_release: bool = False,
     start_sample_override: Optional[int] = None,
+    tuning_ratio: Optional[float] = None,
 ) -> Tuple[np.ndarray, ...]:
     """Decode and slice a single fixed-duration training window from a MAESTRO performance.
 
@@ -1595,16 +1669,169 @@ def load_maestro_window(
     ``load_maestro_audio(..., normalize=True)``. When ``start_sample_override`` is provided
     (random training crop), clamps ``start_sample`` cleanly to ``[0, max(0, total_samples - samples_per_window)]``
     and aligns all MIDI note/pedal targets to the exact shifted start timestamp ``start_sample / sample_rate``.
+    When ``tuning_ratio`` is supplied (pre-rasterization tuning jitter), reads the extra source
+    samples needed for 8-tap Hann-sinc pitch-shift resampling (no silent tail when source audio
+    exists) and rasterizes targets directly on ``SampleWindowGrid(..., ratio=tuning_ratio)``.
 
     Returns ``(events, audio)`` (or ``(events, audio, pedal)`` when ``include_pedal=True``):
     - ``events``: ``(output_divisions, 444)`` float32 packed factored targets (including pedal, pedal_mask & velocity_mask)
     - ``audio``: ``(2, int(round(sample_rate * audio_duration)))`` float32
     - ``pedal`` (optional): ``(output_divisions,)`` float32 in ``[0, 1]``
     """
+    eff_ratio = 1.0
+    if tuning_ratio is not None:
+        if isinstance(tuning_ratio, (bool, np.bool_)):
+            raise ValueError("tuning_ratio must be a finite positive float, not bool")
+        eff_ratio = float(tuning_ratio)
+        if not math.isfinite(eff_ratio) or eff_ratio <= 0.0:
+            raise ValueError(f"tuning_ratio must be finite and positive, got {tuning_ratio!r}")
+
     samples_per_window = int(round(sample_rate * audio_duration))
     dpf = float(audio_duration) / float(output_divisions)
     window_start_sec_override: Optional[float] = None
-    sample_grid_override: Optional[Tuple[int, int, int]] = None
+    sample_grid_override: Optional[SampleGridSpec] = None
+
+    if eff_ratio != 1.0:
+        if window_spec is not None:
+            total_output_samples = _resampled_length(
+                window_spec.file_frames, window_spec.file_sr, int(sample_rate)
+            )
+            raw_start_sample = (
+                (
+                    0
+                    if total_output_samples <= samples_per_window
+                    else min(
+                        max(0, int(start_sample_override)),
+                        total_output_samples - samples_per_window,
+                    )
+                )
+                if start_sample_override is not None
+                else int(window_spec.start_sample)
+            )
+            eff_start_sample, avail_src, _vf_est, pre_offset, read_after = (
+                resolve_jittered_window_bounds(
+                    raw_start_sample,
+                    total_output_samples,
+                    samples_per_window,
+                    int(output_divisions),
+                    eff_ratio,
+                    sinc_half_width=SINC_HALF_WIDTH,
+                )
+            )
+            raw_slice = (
+                np.zeros((2, 0), dtype=np.float32)
+                if read_after <= 0
+                else load_maestro_audio_window(
+                    entry.audio_path,
+                    sample_rate,
+                    eff_start_sample - pre_offset,
+                    pre_offset + read_after,
+                    file_sr=window_spec.file_sr,
+                    file_frames=window_spec.file_frames,
+                    normalize=True,
+                    rms_scale=rms_scale,
+                    mono_downmix_before_resample=mono_downmix_before_resample,
+                )
+            )
+        else:
+            with sf.SoundFile(str(entry.audio_path)) as fh:
+                sr = int(fh.samplerate)
+                total_in_frames = int(fh.frames)
+                total_output_samples = _resampled_length(total_in_frames, sr, int(sample_rate))
+                raw_start_sample = (
+                    (
+                        0
+                        if total_output_samples <= samples_per_window
+                        else min(
+                            max(0, int(start_sample_override)),
+                            total_output_samples - samples_per_window,
+                        )
+                    )
+                    if start_sample_override is not None
+                    else max(0, int(split_idx) * samples_per_window)
+                )
+                eff_start_sample, avail_src, _vf_est, pre_offset, read_after = (
+                    resolve_jittered_window_bounds(
+                        raw_start_sample,
+                        total_output_samples,
+                        samples_per_window,
+                        int(output_divisions),
+                        eff_ratio,
+                        sinc_half_width=SINC_HALF_WIDTH,
+                    )
+                )
+                if read_after <= 0 or total_in_frames <= 0:
+                    raw_slice = np.zeros((2, 0), dtype=np.float32)
+                else:
+                    segment = _read_resampled_audio_slice(
+                        fh,
+                        sr,
+                        total_in_frames,
+                        int(sample_rate),
+                        eff_start_sample - pre_offset,
+                        pre_offset + read_after,
+                        mono_downmix_before_resample=mono_downmix_before_resample,
+                    )
+                    if segment.size == 0:
+                        raw_slice = segment
+                    else:
+                        scale = (
+                            _compute_piece_rms_scale_from_fh(
+                                fh, sr, total_in_frames, int(sample_rate)
+                            )
+                            if rms_scale is None
+                            else float(rms_scale)
+                        )
+                        raw_slice = _apply_rms_scale(segment, scale, in_place=True)
+
+        if raw_slice.shape[1] <= pre_offset:
+            eff_avail_src = 0
+            window_audio = np.zeros((2, samples_per_window), dtype=np.float32)
+        else:
+            actual_after = int(raw_slice.shape[1]) - pre_offset
+            eff_avail_src = actual_after if actual_after < read_after else avail_src
+            window_audio = resample_tuning_jitter_window_stereo(
+                raw_slice,
+                ratio=eff_ratio,
+                out_len=samples_per_window,
+                pre_offset=pre_offset,
+                avail_after=eff_avail_src,
+            )
+
+        parsed = parsed_midi if parsed_midi is not None else parse_midi_file(entry.midi_path)
+        start_frame = int(split_idx) * output_divisions
+        backing_frames = compute_jittered_backing_frames(
+            eff_avail_src, samples_per_window, int(output_divisions), eff_ratio
+        )
+        window_start_sec_override = float(eff_start_sample) / float(sample_rate)
+        sample_grid_override = (
+            eff_start_sample,
+            int(sample_rate),
+            samples_per_window,
+            eff_ratio,
+            eff_start_sample + eff_avail_src,
+        )
+        window_events = parsed.to_frame_events(
+            output_divisions,
+            start_frame,
+            dpf,
+            num_frames_with_backing_samples=backing_frames,
+            apply_sustain=apply_sustain,
+            include_finger_release=include_finger_release,
+            window_start_sec=window_start_sec_override,
+            sample_grid=sample_grid_override,
+        )
+        if include_pedal:
+            window_pedal = parsed.to_pedal_frames(
+                output_divisions,
+                start_frame,
+                dpf,
+                num_frames_with_backing_samples=backing_frames,
+                window_start_sec=window_start_sec_override,
+                ratio=eff_ratio,
+            )
+            return window_events, window_audio, window_pedal
+        return window_events, window_audio
 
     if window_spec is not None:
         if start_sample_override is not None:
@@ -2648,7 +2875,13 @@ class MaestroSource(grain.RandomAccessDataSource):
     def __len__(self) -> int:
         return len(self.windows)
 
-    def load_window(self, idx: int, *, crop_seed: Optional[int] = None):
+    def load_window(
+        self,
+        idx: int,
+        *,
+        crop_seed: Optional[int] = None,
+        tuning_ratio: Optional[float] = None,
+    ):
         spec = self.windows[idx]
         entry = self.entries[spec.entry_idx]
         parsed = self._get_parsed_midi(spec.entry_idx)
@@ -2680,6 +2913,7 @@ class MaestroSource(grain.RandomAccessDataSource):
             mono_downmix_before_resample=getattr(self, "mono_downmix_before_resample", False),
             include_finger_release=getattr(self, "include_finger_release", False),
             start_sample_override=start_sample_override,
+            tuning_ratio=tuning_ratio,
         )
         if self.include_pedal:
             events, audio, pedal = result
@@ -2700,16 +2934,57 @@ class MaestroSource(grain.RandomAccessDataSource):
         return self.load_window(idx, crop_seed=None)
 
 
+def derive_maestro_window_jitter_seed(
+    jitter_base_seed: int,
+    global_visit_idx: int,
+    window_idx: int,
+) -> int:
+    """Derive a domain-separated 64-bit tuning-jitter seed from ``(aug_seed, visit, window)``."""
+    mask64 = (1 << 64) - 1
+    h = hashlib.sha256()
+    h.update(b"a2m_maestro_jitter_seed_v1")
+    h.update((int(jitter_base_seed) & mask64).to_bytes(8, "little"))
+    h.update((int(global_visit_idx) & mask64).to_bytes(8, "little"))
+    h.update((int(window_idx) & mask64).to_bytes(8, "little"))
+    return int.from_bytes(h.digest()[:8], "little")
+
+
 @dataclass(frozen=True)
 class _IndexedMaestroWindowLoader:
-    """Pickleable Grain ``map_with_index`` transform drawing deterministic per-visit crop offsets."""
+    """Pickleable Grain ``map_with_index`` transform drawing per-visit crop & pre-rasterization tuning jitter."""
 
     source: MaestroSource
-    crop_base_seed: int
+    crop_base_seed: Optional[int]
+    tuning_jitter_probability: float = 0.0
+    tuning_jitter_base_seed: Optional[int] = None
 
     def __call__(self, global_visit_idx: int, window_idx: int):
-        visit_crop_seed = derive_deterministic_seed(self.crop_base_seed, int(global_visit_idx))
-        return self.source.load_window(int(window_idx), crop_seed=visit_crop_seed)
+        visit_crop_seed = (
+            derive_deterministic_seed(self.crop_base_seed, int(global_visit_idx))
+            if self.crop_base_seed is not None
+            else None
+        )
+        tuning_ratio: Optional[float] = None
+        if self.tuning_jitter_probability > 0.0:
+            jitter_seed = (
+                derive_maestro_window_jitter_seed(
+                    self.tuning_jitter_base_seed,
+                    int(global_visit_idx),
+                    int(window_idx),
+                )
+                if self.tuning_jitter_base_seed is not None
+                else int.from_bytes(os.urandom(8), "little")
+            )
+            tuning_ratio = sample_tuning_jitter_ratio(
+                jitter_seed,
+                self.tuning_jitter_probability,
+                TUNING_JITTER_DEFAULT_MAX_CENTS,
+            )
+        return self.source.load_window(
+            int(window_idx),
+            crop_seed=visit_crop_seed,
+            tuning_ratio=tuning_ratio,
+        )
 
 
 def compute_mixed_worker_allocation(
@@ -2840,15 +3115,46 @@ def create_maestro_dataset_loader(
     if len(source) == 0:
         raise ValueError(f"No MAESTRO windows found in {maestro_dir} for split={split!r}")
 
-    use_random_crop = (split == "train") if random_crop is None else bool(random_crop)
-    if use_random_crop:
-        crop_base_seed = derive_deterministic_seed(int(seed), 0xC209_0FFE)
+    is_train_split = split == "train"
+    use_random_crop = is_train_split if random_crop is None else bool(random_crop)
+    has_jitter_prob = (
+        transform_settings is not None
+        and float(transform_settings.tuning_jitter_probability) > 0.0
+    )
+    use_pre_jitter = is_train_split and has_jitter_prob
+    if use_random_crop or use_pre_jitter:
+        crop_base_seed = (
+            derive_deterministic_seed(int(seed), 0xC209_0FFE)
+            if use_random_crop
+            else None
+        )
+        jitter_prob = (
+            float(transform_settings.tuning_jitter_probability)
+            if (use_pre_jitter and transform_settings is not None)
+            else 0.0
+        )
+        jitter_base_seed = (
+            derive_deterministic_seed(int(transform_settings.seed), 0x7041_4731)
+            if (
+                use_pre_jitter
+                and transform_settings is not None
+                and transform_settings.seed is not None
+            )
+            else None
+        )
         dataset = (
             grain.MapDataset.range(len(source))
             .seed(seed)
             .shuffle()
             .repeat(num_epochs)
-            .map_with_index(_IndexedMaestroWindowLoader(source, crop_base_seed))
+            .map_with_index(
+                _IndexedMaestroWindowLoader(
+                    source,
+                    crop_base_seed,
+                    tuning_jitter_probability=jitter_prob,
+                    tuning_jitter_base_seed=jitter_base_seed,
+                )
+            )
             .batch(batch_size, drop_remainder=drop_remainder)
         )
     else:
@@ -2860,9 +3166,14 @@ def create_maestro_dataset_loader(
             .batch(batch_size, drop_remainder=drop_remainder)
         )
     if transform_settings is not None:
+        post_transform_settings = (
+            replace(transform_settings, tuning_jitter_probability=0.0)
+            if has_jitter_prob
+            else transform_settings
+        )
         dataset = dataset.map_with_index(
             _MaestroBatchTransform(
-                transform_settings=transform_settings,
+                transform_settings=post_transform_settings,
                 allow_stereo_augment_on_mono=allow_stereo_augment_on_mono,
                 sample_rate=sample_rate,
             )
