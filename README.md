@@ -120,7 +120,7 @@ python audio_to_midi.py input.wav playable.mid --finger-release --emit-pedal-cc
 ### Evaluation
 
 ```bash
-# MAESTRO v3.0.0 test split (mir_eval, sustain-extended by default)
+# MAESTRO v3.0.0 test split (mir_eval, sustain-extended by default; add --diagnostics for #98/#99 breakdowns)
 python evaluate.py /path/to/maestro-v3.0.0 \
   --dataset-format maestro --split test --decoder rust --include-velocity
 
@@ -132,6 +132,19 @@ python scripts/eval_phone_mic.py \
 ```
 
 ### Training
+
+Checked-in `v0.7.0` baseline recipe (writes to `./audio_to_midi_checkpoints_v070_baseline` by default so unpacked release checkpoints in `./audio_to_midi_checkpoints` are never clobbered; set `RESUME=1` to resume in an existing directory, or pass `--dry-run` to validate CLI flags):
+
+```bash
+MAESTRO_DIR=/path/to/maestro-v3.0.0 \
+DATASET_DIR=/path/to/multi_engine_pool \
+DISTRACTOR_DIR=/path/to/distractor_corpus \
+RIR_DIR=/path/to/rir_corpus \
+FARFIELD_DIR=/path/to/farfield_corpus \
+  ./recipes/v070_baseline.sh
+```
+
+Or invoke `train.py` directly:
 
 ```bash
 python train.py \

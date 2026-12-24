@@ -550,6 +550,27 @@ def decode_packed_with_backend(
     )
 
 
+def validate_packed_probs_array(
+    stitched_probs_np: np.ndarray,
+    *,
+    allow_no_pedal: bool = False,
+) -> np.ndarray:
+    """Centralized width validator for packed model output probabilities (`(T, 355)` or `(T, 531)`)."""
+    from labels import PACKED_HEAD_DIM, PACKED_HEAD_WITH_KEY_RELEASE_DIM, PEDAL_OFFSET
+
+    arr = np.asarray(stitched_probs_np, dtype=np.float32)
+    valid_widths = (
+        (PEDAL_OFFSET, PACKED_HEAD_DIM, PACKED_HEAD_WITH_KEY_RELEASE_DIM)
+        if allow_no_pedal
+        else (PACKED_HEAD_DIM, PACKED_HEAD_WITH_KEY_RELEASE_DIM)
+    )
+    if arr.ndim != 2 or int(arr.shape[1]) not in valid_widths:
+        raise ValueError(
+            f"Expected 2D packed probability array with width in {valid_widths}, got shape {arr.shape}"
+        )
+    return arr
+
+
 def score_stitched_probs(
     stitched_probs_np: np.ndarray,
     duration_per_frame: float,
@@ -567,9 +588,14 @@ def score_stitched_probs(
     Lives in ``eval_metrics`` (JAX-free) so ``ProcessPoolExecutor`` workers using the
     ``spawn`` start method never import JAX or allocate GPU memory.
     """
-    num_frames = int(stitched_probs_np.shape[0])
+    from labels import PACKED_HEAD_DIM
+
+    probs_arr = validate_packed_probs_array(stitched_probs_np, allow_no_pedal=True)
+    if probs_arr.shape[1] > PACKED_HEAD_DIM:
+        probs_arr = probs_arr[:, :PACKED_HEAD_DIM]
+    num_frames = int(probs_arr.shape[0])
     decoded = decode_packed_with_backend(
-        stitched_probs_np,
+        probs_arr,
         duration_per_frame=duration_per_frame,
         config=decode_config,
         decoder=decoder,
@@ -1018,3 +1044,55 @@ def resolve_ensemble_cli_args(
         args.ensemble_member = resolved_member
         return mode, resolved_member
     return "all", None
+
+
+_EVAL_DIAGNOSTICS_EXPORTS = frozenset(
+    {
+        "AggregatedMaskedSoftNoteDiagnostics",
+        "AggregatedOffsetOracleDiagnostics",
+        "AggregatedPedalCC64Diagnostics",
+        "CC64_ALL_BUCKET_NAMES",
+        "CC64_DISJOINT_BUCKETS",
+        "EvaluationDiagnosticsReport",
+        "LOUDNESS_CONTEXT_BUCKETS",
+        "MaskedSoftNoteDiagnostics",
+        "OFFSET_ORACLE_ROW_SPECS",
+        "OVERTONE_PARTIAL_SEMITONES",
+        "OffsetOracleDiagnostics",
+        "OffsetOracleRow",
+        "PedalBucketStats",
+        "PedalCC64Diagnostics",
+        "RecallBucketStats",
+        "SOFT_VELOCITY_BIN_NAMES",
+        "SOFT_VELOCITY_BINS",
+        "SampleDiagnostics",
+        "VALID_CC64_SOURCES",
+        "aggregate_masked_soft_note_diagnostics",
+        "aggregate_offset_oracle_diagnostics",
+        "aggregate_pedal_cc64_diagnostics",
+        "aggregate_sample_diagnostics",
+        "build_key_release_pedal_extend_config",
+        "compute_masked_soft_note_diagnostics",
+        "compute_offset_oracle_diagnostics",
+        "compute_pedal_cc64_diagnostics",
+        "load_midi_cc64_frames",
+        "parse_midi_cc64_events",
+        "pedal_events_to_cc64_frames",
+        "rasterize_cc64_frames",
+        "score_stitched_probs_with_diagnostics",
+    }
+)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _EVAL_DIAGNOSTICS_EXPORTS:
+        import eval_diagnostics as _diag
+
+        val = getattr(_diag, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> List[str]:
+    return sorted(set(globals().keys()) | _EVAL_DIAGNOSTICS_EXPORTS)
