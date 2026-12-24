@@ -1,4 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
+import copy
+import dataclasses
 import hashlib
 import random
 import types
@@ -33,8 +35,13 @@ from labels import (
     PACKED_TARGET_DIM,
     PACKED_TARGET_WITH_KEY_RELEASE_DIM,
     PEDAL_SLICE,
+    TUNING_JITTER_DEFAULT_MAX_CENTS,
     build_factored_targets,
+    compute_jittered_backing_frames,
     parse_events_csv,
+    resolve_jittered_window_bounds,
+    sample_tuning_jitter_ratio,
+    sample_window_grid_bounds_sec,
     sustain_extend_notes,
     window_event_query_bounds,
 )
@@ -114,9 +121,223 @@ def derive_crop_start_sample(
     return start_sample, spw
 
 
+SINC_HALF_WIDTH: int = 4
+
+
+def derive_bouncer_window_jitter_seed(
+    aug_seed: int,
+    batch_clips_hash: int,
+    clip_idx: int,
+    split_idx: int,
+    sample_file_name: str,
+) -> int:
+    """Match Rust ``python.rs::derive_bouncer_window_jitter_seed`` bit-for-bit via SHA-256."""
+    mask64 = (1 << 64) - 1
+    h = hashlib.sha256()
+    h.update(b"a2m_bouncer_jitter_seed_v1")
+    h.update((int(aug_seed) & mask64).to_bytes(8, "little"))
+    h.update((int(batch_clips_hash) & mask64).to_bytes(8, "little"))
+    h.update((int(clip_idx) & mask64).to_bytes(8, "little"))
+    h.update((int(split_idx) & mask64).to_bytes(8, "little"))
+    h.update(sample_file_name.encode("utf-8"))
+    return int.from_bytes(h.digest()[:8], "little")
+
+
+def _resample_tuning_jitter_window_numpy(
+    stereo_slice: np.ndarray,
+    ratio: float,
+    out_len: int,
+    pre_offset: int = 0,
+    avail_after: Optional[int] = None,
+) -> np.ndarray:
+    """Pure-NumPy 8-tap Hann-sinc fallback matching ``modelutil.resample_tuning_jitter_window``."""
+    arr = np.ascontiguousarray(stereo_slice, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[0] != 2:
+        raise ValueError(f"stereo_slice must have shape (2, N), got {arr.shape}")
+    r = float(ratio)
+    if not math.isfinite(r) or r <= 0.0:
+        raise ValueError(f"ratio must be finite and positive, got {ratio!r}")
+    in_len = int(arr.shape[1])
+    pre = max(0, int(pre_offset))
+    out_n = max(0, int(out_len))
+    out = np.zeros((2, out_n), dtype=np.float32)
+    if out_n == 0 or in_len <= pre:
+        return out
+    eff_avail = (
+        in_len - pre
+        if avail_after is None
+        else min(max(0, int(avail_after)), in_len - pre)
+    )
+    if eff_avail <= 0:
+        return out
+    valid_in_len = pre + eff_avail
+    arr = arr[:, :valid_in_len]
+    if abs(r - 1.0) < 1e-9:
+        copy_n = min(eff_avail, out_n)
+        out[:, :copy_n] = arr[:, pre : pre + copy_n]
+        return out
+
+    rel_pos = np.arange(out_n, dtype=np.float64) * r
+    backed_out = int(np.searchsorted(rel_pos, float(eff_avail), side="left"))
+    if backed_out <= 0:
+        return out
+
+    src_pos = float(pre) + rel_pos[:backed_out]
+    center = np.floor(src_pos).astype(np.int64)
+    frac = src_pos - center.astype(np.float64)
+    taps = np.arange(2 * SINC_HALF_WIDTH, dtype=np.int64)
+    x = frac[:, None] + (float(SINC_HALF_WIDTH - 1) - taps.astype(np.float64)[None, :])
+    ax = np.abs(x)
+    cutoff = 1.0 if r <= 1.0 else (1.0 / r)
+    sinc = cutoff * np.sinc(x * cutoff)
+    hann = np.where(
+        ax >= float(SINC_HALF_WIDTH),
+        0.0,
+        0.5 * (1.0 + np.cos(np.pi * ax / float(SINC_HALF_WIDTH))),
+    )
+    weights = sinc * hann
+    w_sum = np.sum(weights, axis=1, keepdims=True)
+    safe_sum = np.where(np.abs(w_sum) > 1e-12, w_sum, 1.0)
+    weights = np.where(np.abs(w_sum) > 1e-12, weights / safe_sum, 0.0).astype(np.float32)
+
+    k = center[:, None] - (SINC_HALF_WIDTH - 1) + taps[None, :]
+    in_bounds = (k >= 0) & (k < valid_in_len)
+    k_clamped = np.clip(k, 0, valid_in_len - 1)
+    w_masked = np.where(in_bounds, weights, np.float32(0.0))
+    out[0, :backed_out] = np.sum(arr[0, k_clamped] * w_masked, axis=1)
+    out[1, :backed_out] = np.sum(arr[1, k_clamped] * w_masked, axis=1)
+
+    src_span = min(eff_avail, max(1, int(math.ceil(float(backed_out) * r))))
+    src_seg = arr[:, pre : pre + src_span]
+    orig_peak = float(np.max(np.abs(src_seg)))
+    orig_rms = float(np.sqrt(np.mean(src_seg.astype(np.float64) ** 2)))
+    active_out = out[:, :backed_out]
+    active_out[~np.isfinite(active_out)] = 0.0
+    out_rms = float(np.sqrt(np.mean(active_out.astype(np.float64) ** 2)))
+    if orig_rms > 1e-6 and out_rms > 1e-6:
+        active_out *= np.float32(orig_rms / out_rms)
+    max_peak = max(orig_peak, 1.0)
+    peak = float(np.max(np.abs(active_out)))
+    if peak > max_peak and max_peak > 0.0:
+        active_out *= np.float32(max_peak / peak)
+    return out
+
+
+def resample_tuning_jitter_window_stereo(
+    stereo_slice: np.ndarray,
+    ratio: float,
+    out_len: int,
+    pre_offset: int = 0,
+    avail_after: Optional[int] = None,
+) -> np.ndarray:
+    """Resample ``stereo_slice`` by ``ratio`` into ``(2, out_len)`` via Rust ``SincLut`` (NumPy fallback)."""
+    rust_fn = getattr(modelutil, "resample_tuning_jitter_window", None)
+    if callable(rust_fn):
+        return rust_fn(
+            stereo_slice,
+            float(ratio),
+            int(out_len),
+            int(pre_offset),
+            None if avail_after is None else int(avail_after),
+        )
+    return _resample_tuning_jitter_window_numpy(
+        stereo_slice,
+        ratio=ratio,
+        out_len=out_len,
+        pre_offset=pre_offset,
+        avail_after=avail_after,
+    )
+
+
+def _clone_transform_settings_for_post_augment(
+    transform_settings,
+    *,
+    seed_override: Optional[int] = None,
+    disable_tuning_jitter: bool = False,
+):
+    """Build an independent post-rasterization transform settings object without mutating ``transform_settings``."""
+    orig_seed = getattr(transform_settings, "seed", None)
+    eff_seed = orig_seed if seed_override is None else int(seed_override)
+    orig_tj = float(getattr(transform_settings, "tuning_jitter_probability", 0.0) or 0.0)
+    eff_tj = 0.0 if disable_tuning_jitter else orig_tj
+
+    if dataclasses.is_dataclass(transform_settings) and not isinstance(transform_settings, type):
+        updates = {}
+        if seed_override is not None and hasattr(transform_settings, "seed"):
+            updates["seed"] = eff_seed
+        if disable_tuning_jitter and hasattr(transform_settings, "tuning_jitter_probability"):
+            updates["tuning_jitter_probability"] = 0.0
+        cloned_dc = dataclasses.replace(transform_settings, **updates) if updates else transform_settings
+        cloned = cloned_dc.to_modelutils() if hasattr(cloned_dc, "to_modelutils") else cloned_dc
+    else:
+        rs_cls = getattr(modelutil, "DatasetTransfromSettings", None)
+        if callable(rs_cls) and isinstance(transform_settings, rs_cls):
+            kwargs = dict(
+                pan_probability=float(transform_settings.pan_probability),
+                channel_switch_probability=float(transform_settings.channel_switch_probability),
+                gain_probability=float(transform_settings.gain_probability),
+                noise_probability=float(transform_settings.noise_probability),
+                label_smoothing_alpha=float(transform_settings.label_smoothing_alpha),
+                tuning_jitter_probability=eff_tj,
+                reverb_probability=float(transform_settings.reverb_probability),
+                eq_probability=float(transform_settings.eq_probability),
+                rir_dir=transform_settings.rir_dir,
+                seed=eff_seed,
+                gain_max_db=float(transform_settings.gain_max_db),
+                eq_max_db=float(transform_settings.eq_max_db),
+                reverb_min_wet=float(transform_settings.reverb_min_wet),
+                reverb_max_wet=float(transform_settings.reverb_max_wet),
+                reverb_max_rt60=float(transform_settings.reverb_max_rt60),
+            )
+            pm_prob = float(getattr(transform_settings, "phone_mic_probability", 0.0) or 0.0)
+            if pm_prob > 0.0:
+                kwargs["phone_mic_probability"] = pm_prob
+            mf_prob = float(getattr(transform_settings, "mono_fold_probability", 0.0) or 0.0)
+            if mf_prob > 0.0:
+                kwargs["mono_fold_probability"] = mf_prob
+            d_prob = float(getattr(transform_settings, "distractor_probability", 0.0) or 0.0)
+            dn_prob = float(getattr(transform_settings, "distractor_negative_probability", 0.0) or 0.0)
+            if d_prob > 0.0 or dn_prob > 0.0:
+                kwargs.update(
+                    distractor_dir=getattr(transform_settings, "distractor_dir", None),
+                    distractor_probability=d_prob,
+                    distractor_negative_probability=dn_prob,
+                    distractor_split=str(getattr(transform_settings, "distractor_split", "train")),
+                )
+            ff_prob = float(getattr(transform_settings, "farfield_probability", 0.0) or 0.0)
+            ffn_prob = float(getattr(transform_settings, "farfield_negative_probability", 0.0) or 0.0)
+            if ff_prob > 0.0 or ffn_prob > 0.0:
+                kwargs.update(
+                    farfield_probability=ff_prob,
+                    farfield_negative_probability=ffn_prob,
+                    farfield_dir=getattr(transform_settings, "farfield_dir", None),
+                    farfield_rir_dir=getattr(transform_settings, "farfield_rir_dir", None),
+                    farfield_split=str(getattr(transform_settings, "farfield_split", "train")),
+                )
+            cloned = rs_cls(**kwargs)
+        else:
+            try:
+                cloned = copy.copy(transform_settings)
+                if seed_override is not None:
+                    cloned.seed = eff_seed
+                if disable_tuning_jitter:
+                    cloned.tuning_jitter_probability = 0.0
+            except Exception as exc:
+                raise RuntimeError(
+                    "Unable to clone transform_settings without mutating caller settings in place"
+                ) from exc
+
+    if disable_tuning_jitter and float(getattr(cloned, "tuning_jitter_probability", 0.0) or 0.0) != 0.0:
+        raise RuntimeError(
+            "Failed to disable post-rasterization tuning_jitter_probability on cloned transform_settings"
+        )
+    return cloned
+
+
 class AudioToMidiDatasetLoader:
     SAMPLE_RATE = 2 * FREQUENCY_CUTOFF
     _warned_legacy_crop_fallback = False
+    _warned_legacy_jitter_fallback = False
     _preloaded_rust_supports_crop_seed: Optional[bool] = None
 
     @staticmethod
@@ -137,6 +358,18 @@ class AudioToMidiDatasetLoader:
                 "Installed 'modelutil' extension predates 'random_crop_seed'; using Python "
                 "random-crop windowing + modelutil.transform_events_and_audio fallback "
                 "(rebuild rust-plugins via maturin for native Rust crop slicing).",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+
+    @classmethod
+    def _note_legacy_jitter_fallback_once(cls) -> None:
+        if not cls._warned_legacy_jitter_fallback:
+            cls._warned_legacy_jitter_fallback = True
+            warnings.warn(
+                "Installed 'modelutil' extension predates pre-rasterization tuning jitter "
+                "(Issue #96); routing jittered bouncer windows through Python pre-rasterization "
+                "fallback (rebuild rust-plugins via maturin for native Rust speed).",
                 RuntimeWarning,
                 stacklevel=3,
             )
@@ -176,18 +409,23 @@ class AudioToMidiDatasetLoader:
         *,
         apply_sustain: bool,
         include_finger_release: bool,
-        random_crop_seed: int,
+        random_crop_seed: Optional[int],
         transform_settings=None,
         farfield_positive_mask: Optional[np.ndarray] = None,
         already_normalized_flags: Optional[Sequence[bool]] = None,
+        warn_reason: str = "crop",
     ) -> Tuple[np.ndarray, np.ndarray, List[str]]:
-        """Slice preloaded stereo clips at deterministic random crop offsets and align CSV targets.
+        """Slice preloaded stereo clips (random-crop or fixed-grid) and align CSV targets in Python.
 
         Parses each clip's CSV once per clip into an ``EventIntervalIndex`` and evaluates window
-        targets on the exact ``sample_grid=(start_sample, sample_rate, samples_per_window)``,
-        routing batch audio augmentations through ``modelutil.transform_events_and_audio``.
+        targets on the exact ``sample_grid``, applying pre-rasterization tuning jitter when enabled
+        and routing post-rasterization audio augmentations through ``modelutil.transform_events_and_audio``
+        using an independent settings clone (never mutating ``transform_settings`` in place).
         """
-        cls._note_legacy_crop_fallback_once()
+        if warn_reason == "jitter":
+            cls._note_legacy_jitter_fallback_once()
+        else:
+            cls._note_legacy_crop_fallback_once()
         root = Path(dataset_dir)
         samples_per_window = int(float(sample_rate) * float(audio_duration))
         num_frames = max(0, int(num_model_output_frames))
@@ -200,6 +438,22 @@ class AudioToMidiDatasetLoader:
         event_windows: List[np.ndarray] = []
         loaded_names: List[str] = []
         clip_window_counts: List[int] = []
+
+        tj_prob = (
+            float(getattr(transform_settings, "tuning_jitter_probability", 0.0) or 0.0)
+            if transform_settings is not None
+            else 0.0
+        )
+        tj_aug_seed: Optional[int] = None
+        tj_clips_hash = 0
+        if tj_prob > 0.0:
+            raw_seed = getattr(transform_settings, "seed", None)
+            tj_aug_seed = (
+                int.from_bytes(os.urandom(8), "little")
+                if raw_seed is None
+                else (int(raw_seed) & ((1 << 64) - 1))
+            )
+            tj_clips_hash = cls._sha256_names_u64([f"{dataset_dir}/{s}" for s in samples])
 
         for clip_idx, (sample_name, raw_stereo) in enumerate(zip(samples, preloaded)):
             is_pre_norm = (
@@ -247,28 +501,84 @@ class AudioToMidiDatasetLoader:
                 base_copy = min(samples_per_window, num_samples - base_start)
                 if base_copy <= samples_per_window // 2:
                     continue
-                start_sample, samples_to_copy = derive_crop_start_sample(
-                    int(random_crop_seed),
-                    clip_idx,
-                    split,
-                    num_samples,
-                    samples_per_window,
-                )
-                valid_frames = (
-                    0
-                    if (samples_to_copy <= 0 or samples_per_window <= 0)
-                    else min(
-                        num_frames,
-                        (samples_to_copy * num_frames + samples_per_window - 1)
-                        // samples_per_window,
+                if random_crop_seed is not None:
+                    raw_start_sample, samples_to_copy = derive_crop_start_sample(
+                        int(random_crop_seed),
+                        clip_idx,
+                        split,
+                        num_samples,
+                        samples_per_window,
                     )
-                )
-                window_start_sec = float(start_sample) / float(sample_rate)
-                sample_grid = (start_sample, int(sample_rate), samples_per_window)
+                else:
+                    raw_start_sample, samples_to_copy = base_start, base_copy
+                jitter_ratio: Optional[float] = None
+                if tj_aug_seed is not None and tj_prob > 0.0:
+                    j_seed = derive_bouncer_window_jitter_seed(
+                        tj_aug_seed, tj_clips_hash, clip_idx, split, sample_file_str
+                    )
+                    jitter_ratio = sample_tuning_jitter_ratio(
+                        j_seed, tj_prob, TUNING_JITTER_DEFAULT_MAX_CENTS
+                    )
+
+                if jitter_ratio is not None:
+                    (
+                        start_sample,
+                        avail_src,
+                        valid_frames,
+                        pre_offset,
+                        read_after,
+                    ) = resolve_jittered_window_bounds(
+                        raw_start_sample,
+                        num_samples,
+                        samples_per_window,
+                        num_frames,
+                        jitter_ratio,
+                        sinc_half_width=SINC_HALF_WIDTH,
+                    )
+                    window_start_sec, window_end_sec = sample_window_grid_bounds_sec(
+                        start_sample,
+                        int(sample_rate),
+                        samples_per_window,
+                        num_frames,
+                        valid_frames,
+                        jitter_ratio,
+                    )
+                    sample_grid: Optional[Tuple[object, ...]] = (
+                        start_sample,
+                        int(sample_rate),
+                        samples_per_window,
+                        jitter_ratio,
+                        start_sample + avail_src,
+                    )
+                    query_ratio = jitter_ratio
+                else:
+                    start_sample = raw_start_sample
+                    valid_frames = (
+                        0
+                        if (samples_to_copy <= 0 or samples_per_window <= 0)
+                        else min(
+                            num_frames,
+                            (samples_to_copy * num_frames + samples_per_window - 1)
+                            // samples_per_window,
+                        )
+                    )
+                    if random_crop_seed is not None:
+                        window_start_sec = float(start_sample) / float(sample_rate)
+                        window_end_sec = None
+                        sample_grid = (start_sample, int(sample_rate), samples_per_window)
+                    else:
+                        window_start_sec = float(split * num_frames) * dpf
+                        window_end_sec = float(split * num_frames + valid_frames) * dpf
+                        sample_grid = None
+                    query_ratio = 1.0
 
                 assert active_note_idx is not None and pedal_idx is not None
                 (note_lo, note_hi), (pedal_lo, pedal_hi) = window_event_query_bounds(
-                    window_start_sec, valid_frames, dpf
+                    window_start_sec,
+                    valid_frames,
+                    dpf,
+                    window_end_sec=window_end_sec,
+                    ratio=query_ratio,
                 )
                 win_notes = active_note_idx.query(note_lo, note_hi)
                 win_pedals = pedal_idx.query(pedal_lo, pedal_hi)
@@ -279,6 +589,7 @@ class AudioToMidiDatasetLoader:
                     pedals=win_pedals,
                     has_pedal=parsed_has_pedal,
                     window_start_sec=window_start_sec,
+                    window_end_sec=window_end_sec,
                     valid_frames=valid_frames,
                     pre_sorted=True,
                     sample_grid=sample_grid,
@@ -294,6 +605,7 @@ class AudioToMidiDatasetLoader:
                             pedals=win_pedals,
                             has_pedal=parsed_has_pedal,
                             window_start_sec=window_start_sec,
+                            window_end_sec=window_end_sec,
                             valid_frames=valid_frames,
                             pre_sorted=True,
                             sample_grid=sample_grid,
@@ -310,11 +622,20 @@ class AudioToMidiDatasetLoader:
                 else:
                     win_events = primary
 
-                win_audio = np.zeros((2, samples_per_window), dtype=np.float32)
-                if samples_to_copy > 0:
-                    win_audio[:, :samples_to_copy] = norm_stereo[
-                        :, start_sample : start_sample + samples_to_copy
-                    ]
+                if jitter_ratio is not None:
+                    win_audio = resample_tuning_jitter_window_stereo(
+                        norm_stereo[:, start_sample - pre_offset : start_sample + read_after],
+                        ratio=jitter_ratio,
+                        out_len=samples_per_window,
+                        pre_offset=pre_offset,
+                        avail_after=avail_src,
+                    )
+                else:
+                    win_audio = np.zeros((2, samples_per_window), dtype=np.float32)
+                    if samples_to_copy > 0:
+                        win_audio[:, :samples_to_copy] = norm_stereo[
+                            :, start_sample : start_sample + samples_to_copy
+                        ]
 
                 audio_windows.append(win_audio)
                 event_windows.append(np.asarray(win_events, dtype=np.float32))
@@ -340,33 +661,37 @@ class AudioToMidiDatasetLoader:
 
             if hasattr(modelutil, "transform_events_and_audio"):
                 orig_seed = getattr(transform_settings, "seed", None)
-                restore_seed = False
+                adjusted_seed: Optional[int] = None
                 if orig_seed is not None and audio_arr.shape[0] > 0:
                     real_hash = cls._sha256_names_u64(loaded_names)
                     dummy_hash = cls._sha256_names_u64(
                         [f"sample_{b}" for b in range(audio_arr.shape[0])]
                     )
                     adjusted_seed = (int(orig_seed) ^ real_hash ^ dummy_hash) & ((1 << 64) - 1)
-                    try:
-                        transform_settings.seed = adjusted_seed
-                        restore_seed = True
-                    except AttributeError:
-                        pass
-                try:
-                    tf_kw = {}
-                    if window_ff_mask is not None:
-                        tf_kw["farfield_positive_mask"] = window_ff_mask
-                    audio_arr, events_arr = modelutil.transform_events_and_audio(
-                        audio_arr,
-                        events_arr,
+                post_settings = (
+                    _clone_transform_settings_for_post_augment(
                         transform_settings,
-                        allow_stereo_augment_on_mono=True,
-                        sample_rate=int(sample_rate),
-                        **tf_kw,
+                        seed_override=adjusted_seed,
+                        disable_tuning_jitter=(tj_prob > 0.0),
                     )
-                finally:
-                    if restore_seed:
-                        transform_settings.seed = orig_seed
+                    if (adjusted_seed is not None or tj_prob > 0.0)
+                    else (
+                        transform_settings.to_modelutils()
+                        if hasattr(transform_settings, "to_modelutils")
+                        else transform_settings
+                    )
+                )
+                tf_kw = {}
+                if window_ff_mask is not None:
+                    tf_kw["farfield_positive_mask"] = window_ff_mask
+                audio_arr, events_arr = modelutil.transform_events_and_audio(
+                    audio_arr,
+                    events_arr,
+                    post_settings,
+                    allow_stereo_augment_on_mono=True,
+                    sample_rate=int(sample_rate),
+                    **tf_kw,
+                )
             else:
                 alpha = float(getattr(transform_settings, "label_smoothing_alpha", 0.0) or 0.0)
                 if alpha > 0.0 and events_arr.size > 0:
@@ -764,6 +1089,50 @@ class AudioToMidiDatasetLoader:
         legacy_is_mocked = legacy_fn is not None and not isinstance(
             legacy_fn, types.BuiltinFunctionType
         )
+        tj_prob = float(getattr(transform_settings, "tuning_jitter_probability", 0.0) or 0.0)
+        rust_supports_pre_jitter = callable(
+            getattr(modelutil, "resample_tuning_jitter_window", None)
+        )
+        if tj_prob > 0.0 and not legacy_is_mocked and not rust_supports_pre_jitter:
+            resolved_j = cls._resolve_soundfile_batch(Path(dataset_dir), samples)
+            if resolved_j is not None:
+                preloaded_j = cls._preload_soundfile_batch(resolved_j, int(sample_rate))
+                if preloaded_j is not None:
+                    return cls._window_preloaded_random_crop_python(
+                        Path(dataset_dir),
+                        samples,
+                        preloaded_j,
+                        int(sample_rate),
+                        float(audio_duration),
+                        int(num_model_output_frames),
+                        apply_sustain=apply_sustain,
+                        include_finger_release=include_finger_release,
+                        random_crop_seed=crop_seed_u64,
+                        transform_settings=transform_settings,
+                        farfield_positive_mask=ff_mask_arr,
+                        warn_reason="jitter",
+                    )
+            mixed_j = cls._preload_any_audio_batch_for_crop(
+                Path(dataset_dir), samples, int(sample_rate)
+            )
+            if mixed_j is not None:
+                pre_audio, pre_norm_flags = mixed_j
+                return cls._window_preloaded_random_crop_python(
+                    Path(dataset_dir),
+                    samples,
+                    pre_audio,
+                    int(sample_rate),
+                    float(audio_duration),
+                    int(num_model_output_frames),
+                    apply_sustain=apply_sustain,
+                    include_finger_release=include_finger_release,
+                    random_crop_seed=crop_seed_u64,
+                    transform_settings=transform_settings,
+                    farfield_positive_mask=ff_mask_arr,
+                    already_normalized_flags=pre_norm_flags,
+                    warn_reason="jitter",
+                )
+            cls._note_legacy_jitter_fallback_once()
         if not legacy_is_mocked and (
             crop_seed_u64 is not None
             or cls._should_use_preloaded_rust(

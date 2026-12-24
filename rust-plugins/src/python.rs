@@ -388,13 +388,26 @@ fn convert_notes_and_pedals_to_frame_events_at_sample_grid(
     duration_per_frame: f64,
 ) -> Vec<Vec<f32>> {
     let num_frames = model_output_size.max(0) as usize;
-    let valid_frames = (num_frames_with_backing_samples.max(0) as usize).min(num_frames);
-    let grid = SampleWindowGrid {
-        start_sample,
-        sample_rate,
-        samples_per_window,
-        num_frames,
-    };
+    let grid = SampleWindowGrid::new(start_sample, sample_rate, samples_per_window, num_frames);
+    convert_notes_and_pedals_to_frame_events_with_grid(
+        notes,
+        pedals,
+        has_pedal,
+        grid,
+        num_frames_with_backing_samples,
+        duration_per_frame,
+    )
+}
+
+fn convert_notes_and_pedals_to_frame_events_with_grid(
+    notes: &[NoteEvent],
+    pedals: &[crate::common::PedalEvent],
+    has_pedal: bool,
+    grid: SampleWindowGrid,
+    num_frames_with_backing_samples: i32,
+    duration_per_frame: f64,
+) -> Vec<Vec<f32>> {
+    let valid_frames = (num_frames_with_backing_samples.max(0) as usize).min(grid.num_frames);
     build_factored_frame_targets_at_sample_grid(
         notes,
         pedals,
@@ -492,7 +505,176 @@ fn get_events_from_file_sync(path: &str) -> Result<ParsedTrackEvents, std::io::E
     Ok(parse_events_csv_str(&contents, pedal_contents.as_deref()))
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PreWindowTuningJitter {
+    probability: f64,
+    max_cents: f64,
+    aug_seed: u64,
+    batch_clips_hash: u64,
+}
+
+const TUNING_JITTER_DEFAULT_MAX_CENTS: f64 = 30.0;
+const TUNING_JITTER_DOMAIN_TAG: &[u8; 20] = b"a2m_tuning_jitter_v1";
+
+fn sha256_strings_u64(items: &[String]) -> u64 {
+    let mut hasher = Sha256::new();
+    for s in items {
+        hasher.update(s.as_bytes());
+        hasher.update([0u8]);
+    }
+    let digest = hasher.finalize();
+    u64::from_le_bytes(digest[..8].try_into().unwrap())
+}
+
+fn derive_bouncer_window_jitter_seed(
+    aug_seed: u64,
+    batch_clips_hash: u64,
+    clip_idx: usize,
+    split_idx: usize,
+    sample_file_name: &str,
+) -> u64 {
+    let mut hasher = Sha256::new();
+    hasher.update(b"a2m_bouncer_jitter_seed_v1");
+    hasher.update(aug_seed.to_le_bytes());
+    hasher.update(batch_clips_hash.to_le_bytes());
+    hasher.update((clip_idx as u64).to_le_bytes());
+    hasher.update((split_idx as u64).to_le_bytes());
+    hasher.update(sample_file_name.as_bytes());
+    let digest = hasher.finalize();
+    u64::from_le_bytes(digest[..8].try_into().unwrap())
+}
+
+/// Deterministically draw an optional pitch-shift resampling `ratio = 2^(cents / 1200)`
+/// (`cents` uniform in `[-min(max_cents, 49), +min(max_cents, 49)]`) from `jitter_seed` via SHA-256.
+///
+/// Matches Python `labels.sample_tuning_jitter_ratio` bit-for-bit and returns `None` when not
+/// triggered (`u >= probability`), disabled (`probability <= 0`), or within `1e-9` of `1.0`.
+fn sample_tuning_jitter_ratio_from_seed(
+    jitter_seed: u64,
+    tuning_jitter_probability: f64,
+    max_cents: f64,
+) -> Option<f64> {
+    if !tuning_jitter_probability.is_finite()
+        || tuning_jitter_probability <= 0.0
+        || !max_cents.is_finite()
+        || max_cents <= 0.0
+    {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(TUNING_JITTER_DOMAIN_TAG);
+    hasher.update(jitter_seed.to_le_bytes());
+    let digest = hasher.finalize();
+
+    let w0 = u64::from_le_bytes(digest[0..8].try_into().unwrap());
+    let u_prob = ((w0 >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+    if u_prob >= tuning_jitter_probability {
+        return None;
+    }
+
+    let w1 = u64::from_le_bytes(digest[8..16].try_into().unwrap());
+    let u_unit = ((w1 >> 11) as f64) * (1.0 / (((1u64 << 53) - 1) as f64));
+    let cents_clamped = max_cents.min(49.0);
+    let cents = -cents_clamped + (2.0 * cents_clamped) * u_unit;
+    let ratio = 2.0f64.powf(cents / 1200.0);
+    if !ratio.is_finite() || ratio <= 0.0 || (ratio - 1.0).abs() < 1e-9 {
+        None
+    } else {
+        Some(ratio)
+    }
+}
+
+/// Domain-separated RNG stream for standalone raw-array `tuning_jitter_sample` calls so tuning
+/// jitter never consumes draws from `sample_rng` (preserving phone-mic / reverb / EQ streams).
+#[inline]
+fn derive_tuning_jitter_rng(seed: u64) -> StdRng {
+    let mixed = seed
+        .wrapping_mul(0x94D0_49BB_1331_11EB)
+        .rotate_left(29)
+        ^ 0x7041_4731_77E2_0096;
+    StdRng::seed_from_u64(mixed)
+}
+
+/// Compute valid output frames `V = min(T, ceil(A * T / (r * N)))` from actual available source
+/// samples `avail_src` (`A`), excluding sinc filter context taps and enforcing the resampler's
+/// exact source-position inequality `(f * N / T) * r < A` against floating-point ceiling overshoot.
+#[inline]
+fn compute_jittered_backing_frames(
+    avail_src: usize,
+    samples_per_window: usize,
+    num_frames: usize,
+    ratio: f64,
+) -> usize {
+    if avail_src == 0 || samples_per_window == 0 || num_frames == 0 {
+        return 0;
+    }
+    if ratio == 1.0 {
+        let num = (avail_src as u128) * (num_frames as u128) + (samples_per_window as u128) - 1;
+        return ((num / (samples_per_window as u128)) as usize).min(num_frames);
+    }
+    let avail_f = avail_src as f64;
+    let nf_f = num_frames as f64;
+    let exact_frames =
+        (((avail_src as u128) * (num_frames as u128)) as f64) / ((samples_per_window as f64) * ratio);
+    let mut v = (exact_frames.ceil() as usize).min(num_frames);
+    while v > 0
+        && (((((v - 1) as u128) * (samples_per_window as u128)) as f64) / nf_f) * ratio >= avail_f
+    {
+        v -= 1;
+    }
+    while v < num_frames
+        && ((((v as u128) * (samples_per_window as u128)) as f64) / nf_f) * ratio < avail_f
+    {
+        v += 1;
+    }
+    v
+}
+
+/// Resolve `(eff_start_sample, avail_src, valid_frames, pre_offset, read_after)` for a jittered
+/// window, matching Python `labels.resolve_jittered_window_bounds`.
+#[inline]
+fn resolve_jittered_window_bounds(
+    raw_start_sample: usize,
+    total_samples: usize,
+    samples_per_window: usize,
+    num_frames: usize,
+    ratio: f64,
+) -> (usize, usize, usize, usize, usize) {
+    let needed_span = ((samples_per_window as f64) * ratio).ceil() as usize;
+    let eff_start_sample = if ratio > 1.0
+        && raw_start_sample + samples_per_window <= total_samples
+        && raw_start_sample + needed_span > total_samples
+    {
+        if total_samples >= needed_span {
+            raw_start_sample.min(total_samples - needed_span)
+        } else {
+            0
+        }
+    } else {
+        raw_start_sample
+    };
+    let avail_src = total_samples.saturating_sub(eff_start_sample);
+    let valid_frames =
+        compute_jittered_backing_frames(avail_src, samples_per_window, num_frames, ratio);
+    let pre_offset = eff_start_sample.min(SINC_HALF_WIDTH - 1);
+    let post_with_guard = if samples_per_window == 0 {
+        0
+    } else {
+        (((samples_per_model_last(samples_per_window)) as f64) * ratio).floor() as usize
+            + 1
+            + SINC_HALF_WIDTH
+    };
+    let read_after = avail_src.min(post_with_guard);
+    (eff_start_sample, avail_src, valid_frames, pre_offset, read_after)
+}
+
+#[inline]
+const fn samples_per_model_last(samples_per_window: usize) -> usize {
+    samples_per_window.saturating_sub(1)
+}
+
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn build_windowed_events_and_audio_with_clip_counts(
     sample_files: &[String],
     audio_samples: &[(Vec<f32>, Vec<f32>)],
@@ -504,8 +686,36 @@ fn build_windowed_events_and_audio_with_clip_counts(
     include_finger_release: bool,
     random_crop_seed: Option<u64>,
 ) -> (EventsAndAudio, Vec<usize>) {
+    build_windowed_events_and_audio_with_clip_counts_and_jitter(
+        sample_files,
+        audio_samples,
+        events,
+        sample_rate,
+        model_duration,
+        num_model_outputs,
+        apply_sustain,
+        include_finger_release,
+        random_crop_seed,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_windowed_events_and_audio_with_clip_counts_and_jitter(
+    sample_files: &[String],
+    audio_samples: &[(Vec<f32>, Vec<f32>)],
+    events: &[ParsedTrackEvents],
+    sample_rate: u32,
+    model_duration: f64,
+    num_model_outputs: i32,
+    apply_sustain: bool,
+    include_finger_release: bool,
+    random_crop_seed: Option<u64>,
+    pre_tuning_jitter: Option<PreWindowTuningJitter>,
+) -> (EventsAndAudio, Vec<usize>) {
     let duration_per_frame = model_duration / num_model_outputs as f64;
     let samples_per_model_call = (sample_rate as f64 * model_duration) as usize;
+    let num_frames_usize = num_model_outputs.max(0) as usize;
     debug!(
         "Event frame count {}, max_duration = {}, dpf = {}",
         num_model_outputs, model_duration, duration_per_frame
@@ -517,8 +727,8 @@ fn build_windowed_events_and_audio_with_clip_counts(
         .zip(sample_files.par_iter())
         .enumerate()
         .map(|(clip_idx, ((events, samples), sample_file_name))| {
-            // Apply sustain extension once across the full piece before slicing into windows,
-            // matching `maestro_dataset.py::ParsedMidi.sustain_extended_label_notes()`.
+            // Apply sustain extension once across the full piece in source time before slicing
+            // or pitch-jittering into windows, matching `ParsedMidi.sustain_extended_label_notes()`.
             let extended_notes = if apply_sustain {
                 Some(events.sustain_extended_notes())
             } else {
@@ -547,7 +757,7 @@ fn build_windowed_events_and_audio_with_clip_counts(
                 if base_samples_to_copy <= samples_per_model_call / 2 {
                     continue;
                 }
-                let (start_sample, samples_to_copy) = match random_crop_seed {
+                let (raw_start_sample, samples_to_copy) = match random_crop_seed {
                     Some(crop_seed) => derive_crop_start_sample(
                         crop_seed,
                         clip_idx,
@@ -557,6 +767,87 @@ fn build_windowed_events_and_audio_with_clip_counts(
                     ),
                     None => (base_start_sample, base_samples_to_copy),
                 };
+
+                let jitter_ratio = pre_tuning_jitter.and_then(|tj| {
+                    let j_seed = derive_bouncer_window_jitter_seed(
+                        tj.aug_seed,
+                        tj.batch_clips_hash,
+                        clip_idx,
+                        split,
+                        sample_file_name,
+                    );
+                    sample_tuning_jitter_ratio_from_seed(j_seed, tj.probability, tj.max_cents)
+                });
+
+                if let Some(ratio) = jitter_ratio {
+                    let (start_sample, avail_src, valid_frames, pre_offset, read_after) =
+                        resolve_jittered_window_bounds(
+                            raw_start_sample,
+                            num_samples,
+                            samples_per_model_call,
+                            num_frames_usize,
+                            ratio,
+                        );
+                    let grid = SampleWindowGrid::new(
+                        start_sample,
+                        sample_rate,
+                        samples_per_model_call,
+                        num_frames_usize,
+                    )
+                    .with_tuning_jitter(ratio, Some(start_sample + avail_src));
+
+                    let mut frame_events = convert_notes_and_pedals_to_frame_events_with_grid(
+                        active_notes,
+                        &events.pedals,
+                        events.has_pedal,
+                        grid,
+                        valid_frames as i32,
+                        duration_per_frame,
+                    );
+                    if include_finger_release {
+                        if need_separate_raw {
+                            let raw_events = convert_notes_and_pedals_to_frame_events_with_grid(
+                                &events.notes,
+                                &events.pedals,
+                                events.has_pedal,
+                                grid,
+                                valid_frames as i32,
+                                duration_per_frame,
+                            );
+                            for (dst, raw) in frame_events.iter_mut().zip(raw_events.iter()) {
+                                dst.reserve(2 * NUM_PIANO_KEYS);
+                                dst.extend_from_slice(&raw[OFFSET_OFFSET..FRAME_OFFSET]);
+                                dst.extend_from_slice(&raw[FRAME_OFFSET..VELOCITY_OFFSET]);
+                            }
+                        } else {
+                            for dst in frame_events.iter_mut() {
+                                let mut aux = Vec::with_capacity(2 * NUM_PIANO_KEYS);
+                                aux.extend_from_slice(&dst[OFFSET_OFFSET..FRAME_OFFSET]);
+                                aux.extend_from_slice(&dst[FRAME_OFFSET..VELOCITY_OFFSET]);
+                                dst.extend_from_slice(&aux);
+                            }
+                        }
+                    }
+
+                    let slice_start = start_sample - pre_offset;
+                    let slice_end = start_sample + read_after;
+                    let (split_samples_left, split_samples_right) =
+                        resample_tuning_jitter_stereo_window(
+                            &left_samples[slice_start..slice_end],
+                            &right_samples[slice_start..slice_end],
+                            pre_offset,
+                            avail_src,
+                            samples_per_model_call,
+                            ratio,
+                        );
+
+                    sample_splits.push((split_samples_left, split_samples_right));
+                    event_splits.push(frame_events);
+                    sample_name_split.push(format!("{}+{}", sample_file_name, split));
+                    continue;
+                }
+
+                let start_sample = raw_start_sample;
                 let num_frames_u128 = num_model_outputs.max(0) as u128;
                 let spw_u128 = samples_per_model_call as u128;
                 let num_frames_with_backing_samples = if samples_to_copy == 0 || spw_u128 == 0 {
@@ -683,7 +974,7 @@ fn build_windowed_events_and_audio(
     apply_sustain: bool,
     include_finger_release: bool,
 ) -> EventsAndAudio {
-    build_windowed_events_and_audio_with_clip_counts(
+    build_windowed_events_and_audio_with_clip_counts_and_jitter(
         sample_files,
         audio_samples,
         events,
@@ -692,6 +983,7 @@ fn build_windowed_events_and_audio(
         num_model_outputs,
         apply_sustain,
         include_finger_release,
+        None,
         None,
     )
     .0
@@ -719,6 +1011,7 @@ fn expand_clip_mask_to_windows(
     Ok(Some(expanded))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_events_and_audio_rust_with_crop(
     sample_files: &[String],
     sample_rate: u32,
@@ -727,6 +1020,7 @@ fn load_events_and_audio_rust_with_crop(
     apply_sustain: bool,
     include_finger_release: bool,
     random_crop_seed: Option<u64>,
+    pre_tuning_jitter: Option<PreWindowTuningJitter>,
 ) -> Result<(EventsAndAudio, Vec<usize>), String> {
     let pairs: Result<Vec<((Vec<f32>, Vec<f32>), ParsedTrackEvents)>, String> = sample_files
         .par_iter()
@@ -749,7 +1043,7 @@ fn load_events_and_audio_rust_with_crop(
         events.push(ev);
     }
 
-    Ok(build_windowed_events_and_audio_with_clip_counts(
+    Ok(build_windowed_events_and_audio_with_clip_counts_and_jitter(
         sample_files,
         &audio_samples,
         &events,
@@ -759,6 +1053,7 @@ fn load_events_and_audio_rust_with_crop(
         apply_sustain,
         include_finger_release,
         random_crop_seed,
+        pre_tuning_jitter,
     ))
 }
 
@@ -779,6 +1074,7 @@ fn load_events_and_audio_rust(
         apply_sustain,
         include_finger_release,
         None,
+        None,
     )
 }
 
@@ -792,6 +1088,7 @@ fn load_events_and_preloaded_audio_rust(
     apply_sustain: bool,
     include_finger_release: bool,
     random_crop_seed: Option<u64>,
+    pre_tuning_jitter: Option<PreWindowTuningJitter>,
 ) -> Result<(EventsAndAudio, Vec<usize>), String> {
     if sample_files.len() != raw_audio.len() {
         return Err(format!(
@@ -825,7 +1122,7 @@ fn load_events_and_preloaded_audio_rust(
         events.push(ev);
     }
 
-    Ok(build_windowed_events_and_audio_with_clip_counts(
+    Ok(build_windowed_events_and_audio_with_clip_counts_and_jitter(
         sample_files,
         &audio_samples,
         &events,
@@ -835,6 +1132,7 @@ fn load_events_and_preloaded_audio_rust(
         apply_sustain,
         include_finger_release,
         random_crop_seed,
+        pre_tuning_jitter,
     ))
 }
 
@@ -1313,33 +1611,45 @@ fn resample_hann_sinc_1d_with_table(
     }
 }
 
-fn resample_hann_sinc_stereo_with_table(
+#[allow(clippy::too_many_arguments)]
+fn resample_hann_sinc_stereo_window_with_table(
     left: &[f32],
     right: &[f32],
+    pre_offset: usize,
+    avail_after: usize,
+    out_len: usize,
     ratio: f64,
     table: &[[f32; SINC_NUM_TAPS]],
     out_left: &mut Vec<f32>,
     out_right: &mut Vec<f32>,
-) {
-    let n = left.len().min(right.len());
+) -> usize {
+    let raw_in_len = left.len().min(right.len());
     out_left.clear();
-    out_left.resize(n, 0.0f32);
+    out_left.resize(out_len, 0.0f32);
     out_right.clear();
-    out_right.resize(n, 0.0f32);
-    if n == 0 {
-        return;
+    out_right.resize(out_len, 0.0f32);
+    if out_len == 0 || raw_in_len <= pre_offset || avail_after == 0 {
+        return 0;
     }
+    let eff_avail = avail_after.min(raw_in_len - pre_offset);
+    let in_len = pre_offset + eff_avail;
+    let left = &left[..in_len];
+    let right = &right[..in_len];
+    let eff_avail_f = eff_avail as f64;
+    let pre_f = pre_offset as f64;
     let phases = table.len() - 1;
     let phases_f = phases as f64;
     let max_phase_idx = phases - 1;
-    let n_f = n as f64;
-    let n_isize = n as isize;
+    let in_isize = in_len as isize;
+    let mut backed_out = 0usize;
 
-    for i in 0..n {
-        let src_pos = (i as f64) * ratio;
-        if src_pos >= n_f {
+    for i in 0..out_len {
+        let rel_pos = (i as f64) * ratio;
+        if rel_pos >= eff_avail_f {
             break;
         }
+        backed_out = i + 1;
+        let src_pos = pre_f + rel_pos;
         let center = src_pos.floor() as isize;
         let frac = src_pos - (center as f64);
         let p_f = frac * phases_f;
@@ -1357,7 +1667,7 @@ fn resample_hann_sinc_stereo_with_table(
         let w6 = k0[6] + alpha * (k1[6] - k0[6]);
         let w7 = k0[7] + alpha * (k1[7] - k0[7]);
 
-        if center >= 3 && (center as usize) + 4 < n {
+        if center >= 3 && (center as usize) + 4 < in_len {
             let base = (center - 3) as usize;
             let ls = &left[base..base + 8];
             let rs = &right[base..base + 8];
@@ -1383,7 +1693,7 @@ fn resample_hann_sinc_stereo_with_table(
             let mut acc_r = 0.0f32;
             for t in 0..SINC_NUM_TAPS {
                 let k = center - 3 + (t as isize);
-                if k >= 0 && k < n_isize {
+                if k >= 0 && k < in_isize {
                     let ku = k as usize;
                     acc_l += left[ku] * ws[t];
                     acc_r += right[ku] * ws[t];
@@ -1393,6 +1703,111 @@ fn resample_hann_sinc_stereo_with_table(
             out_right[i] = acc_r;
         }
     }
+    backed_out
+}
+
+fn resample_hann_sinc_stereo_with_table(
+    left: &[f32],
+    right: &[f32],
+    ratio: f64,
+    table: &[[f32; SINC_NUM_TAPS]],
+    out_left: &mut Vec<f32>,
+    out_right: &mut Vec<f32>,
+) {
+    let n = left.len().min(right.len());
+    resample_hann_sinc_stereo_window_with_table(
+        left, right, 0, n, n, ratio, table, out_left, out_right,
+    );
+}
+
+/// Resample a stereo source slice `left`/`right` (starting `pre_offset` guard samples before the
+/// window start and containing `avail_after` valid source samples from the window start before EOF)
+/// into an `out_len`-sample window at `ratio`, matching RMS and guarding peaks on the backed region.
+fn resample_tuning_jitter_stereo_window(
+    left: &[f32],
+    right: &[f32],
+    pre_offset: usize,
+    avail_after: usize,
+    out_len: usize,
+    ratio: f64,
+) -> (Vec<f32>, Vec<f32>) {
+    let raw_in_len = left.len().min(right.len());
+    if out_len == 0 || raw_in_len <= pre_offset || avail_after == 0 {
+        return (vec![0.0f32; out_len], vec![0.0f32; out_len]);
+    }
+    let eff_avail = avail_after.min(raw_in_len - pre_offset);
+    let valid_in_len = pre_offset + eff_avail;
+    let left = &left[..valid_in_len];
+    let right = &right[..valid_in_len];
+    if !ratio.is_finite() || ratio <= 0.0 || (ratio - 1.0).abs() < 1e-9 {
+        let copy_len = eff_avail.min(out_len);
+        let mut out_l = vec![0.0f32; out_len];
+        let mut out_r = vec![0.0f32; out_len];
+        out_l[..copy_len].copy_from_slice(&left[pre_offset..pre_offset + copy_len]);
+        out_r[..copy_len].copy_from_slice(&right[pre_offset..pre_offset + copy_len]);
+        return (out_l, out_r);
+    }
+
+    let lut = sinc_lut();
+    let (mut res_l, mut res_r, backed_out) = TUNING_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let TuningScratch {
+            ref mut last_cutoff_bits,
+            ref mut cutoff_kernel,
+            ref mut out_left,
+            ref mut out_right,
+        } = *scratch;
+        let backed = if ratio <= 1.0 {
+            resample_hann_sinc_stereo_window_with_table(
+                left,
+                right,
+                pre_offset,
+                eff_avail,
+                out_len,
+                ratio,
+                &lut.unit_kernel,
+                out_left,
+                out_right,
+            )
+        } else {
+            let cutoff = 1.0 / ratio;
+            let bits = cutoff.to_bits();
+            if *last_cutoff_bits != bits {
+                lut.fill_cutoff_kernel(cutoff, cutoff_kernel);
+                *last_cutoff_bits = bits;
+            }
+            resample_hann_sinc_stereo_window_with_table(
+                left,
+                right,
+                pre_offset,
+                eff_avail,
+                out_len,
+                ratio,
+                &cutoff_kernel[..],
+                out_left,
+                out_right,
+            )
+        };
+        (out_left.clone(), out_right.clone(), backed)
+    });
+
+    if backed_out > 0 {
+        let src_span = (((backed_out as f64) * ratio).ceil() as usize)
+            .max(1)
+            .min(eff_avail);
+        let src_l = &left[pre_offset..pre_offset + src_span];
+        let src_r = &right[pre_offset..pre_offset + src_span];
+        let orig_peak = stereo_peak(src_l, src_r);
+        let orig_rms = stereo_rms(src_l, src_r);
+        let max_peak = orig_peak.max(1.0);
+        match_rms_and_guard_peak(
+            &mut res_l[..backed_out],
+            &mut res_r[..backed_out],
+            orig_rms,
+            max_peak,
+        );
+    }
+    (res_l, res_r)
 }
 
 /// Resample a 1D signal by `ratio` (`out[i] = in[i * ratio]`) using a precomputed `OnceLock`
@@ -4361,7 +4776,7 @@ struct DatasetTransfromSettings {
     #[pyo3(get, set)]
     label_smoothing_alpha: f32,
 
-    #[pyo3(get, set)]
+    #[pyo3(get)]
     tuning_jitter_probability: f64,
 
     #[pyo3(get, set)]
@@ -4708,6 +5123,7 @@ impl DatasetTransfromSettings {
             reverb_max_rt60,
         )?;
         validate_unit_probability("channel_switch_probability", channel_switch_probability)?;
+        validate_unit_probability("tuning_jitter_probability", tuning_jitter_probability)?;
         validate_unit_probability("phone_mic_probability", phone_mic_probability)?;
         validate_unit_probability("mono_fold_probability", mono_fold_probability)?;
         validate_distractor_settings(
@@ -4763,6 +5179,8 @@ impl DatasetTransfromSettings {
         )
         .map_err(PyValueError::new_err)?;
         validate_unit_probability("channel_switch_probability", self.channel_switch_probability)
+            .map_err(PyValueError::new_err)?;
+        validate_unit_probability("tuning_jitter_probability", self.tuning_jitter_probability)
             .map_err(PyValueError::new_err)?;
         validate_unit_probability("phone_mic_probability", self.phone_mic_probability)
             .map_err(PyValueError::new_err)?;
@@ -4824,7 +5242,7 @@ impl DatasetTransfromSettings {
         gain_probability: f64,
         noise_probability: f64,
         label_smoothing_alpha: f32,
-        tuning_jitter_probability: f64,
+        #[pyo3(from_py_with = extract_f64_no_bool_arg)] tuning_jitter_probability: f64,
         reverb_probability: f64,
         eq_probability: f64,
         rir_dir: Option<String>,
@@ -4882,6 +5300,14 @@ impl DatasetTransfromSettings {
         let v = extract_f64_no_bool(value, "channel_switch_probability")?;
         validate_unit_probability("channel_switch_probability", v).map_err(PyValueError::new_err)?;
         self.channel_switch_probability = v;
+        Ok(())
+    }
+
+    #[setter]
+    fn set_tuning_jitter_probability(&mut self, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let v = extract_f64_no_bool(value, "tuning_jitter_probability")?;
+        validate_unit_probability("tuning_jitter_probability", v).map_err(PyValueError::new_err)?;
+        self.tuning_jitter_probability = v;
         Ok(())
     }
 
@@ -5118,7 +5544,17 @@ fn try_transform_for_training_with_rng(
             let stereo_eligible = is_stereo_eligible(idx, is_mono, allow_stereo_augment_on_mono);
             pan_sample(sample, settings.pan_probability, stereo_eligible, &mut sample_rng);
             channel_switch_sample(sample, settings.channel_switch_probability, stereo_eligible, &mut sample_rng);
-            tuning_jitter_sample(idx, sample, events, settings.tuning_jitter_probability, 30.0, &mut sample_rng);
+            if settings.tuning_jitter_probability > 0.0 {
+                let mut tj_rng = derive_tuning_jitter_rng(pre_seeds[idx]);
+                tuning_jitter_sample(
+                    idx,
+                    sample,
+                    events,
+                    settings.tuning_jitter_probability,
+                    TUNING_JITTER_DEFAULT_MAX_CENTS,
+                    &mut tj_rng,
+                );
+            }
             if role == FarFieldRole::Positive {
                 return;
             }
@@ -5636,6 +6072,7 @@ fn load_events_and_preloaded_audio(
                 apply_sustain,
                 include_finger_release,
                 random_crop_seed,
+                None,
             )?;
             let (audio_arr, events_arr) = pack_events_and_audio_arrays(
                 &events_and_audio,
@@ -5691,6 +6128,21 @@ fn load_events_and_preloaded_audio_with_transformations(
         PACKED_TARGET_DIM
     };
 
+    let pre_tj = if settings.tuning_jitter_probability > 0.0 {
+        let aug_seed = settings.seed.unwrap_or_else(|| rand::thread_rng().gen::<u64>());
+        let batch_clips_hash = sha256_strings_u64(&sample_files);
+        Some(PreWindowTuningJitter {
+            probability: settings.tuning_jitter_probability,
+            max_cents: TUNING_JITTER_DEFAULT_MAX_CENTS,
+            aug_seed,
+            batch_clips_hash,
+        })
+    } else {
+        None
+    };
+    let mut post_settings = settings;
+    post_settings.tuning_jitter_probability = 0.0;
+
     let (audio_out, events_out, out_names) = py
         .detach(move || -> Result<(Array3<f32>, Array3<f32>, Vec<String>), String> {
             let (mut events_and_audio, clip_window_counts) = load_events_and_preloaded_audio_rust(
@@ -5702,13 +6154,14 @@ fn load_events_and_preloaded_audio_with_transformations(
                 apply_sustain,
                 include_finger_release,
                 random_crop_seed,
+                pre_tj,
             )?;
             let window_ff_mask =
                 expand_clip_mask_to_windows(clip_ff_mask.as_deref(), &clip_window_counts)?;
             try_transform_for_training_with_options(
                 &mut events_and_audio,
                 sample_rate,
-                &settings,
+                &post_settings,
                 None,
                 true,
                 window_ff_mask.as_deref(),
@@ -5752,6 +6205,21 @@ fn load_events_and_audio_with_transformations(
         extract_optional_bool_mask(farfield_positive_mask, sample_names.len(), "farfield_positive_mask")?;
     let sample_files = get_sample_files(py, dataset_dir, sample_names)?;
 
+    let pre_tj = if settings.tuning_jitter_probability > 0.0 {
+        let aug_seed = settings.seed.unwrap_or_else(|| rand::thread_rng().gen::<u64>());
+        let batch_clips_hash = sha256_strings_u64(&sample_files);
+        Some(PreWindowTuningJitter {
+            probability: settings.tuning_jitter_probability,
+            max_cents: TUNING_JITTER_DEFAULT_MAX_CENTS,
+            aug_seed,
+            batch_clips_hash,
+        })
+    } else {
+        None
+    };
+    let mut post_settings = settings;
+    post_settings.tuning_jitter_probability = 0.0;
+
     let events_and_audio = py.detach(move || -> Result<EventsAndAudio, String> {
         let (mut events_and_audio, clip_window_counts) = load_events_and_audio_rust_with_crop(
             &sample_files,
@@ -5761,13 +6229,14 @@ fn load_events_and_audio_with_transformations(
             apply_sustain,
             include_finger_release,
             random_crop_seed,
+            pre_tj,
         )?;
         let window_ff_mask =
             expand_clip_mask_to_windows(clip_ff_mask.as_deref(), &clip_window_counts)?;
         try_transform_for_training_with_options(
             &mut events_and_audio,
             sample_rate,
-            &settings,
+            &post_settings,
             None,
             true,
             window_ff_mask.as_deref(),
@@ -5868,6 +6337,7 @@ fn load_events_and_audio(
                 apply_sustain,
                 include_finger_release,
                 random_crop_seed,
+                None,
             )
         })
         .map_err(PyValueError::new_err)?;
@@ -6324,7 +6794,7 @@ impl MaestroTargetIndex {
         apply_sustain: bool,
         include_finger_release: bool,
         window_start_sec: Option<f64>,
-        sample_grid: Option<(usize, u32, usize)>,
+        sample_grid: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyArray2<f32>>> {
         if !duration_per_frame.is_finite() || duration_per_frame <= 0.0 {
             return Err(PyValueError::new_err(format!(
@@ -6344,15 +6814,7 @@ impl MaestroTargetIndex {
             }
         }
         let n_frames = num_frames as usize;
-        let resolved_grid = sample_grid.and_then(|(s0, sr, spw)| {
-            let g = SampleWindowGrid {
-                start_sample: s0,
-                sample_rate: sr,
-                samples_per_window: spw,
-                num_frames: n_frames,
-            };
-            g.is_valid().then_some(g)
-        });
+        let resolved_grid = extract_sample_window_grid(sample_grid, n_frames)?;
         let (flat, target_dim) = match (resolved_grid, window_start_sec) {
             (Some(g), _) => {
                 let start_sec = (g.start_sample as f64) / (g.sample_rate as f64);
@@ -6390,6 +6852,129 @@ impl MaestroTargetIndex {
     }
 }
 
+fn extract_sample_window_grid(
+    grid_opt: Option<&Bound<'_, PyAny>>,
+    num_frames: usize,
+) -> PyResult<Option<SampleWindowGrid>> {
+    let Some(obj) = grid_opt else {
+        return Ok(None);
+    };
+    if obj.is_none() {
+        return Ok(None);
+    }
+    let seq_len = obj.len().map_err(|_| {
+        PyTypeError::new_err(
+            "sample_grid must be a tuple of (start_sample, sample_rate, samples_per_window[, ratio[, source_end_sample]])",
+        )
+    })?;
+    if !(3..=5).contains(&seq_len) {
+        return Err(PyValueError::new_err(format!(
+            "sample_grid must have 3, 4, or 5 elements, got {seq_len}"
+        )));
+    }
+    let s0: usize = obj.get_item(0)?.extract()?;
+    let sr: u32 = obj.get_item(1)?.extract()?;
+    let spw: usize = obj.get_item(2)?.extract()?;
+    let ratio: f64 = if seq_len >= 4 {
+        let r_obj = obj.get_item(3)?;
+        if r_obj.is_none() {
+            1.0
+        } else {
+            let r = extract_f64_no_bool(&r_obj, "sample_grid ratio")?;
+            if !r.is_finite() || r <= 0.0 {
+                return Err(PyValueError::new_err(format!(
+                    "sample_grid ratio must be finite and positive, got {r}"
+                )));
+            }
+            r
+        }
+    } else {
+        1.0
+    };
+    let source_end_sample: Option<usize> = if seq_len == 5 {
+        let end_obj = obj.get_item(4)?;
+        if end_obj.is_none() {
+            None
+        } else {
+            Some(end_obj.extract::<usize>()?)
+        }
+    } else {
+        None
+    };
+    let g = SampleWindowGrid::new(s0, sr, spw, num_frames)
+        .with_tuning_jitter(ratio, source_end_sample);
+    Ok(g.is_valid().then_some(g))
+}
+
+#[pyfunction]
+#[pyo3(signature = (jitter_seed, probability, max_cents=None))]
+fn sample_tuning_jitter_ratio(
+    jitter_seed: u64,
+    probability: &Bound<'_, PyAny>,
+    max_cents: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Option<f64>> {
+    let prob = extract_f64_no_bool(probability, "probability")?;
+    validate_unit_probability("probability", prob).map_err(PyValueError::new_err)?;
+    let mc = match max_cents {
+        Some(obj) => extract_f64_no_bool(obj, "max_cents")?,
+        None => TUNING_JITTER_DEFAULT_MAX_CENTS,
+    };
+    if !mc.is_finite() || mc < 0.0 {
+        return Err(PyValueError::new_err(format!(
+            "max_cents must be finite and >= 0.0, got {mc}"
+        )));
+    }
+    Ok(sample_tuning_jitter_ratio_from_seed(jitter_seed, prob, mc))
+}
+
+#[pyfunction]
+#[pyo3(signature = (stereo_slice, ratio, out_len, pre_offset=0, avail_after=None))]
+fn resample_tuning_jitter_window(
+    py: Python<'_>,
+    stereo_slice: &Bound<'_, PyAny>,
+    ratio: &Bound<'_, PyAny>,
+    out_len: usize,
+    pre_offset: usize,
+    avail_after: Option<usize>,
+) -> PyResult<Py<PyArray2<f32>>> {
+    let ratio = extract_f64_no_bool(ratio, "ratio")?;
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return Err(PyValueError::new_err(format!(
+            "ratio must be finite and positive, got {ratio}"
+        )));
+    }
+    let aligned = ensure_aligned_f32_array::<ndarray::Ix2>(py, stereo_slice, 2)?;
+    let arr = aligned.readonly();
+    let view = arr.as_array();
+    if view.shape()[0] != 2 {
+        return Err(PyValueError::new_err(format!(
+            "stereo_slice must have shape (2, N), got {:?}",
+            view.shape()
+        )));
+    }
+    let n = view.shape()[1];
+    let (left, right) = if let Some(slice) = view.as_slice() {
+        (slice[..n].to_vec(), slice[n..2 * n].to_vec())
+    } else {
+        (
+            view.row(0).iter().copied().collect(),
+            view.row(1).iter().copied().collect(),
+        )
+    };
+    let eff_avail = avail_after.unwrap_or_else(|| n.saturating_sub(pre_offset));
+    let out_arr = py.detach(move || {
+        let (res_l, res_r) = resample_tuning_jitter_stereo_window(
+            &left, &right, pre_offset, eff_avail, out_len, ratio,
+        );
+        let mut flat = Vec::with_capacity(2 * out_len);
+        flat.extend_from_slice(&res_l);
+        flat.extend_from_slice(&res_r);
+        Array2::from_shape_vec((2, out_len), flat)
+            .expect("exact (2, out_len) stereo shape")
+    });
+    Ok(out_arr.into_pyarray(py).unbind())
+}
+
 #[pymodule]
 fn modelutil(m: &Bound<'_, PyModule>) -> PyResult<()> {
     env_logger::init();
@@ -6410,6 +6995,8 @@ fn modelutil(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(decode_factored_events_rust, m)?)?;
     m.add_function(wrap_pyfunction!(clear_rir_caches, m)?)?;
     m.add_function(wrap_pyfunction!(set_rir_cache_mode, m)?)?;
+    m.add_function(wrap_pyfunction!(sample_tuning_jitter_ratio, m)?)?;
+    m.add_function(wrap_pyfunction!(resample_tuning_jitter_window, m)?)?;
     Ok(())
 }
 
@@ -9175,5 +9762,339 @@ mod tests {
         assert_eq!(short_res.events[0][126][PEDAL_MASK_INDEX], 1.0);
         assert_eq!(short_res.events[0][127][PEDAL_MASK_INDEX], 0.0);
         assert_eq!(short_res.events[0][127][VELOCITY_MASK_OFFSET + 39], 0.0);
+    }
+
+    #[test]
+    fn issue96_pre_raster_tuning_jitter_sub_2ms_alignment_no_silent_tail_and_short_clip_bounds() {
+        use crate::common::{decode_packed_events, DecodeConfig};
+
+        let sr = 16_000u32;
+        let dur = 5.0f64;
+        let spw = 80_000usize;
+        let num_frames = 250i32;
+        let dpf = dur / (num_frames as f64); // 0.02s = 20ms
+        let total_samples = 2 * spw; // 10.0s -> 2 full windows
+
+        // Continuous 440 Hz stereo carrier across the entire 10.0s clip so any silent tail is obvious
+        let left: Vec<f32> = (0..total_samples)
+            .map(|i| 0.5 * (2.0 * PI * 440.0 * (i as f64) / (sr as f64)).sin() as f32)
+            .collect();
+        let right: Vec<f32> = (0..total_samples)
+            .map(|i| 0.45 * (2.0 * PI * 440.0 * (i as f64) / (sr as f64)).cos() as f32)
+            .collect();
+
+        // Sub-frame notes across split 0 and split 1, including:
+        // - sustained note [1.107s, 1.311s] extended by pedal [1.250s, 1.823s] (tests finger_release too)
+        // - un-sustained sub-frame notes [2.413s, 2.789s], [3.634s, 4.112s]
+        // - tail note [5.018s, 5.056s] in source time: at +30 cents (ratio ~ 1.01748), this maps to
+        //   [4.9318s, 4.9691s] inside split 0's 5.0s output window (the final ~87 ms tail!)
+        // - split 1 note [7.319s, 7.904s]
+        let parsed = parse_events_csv_str(
+            "time,duration,key,velocity\n\
+             1.107,0.204,60,100\n\
+             2.413,0.376,64,92\n\
+             3.634,0.478,67,108\n\
+             5.018,0.038,71,96\n\
+             7.319,0.585,72,104\n",
+            Some("time,duration,value\n1.250,0.573,1.0\n"),
+        );
+        let extended_notes = parsed.sustain_extended_notes();
+
+        // 1. Direct grid rasterization + audio resampling across explicit ratios on BOTH sides of 1.0
+        for &cents in &[-30.0f64, -17.5, -6.2, 6.2, 18.4, 30.0] {
+            let ratio = 2.0f64.powf(cents / 1200.0);
+            let start_sample = 0usize;
+            let avail_src = total_samples - start_sample;
+            let grid = SampleWindowGrid::new(start_sample, sr, spw, num_frames as usize)
+                .with_tuning_jitter(ratio, Some(start_sample + avail_src));
+            let primary = convert_notes_and_pedals_to_frame_events_with_grid(
+                &extended_notes,
+                &parsed.pedals,
+                true,
+                grid,
+                num_frames,
+                dpf,
+            );
+            let raw = convert_notes_and_pedals_to_frame_events_with_grid(
+                &parsed.notes,
+                &parsed.pedals,
+                true,
+                grid,
+                num_frames,
+                dpf,
+            );
+
+            // Pack primary (250, 444) into ndarray for canonical Kong decoding
+            let mut flat = Vec::with_capacity((num_frames as usize) * PACKED_TARGET_DIM);
+            for row in &primary {
+                flat.extend_from_slice(row);
+            }
+            let arr = Array2::from_shape_vec((num_frames as usize, PACKED_TARGET_DIM), flat).unwrap();
+            let cfg = DecodeConfig {
+                pedal_extend_threshold: None, // targets already carry sustain-extended offsets
+                ..Default::default()
+            };
+            let decoded = decode_packed_events(&arr.view(), &cfg).unwrap();
+
+            for src_note in &extended_notes {
+                let exp_on = src_note.onset_sec / ratio;
+                let exp_off = src_note.offset_sec / ratio;
+                if exp_on >= dur - 0.015 || exp_off > dur - 0.010 {
+                    continue;
+                }
+                let dec = decoded
+                    .notes
+                    .iter()
+                    .find(|n| n.key == src_note.key && (n.onset_time_frames * dpf - exp_on).abs() < 0.05)
+                    .unwrap_or_else(|| {
+                        panic!("missing decoded note key={} at cents={}", src_note.key, cents)
+                    });
+                let on_err_ms = ((dec.onset_time_frames * dpf) - exp_on).abs() * 1000.0;
+                let off_err_ms = ((dec.offset_time_frames * dpf) - exp_off).abs() * 1000.0;
+                assert!(
+                    on_err_ms <= 2.0,
+                    "cents={cents} key={}: onset error {on_err_ms:.3} ms > 2.0 ms",
+                    src_note.key
+                );
+                assert!(
+                    off_err_ms <= 2.0,
+                    "cents={cents} key={}: offset error {off_err_ms:.3} ms > 2.0 ms",
+                    src_note.key
+                );
+            }
+
+            // Finger-release raw offset check on sustained C4 (key 39, raw offset 1.311s)
+            let mut raw_flat = Vec::with_capacity((num_frames as usize) * PACKED_TARGET_DIM);
+            for row in &raw {
+                raw_flat.extend_from_slice(row);
+            }
+            let raw_arr =
+                Array2::from_shape_vec((num_frames as usize, PACKED_TARGET_DIM), raw_flat).unwrap();
+            let raw_dec = decode_packed_events(&raw_arr.view(), &cfg).unwrap();
+            let c4_raw = raw_dec.notes.iter().find(|n| n.key == 39).unwrap();
+            let raw_off_err_ms =
+                ((c4_raw.offset_time_frames * dpf) - (1.311 / ratio)).abs() * 1000.0;
+            assert!(
+                raw_off_err_ms <= 2.0,
+                "cents={cents}: finger-release offset err {raw_off_err_ms:.3} ms > 2.0 ms"
+            );
+
+            // At +30 cents (ratio > 1), verify no silent tail in final 100 ms AND tail note at 5.025s survives!
+            if cents == 30.0 {
+                let post_guard = (((spw - 1) as f64) * ratio).floor() as usize + 1 + SINC_HALF_WIDTH;
+                assert_eq!(post_guard, 81_402);
+                let (res_l, res_r) = resample_tuning_jitter_stereo_window(
+                    &left[..post_guard],
+                    &right[..post_guard],
+                    0,
+                    avail_src,
+                    spw,
+                    ratio,
+                );
+                let tail_start = spw - (sr as usize / 10); // final 100 ms = 1600 samples
+                let tail_rms = stereo_rms(&res_l[tail_start..], &res_r[tail_start..]);
+                assert!(
+                    tail_rms > 0.25,
+                    "expected non-silent final 100 ms when source audio exists, got RMS={tail_rms}"
+                );
+                let tail_key = 71 - 21; // B4 = key 50
+                let tail_mask_frames: Vec<usize> = (0..(num_frames as usize))
+                    .filter(|&f| primary[f][VELOCITY_MASK_OFFSET + tail_key] > 0.5)
+                    .collect();
+                assert_eq!(
+                    tail_mask_frames.len(),
+                    1,
+                    "tail onset at 5.025s must survive in final 87ms at +30 cents"
+                );
+            }
+        }
+
+        // 2. End-to-end `build_windowed_events_and_audio_with_clip_counts_and_jitter`:
+        //    - probability = 0.0 is bit-for-bit identical to None
+        //    - probability = 1.0 samples both ratio < 1 and ratio > 1 across seeds, AND shifts final
+        //      split start_sample back when ratio > 1 so split 1 ALSO has zero silent tail!
+        let files = vec!["clip_tj".to_string()];
+        let audio = vec![(left.clone(), right.clone())];
+        let events = vec![parsed.clone()];
+
+        let (base_none, _) = build_windowed_events_and_audio_with_clip_counts_and_jitter(
+            &files, &audio, &events, sr, dur, num_frames, true, true, Some(42), None,
+        );
+        let (base_zero, _) = build_windowed_events_and_audio_with_clip_counts_and_jitter(
+            &files,
+            &audio,
+            &events,
+            sr,
+            dur,
+            num_frames,
+            true,
+            true,
+            Some(42),
+            Some(PreWindowTuningJitter {
+                probability: 0.0,
+                max_cents: 30.0,
+                aug_seed: 99,
+                batch_clips_hash: sha256_strings_u64(&files),
+            }),
+        );
+        assert_eq!(base_none.samples, base_zero.samples);
+        assert_eq!(base_none.events, base_zero.events);
+
+        let batch_hash = sha256_strings_u64(&files);
+        let mut saw_lt_1 = false;
+        let mut saw_gt_1 = false;
+        for aug_seed in 1u64..=20u64 {
+            for split in 0..2 {
+                let j_seed =
+                    derive_bouncer_window_jitter_seed(aug_seed, batch_hash, 0, split, &files[0]);
+                if let Some(r) = sample_tuning_jitter_ratio_from_seed(j_seed, 1.0, 30.0) {
+                    if r < 1.0 {
+                        saw_lt_1 = true;
+                    } else if r > 1.0 {
+                        saw_gt_1 = true;
+                    }
+                }
+            }
+            let (jit, _) = build_windowed_events_and_audio_with_clip_counts_and_jitter(
+                &files,
+                &audio,
+                &events,
+                sr,
+                dur,
+                num_frames,
+                true,
+                true,
+                None, // non-random crop ALSO takes grid path + near-end shift back!
+                Some(PreWindowTuningJitter {
+                    probability: 1.0,
+                    max_cents: 30.0,
+                    aug_seed,
+                    batch_clips_hash: batch_hash,
+                }),
+            );
+            for (split, (s_l, s_r)) in jit.samples.iter().enumerate().take(2) {
+                let tail_start = spw - 1600;
+                let tail_rms = stereo_rms(&s_l[tail_start..], &s_r[tail_start..]);
+                assert!(
+                    tail_rms > 0.25,
+                    "aug_seed={aug_seed} split={split}: unexpected silent tail RMS={tail_rms}"
+                );
+            }
+        }
+        assert!(saw_lt_1 && saw_gt_1, "expected seeds to cover both ratio < 1 and ratio > 1");
+
+        // 3. Short clip (`avail_src = 40,500`): filter guard does NOT inflate `valid_frames`, and
+        //    post-EOF note at sample 40,550 (< frame-rounded 127*320=40,640) is excluded from velocity_mask!
+        let short_avail = 40_500usize;
+        let ratio_up = 2.0f64.powf(30.0 / 1200.0);
+        let v_up = compute_jittered_backing_frames(short_avail, spw, 250, ratio_up);
+        let exp_v_up = (((short_avail as f64) * 250.0) / ((spw as f64) * ratio_up)).ceil() as usize;
+        assert_eq!(v_up, exp_v_up);
+
+        let ratio_down = 2.0f64.powf(-30.0 / 1200.0);
+        let v_down = compute_jittered_backing_frames(short_avail, spw, 250, ratio_down);
+        let post_eof_note = vec![NoteEvent {
+            onset_sec: 40_550.0 / (sr as f64),
+            offset_sec: 40_900.0 / (sr as f64),
+            key: 39,
+            velocity: 0.8,
+        }];
+        let short_grid = SampleWindowGrid::new(0, sr, spw, 250)
+            .with_tuning_jitter(ratio_down, Some(short_avail));
+        let short_targets = convert_notes_and_pedals_to_frame_events_with_grid(
+            &post_eof_note,
+            &[],
+            true,
+            short_grid,
+            v_down as i32,
+            dpf,
+        );
+        for (f, row) in short_targets.iter().enumerate().take(250) {
+            for (col, &val) in row.iter().enumerate() {
+                if col == PEDAL_MASK_INDEX {
+                    continue;
+                }
+                assert_eq!(
+                    val, 0.0,
+                    "post-EOF onset at sample 40550 >= 40500 leaked into col={col} at frame={f}"
+                );
+            }
+        }
+        assert_eq!(short_targets[v_down - 1][PEDAL_MASK_INDEX], 1.0);
+        assert_eq!(short_targets[v_down][PEDAL_MASK_INDEX], 0.0);
+
+        // 4. Exact backing-frame ceiling guard against float overshoot:
+        //    A=65928, N=80000, T=250, r=1.005 -> exact 205 (NOT 206 from 205.00000000000003.ceil())!
+        assert_eq!(compute_jittered_backing_frames(65_928, 80_000, 250, 1.005), 205);
+        assert_eq!(compute_jittered_backing_frames(65_929, 80_000, 250, 1.005), 206);
+
+        // 5. Float-drift EOF rejection (`(64002.0 / 44100.0) * 44100.0 == 64001.99999999999`):
+        //    FactoredTargetIndex (620 cols) must reject both note & pedal exactly at `64002 / 44100`!
+        let sr_44k = 44_100u32;
+        let eof_44k = 64_002usize;
+        let exact_eof_sec = (eof_44k as f64) / (sr_44k as f64);
+        let idx_44k = FactoredTargetIndex::new(
+            vec![NoteEvent {
+                onset_sec: exact_eof_sec,
+                offset_sec: exact_eof_sec + 0.25,
+                key: 40,
+                velocity: 0.85,
+            }],
+            vec![crate::common::PedalEvent {
+                onset_sec: exact_eof_sec,
+                offset_sec: exact_eof_sec + 0.40,
+                value: 1.0,
+            }],
+            vec![(exact_eof_sec, exact_eof_sec + 0.40)],
+            true,
+            true,
+        );
+        let spw_44k = (sr_44k as usize) * 5;
+        let vf_44k = compute_jittered_backing_frames(eof_44k, spw_44k, 250, ratio_down);
+        let grid_44k = SampleWindowGrid::new(0, sr_44k, spw_44k, 250)
+            .with_tuning_jitter(ratio_down, Some(eof_44k));
+        let (flat_44k, dim_44k) = idx_44k.rasterize_window_with_grid_flat(
+            250,
+            0.0,
+            0.02,
+            Some(vf_44k as i64),
+            true,
+            true,
+            Some(grid_44k),
+        );
+        assert_eq!(dim_44k, PACKED_TARGET_WITH_KEY_RELEASE_DIM);
+        for f in 0..250 {
+            let base = f * dim_44k;
+            for col in 0..dim_44k {
+                if col == PEDAL_MASK_INDEX && f < vf_44k {
+                    assert_eq!(flat_44k[base + col], 1.0);
+                } else {
+                    assert_eq!(
+                        flat_44k[base + col],
+                        0.0,
+                        "exact-EOF event leaked into 620-col target at frame={f} col={col}"
+                    );
+                }
+            }
+        }
+
+        // 6. `start = 0` branch when `N < total_samples < ceil(N * r)` AND sinc tap bounding by `pre_offset + eff_avail`:
+        let (eff_s, av_s, _vf_s, pre_s, rd_s) =
+            resolve_jittered_window_bounds(500, 80_500, 80_000, 250, ratio_up);
+        assert_eq!(eff_s, 0);
+        assert_eq!(av_s, 80_500);
+        assert_eq!(pre_s, 0);
+        assert_eq!(rd_s, 80_500);
+
+        let mut buf_l = vec![0.4f32; 120];
+        let mut buf_r = vec![0.4f32; 120];
+        for k in 103..120 {
+            buf_l[k] = f32::NAN;
+            buf_r[k] = 1e9;
+        }
+        let (bounded_l, bounded_r) =
+            resample_tuning_jitter_stereo_window(&buf_l, &buf_r, 3, 100, 128, 1.01);
+        assert!(bounded_l.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
+        assert!(bounded_r.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
     }
 }
