@@ -263,6 +263,8 @@ TRAIN_ARGS=(
   --onset-pos-weight 1.0
   --active-offset-neg-weight 2.0
   --pedal-edge-weight 2.5
+  --pedal-frame-edge-boost 0.0
+  --masked-soft-onset-boost 0.0
 
   # Optimizer, FP32 EMA, and 150k WSD learning-rate schedule
   --optimizer "${OPTIMIZER}"

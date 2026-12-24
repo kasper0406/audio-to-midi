@@ -305,6 +305,8 @@ def test_v070_recipe_parses_to_exact_v070_architecture_params_and_wsd_schedule(t
     assert args.onset_pos_weight == pytest.approx(1.0)
     assert args.active_offset_neg_weight == pytest.approx(2.0)
     assert args.pedal_edge_weight == pytest.approx(2.5)
+    assert args.pedal_frame_edge_boost == pytest.approx(0.0)
+    assert args.masked_soft_onset_boost == pytest.approx(0.0)
 
     assert args.optimizer == "muon"
     assert args.ema_decay == pytest.approx(0.999)
